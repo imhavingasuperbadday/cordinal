@@ -49,6 +49,9 @@ public:
 // A sub-track path ("file.flac|3") opens the real file; OpenRange limits its extent.
 // The rate parameter is retained for callers; owned decoders use their native rate.
 std::unique_ptr<Decoder> OpenDecoder(const std::wstring& path, unsigned outputRate, std::wstring& error);
+// Why no decoder took `path`, as the end of OpenDecoder's "Couldn't play x: ..." line from the colon
+// on: the file is gone, unreadable or empty, and only otherwise an unsupported or damaged stream.
+const wchar_t* WhyFileWontOpen(const std::wstring& path);
 // A hybrid WavPack file plays its lossy part only: true when a .wvc correction file lies beside it,
 // so the player can say that what it plays is not the lossless stream (docs/decoders.md).
 bool IgnoresWavPackCorrection(const std::wstring& path);

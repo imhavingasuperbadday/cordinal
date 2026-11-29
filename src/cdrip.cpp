@@ -5,6 +5,7 @@
 
 #include "convert.h"
 #include "cord.h"
+#include "cord_codec.h"
 #include "ipod.h"
 #include "organize.h"
 #include "web_remote.h"
@@ -431,18 +432,7 @@ uint32_t GetLe32(const char* p) {
 }
 
 uint32_t Crc32Step(uint32_t crc, const uint8_t* data, size_t n) {
-    static uint32_t table[256];
-    static bool ready = false;
-    if (!ready) {
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int b = 0; b < 8; ++b) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            table[i] = c;
-        }
-        ready = true;
-    }
-    for (size_t i = 0; i < n; ++i) crc = table[(crc ^ data[i]) & 0xffu] ^ (crc >> 8);
-    return crc;
+    return cord::Crc32Update(crc, data, n);
 }
 
 constexpr uint64_t kAr450Start = 450ull * kSectorFrames;

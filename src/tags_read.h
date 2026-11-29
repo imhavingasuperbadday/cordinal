@@ -107,6 +107,7 @@ struct ArtSink {
 // --- text and fields (tags_fields.cpp) ---------------------------------------------------------------
 std::string Latin1ToUtf8(sv s);
 std::string Utf16ToUtf8(sv s, bool bigEndian);
+std::string Base64Decode(sv in);
 std::string Trim(std::string s);
 std::string Upper(sv s);
 std::string GenreFromId(int id);
@@ -138,6 +139,6 @@ bool ReadAu(const File& f, TagData& t);
 bool ReadCaf(const File& f, TagData& t);
 bool ReadDsf(const File& f, TagData& t, ArtSink& art);
 bool ReadDff(const File& f, TagData& t, ArtSink& art);
-bool ReadMatroska(const File& f, TagData& t);
+bool ReadMatroska(const File& f, TagData& t, ArtSink& art);
 
 }  // namespace tagread

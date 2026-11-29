@@ -274,7 +274,9 @@ bool MpcDecoder::OpenSv8(uint64_t at) {
     // The encoder adds frames to cover the filterbank delay, so the last output sample is coded.
     frames_ = std::min<uint64_t>((samples + kDelay + kFrame - 1) / kFrame, packets_.size() * uint64_t(perPacket_));
     skip_ = kDelay + silence;
-    total_ = std::min<uint64_t>(samples, frames_ * kFrame) - silence;
+    const uint64_t coded = std::min<uint64_t>(samples, frames_ * kFrame);
+    if (coded <= silence) return false;
+    total_ = coded - silence;
     packetBit_ = 0;
     return true;
 }

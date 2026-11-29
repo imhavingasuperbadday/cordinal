@@ -125,6 +125,19 @@ void StartHeadphones() {
     if (g_profiles.Any()) EnsureHeadsetPolling();
 }
 void StopHeadphones() { g_controller.Stop(); }
+int HeadsetBattery(std::wstring& name) {
+    // The worker reads the battery only on a detailed pass, so ask for one about once a minute.
+    static uint64_t nextRead = 0;
+    if (const uint64_t now = SDL_GetTicks(); now >= nextRead) {
+        nextRead = now + 60000;
+        EnsureHeadsetPolling();
+        g_controller.Refresh();
+    }
+    if (!g_headset.hardware || g_headset.battery < 0) return -1;
+    name = !g_headset.model.empty() ? g_headset.model : g_headset.name;
+    if (name.size() > 6 && name.ends_with(L" (USB)")) name.resize(name.size() - 6);
+    return g_headset.battery;
+}
 void HeadphonesTick() {
     if (!g_started) return;
     g_controller.SelectOutput(g.settings.outputDevice);

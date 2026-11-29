@@ -15,6 +15,7 @@
 // button and every other menu off the options button. It applies only in the normal window size;
 // the other sizes keep Cordinal's own arrangement in Apollo's colors.
 #include "app.h"
+#include "track_set.h"
 
 #include <wincodec.h>
 
@@ -836,8 +837,9 @@ void LayoutApollo(HDWP& dwp, RECT r) {
     auto place = [&](HWND h, int x, int y, int w, int hgt) { Place(dwp, h, x, y, w, hgt); };
     auto show = [](HWND h, bool on) { ShowWindow(h, on ? SW_SHOWNA : SW_HIDE); };
     for (HWND h : {g.npTitle, g.npSub, g.elapsed, g.time, g.speaker, g.pointsChip, g.search, g.tabs,
-                   GetDlgItem(g.hwnd, IDC_LYRICS), UpNextPanel(), g.libView})
-        show(h, false);
+                   GetDlgItem(g.hwnd, IDC_LYRICS), UpNextPanel(), g.libView, g.saveSearch, OnlineSearchWindow(),
+                   RadioView(), RadioTab()})
+        show(h, false);  // leaving Radio comes back here, and only LayoutLibrary hides its view
     for (HWND b : g.buttons) show(b, false);
     for (HWND b : g.fbButtons) show(b, false);
     for (HWND b : g.viewButtons) show(b, false);
@@ -1138,15 +1140,14 @@ bool ReadAt(HANDLE f, int64_t at, void* buf, DWORD size, DWORD& got) {
 }
 
 // One probe per track id and file time. Compaction clears it (ForgetApolloProbes).
-std::unordered_map<TrackId, Probe> g_probeCache;
+TrackIdMap<Probe> g_probeCache;
 
 // Reads the file's head and tail once: the ID3v2 header, an ID3v1 tag, and the bit depth of FLAC
 // and WAV (lossy formats decode to 16 bits, as Apollo's MPEG plug-in did).
 const Probe& ProbeFile(TrackId id) {
     auto& cache = g_probeCache;
     const Track& t = g_lib[id];
-    auto it = cache.find(id);
-    if (it != cache.end() && it->second.fileTime == t.fileTime) return it->second;
+    if (const Probe* existing = cache.find(id); existing && existing->fileTime == t.fileTime) return *existing;
     if (cache.size() > 20000) cache.clear();
     Probe& p = cache[id];
     p = {};

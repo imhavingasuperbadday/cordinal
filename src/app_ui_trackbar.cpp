@@ -26,7 +26,10 @@ RECT PlayerBarThumb(HWND bar) {
     int pos = (int)SendMessageW(bar, TBM_GETPOS, 0, 0);
     double frac = hi > lo ? std::clamp((double)(pos - lo) / (hi - lo), 0.0, 1.0) : 0;
     int w = std::max(2, S(ui::kSliderThumbWidth)), h = std::min(S(ui::kSliderThumbHeight), (int)client.bottom);
-    if (g.themeMode == ThemeMode::Deltarune) {
+    if (bar == g.volume && g.volumeWedge) {
+        w = std::max(4, S(ui::kFoobarThumb));
+        h = std::min(S(ui::kFoobarThumbHeight), (int)client.bottom);
+    } else if (g.themeMode == ThemeMode::Deltarune) {
         RECT native{};
         SendMessageW(bar, TBM_GETTHUMBRECT, 0, (LPARAM)&native);
         w = native.right - native.left;
@@ -217,6 +220,38 @@ LRESULT DrawTrackbar(NMCUSTOMDRAW* cd) {
         return CDRF_SKIPDEFAULT;
     }
     if (ApolloMode() && (bar == g.seek || bar == g.volume)) return ApolloDrawTrackbar(cd);
+    if (bar == g.volume && g.volumeWedge) {
+        RECT track = FoobarMode() ? FoobarSliderTrack(bar) : PlayerBarTrack(bar);
+        RECT all{};
+        GetClientRect(bar, &all);
+        COLORREF bg = FoobarMode() ? SurfaceColor() : ControlBg(bar);
+        bool enabled = IsWindowEnabled(bar) != 0;
+        if (cd->dwItemSpec == TBCD_CHANNEL) {
+            FillSolid(dc, all, bg);
+            int cy = (all.top + all.bottom) / 2;
+            int wh = std::min<int>(S(11), std::max(4, (int)(all.bottom - all.top) - S(6)));
+            int yBot = cy + wh / 2, yTop = yBot - wh;
+            POINT pts[] = {{track.left, yBot}, {track.right, yBot}, {track.right, yTop}};
+            HGDIOBJ ob = SelectObject(dc, GetStockObject(DC_BRUSH)), op = SelectObject(dc, GetStockObject(DC_PEN));
+            SetDCBrushColor(dc, WindowBg() == bg ? Ref(P().surface2) : WindowBg());
+            SetDCPenColor(dc, Ref(P().border));
+            Polygon(dc, pts, 3);
+            SelectObject(dc, ob);
+            SelectObject(dc, op);
+            return CDRF_SKIPDEFAULT;
+        }
+        if (cd->dwItemSpec == TBCD_THUMB) {
+            int lo = (int)SendMessageW(bar, TBM_GETRANGEMIN, 0, 0), hi = (int)SendMessageW(bar, TBM_GETRANGEMAX, 0, 0);
+            int pos = (int)SendMessageW(bar, TBM_GETPOS, 0, 0);
+            double frac = hi > lo ? std::clamp((double)(pos - lo) / (hi - lo), 0.0, 1.0) : 0;
+            int w = std::max(4, S(ui::kFoobarThumb)), h = std::min<int>(S(ui::kFoobarThumbHeight), (int)(all.bottom - all.top));
+            int cx = track.left + (int)std::lround(frac * (track.right - track.left)), cy = (all.top + all.bottom) / 2;
+            FillSolid(dc, {cx - w / 2, cy - h / 2, cx - w / 2 + w, cy - h / 2 + h},
+                      enabled ? Ref(P().accent) : Ref(P().faint));
+            return CDRF_SKIPDEFAULT;
+        }
+        return cd->dwItemSpec == TBCD_TICS ? CDRF_SKIPDEFAULT : CDRF_DODEFAULT;
+    }
     if (FoobarMode() && (bar == g.seek || bar == g.volume)) {
         // foobar2000's sliders: a sunken groove and a small blue thumb (none on a stopped seek bar).
         if (cd->dwItemSpec == TBCD_CHANNEL) {
@@ -403,8 +438,8 @@ LRESULT CALLBACK TrackbarSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_P
     }
     LRESULT result = DefSubclassProc(h, msg, wp, lp);
     // Native invalidation follows its old thumb rectangle; repaint the centred drawing as a whole.
-    if (FlatPlayerBar(h) && (msg == TBM_SETPOS || msg == WM_KEYDOWN || msg == WM_MOUSEWHEEL ||
-                             msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE))
+    if ((FlatPlayerBar(h) || (h == g.volume && g.volumeWedge && !ApolloMode())) &&
+        (msg == TBM_SETPOS || msg == WM_KEYDOWN || msg == WM_MOUSEWHEEL || msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE))
         InvalidateRect(h, nullptr, FALSE);
     return result;
 }

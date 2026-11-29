@@ -12,6 +12,7 @@
 
 #include <dwrite.h>
 #include <tlhelp32.h>
+#include <set>
 
 void TestPersonalization(const std::wstring& scratch);
 namespace app {
@@ -1264,14 +1265,129 @@ void TestLayoutMenu() {
               MenuCommandByName(L"Layout > Customize layout bar") == IDM_LAYOUT_BAR,
           L"layout menu: keys saved under View > Customize layout, Window size and Mini player still work");
 
-    batch.Next(L"layout top bar: toggles and shifts the player down by kLayoutBarHeight");
+    batch.Next(L"layout top bar: toggles, persists, and Keep as default saves the startup layout");
     const bool hadBar = g.layoutBar;
+    const MainLayout hadDefault = g.defaultLayout;
+    const int hadBandWave = g.bandWaveSize;
     OnCommand(IDM_LAYOUT_BAR, 0, nullptr);
-    const bool barOn = g.layoutBar && g.playerRect.top == S(ui::kLayoutBarHeight);
+    const bool barOn = g.layoutBar && g.playerRect.top == S(ui::kLayoutBarHeight) &&
+                       IniInt(L"Layout", L"LayoutBar", 0) == 1;
+    // Reloading tweaks preserves LayoutBar.
+    g.layoutBar = false;
+    LoadTweaks();
+    const bool barReloaded = g.layoutBar;
     OnCommand(IDM_LAYOUT_BAR, 0, nullptr);
-    const bool barOff = !g.layoutBar && g.playerRect.top == 0;
-    Check(barOn && barOff && g.layoutBar == hadBar,
-          L"layout top bar: toggles and shifts the player down by kLayoutBarHeight");
+    const bool barOff = !g.layoutBar && g.playerRect.top == 0 && IniInt(L"Layout", L"LayoutBar", 1) == 0;
+    // Explicit Keep as default updates g.defaultLayout without changing Ask policy.
+    g.layout.pad = 10;
+    ApplyMainLayout();
+    OnCommand(IDM_LAYOUT_KEEP_DEFAULT, 0, nullptr);
+    const bool keptDefault = g.defaultLayout.pad == 10;
+    Check(barOn && barReloaded && barOff && keptDefault && g.layoutBar == hadBar,
+          L"layout top bar: toggles, persists, and Keep as default saves the startup layout");
+
+    batch.Next(L"quick top bar: toggles, stacks with layout bar, persists items, and parses built-in widgets");
+    const bool hadQuick = g.quickBar;
+    const std::string hadQuickItems = g.quickBarItems;
+    std::vector<std::string> parsedTokens;
+    ui::ForEachQuickBarToken(ui::kDefaultQuickBarItems, [&](const char* s, size_t n) { parsedTokens.emplace_back(s, n); });
+    const bool defaultParsed = !parsedTokens.empty() && ui::FindQuickBarWidget("favorite", 8) != nullptr &&
+                               ui::FindQuickBarWidget("equalizer", 9) != nullptr;
+    OnCommand(IDM_QUICKBAR_TOGGLE, 0, nullptr);
+    const bool quickOn = g.quickBar && g.playerRect.top == S(ui::kQuickBarHeight) &&
+                         IniInt(L"Layout", L"QuickBar", 0) == 1;
+    OnCommand(IDM_LAYOUT_BAR, 0, nullptr);
+    const bool stacked = g.layoutBar && g.quickBar &&
+                         g.playerRect.top == S(ui::kLayoutBarHeight) + S(ui::kQuickBarHeight);
+    OnCommand(IDM_LAYOUT_BAR, 0, nullptr);
+    g.quickBarItems = "favorite,|,theme";
+    SaveMainLayout();
+    g.quickBarItems.clear();
+    LoadMainLayout();
+    const bool itemsPersisted = g.quickBarItems == "favorite,|,theme";
+    OnCommand(IDM_QUICKBAR_TOGGLE, 0, nullptr);
+    const bool quickOff = !g.quickBar && g.playerRect.top == 0;
+    Check(defaultParsed && quickOn && stacked && itemsPersisted && quickOff && g.quickBar == hadQuick,
+          L"quick top bar: toggles, stacks with layout bar, persists items, and parses built-in widgets");
+    g.quickBarItems = hadQuickItems;
+    g.defaultLayout = hadDefault;
+    g.bandWaveSize = hadBandWave;
+    SaveMainLayout();
+
+    batch.Next(L"library richness: album sort, quick filter bar, and Save queue as playlist");
+    const ui::AlbumSort hadSort = g.albumSort;
+    const bool hadFilters = g.quickFilters;
+    const std::wstring hadFilterText = g.filter;
+    OnCommand(IDM_ALBUM_SORT_BASE + (int)ui::AlbumSort::YearDesc, 0, nullptr);
+    const bool sortSet = g.albumSort == ui::AlbumSort::YearDesc &&
+                         IniInt(L"Library", L"AlbumSort", 0) == (int)ui::AlbumSort::YearDesc;
+    OnCommand(IDM_ALBUM_SORT_BASE + (int)hadSort, 0, nullptr);
+    OnCommand(IDM_QUICK_FILTER_TOGGLE, 0, nullptr);
+    const bool filterBarOn = g.quickFilters && IniInt(L"Library", L"QuickFilters", 0) == 1;
+    OnCommand(IDM_QUICK_FILTER_BASE + 1, 0, nullptr);  // Favorites -> "favorite:yes"
+    const bool filterApplied = g.filter == L"favorite:yes";
+    OnCommand(IDM_QUICK_FILTER_BASE + 0, 0, nullptr);  // All -> clears
+    const bool filterCleared = g.filter.empty();
+    OnCommand(IDM_QUICK_FILTER_TOGGLE, 0, nullptr);
+    // Save queue as playlist creates a new tab with the queued tracks.
+    bool queueSaved = true;
+    if (!g.playlists.empty() && !g.playlists[0].items.empty()) {
+        const size_t plBefore = g.playlists.size();
+        const auto hadQueue = g.queue;
+        g.queue = {g.playlists[0].items[0]};
+        OnCommand(IDM_QUEUE_SAVE_PLAYLIST, 0, nullptr);
+        queueSaved = g.playlists.size() == plBefore + 1 && !Active().items.empty() &&
+                     Active().items[0] == g.playlists[0].items[0];
+        if (g.playlists.size() > plBefore) ErasePlaylist((int)g.playlists.size() - 1);
+        g.queue = hadQueue;
+        ActivatePlaylist(0);
+    }
+    Check(sortSet && filterBarOn && filterApplied && filterCleared && !g.quickFilters && queueSaved,
+          L"library richness: album sort, quick filter bar, and Save queue as playlist");
+    g.quickFilters = hadFilters;
+    SetWindowTextW(g.search, hadFilterText.c_str());
+
+    // DoubleBufferedPaint reuses one shared memory DC across windows: a window that calls
+    // IntersectClipRect (like the Lyrics panel) must never clip the next window (like About).
+    batch.Next(L"DoubleBufferedPaint: shared DC restores clip region between windows");
+    static int s_clipStep = 0;
+    static bool s_unclipped = false;
+    auto probeProc = [](HWND h, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+        if (msg == WM_PAINT) {
+            DoubleBufferedPaint(h, [](HDC mem, RECT rc) {
+                if (s_clipStep == 0) {
+                    FillSolid(mem, rc, RGB(0x11, 0x22, 0x33));
+                    IntersectClipRect(mem, 0, 50, 100, rc.bottom);
+                } else {
+                    RECT box{};
+                    const int kind = GetClipBox(mem, &box);
+                    FillSolid(mem, rc, RGB(0x44, 0x55, 0x66));
+                    s_unclipped = kind != ERROR && box.left <= 0 && box.top <= 0 && box.right >= rc.right &&
+                                  box.bottom >= rc.bottom;
+                }
+            });
+            return 0;
+        }
+        return DefWindowProcW(h, msg, wp, lp);
+    };
+    const wchar_t* kProbeClass = L"CordinalPaintClipProbe";
+    RegisterAppClass(kProbeClass, probeProc, 0, false);
+    HWND narrow = CreateWindowExW(0, kProbeClass, L"", WS_POPUP, 0, 0, 120, 120, g.hwnd, nullptr, g.inst, nullptr);
+    HWND wide = CreateWindowExW(0, kProbeClass, L"", WS_POPUP, 0, 0, 260, 160, g.hwnd, nullptr, g.inst, nullptr);
+    s_clipStep = 0;
+    s_unclipped = false;
+    if (narrow) {
+        ShowWindow(narrow, SW_SHOWNOACTIVATE);
+        UpdateWindow(narrow);
+    }
+    s_clipStep = 1;
+    if (wide) {
+        ShowWindow(wide, SW_SHOWNOACTIVATE);
+        UpdateWindow(wide);
+    }
+    if (narrow) DestroyWindow(narrow);
+    if (wide) DestroyWindow(wide);
+    Check(s_unclipped, L"DoubleBufferedPaint: shared DC restores clip region between windows");
 
     for (int i = 0; i < ui::kSavedLayouts; ++i) {
         std::wstring key = L"Saved" + std::to_wstring(i + 1);
@@ -1280,6 +1396,96 @@ void TestLayoutMenu() {
     }
     g.layout = savedLayout;
     ApplyMainLayout();
+    batch.End();
+}
+
+// Preferences > View > Menus > Essentials: the bar keeps exactly the full menus' items that
+// ui::kEssentialMenuItems names (Layout untouched), with no stray separators; every listed label is a
+// real item, so a rename can't quietly drop it; and the command palette still lists the hidden commands.
+void TestEssentialMenus() {
+    using namespace app;
+    testlog::Batch batch;
+    batch.Next(L"menus: Essentials keeps the listed commands and the palette keeps the rest");
+    struct Item {
+        std::wstring label;
+        bool separator;
+    };
+    auto plain = [](const wchar_t* text) {
+        std::wstring out;
+        for (const wchar_t* c = text; *c && *c != L'\t'; ++c) {
+            if (*c == L'&' && c[1]) ++c;
+            out += *c;
+        }
+        return out;
+    };
+    auto items = [&](HMENU menu) {
+        std::vector<Item> out;
+        for (int i = 0, n = GetMenuItemCount(menu); i < n; ++i) {
+            wchar_t text[256]{};
+            MENUITEMINFOW mi{sizeof(mi)};
+            mi.fMask = MIIM_FTYPE | MIIM_STRING;
+            mi.dwTypeData = text;
+            mi.cch = (UINT)std::size(text);
+            if (GetMenuItemInfoW(menu, i, TRUE, &mi)) out.push_back({plain(text), (mi.fType & MFT_SEPARATOR) != 0});
+        }
+        return out;
+    };
+    const bool was = g.essentialMenus;
+    g.essentialMenus = false;
+    HMENU full = BuildMenu();
+    g.essentialMenus = true;
+    HMENU trimmed = BuildMenu(), forced = BuildMenu(true);
+    testlog::Cases cases;
+    size_t fullCount = 0, keptCount = 0;
+    std::set<std::wstring> seen;
+    for (int m = 0; m < (int)std::size(ui::kMenuBar); ++m) {
+        const auto before = items(GetSubMenu(full, m)), after = items(GetSubMenu(trimmed, m));
+        cases.Add(items(GetSubMenu(forced, m)).size() == before.size(), plain(ui::kMenuBar[m]) + L": full menus asked for");
+        std::vector<std::wstring> expected, got;
+        for (const Item& it : before)
+            if (!it.separator) {
+                ++fullCount;
+                seen.insert(it.label);
+                if (m == ui::kLayoutMenu || ui::EssentialMenuItem(it.label.c_str())) expected.push_back(it.label);
+            }
+        for (size_t i = 0; i < after.size(); ++i) {
+            if (!after[i].separator) {
+                got.push_back(after[i].label);
+                continue;
+            }
+            cases.Add(m == ui::kLayoutMenu || (i > 0 && i + 1 < after.size() && !after[i - 1].separator),
+                      plain(ui::kMenuBar[m]) + L": a separator leads, trails or doubles");
+        }
+        keptCount += got.size();
+        cases.Add(got == expected, plain(ui::kMenuBar[m]) + L": keeps exactly its essential items");
+    }
+    // Linux-only items, and the submenus that only show once helpers or packs are on.
+    const std::set<std::wstring> elsewhere = {L"Output", L"Add selection to playlist", L"Start on login",
+                                              L"Show on the top bar", L"Run", L"Add auto-playlist from a pack",
+                                              L"Watch imported folders"};
+    ui::ForEachEssentialMenuItem([&](const char* label) {
+        std::wstring name(label, label + strlen(label));
+        cases.Add(seen.count(name) || elsewhere.count(name), L"\"" + name + L"\" is in no menu");
+    });
+    cases.Add(keptCount * 2 < fullCount, L"Essentials hides at least half the items");
+    DestroyMenu(full);
+    DestroyMenu(trimmed);
+    DestroyMenu(forced);
+    Check(cases.Passed(), L"menus: Essentials trims the bar to its list%ls", cases.failed.c_str());
+
+    // The live bar follows the setting, and the palette still reaches what it hides.
+    HMENU bar = MainMenuBar() ? nullptr : BuildMenu();  // the test window is created without one
+    if (bar) SetMenu(g.hwnd, bar);
+    RebuildMenuBar();
+    Check(GetMenuState(MainMenuBar(), IDM_CONVERT, MF_BYCOMMAND) == (UINT)-1,
+          L"menus: Essentials leaves Convert out of the live bar");
+    const auto commands = AllMenuCommands();
+    Check(std::any_of(commands.begin(), commands.end(), [](const MenuCommandInfo& c) { return c.command == IDM_CONVERT; }) &&
+              CommandName(IDM_CONVERT) == L"Library > Convert...",
+          L"menus: the palette and your keys still name Convert with Essentials on");
+    g.essentialMenus = was;
+    RebuildMenuBar();
+    Check(GetMenuState(MainMenuBar(), IDM_CONVERT, MF_BYCOMMAND) != (UINT)-1, L"menus: Full brings Convert back");
     batch.End();
 }
 
@@ -1853,6 +2059,63 @@ void TestUiControls(const std::wstring& scratch) {
     batch.Next(L"UI: tabs, search and views remain reachable at 640/1163 px and 96/144/192 DPI");
     Check(reachable.Passed(), L"UI: tabs, search and views remain reachable at 640/1163 px and 96/144/192 DPI%ls",
           reachable.failed.c_str());
+    // Owner-drawn buttons erase with the parent's WM_CTLCOLORBTN brush before they draw; the system
+    // button face there showed as white boxes in the view row while startup was busy.
+    {
+        HDC dc = GetDC(g.viewButtons[0]);
+        // The test window has a procedure of its own, so ask the player's directly.
+        HBRUSH viewErase = (HBRUSH)WndProc(g.hwnd, WM_CTLCOLORBTN, (WPARAM)dc, (LPARAM)g.viewButtons[0]);
+        ReleaseDC(g.viewButtons[0], dc);
+        batch.Next(L"UI: view buttons erase in the theme's surface color");
+        Check(viewErase == g.surfaceBrush, L"UI: view buttons erase in the theme's surface color");
+    }
+    // A place the comeback popup was dragged to under a bigger window would hang off this one: it
+    // opens centred inside the window instead, and a place that still fits is kept.
+    {
+        const std::wstring savedAt = IniRead(L"Player", L"SpotsAt", L"");
+        auto popup = [] {
+            HWND found = nullptr;
+            EnumThreadWindows(GetCurrentThreadId(), [](HWND h, LPARAM lp) {
+                wchar_t cls[32] = {};
+                GetClassNameW(h, cls, (int)std::size(cls));
+                if (wcscmp(cls, L"CordinalSpots") != 0) return TRUE;
+                *(HWND*)lp = h;
+                return FALSE;
+            }, (LPARAM)&found);
+            return found;
+        };
+        auto opened = [&](const wchar_t* at, RECT& r) {
+            IniWrite(L"Player", L"SpotsAt", at);
+            ShowPlayHistory();
+            HWND h = popup();
+            if (h) {
+                GetWindowRect(h, &r);
+                DestroyWindow(h);
+            }
+            return h != nullptr;
+        };
+        // A window well inside the work area at 96 DPI, so keeping the popup on screen moves nothing.
+        RECT before{}, owner{}, distant{}, kept{};
+        GetWindowRect(g.hwnd, &before);
+        const UINT dpiBefore = g.dpi;
+        g.dpi = 96;
+        MONITORINFO mi{sizeof(mi)};
+        GetMonitorInfoW(MonitorFromWindow(g.hwnd, MONITOR_DEFAULTTOPRIMARY), &mi);
+        SetWindowPos(g.hwnd, nullptr, mi.rcWork.left + 20, mi.rcWork.top + 20, 900, 700,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        GetWindowRect(g.hwnd, &owner);
+        bool distantOpened = opened(L"5000,5000", distant), keptOpened = opened(L"0,0", kept);
+        IniWrite(L"Player", L"SpotsAt", savedAt);
+        g.dpi = dpiBefore;
+        SetWindowPos(g.hwnd, nullptr, before.left, before.top, before.right - before.left, before.bottom - before.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        int ownerMid = (owner.left + owner.right) / 2, distantMid = (distant.left + distant.right) / 2;
+        batch.Next(L"UI: the comeback popup opens inside the window");
+        Check(distantOpened && keptOpened && std::abs(distantMid - ownerMid) <= 1 && distant.right <= owner.right &&
+                  kept.left == owner.left && kept.top == owner.top,
+              L"UI: the comeback popup opens inside the window (distant %d,%d kept %d,%d owner %d,%d-%d,%d)", distant.left,
+              distant.top, kept.left, kept.top, owner.left, owner.top, owner.right, owner.bottom);
+    }
     // Customized layouts (app_custom.cpp): wherever the player docks and however tall its waveform,
     // the list keeps its room, nothing of the player lies over it, and a side dock turns the
     // waveform to run down its column.
@@ -2218,7 +2481,10 @@ void TestUiControls(const std::wstring& scratch) {
             bool alternateRadioVisible = RadioActive() && (GetWindowLongPtrW(RadioView(), GWL_STYLE) & WS_VISIBLE) &&
                                          (GetWindowLongPtrW(RadioTab(), GWL_STYLE) & WS_VISIBLE);
             ActivatePlaylist(0);
-            layouts.Add(alternateRadioVisible && (theme == ThemeMode::Foobar ? FoobarMode() : ApolloMode()),
+            // The theme's own layout takes over again, so the station grid must not stay over its list.
+            bool radioHidden = !(GetWindowLongPtrW(RadioView(), GWL_STYLE) & WS_VISIBLE) &&
+                               (GetWindowLongPtrW(g.list, GWL_STYLE) & WS_VISIBLE);
+            layouts.Add(alternateRadioVisible && radioHidden && (theme == ThemeMode::Foobar ? FoobarMode() : ApolloMode()),
                         theme == ThemeMode::Foobar ? L"foobar2000" : L"Apollo");
         }
         OnCommand(IDM_THEME_BASE + (int)original, 0, nullptr);
@@ -2777,6 +3043,7 @@ void TestUiControls(const std::wstring& scratch) {
     TestKeyboardShortcuts();
     TestLayoutMenu();
     TestMenuAccessKeys();
+    TestEssentialMenus();
     {
         // Unified online search pane: off by default (shows inline prompt only on empty local hits),
         // opens a two-tier pane once enabled, and hides again when the query clears.
@@ -2828,6 +3095,47 @@ void TestUiControls(const std::wstring& scratch) {
         Check(localHitHidden && promptOnEmptyLocal && panePopulated && hiddenOnClear,
               L"UI: unified online search prompt and two-tier pane (localHitHidden=%d prompt=%d rows=%d clear=%d view=%zu)",
               localHitHidden, promptOnEmptyLocal, panePopulated, hiddenOnClear, g.view.size());
+    }
+    {
+        // Batch 4 regressions: empty quick bar stays empty, named workspaces round-trip quickBar=0,
+        // and side splitter reserves a visible gap when a side panel is open.
+        int emptyCount = 0;
+        ui::ForEachQuickBarToken(ui::kEmptyQuickBar, [&](const char*, size_t) { ++emptyCount; });
+        const MainLayout prevLayout = g.layout;
+        const bool prevQuick = g.quickBar;
+        const std::string prevItems = g.quickBarItems;
+        g.layout = MainLayout{};
+        g.layout.upNext = true;
+        g.layout.sideWidth = 340;
+        g.quickBar = false;
+        g.quickBarItems.clear();
+        Layout();
+        const bool splitterExposed = !IsRectEmpty(&g.sideSplitRect) &&
+                                     (g.sideSplitRect.right - g.sideSplitRect.left) >= S(5);
+        int freeSlot = -1;
+        for (int i = 0; i < ui::kSavedLayouts; ++i) {
+            if (IniRead(L"Layout", (L"Saved" + std::to_wstring(i + 1)).c_str(), L"").empty()) {
+                freeSlot = i;
+                break;
+            }
+        }
+        bool workspaceRoundTrip = true;
+        if (freeSlot >= 0) {
+            OnCommand(IDM_LAYOUT_SAVE, 0, nullptr);
+            g.quickBar = true;
+            g.quickBarItems = "theme";
+            OnCommand(IDM_LAYOUT_SAVED_BASE + freeSlot, 0, nullptr);
+            workspaceRoundTrip = !g.quickBar && g.quickBarItems.empty() && g.layout.upNext;
+            OnCommand(IDM_LAYOUT_FORGET_BASE + freeSlot, 0, nullptr);
+        }
+        g.layout = prevLayout;
+        g.quickBar = prevQuick;
+        g.quickBarItems = prevItems;
+        Layout();
+        batch.Next(L"UI: empty quick bar, named workspace quickBar restore, and side splitter gap");
+        Check(emptyCount == 0 && splitterExposed && workspaceRoundTrip,
+              L"UI: quick bar / workspace / splitter regressions (empty=%d split=%d ws=%d)",
+              emptyCount, splitterExposed, workspaceRoundTrip);
     }
     batch.Next(L"UI: shutdown joins every application worker before destroying the test window");
     StopAppWorkers(g.hwnd);

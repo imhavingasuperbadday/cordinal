@@ -1,6 +1,7 @@
 // Quiet Release Radar (release_radar.h). MusicBrainz asks at most once a second; online::Get
 // enforces that, and the radar makes two requests per artist and one per saved album.
 #include "release_radar.h"
+#include "sort.h"
 
 #include "album_tagger.h"
 
@@ -60,7 +61,7 @@ std::vector<Artist> TopArtists(const Library& library, size_t count) {
     std::vector<Artist> out;
     out.reserve(weights.size());
     for (const auto& [name, weight] : weights) out.push_back({std::string(name), weight});
-    std::sort(out.begin(), out.end(), [](const Artist& a, const Artist& b) {
+    SortObjects(out.begin(), out.end(), [](const Artist& a, const Artist& b) {
         return a.weight != b.weight ? a.weight > b.weight : a.name < b.name;
     });
     if (out.size() > count) out.resize(count);
@@ -94,7 +95,7 @@ bool RecentReleases(const std::string& artist, const std::string& since, std::ve
         if (group.firstDate.empty() || group.firstDate < since) continue;
         out.push_back({artist, group.id, group.title, group.type, group.firstDate, false});
     }
-    std::sort(out.begin(), out.end(), [](const Item& a, const Item& b) {
+    SortObjects(out.begin(), out.end(), [](const Item& a, const Item& b) {
         if (a.firstDate != b.firstDate) return a.firstDate > b.firstDate;
         return a.title < b.title;
     });

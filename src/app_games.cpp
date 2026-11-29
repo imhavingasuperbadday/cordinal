@@ -449,16 +449,21 @@ void CollectAlbums() {
     if (q.albumsRevision == g_lib.Revision() && !q.albums.empty()) return;
     q.albumsRevision = g_lib.Revision();
     q.albums.clear();
-    std::unordered_map<uint64_t, size_t> index;
+    // Every dated track as its album, sorted so each album's tracks sit together (first track first),
+    // then folded to one entry. Sorting the records needs far less code than a hash map of albums.
+    std::vector<Album> tracks;
     for (TrackId id = 0; id < (TrackId)g_lib.Count(); ++id) {
         const Track& t = g_lib[id];
         int year = t.InLibrary() && t.album ? YearOf(t.date) : 0;
-        if (!year) continue;
-        StringPool::Handle artist = t.albumArtist ? t.albumArtist : t.artist;
-        uint64_t key = (uint64_t)t.album << 32 | artist;
-        auto [it, added] = index.try_emplace(key, q.albums.size());
-        if (added) q.albums.push_back({t.album, artist, year, id});
-        else q.albums[it->second].year = std::min(q.albums[it->second].year, year);  // reissues: the original year
+        if (year) tracks.push_back({t.album, t.albumArtist ? t.albumArtist : t.artist, year, id});
+    }
+    SortRecords(tracks.begin(), tracks.end(), [](const Album& a, const Album& b) {
+        return a.album != b.album ? a.album < b.album : a.artist != b.artist ? a.artist < b.artist : a.track < b.track;
+    });
+    for (const Album& a : tracks) {
+        if (!q.albums.empty() && q.albums.back().album == a.album && q.albums.back().artist == a.artist)
+            q.albums.back().year = std::min(q.albums.back().year, a.year);  // reissues: the original year
+        else q.albums.push_back(a);
     }
 }
 

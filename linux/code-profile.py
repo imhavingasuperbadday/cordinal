@@ -7,7 +7,7 @@
                       write SCRIPT (linux/hot-code.ld): every function on those pages
 
 The player started with CORDINAL_CODE_PROFILE maps each page of its code on its own (memory.cpp,
-PrepareCodeProfile), so the kernel maps no page it didn't run, and its first trim lets go of startup's:
+SplitCodeMappings), so the kernel maps no page it didn't run, and its first trim lets go of startup's:
 the code pages resident after that are the ones it ran.
 """
 import mmap

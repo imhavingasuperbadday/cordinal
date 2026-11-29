@@ -87,6 +87,7 @@ bool ReadRiff(const File& f, TagData& t, ArtSink& art) {
         } else if ((id == "id3 " || id == "ID3 ") && len < (64u << 20)) {
             ParseId3v2(f.Read(pos + 8, (size_t)len), t, art);
         }
+        if (len > size - pos - 8) break;
         pos += 8 + len + (len & 1);
     }
     if (!avi && byteRate) {
@@ -121,6 +122,7 @@ bool ReadAiff(const File& f, TagData& t, ArtSink& art) {
         } else if ((id == "ID3 " || id == "id3 ") && len < (64u << 20)) {
             ParseId3v2(f.Read(pos + 8, (size_t)len), t, art);
         }
+        if (len > size - pos - 8) break;
         pos += 8 + len + (len & 1);
     }
     return t.sampleRate != 0;
@@ -302,6 +304,13 @@ struct Ebml {
         if (unknown) size = ~0ull;
         return true;
     }
+    bool Next(uint32_t& id, sv& body) {
+        uint64_t sz;
+        if (!Id(id) || !Size(sz) || sz == ~0ull || sz > b.size() - p) return false;
+        body = b.substr(p, (size_t)sz);
+        p += (size_t)sz;
+        return true;
+    }
 };
 
 }  // namespace
@@ -327,71 +336,297 @@ static double EbmlFloat(sv v) {
     return std::isfinite(d) ? d : 0;
 }
 
-static void WalkMatroska(sv b, TagData& t, uint64_t& scale, double& duration, int depth) {
-    if (depth > 64) return;
+static bool IsImageMagic(sv b) {
+    const size_t n = b.size();
+    const char* p = b.data();
+    return (n >= 8 && memcmp(p, "\x89PNG\r\n\x1A\n", 8) == 0) ||
+           (n >= 3 && (uint8_t)p[0] == 0xFF && (uint8_t)p[1] == 0xD8 && (uint8_t)p[2] == 0xFF) ||
+           (n >= 6 && memcmp(p, "GIF8", 4) == 0 && (p[4] == '7' || p[4] == '9') && p[5] == 'a') ||
+           (n >= 12 && memcmp(p, "RIFF", 4) == 0 && memcmp(p + 8, "WEBP", 4) == 0) ||
+           (n >= 2 && p[0] == 'B' && p[1] == 'M');
+}
+
+static uint64_t MatroskaTargetType(sv tagBody) {
+    Ebml te{tagBody};
+    uint32_t cid;
+    sv cv;
+    while (te.Next(cid, cv)) {
+        if (cid != 0x63C0) continue;
+        Ebml tgt{cv};
+        uint32_t tid;
+        sv tv;
+        while (tgt.Next(tid, tv))
+            if (tid == 0x68CA) return EbmlUInt(tv);
+    }
+    return 50;
+}
+
+static void ParseMatroskaSimpleTag(sv b, TagData& t, ArtSink& art, uint64_t targetType, bool hasTrackTag, int depth) {
+    if (depth > 8) return;
     Ebml e{b};
-    int trackType = 0;
-    std::string codecId;
+    uint32_t id;
+    sv v, name, val;
+    while (e.Next(id, v)) {
+        if (id == 0x45A3) name = v;
+        else if (id == 0x4487) val = v;
+        else if (id == 0x67C8) ParseMatroskaSimpleTag(v, t, art, targetType, hasTrackTag, depth + 1);
+    }
+    if (name.empty() || val.empty()) return;
+    std::string u = Upper(name);
+    const bool albumScope = targetType >= 50 && hasTrackTag;
+    static constexpr struct { const char *from, *to; } kAliases[] = {
+        {"ALBUM_ARTIST", "ALBUMARTIST"}, {"DATE_RELEASED", "DATE"}, {"DATE_RECORDED", "DATE"},
+        {"YEAR", "DATE"}, {"CONTENT_TYPE", "GENRE"}, {"SUMMARY", "COMMENT"},
+    };
+    if (u == "TITLE" && albumScope) u = "ALBUM";
+    else if (u == "PART_NUMBER") u = albumScope ? "DISCNUMBER" : "TRACKNUMBER";
+    else if (u == "TOTAL_PARTS") u = albumScope ? "DISCTOTAL" : "TRACKTOTAL";
+    else for (const auto& a : kAliases) if (u == a.from) { u = a.to; break; }
+    ApplyComment(u, val, t, art);
+}
+
+static void ParseMatroskaTags(sv b, TagData& t, ArtSink& art) {
+    bool hasTrackTag = false;
+    {
+        Ebml scan{b};
+        uint32_t id;
+        sv v;
+        while (scan.Next(id, v))
+            if (id == 0x7373 && MatroskaTargetType(v) == 30) { hasTrackTag = true; break; }
+    }
+    Ebml e{b};
+    uint32_t id;
+    sv v;
+    while (e.Next(id, v)) {
+        if (id != 0x7373) continue;
+        const uint64_t targetType = MatroskaTargetType(v);
+        Ebml te{v};
+        uint32_t cid;
+        sv cv;
+        while (te.Next(cid, cv))
+            if (cid == 0x67C8) ParseMatroskaSimpleTag(cv, t, art, targetType, hasTrackTag, 0);
+    }
+}
+
+static void ParseMatroskaAttachments(sv b, ArtSink& art) {
+    if (!art.WantsImage()) return;
+    Ebml e{b};
+    uint32_t id;
+    sv v;
+    while (e.Next(id, v) && art.WantsImage()) {
+        if (id != 0x61A7) continue;
+        sv name, mime, data, cv;
+        Ebml fe{v};
+        uint32_t cid;
+        while (fe.Next(cid, cv)) {
+            if (cid == 0x466E) name = cv;
+            else if (cid == 0x4660) mime = cv;
+            else if (cid == 0x465C) data = cv;
+        }
+        if (data.empty()) continue;
+        if (Upper(mime).rfind("IMAGE/", 0) != 0 && !IsImageMagic(data)) continue;
+        const std::string uname = Upper(name);
+        art.Offer((uname.find("COVER") != std::string::npos || uname.find("FRONT") != std::string::npos) ? 3 : 0, data);
+    }
+}
+
+static void ParseMatroskaChapters(sv b, ArtSink& art) {
+    if (!art.chapters) return;
+    Ebml e{b};
+    uint32_t id;
+    sv v;
+    int order = (int)art.chapters->size();
+    while (e.Next(id, v)) {
+        if (id == 0x45B9) {
+            ParseMatroskaChapters(v, art);
+        } else if (id == 0xB6) {
+            double start = -1.0;
+            sv title, cv, dv;
+            Ebml ae{v};
+            uint32_t cid, did;
+            while (ae.Next(cid, cv)) {
+                if (cid == 0x91) start = (double)EbmlUInt(cv) / 1e9;
+                else if (cid == 0x80) {
+                    Ebml de{cv};
+                    while (de.Next(did, dv)) if (did == 0x85 && title.empty()) title = dv;
+                }
+            }
+            if (start >= 0.0) (*art.chapters)[order++] = {start, std::string(title)};
+        }
+    }
+}
+
+struct MkvMeta {
+    uint64_t scale = 1000000;
+    double duration = 0;
+    std::string segTitle;
+    bool gotInfo = false, gotTracks = false, gotTags = false, gotAttachments = false, gotChapters = false;
+    std::vector<std::pair<uint32_t, uint64_t>> seeks;
+};
+
+static void ParseMatroskaInfo(sv b, MkvMeta& m) {
+    m.gotInfo = true;
+    Ebml e{b};
     while (e.p < b.size()) {
         uint32_t id;
         uint64_t size;
         if (!e.Id(id) || !e.Size(size)) break;
         size_t len = (size_t)std::min<uint64_t>(size, b.size() - e.p);
         sv v = b.substr(e.p, len);
-        switch (id) {
-            case 0x18538067:  // Segment
-            case 0x1549A966:  // Info
-            case 0x1654AE6B:  // Tracks
-            case 0xE0:        // Video
-            case 0xE1:        // Audio
-                WalkMatroska(v, t, scale, duration, depth + 1);
-                break;
-            case 0xAE: {  // TrackEntry
-                WalkMatroska(v, t, scale, duration, depth + 1);
-                break;
-            }
-            case 0x2AD7B1: scale = EbmlUInt(v); break;
-            case 0x4489: duration = EbmlFloat(v); break;
-            case 0x7BA9: if (t.title.empty()) t.title = std::string(v); break;
-            case 0x83: trackType = (int)EbmlUInt(v); break;
-            case 0x86: codecId = std::string(v); break;
-            case 0xB5: if (!t.sampleRate) t.sampleRate = RateFrom(EbmlFloat(v)); break;
-            case 0x9F: if (!t.channels) t.channels = (uint32_t)EbmlUInt(v); break;
-            case 0x1F43B675: return;  // Cluster: metadata is over
-        }
+        if (id == 0x2AD7B1) m.scale = EbmlUInt(v);
+        else if (id == 0x4489) m.duration = EbmlFloat(v);
+        else if (id == 0x7BA9 && m.segTitle.empty()) m.segTitle.assign(v);
         if (size == ~0ull) break;
         e.p += len;
     }
-    if (trackType == 1 || codecId.rfind("V_", 0) == 0) {
-        t.video = true;
-        if (codecId == "V_MPEG4/ISO/AVC") t.codec = Codec::H264;
-        else if (codecId == "V_MPEGH/ISO/HEVC") t.codec = Codec::HEVC;
-        else if (codecId == "V_VP9") t.codec = Codec::VP9;
-        else if (codecId == "V_VP8") t.codec = Codec::VP8;
-        else if (codecId == "V_AV1") t.codec = Codec::AV1;
-        else if (t.codec == Codec::Unknown) t.codec = Codec::Video;
-    } else if ((trackType == 2 || codecId.rfind("A_", 0) == 0) && !t.video && t.codec == Codec::Unknown) {
-        if (codecId == "A_OPUS") t.codec = Codec::Opus;
-        else if (codecId == "A_VORBIS") t.codec = Codec::Vorbis;
-        else if (codecId == "A_FLAC") t.codec = Codec::FLAC;
-        else if (codecId.rfind("A_AAC", 0) == 0) t.codec = Codec::AAC;
-        else if (codecId.rfind("A_AC3", 0) == 0) t.codec = Codec::AC3;
-        else if (codecId == "A_MPEG/L3") t.codec = Codec::MP3;
+}
+
+static void ParseMatroskaTracks(sv b, TagData& t, MkvMeta& m) {
+    m.gotTracks = true;
+    Ebml e{b};
+    uint32_t id;
+    sv v;
+    while (e.Next(id, v)) {
+        if (id != 0xAE) continue;
+        int trackType = 0;
+        sv codecId, cv;
+        uint32_t rate = 0, outRate = 0, ch = 0, cid = 0;
+        Ebml te{v};
+        while (te.Next(cid, cv)) {
+            if (cid == 0x83) trackType = (int)EbmlUInt(cv);
+            else if (cid == 0x86) codecId = cv;
+            else if (cid == 0xE1) {
+                Ebml ae{cv};
+                uint32_t aid;
+                sv av;
+                while (ae.Next(aid, av)) {
+                    if (aid == 0xB5) rate = RateFrom(EbmlFloat(av));
+                    else if (aid == 0x78B5) outRate = RateFrom(EbmlFloat(av));
+                    else if (aid == 0x9F) ch = (uint32_t)EbmlUInt(av);
+                }
+            }
+        }
+        static const struct { const char* id; Codec c; bool prefix; } kCodecs[] = {
+            {"V_MPEG4/ISO/AVC", Codec::H264, false}, {"V_MPEGH/ISO/HEVC", Codec::HEVC, false},
+            {"V_VP9", Codec::VP9, false}, {"V_VP8", Codec::VP8, false}, {"V_AV1", Codec::AV1, false},
+            {"A_OPUS", Codec::Opus, false}, {"A_VORBIS", Codec::Vorbis, false}, {"A_FLAC", Codec::FLAC, false},
+            {"A_ALAC", Codec::ALAC, false}, {"A_AAC", Codec::AAC, true}, {"A_AC3", Codec::AC3, true},
+            {"A_MPEG/L3", Codec::MP3, false}, {"A_MPEG/L2", Codec::MP2, false}, {"A_PCM/", Codec::PCM, true},
+            {"A_MS/ACM", Codec::WMA, false},
+        };
+        auto matchCodec = [&](sv idStr) {
+            for (const auto& k : kCodecs)
+                if (k.prefix ? idStr.starts_with(k.id) : idStr == k.id) return k.c;
+            return Codec::Unknown;
+        };
+        if (trackType == 1 || codecId.starts_with("V_")) {
+            t.video = true;
+            const Codec vc = matchCodec(codecId);
+            if (vc != Codec::Unknown) t.codec = vc;
+            else if (t.codec == Codec::Unknown) t.codec = Codec::Video;
+        } else if (trackType == 2 || codecId.starts_with("A_")) {
+            if (!t.sampleRate) t.sampleRate = outRate ? outRate : rate;
+            if (!t.channels) t.channels = ch;
+            if (!t.video && t.codec == Codec::Unknown) {
+                t.codec = matchCodec(codecId);
+                if (t.codec == Codec::Opus && !t.sampleRate) t.sampleRate = 48000;
+            }
+        }
     }
 }
 
-bool ReadMatroska(const File& f, TagData& t) {
+static void ParseMatroskaSeekHead(sv b, MkvMeta& m) {
+    Ebml e{b};
+    uint32_t id;
+    sv v;
+    while (e.Next(id, v) && m.seeks.size() < 64) {
+        if (id != 0x4DBB) continue;
+        uint32_t seekId = 0, cid = 0;
+        uint64_t seekPos = ~0ull;
+        Ebml se{v};
+        sv cv;
+        while (se.Next(cid, cv)) {
+            if (cid == 0x53AB && cv.size() <= 4) seekId = (uint32_t)EbmlUInt(cv);
+            else if (cid == 0x53AC && cv.size() <= 8) seekPos = EbmlUInt(cv);
+        }
+        if (seekId && seekPos != ~0ull) m.seeks.emplace_back(seekId, seekPos);
+    }
+}
+
+bool ReadMatroska(const File& f, TagData& t, ArtSink& art) {
     std::string head = f.Read(0, 1 << 20);
-    uint64_t scale = 1000000;
-    double duration = 0;
     Ebml e{head};
     uint32_t id;
     uint64_t size;
     if (!e.Id(id) || id != 0x1A45DFA3 || !e.Size(size) ||
         size > head.size() || e.p > head.size() - (size_t)size) return false;
     e.p += (size_t)size;
-    WalkMatroska(sv(head).substr(e.p), t, scale, duration, 0);
-    t.duration = duration * scale / 1e9;
+    // Locate Segment (0x18538067).
+    uint64_t segFirst = 0, segEnd = f.Size();
+    while (e.p < head.size()) {
+        if (!e.Id(id) || !e.Size(size)) return false;
+        if (id == 0x18538067) {
+            segFirst = e.p;
+            if (size != ~0ull && size <= f.Size() - segFirst) segEnd = segFirst + size;
+            break;
+        }
+        if (size == ~0ull || size > head.size() - e.p) return false;
+        e.p += (size_t)size;
+    }
+    if (!segFirst) return false;
+
+    MkvMeta m;
+    auto dispatch = [&](uint32_t cid, sv body) {
+        if (cid == 0x114D9B74) ParseMatroskaSeekHead(body, m);
+        else if (cid == 0x1549A966 && !m.gotInfo) ParseMatroskaInfo(body, m);
+        else if (cid == 0x1654AE6B && !m.gotTracks) ParseMatroskaTracks(body, t, m);
+        else if (cid == 0x1254C367 && !m.gotTags) { m.gotTags = true; ParseMatroskaTags(body, t, art); }
+        else if (cid == 0x1941A469 && !m.gotAttachments) { m.gotAttachments = true; ParseMatroskaAttachments(body, art); }
+        else if (cid == 0x1043A770 && !m.gotChapters) { m.gotChapters = true; ParseMatroskaChapters(body, art); }
+    };
+
+    // Walk top-level Segment elements inside the buffered head until Cluster (or an element
+    // whose body extends past the 1 MiB head, e.g. large Attachments, which SeekHead or direct
+    // read handles below).
+    while (e.p < head.size()) {
+        const size_t elemStart = e.p;
+        if (!e.Id(id) || !e.Size(size)) break;
+        if (id == 0x1F43B675) break;  // Cluster: audio data begins
+        if (size == ~0ull) break;
+        const size_t avail = head.size() - e.p;
+        if (size <= avail) {
+            dispatch(id, sv(head).substr(e.p, (size_t)size));
+            e.p += (size_t)size;
+        } else if ((id == 0x1941A469 && art.WantsImage()) || id == 0x1254C367 || id == 0x1043A770) {
+            if (size <= (16u << 20)) {
+                const std::string big = f.Read(e.p, (size_t)size);
+                if (big.size() == size) dispatch(id, big);
+            }
+            if (elemStart + (e.p - elemStart) + size >= head.size()) break;
+        } else {
+            break;
+        }
+    }
+
+    // Follow SeekHead for metadata placed after Clusters (common in FFmpeg/mkvmerge files).
+    for (const auto& [sid, rel] : m.seeks) {
+        const bool want = (sid == 0x1549A966 && !m.gotInfo) || (sid == 0x1654AE6B && !m.gotTracks) ||
+                          (sid == 0x1254C367 && !m.gotTags) || (sid == 0x1941A469 && !m.gotAttachments && art.WantsImage()) ||
+                          (sid == 0x1043A770 && !m.gotChapters && art.chapters != nullptr);
+        if (!want || rel > segEnd - segFirst) continue;
+        const uint64_t absPos = segFirst + rel;
+        const std::string hdr = f.Read(absPos, 16);
+        Ebml se{hdr};
+        uint32_t gotId = 0;
+        uint64_t gotSize = 0;
+        if (!se.Id(gotId) || gotId != sid || !se.Size(gotSize) || gotSize == ~0ull || gotSize > (16u << 20)) continue;
+        if (gotSize > segEnd - (absPos + se.p)) continue;
+        const std::string body = f.Read(absPos + se.p, (size_t)gotSize);
+        if (body.size() == gotSize) dispatch(sid, body);
+    }
+
+    if (t.title.empty() && !m.segTitle.empty()) t.title = std::move(m.segTitle);
+    t.duration = m.duration * m.scale / 1e9;
     if (!std::isfinite(t.duration) || t.duration < 0) t.duration = 0;  // a huge scale or a negative duration
     if (t.duration > 0) t.bitrate = Kbps(f.Size(), t.duration);
     return true;

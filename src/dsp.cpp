@@ -623,7 +623,7 @@ void Reverb::Build(ReverbPreset preset) {
     // Twice the energy-preserving level: the damping in the loops takes about that much from a full mix.
     outScale_ = (float)std::sqrt(loss / kLines) * 2;
     // A Butterworth high-pass at 150 Hz on the send: the bass stays dry.
-    const double w0 = 2 * kPi * 150 / r, alpha = std::sin(w0) / (2 * 0.70710678), co = std::cos(w0), a0 = 1 + alpha;
+    const double w0 = 2 * kPi * std::min(150.0, r * 0.45) / r, alpha = std::sin(w0) / (2 * 0.70710678), co = std::cos(w0), a0 = 1 + alpha;
     hp_[0] = (1 + co) / 2 / a0;
     hp_[1] = -(1 + co) / a0;
     hp_[2] = hp_[0];
@@ -645,7 +645,7 @@ void Reverb::Process(float* x, size_t frames) {
         active_ = true;
     }
     FlushDenormals flush;
-    const size_t mask = size_ - 1;
+    size_t mask = size_ - 1;
     float loudest = 0, input = 0;
     for (size_t n = 0; n < frames; ++n) {
         float* s = x + n * 2;
@@ -657,6 +657,7 @@ void Reverb::Process(float* x, size_t frames) {
                 return;
             }
             Build(settings_.preset);
+            mask = size_ - 1;
         }
         send_ = Toward(send_, sendTarget, step_);
         mix_ = Toward(mix_, settings_.mix, step_);
@@ -1036,7 +1037,8 @@ void LoudnessContour::Configure(unsigned rate) {
 void LoudnessContour::Design() {
     // RBJ rather than DesignFilter: this runs every 32 frames while the shelves glide, and at most
     // 4 dB of treble shelf is too gentle for the bilinear squeeze to matter.
-    Coefficients c = RbjDesign(EqFilterType::LowShelf, 2 * kPi * 150 / rate_, std::pow(10.0, bassDb_ / 40.0), 0.5);
+    Coefficients c = RbjDesign(EqFilterType::LowShelf, 2 * kPi * std::min(150.0, rate_ * 0.45) / rate_,
+                               std::pow(10.0, bassDb_ / 40.0), 0.5);
     bass_.b0 = c[0]; bass_.b1 = c[1]; bass_.b2 = c[2]; bass_.a1 = c[3]; bass_.a2 = c[4];
     c = RbjDesign(EqFilterType::HighShelf, 2 * kPi * std::min(9000.0, rate_ * 0.45) / rate_, std::pow(10.0, trebleDb_ / 40.0), 0.5);
     treble_.b0 = c[0]; treble_.b1 = c[1]; treble_.b2 = c[2]; treble_.a1 = c[3]; treble_.a2 = c[4];
@@ -1166,15 +1168,16 @@ void NightCompressor::Process(float* x, size_t frames, float volume, bool on) {
 // BS.1770 K-weighting, with coefficients derived for any sample rate (as in libebur128).
 
 LoudnessMeter::LoudnessMeter(unsigned rate) {
-    double f0 = 1681.974450955533, G = 3.999843853973347, Q = 0.7071752369554196;
-    double K = std::tan(kPi * f0 / rate);
+    const double r = std::max(rate, 1u);
+    double f0 = std::min(1681.974450955533, r * 0.45), G = 3.999843853973347, Q = 0.7071752369554196;
+    double K = std::tan(kPi * f0 / r);
     double Vh = std::pow(10.0, G / 20.0), Vb = std::pow(Vh, 0.4996667741545416);
     double a0 = 1.0 + K / Q + K * K;
     shelf_ = {(Vh + Vb * K / Q + K * K) / a0, 2.0 * (K * K - Vh) / a0, (Vh - Vb * K / Q + K * K) / a0,
               2.0 * (K * K - 1.0) / a0, (1.0 - K / Q + K * K) / a0};
-    f0 = 38.13547087602444;
+    f0 = std::min(38.13547087602444, r * 0.45);
     Q = 0.5003270373238773;
-    K = std::tan(kPi * f0 / rate);
+    K = std::tan(kPi * f0 / r);
     a0 = 1.0 + K / Q + K * K;
     highpass_ = {1.0, -2.0, 1.0, 2.0 * (K * K - 1.0) / a0, (1.0 - K / Q + K * K) / a0};
     stepFrames_ = rate / 10;  // 100 ms steps; blocks are 4 steps (400 ms, 75% overlap)
@@ -1301,8 +1304,8 @@ struct TruePeakTable {
 };
 
 const TruePeakTable& PeakTable() {
-    static const TruePeakTable table = [] {
-        TruePeakTable t{};
+    static const TruePeakTable* const tablePtr = [] {
+        auto* t = new TruePeakTable{};
         // Phase 0 is the original sample, so the remaining phases must be quarter,
         // half and three-quarter samples from an integer delay, even with an even tap count.
         const double center = kTpTaps / 2 - 1;
@@ -1319,15 +1322,15 @@ const TruePeakTable& PeakTable() {
                 for (double& c : coeff) c /= sum;
             double magnitude = 0;
             for (int k = 0; k < kTpTaps; ++k) {
-                for (double& lane : t.c[p - 1][k]) lane = coeff[k];
+                for (double& lane : t->c[p - 1][k]) lane = coeff[k];
                 magnitude += std::fabs(coeff[k]);
             }
             reach = std::max(reach, magnitude);
         }
-        t.reach = reach * (1 + 1e-9);
+        t->reach = reach * (1 + 1e-9);
         return t;
     }();
-    return table;
+    return *tablePtr;
 }
 
 // This file builds without inlining, so the per-sample loops below spell their intrinsics out.
@@ -1516,8 +1519,8 @@ float PeakLimiter::TruePeakLevel() const {
         __m128d sum = _mm_setzero_pd();
         for (int k = 0; k < kTaps; ++k)
             sum = _mm_add_pd(sum, _mm_mul_pd(_mm_load_pd(t.c[p][k]), _mm_load_pd(work[kTaps - 1 - k])));
-        // A NaN frame is skipped, as the 4-point estimate and the scanner both skip it.
-        maximum = _mm_max_pd(maximum, _mm_andnot_pd(sign, sum));
+        // A NaN frame is skipped: SSE2 MAXPD returns its second operand when either lane is NaN.
+        maximum = _mm_max_pd(_mm_andnot_pd(sign, sum), maximum);
     }
     return (float)Larger(maximum);
 }

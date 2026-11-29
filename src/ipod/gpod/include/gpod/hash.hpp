@@ -31,7 +31,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
+#include "gpod/path.hpp"
 #include <functional>
 #include <optional>
 #include <span>
@@ -207,7 +207,7 @@ struct HashInfo {
 inline constexpr std::size_t kHashInfoSize = 6 + 20 + 12 + 16;
 inline constexpr std::array<char, 6> kHashInfoHeader = {'H', 'A', 'S', 'H', 'v', '0'};
 
-[[nodiscard]] std::filesystem::path hash_info_path(const Device& device);
+[[nodiscard]] gpod::fs::path hash_info_path(const Device& device);
 
 // Read the HashInfo file.  Returns nullopt when it is missing, has the wrong
 // size, or belongs to another device; a stale file for another device is

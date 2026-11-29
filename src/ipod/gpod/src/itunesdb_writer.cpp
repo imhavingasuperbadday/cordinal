@@ -40,6 +40,7 @@
 #include "gpod/smartplaylist.hpp"
 #include "gpod/time.hpp"
 #include "gpod/zlib.hpp"
+#include "sort.h"
 
 namespace gpod {
 namespace {
@@ -942,93 +943,47 @@ void Export::write_long_mhod_playlist() {
 
 std::vector<JumpEntry> Export::write_mhod52(std::uint32_t sort_type,
                                             std::vector<CollateTrack>& tracks) {
-    // Sort by the key belonging to @sort_type.  Ties keep the playlist order
-    // because std::stable_sort is used, matching g_list_sort().
-    switch (sort_type) {
-        case kSortTitle:
-            std::stable_sort(tracks.begin(), tracks.end(),
-                             [](const CollateTrack& a, const CollateTrack& b) {
-                                 return compare_keys(a.title, b.title) < 0;
-                             });
-            break;
-        case kSortAlbum:
-            std::stable_sort(tracks.begin(), tracks.end(),
-                             [](const CollateTrack& a, const CollateTrack& b) {
-                                 int result = compare_keys(a.album, b.album);
-                                 if (result == 0) {
-                                     result = a.cd_nr - b.cd_nr;
-                                 }
-                                 if (result == 0) {
-                                     result = a.track_nr - b.track_nr;
-                                 }
-                                 if (result == 0) {
-                                     result = compare_keys(a.title, b.title);
-                                 }
-                                 return result < 0;
-                             });
-            break;
-        case kSortArtist:
-            std::stable_sort(tracks.begin(), tracks.end(),
-                             [](const CollateTrack& a, const CollateTrack& b) {
-                                 int result = compare_keys(a.artist, b.artist);
-                                 if (result == 0) {
-                                     result = compare_keys(a.album, b.album);
-                                 }
-                                 if (result == 0) {
-                                     result = a.cd_nr - b.cd_nr;
-                                 }
-                                 if (result == 0) {
-                                     result = a.track_nr - b.track_nr;
-                                 }
-                                 if (result == 0) {
-                                     result = compare_keys(a.title, b.title);
-                                 }
-                                 return result < 0;
-                             });
-            break;
-        case kSortGenre:
-            std::stable_sort(tracks.begin(), tracks.end(),
-                             [](const CollateTrack& a, const CollateTrack& b) {
-                                 int result = compare_keys(a.genre, b.genre);
-                                 if (result == 0) {
-                                     result = compare_keys(a.artist, b.artist);
-                                 }
-                                 if (result == 0) {
-                                     result = compare_keys(a.album, b.album);
-                                 }
-                                 if (result == 0) {
-                                     result = a.cd_nr - b.cd_nr;
-                                 }
-                                 if (result == 0) {
-                                     result = a.track_nr - b.track_nr;
-                                 }
-                                 if (result == 0) {
-                                     result = compare_keys(a.title, b.title);
-                                 }
-                                 return result < 0;
-                             });
-            break;
-        case kSortComposer:
-            std::stable_sort(tracks.begin(), tracks.end(),
-                             [](const CollateTrack& a, const CollateTrack& b) {
-                                 int result = compare_keys(a.composer, b.composer);
-                                 if (result == 0) {
-                                     result = compare_keys(a.album, b.album);
-                                 }
-                                 if (result == 0) {
-                                     result = a.cd_nr - b.cd_nr;
-                                 }
-                                 if (result == 0) {
-                                     result = a.track_nr - b.track_nr;
-                                 }
-                                 if (result == 0) {
-                                     result = compare_keys(a.title, b.title);
-                                 }
-                                 return result < 0;
-                             });
-            break;
-        default:
-            break;
+    // Sort by the key belonging to @sort_type. SortObjects is stable, matching g_list_sort().
+    auto cmp = [&](const CollateTrack& a, const CollateTrack& b) -> bool {
+        int r = 0;
+        switch (sort_type) {
+            case kSortTitle:
+                return compare_keys(a.title, b.title) < 0;
+            case kSortAlbum:
+                r = compare_keys(a.album, b.album);
+                if (!r) r = a.cd_nr - b.cd_nr;
+                if (!r) r = a.track_nr - b.track_nr;
+                if (!r) r = compare_keys(a.title, b.title);
+                return r < 0;
+            case kSortArtist:
+                r = compare_keys(a.artist, b.artist);
+                if (!r) r = compare_keys(a.album, b.album);
+                if (!r) r = a.cd_nr - b.cd_nr;
+                if (!r) r = a.track_nr - b.track_nr;
+                if (!r) r = compare_keys(a.title, b.title);
+                return r < 0;
+            case kSortGenre:
+                r = compare_keys(a.genre, b.genre);
+                if (!r) r = compare_keys(a.artist, b.artist);
+                if (!r) r = compare_keys(a.album, b.album);
+                if (!r) r = a.cd_nr - b.cd_nr;
+                if (!r) r = a.track_nr - b.track_nr;
+                if (!r) r = compare_keys(a.title, b.title);
+                return r < 0;
+            case kSortComposer:
+                r = compare_keys(a.composer, b.composer);
+                if (!r) r = compare_keys(a.album, b.album);
+                if (!r) r = a.cd_nr - b.cd_nr;
+                if (!r) r = a.track_nr - b.track_nr;
+                if (!r) r = compare_keys(a.title, b.title);
+                return r < 0;
+            default:
+                return false;
+        }
+    };
+    if (sort_type == kSortTitle || sort_type == kSortAlbum || sort_type == kSortArtist ||
+        sort_type == kSortGenre || sort_type == kSortComposer) {
+        SortObjects(tracks.begin(), tracks.end(), cmp);
     }
 
     const std::uint32_t numtracks = static_cast<std::uint32_t>(tracks.size());
@@ -1774,7 +1729,7 @@ void ShuffleExport::run() {
 
 }  // namespace
 
-void write_itunesdb(Itdb& itdb, const std::filesystem::path& filename) {
+void write_itunesdb(Itdb& itdb, const gpod::fs::path& filename) {
     if (filename.empty()) {
         fail(ErrorCode::InvalidArgument, "no filename given to write the iTunesDB to");
     }
@@ -1825,7 +1780,7 @@ void write_itunesdb(Itdb& itdb, const std::filesystem::path& filename) {
 void write_itunesdb(Itdb& itdb) {
     const bool compressed =
         itdb.device != nullptr && itdb.device->supports_compressed_itunesdb();
-    std::filesystem::path target = itdb.filename;
+    gpod::fs::path target = itdb.filename;
     if (compressed && !itdb.mountpoint().empty()) {
         target = itunescdb_path(itdb.mountpoint());
     } else if (target.empty()) {

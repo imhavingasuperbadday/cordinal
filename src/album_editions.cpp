@@ -91,12 +91,12 @@ bool TrackOrderLess(TrackId a, TrackId b) {
 }
 
 void SortTracks(std::vector<TrackId>& tracks) {
-    std::sort(tracks.begin(), tracks.end(), TrackOrderLess);
+    SortObjects(tracks.begin(), tracks.end(), TrackOrderLess);
     tracks.erase(std::unique(tracks.begin(), tracks.end()), tracks.end());
 }
 
 void SortEditions(AlbumGroup& group) {
-    std::stable_sort(group.editions.begin(), group.editions.end(), [](const AlbumEdition& a, const AlbumEdition& b) {
+    SortObjects(group.editions.begin(), group.editions.end(), [](const AlbumEdition& a, const AlbumEdition& b) {
         if (a.date.empty() != b.date.empty()) return !a.date.empty();
         if (a.date != b.date) return a.date < b.date;
         int ka = KindRank(a.kind), kb = KindRank(b.kind);
@@ -299,7 +299,7 @@ uint32_t AddGroup(std::vector<AlbumGroup>& groups, const std::vector<Candidate>&
     SortEditions(group);
     FixPreferred(group);
     groups.push_back(std::move(group));
-    std::sort(groups.begin(), groups.end(), [](const AlbumGroup& a, const AlbumGroup& b) { return a.id < b.id; });
+    SortObjects(groups.begin(), groups.end(), [](const AlbumGroup& a, const AlbumGroup& b) { return a.id < b.id; });
     return groups.back().id;
 }
 
@@ -541,6 +541,34 @@ const AlbumEdition* AlbumEditionForTrack(TrackId id) {
     if (id >= index.group.size() || !index.group[id]) return nullptr;
     const AlbumGroup* group = FindAlbumGroupConst(index.group[id]);
     return group ? FindAlbumEdition(*group, index.edition[id]) : nullptr;
+}
+
+// Search, sorting and auto-playlist rules read this, and backup's export runs those inside a catch,
+// so it lives here with unwinding rather than in album_editions_edit.cpp (tools/check-unwind.py).
+std::wstring AlbumEditionSearchText(TrackId id) {
+    const AlbumEdition* edition = AlbumEditionForTrack(id);
+    if (!edition) return {};
+    // Appended in place: a chain of '+' made a temporary, and a cleanup, per piece. L" " rather than
+    // L' ' reuses the append the program already has instead of a push_back of its own.
+    std::wstring text;
+    auto add = [&text](std::string_view utf8) {
+        text += FromUtf8(utf8);
+        text += L" ";
+    };
+    if (const AlbumGroup* group = AlbumGroupForTrack(id)) {
+        add(group->title);
+        add(group->artist);
+        if (!group->musicBrainzReleaseGroup.empty()) add(group->musicBrainzReleaseGroup);
+    }
+    add(edition->album);
+    text += EditionLabel(*edition);
+    text += L" ";
+    text += EditionKindName(edition->kind);
+    if (!edition->musicBrainzRelease.empty()) {
+        text += L" ";
+        add(edition->musicBrainzRelease);
+    }
+    return text;
 }
 
 uint32_t PreferredEditionId(const AlbumGroup& group) {

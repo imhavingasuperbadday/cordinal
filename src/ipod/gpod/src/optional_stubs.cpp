@@ -15,7 +15,7 @@ void read_artworkdb(Itdb&) {}
 void write_artworkdb(Itdb&) {}
 void materialize_artwork_thumbnails(Itdb&) {}
 
-std::unique_ptr<PhotoDb> parse_photodb(const std::filesystem::path&) {
+std::unique_ptr<PhotoDb> parse_photodb(const gpod::fs::path&) {
     fail(ErrorCode::Unsupported, "PhotoDB support is not compiled into cordinal");
 }
 

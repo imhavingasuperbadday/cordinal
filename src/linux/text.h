@@ -20,6 +20,10 @@ enum class Font { Normal, Bold, Small, Title, Menu, Heading, Count };  // Headin
 bool InitText(SDL_Renderer* renderer, float scale, const Theme& theme);  // again when either changes
 void ShutdownText();
 void ClearTextCache();
+// For a trim (memory.cpp): every cache of laid-out text and the glyph atlas. A trim waits until the
+// window has been left alone, and the frames after it bring back only the glyphs they draw (the
+// clock's few at once, the rest with the next whole frame, a few milliseconds).
+void ReleaseTextCaches();
 bool UiSymbolsAvailable();  // the rating stars and auto-playlist mark, including fallback fonts
 
 // Rebuild the enabled packs' private font catalog before InitText. Copies keep the font bytes alive

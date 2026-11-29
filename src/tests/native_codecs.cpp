@@ -887,8 +887,54 @@ void TestMoreContainers(const std::wstring& root, const std::wstring& scratch) {
     Check(damaged.Passed(), L"damaged copies refuse to open or play finite samples to an end%ls", damaged.failed.c_str());
 }
 
+// Ogg Vorbis and Opus files with bytes after their last page (an ID3v1 tag, zero padding) were
+// refused as damaged, and so was a download cut off mid-page. Both now play what they hold, while
+// a corrupted page in the middle still fails.
+void TestOggTails(const std::wstring& root, const std::wstring& scratch) {
+    testlog::Batch batch;
+    batch.Next(L"Ogg Vorbis and Opus play past trailing tags and padding, play cut-off files to their last "
+               L"whole page, and still fail a corrupted page");
+    auto drain = [](Decoder& d) {
+        static float buf[4096 * 2];
+        uint64_t frames = 0;
+        while (size_t n = d.Read(buf, 4096)) frames += n;
+        return frames;
+    };
+    testlog::Cases cases;
+    for (const wchar_t* name : {L"sine.ogg", L"sine.opus"}) {
+        const bool vorbis = std::wstring_view(name).ends_with(L".ogg");
+        auto open = [&](const std::wstring& path) { return vorbis ? OpenVorbisDecoder(path) : OpenOpusDecoder(path); };
+        const std::string bytes = ReadTestBytes(root + L"\\media\\" + name);
+        auto original = open(root + L"\\media\\" + name);
+        if (!Ready(original && bytes.size() > 4096, L"an Ogg fixture opens")) return;
+        const double duration = original->Duration();
+        const uint64_t frames = drain(*original);
+        const std::wstring stem = scratch + (vorbis ? L"\\tail-vorbis" : L"\\tail-opus");
+        for (auto [label, tail] : {std::pair{L"ID3v1 tag", std::string("TAG") + std::string(125, '\0')},
+                                   std::pair{L"zero padding", std::string(4096, '\0')}}) {
+            const std::wstring file = stem + L"-" + (tail[0] ? L"tag" : L"pad") + (vorbis ? L".ogg" : L".opus");
+            auto d = WriteTestBytes(file, bytes + tail) ? open(file) : nullptr;
+            cases.Add(d && d->Duration() == duration && drain(*d) == frames && !d->Failed(),
+                      std::wstring(name) + L" with " + label);
+        }
+        const std::wstring cutFile = stem + L"-cut" + (vorbis ? L".ogg" : L".opus");
+        auto cut = WriteTestBytes(cutFile, std::string_view(bytes).substr(0, bytes.size() * 2 / 3)) ? open(cutFile) : nullptr;
+        const uint64_t cutFrames = cut ? drain(*cut) : 0;
+        cases.Add(cut && cut->Duration() > 0 && cut->Duration() < duration && cutFrames > 0 && cutFrames < frames &&
+                      !cut->Failed(),
+                  std::wstring(name) + L" cut off mid-page");
+        std::string damaged = bytes;
+        damaged[damaged.size() / 2] ^= 0x5A;
+        const std::wstring badFile = stem + L"-bad" + (vorbis ? L".ogg" : L".opus");
+        auto bad = WriteTestBytes(badFile, damaged) ? open(badFile) : nullptr;
+        cases.Add(!bad || (drain(*bad), bad->Failed()), std::wstring(name) + L" with a corrupted middle page");
+    }
+    Check(cases.Passed(), L"Ogg trailing bytes, cut-off files and corrupted pages are handled%ls", cases.failed.c_str());
+}
+
 void TestNativeCodecs(const std::wstring& root, const std::wstring& scratch) {
     testlog::Batch batch;
+    TestOggTails(root, scratch);
     TestMusepack(scratch);
     TestMoreContainers(root, scratch);
     TestWaveformPreviews(root, scratch);
@@ -906,14 +952,25 @@ void TestNativeCodecs(const std::wstring& root, const std::wstring& scratch) {
         Check(!decoder && error == L"Couldn't play empty.ogg: the file is empty.",
               L"DECODER an empty file is reported explicitly");
         std::wstring missing;
+        // A track whose folder was removed (an uninstalled Steam game) said "unsupported or damaged
+        // audio stream", as if the file were broken.
         Check(!OpenDecoder(scratch + L"\\not-present.ogg", 48000, missing) &&
-                  missing.find(L"the file is empty") == std::wstring::npos,
-              L"DECODER an unreadable file is not reported as empty");
+                  missing == L"Couldn't play not-present.ogg: the file isn't there anymore.",
+              L"DECODER a deleted file is reported as gone, not empty or damaged");
+        std::wstring gone;
+        Check(!OpenDecoder(scratch + L"\\no-such-folder\\track.ogg", 48000, gone) &&
+                  gone == L"Couldn't play track.ogg: the file isn't there anymore.",
+              L"DECODER a file in a removed folder is reported as gone");
+        std::wstring junk;
+        Check(Ready(WriteTestBytes(scratch + L"\\junk.ogg", "not an ogg stream"), L"a junk file is prepared") &&
+                  !OpenDecoder(scratch + L"\\junk.ogg", 48000, junk) &&
+                  junk == L"Couldn't play junk.ogg: unsupported or damaged audio stream.",
+              L"DECODER a present but undecodable file is still reported as damaged");
         // The ALAC decoder's MP4 and CAF readers opened an empty file a second time and leaked the
         // first handle, so the file stayed locked against tag writes until exit. Every extension is
         // checked, since any reader that opens twice would do the same.
         testlog::Cases released;
-        for (const wchar_t* ext : {L"m4a", L"mp4", L"caf", L"mka", L"aac", L"ogg", L"opus", L"flac", L"wav", L"mp3",
+        for (const wchar_t* ext : {L"m4a", L"mp4", L"caf", L"mka", L"webm", L"aac", L"ogg", L"opus", L"flac", L"wav", L"mp3",
                                    L"wv", L"ape", L"mpc", L"tta", L"ac3", L"eac3", L"voc", L"adx", L"g722", L"gsm",
                                    L"dfpwm", L"8svx", L"wma", L"dsf"}) {
             const std::wstring path = scratch + L"\\empty-handle." + ext;
@@ -1066,6 +1123,82 @@ void TestNativeCodecs(const std::wstring& root, const std::wstring& scratch) {
         }
         testlog::Check(d && total >= 39 * 1152 && !d->Failed(),
                        L"MP3 frames past 64 KiB after a short second ID3 tag are found, not reported as damaged");
+    }
+    batch.Next(L"FLAC wrapped in ID3 tags plays like the untagged file");
+    {
+        // Some rips put ID3v2 tags (here two, the second with a footer) before "fLaC" and an ID3v1 tag
+        // after the last frame. The audio must decode exactly as the untagged file does.
+        const std::string untagged = ReadTestBytes(root + L"\\media\\sine.flac");
+        std::string tagged;
+        auto id3 = [&](char flags, size_t body) {
+            tagged += std::string("ID3\x04\0", 5) + flags;
+            for (int shift : {21, 14, 7, 0}) tagged += (char)((body >> shift) & 127);
+            tagged.append(body, '\0');
+            if (flags & 0x10) tagged += std::string("3DI\x04\0", 5) + flags + tagged.substr(tagged.size() - body - 4, 4);
+        };
+        id3(0, 1014);
+        id3(0x10, 300);
+        tagged += untagged;
+        tagged += "TAG";
+        tagged.append(125, '\0');
+        const std::wstring path = scratch + L"\\id3-wrapped.flac";
+        bool same = false;
+        if (Ready(untagged.size() > 4096 && WriteTestBytes(path, tagged), L"an ID3-wrapped FLAC copy is prepared")) {
+            auto a = OpenFlacDecoder(root + L"\\media\\sine.flac"), b = OpenFlacDecoder(path);
+            auto exact = OpenFlacExact(path);
+            same = a && b && exact && a->Duration() == b->Duration();
+            static float x[4096 * 2], y[4096 * 2];
+            while (same) {
+                size_t n = a->Read(x, 4096), m = b->Read(y, 4096);
+                same = n == m && !memcmp(x, y, n * 2 * sizeof(float));
+                if (!n) break;
+            }
+            same = same && !b->Failed();
+            static int32_t ints[4096 * 8];
+            while (same && exact->Read(ints, 4096)) {}
+            same = same && !exact->Damaged();
+        }
+        testlog::Check(same, L"FLAC behind ID3v2 tags, with an ID3v1 tag after it, plays exactly like the untagged file");
+        DeleteFileW(path.c_str());
+    }
+    batch.Next(L"FLAC with stale seek points plays and seeks like the clean file");
+    {
+        // Tracks cut from a longer rip can keep the original seek table: unresolved template points
+        // (offset 0, zero samples) past the new end, plus points out of order. They must be ignored.
+        const std::string clean = ReadTestBytes(root + L"\\media\\sine.flac");
+        std::string stale;
+        if (clean.size() > 42 && !memcmp(clean.data(), "fLaC", 4) && (clean[4] & 127) == 0) {
+            const bool streamInfoLast = (clean[4] & 128) != 0;
+            auto point = [&](uint64_t sample, uint64_t offset, unsigned frames) {
+                for (int shift = 56; shift >= 0; shift -= 8) stale += (char)(sample >> shift);
+                for (int shift = 56; shift >= 0; shift -= 8) stale += (char)(offset >> shift);
+                stale += (char)(frames >> 8);
+                stale += (char)frames;
+            };
+            stale = clean.substr(0, 42);
+            stale[4] = 0;
+            stale += std::string{(char)(3 | (streamInfoLast ? 128 : 0)), 0, 0, (char)(18 * 4)};
+            point(0, 0, 4096);
+            point(1ull << 34, 0, 0);
+            point((1ull << 34) + 1000, 0, 0);
+            point(5, 0, 4096);
+            stale += clean.substr(42);
+        }
+        const std::wstring path = scratch + L"\\stale-seektable.flac";
+        bool same = false;
+        if (Ready(!stale.empty() && WriteTestBytes(path, stale), L"a FLAC copy with stale seek points is prepared")) {
+            auto a = OpenFlacDecoder(root + L"\\media\\sine.flac"), b = OpenFlacDecoder(path);
+            same = a && b && a->Duration() == b->Duration() && a->Seek(a->Duration() / 2) && b->Seek(b->Duration() / 2);
+            static float x[4096 * 2], y[4096 * 2];
+            while (same) {
+                size_t n = a->Read(x, 4096), m = b->Read(y, 4096);
+                same = n == m && !memcmp(x, y, n * 2 * sizeof(float));
+                if (!n) break;
+            }
+            same = same && !b->Failed() && OpenFlacExact(path);
+        }
+        testlog::Check(same, L"FLAC whose seek table has stale template points opens, seeks and plays like the clean file");
+        DeleteFileW(path.c_str());
     }
 
     batch.Next(L"damaged streams fail sticky without leaking PCM, recover on seek, and stay within their range");

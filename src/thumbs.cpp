@@ -4,6 +4,7 @@
 // Requests are served newest-first with a bounded pending queue, and results are discarded once
 // the view has moved on (generation bump).
 #include "thumbs.h"
+#include "sort.h"
 
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -11,6 +12,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 
 using Microsoft::WRL::ComPtr;
 
@@ -49,7 +51,9 @@ bool WriteJpeg(IWICImagingFactory* wic, IStream* stream, const ArtImage& img) {
 uint64_t SaveJpeg(const std::wstring& file, const ArtImage& img) {
     ComPtr<IWICImagingFactory> wic;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) return 0;
-    std::wstring tmp = file + L".tmp";
+    static std::atomic<uint32_t> tmpSerial{0};
+    std::wstring tmp = file + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
+                       std::to_wstring(++tmpSerial) + L".tmp";
     ComPtr<IWICStream> stream;
     bool ok = SUCCEEDED(wic->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename(tmp.c_str(), GENERIC_WRITE)) &&
               WriteJpeg(wic.Get(), stream.Get(), img);
@@ -94,7 +98,7 @@ uint64_t PruneCache(const std::wstring& dir) {
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     if (total <= kCacheLimit) return total;
-    std::sort(entries.begin(), entries.end(), [](const CacheEntry& a, const CacheEntry& b) {
+    SortObjects(entries.begin(), entries.end(), [](const CacheEntry& a, const CacheEntry& b) {
         return CompareFileTime(&a.written, &b.written) < 0;
     });
     for (const CacheEntry& e : entries) {
@@ -234,13 +238,16 @@ void ThumbLoader::DropPending() {
 }
 
 void ThumbLoader::SetReducedMemory(bool reduced) {
-    std::lock_guard<std::mutex> lock(mx_);
-    pendingLimit_ = reduced ? 64 : 128;
-    readyLimit_ = reduced ? 1 : 2;
-    while (results_.size() > readyLimit_) {
-        active_.erase({results_.back()->key, results_.back()->size});
-        results_.pop_back();
+    {
+        std::lock_guard<std::mutex> lock(mx_);
+        pendingLimit_ = reduced ? 64 : 128;
+        readyLimit_ = reduced ? 1 : 2;
+        while (results_.size() > readyLimit_) {
+            active_.erase({results_.back()->key, results_.back()->size});
+            results_.pop_back();
+        }
     }
+    cv_.notify_all();
 }
 
 // Worker loop. Newest job first (the visible rows). Decode order: disk cache, else embedded/sidecar

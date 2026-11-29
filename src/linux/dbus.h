@@ -117,6 +117,8 @@ class Bus {
 public:
     // Connects, authenticates and says Hello within `timeoutMs`; null when there is no usable bus.
     static std::unique_ptr<Bus> OpenUser(int timeoutMs = 5000);
+    // The system bus (DBUS_SYSTEM_BUS_ADDRESS, else /run/dbus/system_bus_socket), for BlueZ's battery levels.
+    static std::unique_ptr<Bus> OpenSystem(int timeoutMs = 2000);
     ~Bus();
 
     using Handler = std::function<void(Bus&, const Message&)>;
@@ -144,6 +146,7 @@ public:
 
 private:
     Bus() = default;
+    static std::unique_ptr<Bus> Open(const std::vector<Address>& addresses, int64_t deadline);
     uint32_t Queue(uint8_t type, uint8_t flags, const Target& t, std::string_view sig, const Writer& body,
                    uint32_t replyTo = 0, std::string_view error = {});
     bool Read();

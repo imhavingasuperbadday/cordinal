@@ -4,7 +4,7 @@
 #   bash linux/code-profile.sh BUILD_DIR OUT_DIR
 # The player runs on a virtual X display (and under weston's headless backend when weston is
 # installed) with a private profile and a virtual sound server: it starts playing, gives its startup
-# pages back, and from then on keeps exactly the code pages it runs (memory.cpp, PrepareCodeProfile)
+# pages back, and from then on keeps exactly the code pages it runs (memory.cpp, SplitCodeMappings)
 # while it plays, pauses, plays again and moves to the next song. OUT_DIR/hot-code.ld is the result; copy it over linux/hot-code.ld.
 # Never shows a window on a desktop or captures images.
 set -euo pipefail
@@ -32,10 +32,20 @@ mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/cordinal" "$T/music"
 chmod 700 "$XDG_RUNTIME_DIR"
 # Songs in the formats people play most, long enough to keep playing through the profile.
 # CD's rate, so the resampler to the sound server's 48 kHz runs too; Opus has only 48 kHz.
+# Each is an album of two tracks with a cover beside it, as a real library has, so the album
+# headers and their covers are drawn and decoded as well.
+ffmpeg -loglevel error -f lavfi -i "color=c=0x3060a0:s=800x800:d=1" -frames:v 1 "$T/cover.jpg"
 for ext in flac mp3 m4a opus ogg; do
     rate=44100
     [ "$ext" != opus ] || rate=48000
-    ffmpeg -loglevel error -f lavfi -i "sine=frequency=440:duration=40" -ac 2 -ar "$rate" "$T/music/song.$ext"
+    album="$T/music/Album $ext"
+    mkdir -p "$album"
+    cp "$T/cover.jpg" "$album/cover.jpg"
+    for n in 1 2; do
+        name=song
+        [ "$n" = 1 ] || name=song$n
+        ffmpeg -loglevel error -f lavfi -i "sine=frequency=440:duration=40" -ac 2 -ar "$rate" -metadata artist="Artist"             -metadata album="Album $ext" -metadata title="Song $n" -metadata track=$n "$album/$name.$ext"
+    done
 done
 printf 'folder0=%s\n' "$T/music" >"$XDG_CONFIG_HOME/cordinal/settings.ini"
 eval "$(dbus-launch --sh-syntax)"
@@ -49,11 +59,11 @@ sleep 1
 profile() {
     local label=$1
     shift
-    env "$@" CORDINAL_CODE_PROFILE=1 "$PROGRAM" "$T"/music/song.* >"$OUT/$label.log" 2>&1 &
+    env "$@" CORDINAL_CODE_PROFILE=1 "$PROGRAM" "$T"/music/*/song.* >"$OUT/$label.log" 2>&1 &
     local pid=$!
     pids+=("$pid")
     # The first trim, about 20 seconds in, gives startup's pages back and drops the program from the
-    # page cache (memory.cpp, PrepareCodeProfile): wait for it, as the program's resident pages halve.
+    # page cache (memory.cpp, SplitCodeMappings): wait for it, as the program's resident pages halve.
     mapped() { awk -v p="$PROGRAM" '$6 == p {f = 1; next} /^[0-9a-f]+-/ {f = 0} f && /^Rss:/ {s += $2} END {print s + 0}' "/proc/$pid/smaps"; }
     sleep 8
     local started

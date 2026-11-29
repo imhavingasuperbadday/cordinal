@@ -46,7 +46,30 @@ std::string Tag(std::string_view xml, std::string_view name) {
     }
     return {};
 }
+bool ValidUrn(std::string_view text) {
+    if (text.empty() || text.size() > 256 || !text.starts_with("urn:")) return false;
+    return std::all_of(text.begin(), text.end(), [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == ':' || c == '.' || c == '_' || c == '-';
+    });
+}
+bool UrlHostIPv4(std::string_view url, std::string& hostOut, bool allowLoopback = false) {
+    if (!url.starts_with("http://")) return false;
+    std::string_view rest = url.substr(7);
+    size_t end = rest.find_first_of(":/?#");
+    std::string host(rest.substr(0, end));
+    in_addr a{};
+    if (inet_pton(AF_INET, host.c_str(), &a) != 1) return false;
+    uint32_t ip = ntohl(a.s_addr);
+    const bool privateLan = (ip >> 24) == 10 || (ip >> 20) == 0xAC1 || (ip >> 16) == 0xC0A8 || (ip >> 16) == 0xA9FE;
+    const bool loopback = (ip >> 24) == 127;
+    if (!privateLan && !(allowLoopback && loopback)) return false;
+    hostOut = std::move(host);
+    return true;
+}
 HttpReply Soap(void* session, const Gateway& g, const std::string& action, const std::string& arguments) {
+    std::string host;
+    if (!ValidUrn(g.service) || !UrlHostIPv4(g.control, host, true)) return {};
     std::string body = "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
         "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:" + action + " xmlns:u=\"" + g.service +
         "\">" + arguments + "</u:" + action + "></s:Body></s:Envelope>";
@@ -155,10 +178,20 @@ std::vector<std::string> DiscoverGateways(const std::string& local, unsigned ms)
         }
         for (uint64_t until = ClockMs() + ms; Wait(s, until);) {
             char reply[2048];
-            int n = recv(s, reply, sizeof(reply) - 1, 0);
+            sockaddr_in sender{};
+#ifdef _WIN32
+            int senderLen = sizeof(sender);
+#else
+            socklen_t senderLen = sizeof(sender);
+#endif
+            int n = recvfrom(s, reply, sizeof(reply) - 1, 0, (sockaddr*)&sender, &senderLen);
             if (n <= 0) continue;
+            char senderIp[INET_ADDRSTRLEN] = {};
+            if (!inet_ntop(AF_INET, &sender.sin_addr, senderIp, sizeof(senderIp))) continue;
             std::string location = SsdpLocation({reply, (size_t)n});
-            if (location.starts_with("http://") && std::find(found.begin(), found.end(), location) == found.end())
+            std::string locHost;
+            if (UrlHostIPv4(location, locHost) && locHost == senderIp &&
+                std::find(found.begin(), found.end(), location) == found.end())
                 found.push_back(location);
         }
     }
@@ -166,6 +199,8 @@ std::vector<std::string> DiscoverGateways(const std::string& local, unsigned ms)
     return found;
 }
 bool ReadGateway(void* session, const std::string& location, Gateway& gateway) {
+    std::string locHost;
+    if (!UrlHostIPv4(location, locHost, true)) return false;
     auto reply = HttpFetch(session, location, "GET", {}, {}, 4000);
     if (reply.status != 200) return false;
     const std::string& xml = reply.body;
@@ -178,10 +213,15 @@ bool ReadGateway(void* session, const std::string& location, Gateway& gateway) {
         std::string type = Trim(std::string_view(xml).substr(at + 13, end - at - 13));
         size_t control = xml.find("<controlURL>", end);
         if ((type.find(":WANIPConnection:") != type.npos || type.find(":WANPPPConnection:") != type.npos) &&
-            control != xml.npos && control < close) {
-            std::string path = Trim(std::string_view(xml).substr(control + 12, xml.find("</controlURL>", control) - control - 12));
+            ValidUrn(type) && control != xml.npos && control < close) {
+            size_t endCtrl = xml.find("</controlURL>", control + 12);
+            if (endCtrl == xml.npos || endCtrl > close) { at = end; continue; }
+            std::string path = Trim(std::string_view(xml).substr(control + 12, endCtrl - control - 12));
+            std::string resolved = path.starts_with("http") ? path : base + (path.starts_with('/') ? "" : "/") + path;
+            std::string ctrlHost;
+            if (!UrlHostIPv4(resolved, ctrlHost, true) || ctrlHost != locHost) { at = end; continue; }
             gateway.service = type;
-            gateway.control = path.starts_with("http") ? path : base + (path.starts_with('/') ? "" : "/") + path;
+            gateway.control = std::move(resolved);
             return true;
         }
         at = end;

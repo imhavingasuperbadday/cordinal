@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "%s: packet %zu is not a valid Opus packet\n", argv[1], packets.size() - 1);
             return 1;
         }
-        expected.push_back({(unsigned)packet.frames.size(), range});
+        expected.push_back({packet.frameCount, range});
         granule += packet.samples;
         at += 8 + length;
     }

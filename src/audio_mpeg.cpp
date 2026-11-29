@@ -62,7 +62,7 @@ constexpr unsigned bookNumbers[] = {1,2,3,5,6,7,8,9,10,11,12,13,15,16,24,32,33};
 constexpr uint8_t bookIndex[] = {0,0,1,2,0,3,4,5,6,7,8,9,10,11,0,12,13,13,13,13,13,13,13,13,14,14,14,14,14,14,14,14,15,16};
 // Built on first open into .bss rather than folded into the image: the 8.7 KB of
 // first-lookup tables are cheap to derive and need not be carried read-only in the file.
-FastBooksTable fastBooks;
+const FastBooksTable* fastBooks;
 // 12-bit first-lookup tables that resolve a codeword straight to a signed (x,y)
 // pair, including the sign bits after the code and the linear escape values. Built on the heap at
 // first open: 120 KB that would otherwise sit in the image's .bss for players who never open MP3.
@@ -70,13 +70,16 @@ using SignedBooks = std::array<std::array<uint16_t,4096>,15>;
 const SignedBooks* signedBooks;  // kept for the life of the process once built
 // 10-bit first-lookup tables for the two count1 books: a quadruple's code and sign bits never
 // exceed ten bits. An entry holds the bits consumed (low four) and four 2-bit signed values.
-std::array<std::array<uint16_t,1024>,2> countBooks;
+using CountBooks = std::array<std::array<uint16_t,1024>,2>;
+const CountBooks* countBooks;
 // Readable bytes kept past the reservoir's data. A damaged granule is only compared with its
 // limit after the big-values regions, and 288 pairs of 47 bits are 1,692 bytes.
 constexpr size_t reservoirPad = 2048;
 void InitFastBooks() {
     static const bool ready=[] {
-        for (unsigned i = 0; i < 17; ++i) fastBooks[i] = FastBook(huffman[bookNumbers[i]]);
+        auto* fast = new FastBooksTable{};
+        for (unsigned i = 0; i < 17; ++i) (*fast)[i] = FastBook(huffman[bookNumbers[i]]);
+        fastBooks = fast;
         auto* books = new SignedBooks{};
         for (unsigned book=0;book<15;++book) for (unsigned prefix=0;prefix<4096;++prefix) {
             int node=0; unsigned bits=0;
@@ -89,6 +92,7 @@ void InitFastBooks() {
             (*books)[book][prefix]=(uint16_t)(0x8000|(bits<<10)|((x&31)<<5)|(y&31));
         }
         signedBooks = books;
+        auto* counts = new CountBooks{};
         for (unsigned book=0;book<2;++book) for (unsigned prefix=0;prefix<1024;++prefix) {
             int node=0; unsigned bits=0;
             while (node>=0 && bits<10) node=huffman[32+book][node].child[(prefix>>(9-bits++))&1];
@@ -98,8 +102,9 @@ void InitFastBooks() {
                 if (bits==10) { bits=11;break; }
                 entry|=((prefix>>(9-bits++))&1?3u:1u)<<(4+j*2);
             }
-            if (bits<=10) countBooks[book][prefix]=(uint16_t)(entry|bits);
+            if (bits<=10) (*counts)[book][prefix]=(uint16_t)(entry|bits);
         }
+        countBooks = counts;
         return true;
     }();
     (void)ready;
@@ -284,7 +289,7 @@ bool Spectral(MpegBits& b, const MpegHeader& h, Granule& gr) {
         // The 12-bit signed book resolves most pairs with their sign bits in one load. Longer
         // codes and escapes walk the tree from its 8-bit first lookup; a pair is at most 47 bits.
         const uint16_t* book = (*signedBooks)[bookIndex[table]].data();
-        const uint16_t* first = fastBooks[bookIndex[table]].data();
+        const uint16_t* first = (*fastBooks)[bookIndex[table]].data();
         const HuffNode* tree = huffman[table];
         const unsigned escape = linbits[table];
         do {
@@ -317,7 +322,7 @@ bool Spectral(MpegBits& b, const MpegHeader& h, Granule& gr) {
     size_t pos = w.Position();
     if (pos > b.limit) return false;
     // A quadruple that runs past the granule is dropped and ends the region.
-    const uint16_t* quads = countBooks[gr.countTable].data();
+    const uint16_t* quads = (*countBooks)[gr.countTable].data();
     for (; at+4 <= 576 && pos < b.limit; at += 4) {
         w.Refill();
         const unsigned entry = quads[w.Peek(10)];

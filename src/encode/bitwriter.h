@@ -59,4 +59,50 @@ private:
     std::vector<uint8_t> bytes_;
 };
 
+// LSB-first bit writer shared by TTA, WavPack and Ogg Vorbis encoders.
+class LsbBitWriter {
+public:
+    void Put(uint32_t value, unsigned bits) {
+        if (!bits) return;
+        if (bits < 32) value &= (1u << bits) - 1u;
+        acc_ |= (uint64_t)value << count_;
+        count_ += bits;
+        while (count_ >= 8) {
+            bytes_.push_back((uint8_t)(acc_ & 0xFFu));
+            acc_ >>= 8;
+            count_ -= 8;
+        }
+    }
+
+    // Writes `n` consecutive 1-bits followed by a single 0-bit.
+    void PutUnaryOnes(uint32_t n) {
+        while (n >= 24) {
+            Put(0xFFFFFFu, 24);
+            n -= 24;
+        }
+        if (n) Put((1u << n) - 1u, n);
+        Put(0, 1);
+    }
+
+    void Align() {
+        if (count_) {
+            bytes_.push_back((uint8_t)(acc_ & 0xFFu));
+            acc_ = 0;
+            count_ = 0;
+        }
+    }
+
+    size_t Bits() const { return bytes_.size() * 8 + count_; }
+    void Clear() { bytes_.clear(); acc_ = 0; count_ = 0; }
+    std::vector<uint8_t> Finish() {
+        Align();
+        return std::move(bytes_);
+    }
+
+private:
+    uint64_t acc_ = 0;
+    unsigned count_ = 0;
+    std::vector<uint8_t> bytes_;
+};
+
 }  // namespace cordinal::encode

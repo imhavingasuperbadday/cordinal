@@ -96,7 +96,7 @@ void TestIpod(const std::wstring& scratch) {
     const auto detected = ipod::Detect();
     SetEnvironmentVariableW(L"CORDINAL_IPOD_PATH", nullptr);
     Check(std::any_of(detected.begin(), detected.end(), [&root](const ipod::Device& device) {
-              return device.mountpoint == std::filesystem::path(root);
+              return device.mountpoint == root;
           }),
           L"the explicit mount override is included in detection");
 

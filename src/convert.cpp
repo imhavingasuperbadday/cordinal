@@ -1,6 +1,7 @@
 // Convert (convert.h): the plan, the tags carried over, the run with its replacements' undo logs, and
 // the Recycle Bin both ways. The files themselves are written and checked by cord_export.cpp. No UI.
 #include "convert.h"
+#include "sort.h"
 
 #include "cord.h"
 #include "decoder.h"
@@ -187,7 +188,7 @@ std::vector<std::wstring> Logs(const std::wstring& dir) {
     do logs.push_back(dir + kPathSep + d.cFileName);
     while (FindNextFileW(h, &d));
     FindClose(h);
-    std::sort(logs.begin(), logs.end());
+    SortObjects(logs.begin(), logs.end());
     return logs;
 }
 
@@ -329,11 +330,17 @@ std::vector<ConvertItem> PlanConvert(const std::vector<std::pair<TrackId, std::w
         item.replace = replace;
         const std::wstring ext = ExtOf(path);
         const size_t dot = path.find_last_of(L'.');
-        const bool same = ext == target || (format == CordExport::Flac && ext == L"fla") ||
-                          (format == CordExport::Wav && ext == L"wave");
+        const Codec srcCodec = codec ? codec(id) : Codec::Unknown;
+        bool same = ext == target || (format == CordExport::Flac && ext == L"fla") ||
+                    (format == CordExport::Wav && ext == L"wave") ||
+                    (format == CordExport::Aiff && (ext == L"aif" || ext == L"aifc"));
+        if (same && target == L"m4a" && srcCodec != Codec::Unknown) {
+            if (format == CordExport::Alac) same = srcCodec == Codec::ALAC;
+            else same = srcCodec == Codec::AAC;
+        }
         if (path.find(L'|') != std::wstring::npos) item.skip = L"part of a cue sheet";
         else if (same) item.skip = L"already ." + target;
-        else if (lossless && !ReadsExactly(path, codec ? codec(id) : Codec::Unknown))
+        else if (lossless && !ReadsExactly(path, srcCodec))
             item.skip = L"not lossless audio cordinal can read exactly";
         else if (dest.empty()) item.to = path.substr(0, dot) + L"." + target;
         else {
@@ -511,7 +518,7 @@ std::wstring ConvertSummary(const std::vector<ConvertItem>& plan) {
         if (it == reasons.end()) reasons.push_back({item.skip, 1});
         else ++it->second;
     }
-    std::stable_sort(reasons.begin(), reasons.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    SortObjects(reasons.begin(), reasons.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
     std::wstring s = ready ? Songs(ready) + L" to convert" : L"Nothing to convert";
     if (!reasons.empty()) {
         s += L"  \x2022  " + std::to_wstring(plan.size() - ready) + L" won't: ";

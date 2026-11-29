@@ -151,7 +151,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (OnTaskbarMessage(msg) || OnTrayMessage(msg, wp, lp) || OnPlatformMessage(msg, wp, lp)) return 0;
     if (g.size == ViewSize::Big) {  // big mode's tabs and splitters (app_big.cpp)
         if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST && msg != WM_MOUSEWHEEL && BigMouse(msg, wp, lp)) return 0;
-        if (msg == WM_MOUSELEAVE || msg == WM_CAPTURECHANGED) BigMouse(msg, wp, lp);
+        if (msg == WM_MOUSELEAVE || msg == WM_CAPTURECHANGED) {
+            BigMouse(msg, wp, lp);
+            if (msg == WM_MOUSELEAVE) LayoutMouse(msg, lp);
+        }
     }
     switch (msg) {
         case WM_CREATE: CreateMainWindow(hwnd); return 0;  // builds the whole UI, once
@@ -211,7 +214,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (!IsRectEmpty(&g.artRect)) PaintArt(dc);
             if (FoobarMode()) PaintFoobarChrome(dc);  // the toolbar's visualization boxes
             else if (ApolloMode()) PaintApolloChrome(dc);  // the rebar
-            else if (g.size == ViewSize::Normal) PaintLayoutChrome(dc);  // dividers and the player's handle
+            if (g.size == ViewSize::Normal) PaintLayoutChrome(dc);  // top bars, dividers and the player's handle
             GdiFlush();
             if (!wp) EndPaint(hwnd, &ps);
             return 0;
@@ -226,10 +229,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (!IsRectEmpty(&g.artRect)) PaintArt(dc);
             if (FoobarMode()) PaintFoobarChrome(dc);
             else if (ApolloMode()) PaintApolloChrome(dc);
-            else if (g.size == ViewSize::Normal) PaintLayoutChrome(dc);
+            if (g.size == ViewSize::Normal) PaintLayoutChrome(dc);
             GdiFlush();
             return 0;
         }
+        // An owner-drawn button erases with WM_CTLCOLORBTN's brush before its WM_DRAWITEM. Left to
+        // DefWindowProc that is the system button face, which showed as white boxes in the view row
+        // while startup kept the UI thread busy.
+        case WM_CTLCOLORBTN:
         case WM_CTLCOLORSTATIC: {
             HDC dc = (HDC)wp;
             HWND ctl = (HWND)lp;
@@ -299,6 +306,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_ONLINE_SEARCH: OnOnlineSearchMessage(wp, lp); return 0;
         case WM_APP_ONLINE_RESOLVE: OnOnlineResolveMessage(wp, lp); return 0;
         case WM_APP_ARTIST_PLAY: OnArtistPlayMessage(wp, lp); return 0;
+        case WM_APP_UNINSTALLED_GAMES: AskRemoveUninstalledGames(); return 0;
         case WM_APP_WEB: if (wp == 1) OpenWebPlayer(); else WebTick(); return 0;
         case WM_APP_IMPORT: OnImportResult(lp); return 0;
         case WM_APP_ART: OnArtResult(lp); return 0;
@@ -358,14 +366,28 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
                     return TRUE;
                 }
+                if (PtInRect(&g.sideSplitRect, pt)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
                 if (LayoutSetCursor(pt)) return TRUE;
             }
             break;
         case WM_LBUTTONDOWN: {
-            if (LayoutMouse(msg, lp)) return 0;  // the player's handle (app_custom.cpp)
+            if (LayoutMouse(msg, lp)) return 0;  // the player's handle and top bars (app_custom.cpp)
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             if (PtInRect(&g.artRect, pt)) {
                 if (!Resume()) RevealPlayingTrack();
+                return 0;
+            }
+            if (PtInRect(&g.sideSplitRect, pt)) {
+                g.sideSplitting = true;
+                static int sideSplitStartX = 0, sideSplitStartW = 300;
+                (void)sideSplitStartX;
+                (void)sideSplitStartW;
+                SetPropW(hwnd, L"CordinalSideSplitX", (HANDLE)(INT_PTR)pt.x);
+                SetPropW(hwnd, L"CordinalSideSplitW", (HANDLE)(INT_PTR)g.layout.sideWidth);
+                SetCapture(hwnd);
                 return 0;
             }
             if (PtInRect(&g.splitRect, pt)) {
@@ -374,9 +396,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_RBUTTONDOWN:
+            if (LayoutMouse(msg, lp)) return 0;
+            break;
         case WM_MOUSEMOVE:
             if (LayoutMouse(msg, lp)) return 0;
-            if (g.splitting) {
+            if (g.sideSplitting) {
+                const int startX = (int)(INT_PTR)GetPropW(hwnd, L"CordinalSideSplitX");
+                const int startW = (int)(INT_PTR)GetPropW(hwnd, L"CordinalSideSplitW");
+                int dx = GET_X_LPARAM(lp) - startX;
+                if (!g.layout.panelsLeft) dx = -dx;
+                int nextW = std::clamp(startW + MulDiv(dx, 96, (int)g.dpi), 180, 480);
+                if (nextW != g.layout.sideWidth) {
+                    g.layout.sideWidth = nextW;
+                    Layout();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            } else if (g.splitting) {
                 RECT pane;
                 GetWindowRect(g.panes[0].list, &pane);
                 MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&pane), 2);
@@ -387,6 +423,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONUP:
         case WM_CAPTURECHANGED:
             if (LayoutMouse(msg, lp)) return 0;
+            if (g.sideSplitting) {
+                g.sideSplitting = false;
+                RemovePropW(hwnd, L"CordinalSideSplitX");
+                RemovePropW(hwnd, L"CordinalSideSplitW");
+                g.defaultLayout.sideWidth = g.layout.sideWidth;
+                SaveMainLayout();
+                if (msg == WM_LBUTTONUP) ReleaseCapture();
+            }
             if (g.splitting) {
                 g.splitting = false;
                 SaveBrowserSettings();

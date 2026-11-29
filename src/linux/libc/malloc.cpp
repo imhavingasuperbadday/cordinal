@@ -13,6 +13,9 @@
 // lock; the class's lock is taken only to refill or return a batch.
 // Memory. Freed pages stay mapped until 4 MiB of them are waiting, then go back to the kernel
 // (MADV_DONTNEED); malloc_trim returns them at once. An empty segment beyond the first is unmapped.
+// malloc_trim also returns the 4 KiB pieces of small pages that hold only free blocks: those blocks
+// leave the page's free list, so nothing writes into the piece, and come back to it once the page
+// has no other block to give (Revive). About 600 KB of a player's 2 MB of small blocks.
 // Fresh and returned pages read as zero, so calloc clears only pages that were used before.
 // Built with -fno-builtin (CMakeLists.txt), so the compiler never turns code here into a call to
 // malloc or calloc.
@@ -94,6 +97,7 @@ struct Span {
     uint8_t first;  // a run tail's first page
     uint32_t used;  // blocks handed out (including those in thread caches)
     uint32_t capacity;
+    uint32_t discarded;  // a small page's 4 KiB pieces given back by malloc_trim, one bit each
     Block* free;
     char* bump;  // the next block never handed out
     char* end;
@@ -112,6 +116,8 @@ struct Segment {
     Span spans[kPages];
 };
 static_assert(sizeof(Segment) <= kPage, "the header fits in page 0");
+constexpr size_t kPiece = 4096;
+static_assert(kPage / kPiece <= 32, "a small page's pieces fit Span::discarded");
 constexpr size_t kHugeHeader = (sizeof(Segment) + 63) & ~(size_t)63;
 
 inline Segment* SegmentOf(const void* p) { return (Segment*)((uintptr_t)p & ~(uintptr_t)(kSegment - 1)); }
@@ -254,6 +260,63 @@ inline void LinkFront(Class& k, Span* s) {
     if (k.partial) k.partial->prev = s;
     k.partial = s;
 }
+// The pieces block `i` of a small page lies in (bits of Span::discarded).
+inline uint32_t PiecesOf(size_t i, size_t size) {
+    const size_t first = i * size / kPiece, last = ((i + 1) * size - 1) / kPiece;
+    return (uint32_t)((((uint64_t)2 << last) - 1) & ~(((uint64_t)1 << first) - 1));
+}
+// The blocks malloc_trim took off the page's free list with its pieces, back on it: their pieces
+// read as zero now and fill again as they're handed out. Under the class's lock.
+void Revive(int c, Span* s) {
+    if (!s->discarded) return;
+    const size_t size = SizeOf(c);
+    char* const start = SpanAddress(s);
+    const size_t handed = (size_t)(s->bump - start) / size;
+    for (size_t i = handed; i-- > 0;)
+        if (PiecesOf(i, size) & s->discarded) {
+            Block* b = (Block*)(start + i * size);
+            b->next = s->free;
+            s->free = b;
+        }
+    s->discarded = 0;
+}
+// Gives back the 4 KiB pieces of small page `s` whose every block is free, taking those blocks off
+// its free list (Revive puts them back). Under the class's lock and the page lock.
+void DiscardFreePieces(int c, Span* s) {
+    if (!s->free) return;
+    const size_t size = SizeOf(c);
+    char* const start = SpanAddress(s);
+    const size_t touched = (size_t)(s->bump - start), handed = touched / size;
+    uint64_t freeBits[kPage / 16 / 64] = {};
+    for (Block* b = s->free; b; b = b->next) {
+        const size_t i = (size_t)((char*)b - start) / size;
+        freeBits[i / 64] |= (uint64_t)1 << (i % 64);
+    }
+    uint32_t mask = 0;
+    for (size_t piece = 0; (piece + 1) * kPiece <= touched; ++piece) {
+        if (s->discarded >> piece & 1) continue;
+        bool all = true;
+        for (size_t i = piece * kPiece / size; all && i < handed && i * size < (piece + 1) * kPiece; ++i)
+            all = freeBits[i / 64] >> (i % 64) & 1;
+        if (all) mask |= (uint32_t)1 << piece;
+    }
+    // A free block reaching from a given-back piece into one that stays leaves the list with it;
+    // only its own pieces matter to the blocks around it, which stay as they are.
+    if (!mask) return;
+    for (Block** link = &s->free; *link;) {
+        const size_t i = (size_t)((char*)*link - start) / size;
+        if (PiecesOf(i, size) & mask) *link = (*link)->next;
+        else link = &(*link)->next;
+    }
+    for (uint32_t rest = mask; rest;) {
+        const int first = __builtin_ctz(rest);
+        const uint32_t run = ~(rest >> first);
+        const int n = run ? __builtin_ctz(run) : 32 - first;
+        Discard(start + (size_t)first * kPiece, (size_t)n * kPiece);
+        rest &= ~((n >= 32 ? ~0u : ((1u << n) - 1)) << first);
+    }
+    s->discarded |= mask;
+}
 // Up to `want` blocks onto *list; returns how many.
 unsigned TakeBlocks(int c, Block** list, unsigned want) {
     Class& k = classes[c];
@@ -274,11 +337,13 @@ unsigned TakeBlocks(int c, Block** list, unsigned want) {
             s->used = 0;
             s->capacity = (uint32_t)(kPage / size);
             s->free = nullptr;
+            s->discarded = 0;
             s->bump = start;
             s->end = start + (size_t)s->capacity * size;
             LinkFront(k, s);
         }
         while (got < want && s->used < s->capacity) {
+            if (!s->free && s->bump >= s->end) Revive(c, s);
             Block* b = s->free;
             if (b) s->free = b->next;
             else {
@@ -586,6 +651,14 @@ size_t malloc_usable_size(void* p) noexcept { return p ? UsableSize(p) : 0; }
 int malloc_trim(size_t) noexcept {
     Cache& tc = cache;
     if (tc.state == 1) FlushAll(tc);
+    // The small pages' free pieces, class by class: the class's lock first, as TakeBlocks takes them.
+    for (int c = 0; c < kClasses; ++c) {
+        Guard k(classes[c].lock);
+        Guard g(pageLock);
+        for (Segment* seg = segments; seg; seg = seg->next)
+            for (int i = 1; i < kPages; ++i)
+                if (seg->spans[i].kind == kSmallPage && seg->spans[i].cls == c) DiscardFreePieces(c, &seg->spans[i]);
+    }
     Guard g(pageLock);
     const bool any = dirtyBytes > 0;
     Purge();

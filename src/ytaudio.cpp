@@ -1,6 +1,7 @@
 // YouTube's own audio-only streams, resolved through InnerTube as the visionOS app (ytaudio.h).
 // The client table below is the one place to update when YouTube stops answering that client.
 #include "ytaudio.h"
+#include "metadata_fetch.h"
 
 #include "web_remote.h"
 
@@ -354,33 +355,16 @@ std::string VisitorId(const std::atomic<bool>* cancel, bool renew) {
 
 unsigned Itag(const web::JsonValue& format) { return Number(format.String("itag")); }
 
-int Base64Digit(char c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '-') return 62;
-    if (c == '_') return 63;
-    return -1;
-}
-
 // xtags is a base64url protobuf, and "drc" shows up in it verbatim once decoded (Puto's rule).
 // Only a short value is decoded, so a hostile reply cannot make this expensive.
 std::string DecodedXtags(std::string_view value) {
-    std::string out;
-    unsigned buffer = 0;
-    int bits = 0;
     if (value.size() > 4096) value = value.substr(0, 4096);
+    size_t len = 0;
     for (char c : value) {
-        const int digit = Base64Digit(c);
-        if (digit < 0) break;
-        buffer = buffer << 6 | (unsigned)digit;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out += (char)((buffer >> bits) & 0xff);
-        }
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') ++len;
+        else break;
     }
-    return out;
+    return online::DecodeBase64(value.substr(0, len));
 }
 
 std::string_view XtagsParam(std::string_view url) {

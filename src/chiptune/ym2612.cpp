@@ -23,7 +23,7 @@ struct Tables {
         }
     }
 };
-const Tables& Lookup() { static const Tables tables; return tables; }
+const Tables& Lookup() { static const auto* const tables = new Tables(); return *tables; }
 // Detune units from Yamaha's frequency/key-code table, one phase-accumulator unit.
 constexpr uint8_t detune[3][32]={
     {0,0,0,0,1,1,1,1,1,1,1,1,2,2,2,2,2,3,3,3,4,4,4,5,5,6,6,7,8,8,8,8},

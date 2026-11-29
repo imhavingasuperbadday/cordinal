@@ -113,7 +113,7 @@ bool CanvasHasFocusedEdition() {
     return CanvasFocusedEdition(group, edition);
 }
 
-std::vector<MenuItem> BarMenu(int m) {
+std::vector<MenuItem> FullBarMenu(int m) {
     bool editable = !g.playlists.empty() && Active().Editable(), any = !g.rows.empty();
     switch (m) {
         case 0: {
@@ -250,7 +250,10 @@ std::vector<MenuItem> BarMenu(int m) {
                     Item("Reopen closed playlist", kReopenPl, "Ctrl+Shift+T", false, !g_closedPlaylists.empty()),
                     Item("Move left", kMovePlLeft, "Ctrl+Shift+PageUp", false, g.active > 1),
                     Item("Move right", kMovePlRight, "Ctrl+Shift+PageDown", false, g.active > 0 && g.active + 1 < (int)g.playlists.size()),
-                    Item("Reveal playing track", kReveal, "Ctrl+J", false, g.playing != kNone), Separator(),
+                    Item("Save queue as playlist", kQueueSavePlaylist, {}, false, !g.queue.empty()),
+                    Item("Reveal playing track", kReveal, "Ctrl+J", false, g.playing != kNone),
+                    Item("Show playing album", kPlayingShowAlbum, {}, false, g.playing != kNone),
+                    Item("Show playing artist", kPlayingShowArtist, {}, false, g.playing != kNone), Separator(),
                     Item("Next playlist", kNextPl, "Ctrl+Tab"), Item("Previous playlist", kPrevPl, "Ctrl+Shift+Tab"),
                     Separator(), Item("New auto-playlist...", kNewAuto),
                     Item("Edit auto-playlist rules...", kEditAuto, {}, false, Active().kind == PlaylistKind::Auto)});
@@ -309,10 +312,16 @@ std::vector<MenuItem> BarMenu(int m) {
             for (int t = (int)ThemeMode::Deltarune; t < ThemeTotal(); ++t)
                 if (ThemeAvailable((ThemeMode)t)) themes.push_back(Radio(Plain(ThemeInfo((ThemeMode)t).name), kTheme, t, (int)g.settings.theme == t));
             // The panels, the window's sizes, Big mode's panels and the mini player are in the Layout menu.
+            std::vector<MenuItem> albumSort;
+            for (int i = 0; i < (int)ui::AlbumSort::Count; ++i)
+                albumSort.push_back(Radio(ui::kAlbumSortNames[i], kAlbumSort, i, (int)g.settings.albumSort == i));
             std::vector<MenuItem> view = {Submenu("Theme", std::move(themes)), Item("Radio", kOpenRadio, "Ctrl+Shift+R"), Item("Artist info...", kArtistInfo),
                     Item("Lightweight mode", kLightweight, "Ctrl+Shift+L", g.lightweight),
                     Item("Always on top", kAlwaysOnTop, {}, g.settings.alwaysOnTop),
-                    Item("Packs...", kPacks), Item("Helpers...", kHelpers), Item("Command palette...", kPalette, "Ctrl+Shift+P"), Separator(), Item("Group tracks by album", kGroupAlbums, {}, g.settings.groupAlbums),
+                    Item("Packs...", kPacks), Item("Helpers...", kHelpers), Item("Command palette...", kPalette, "Ctrl+Shift+P"), Separator(),
+                    Item("Group tracks by album", kGroupAlbums, {}, g.settings.groupAlbums),
+                    Submenu("Sort albums", std::move(albumSort)),
+                    Item("Quick filter bar", kQuickFilterToggle, {}, g.settings.quickFilters),
                     Separator(), Item("Start on login", kStartOnLogin, {}, StartsOnLogin()), Separator(),
                     Submenu("Games and stats", {Item("Name That Track...", kNameThatTrack), Item("Which Came First...", kWhichCameFirst), Separator(),
                                                 Item("cordinal points...", kPoints), Item("Year in review...", kReview)})};
@@ -326,7 +335,9 @@ std::vector<MenuItem> BarMenu(int m) {
             // waveform, each part, then the window's other arrangements. Customize layout... is the same
             // choices in a dialog.
             const WindowLayout& l = g.settings.layout;
-            std::vector<MenuItem> items = {Item("Customize layout bar", kLayoutBar, {}, g_layoutBar), Separator()};
+            std::vector<MenuItem> items = {Item("Customize layout bar", kLayoutBar, {}, g.settings.layoutBar),
+                                           Item("Quick top bar", kQuickBarToggle, {}, g.settings.quickBar),
+                                           Item("Customize quick top bar...", kQuickBarEdit), Separator()};
             for (MenuItem& it : LayoutStartItems()) items.push_back(std::move(it));
             items.push_back(Separator());
             const char* docks[] = {"At the top", "At the bottom", "On the left", "On the right"};
@@ -361,6 +372,26 @@ std::vector<MenuItem> BarMenu(int m) {
         case 7: return {Item("About cordinal", kAbout)};
         default: return {};
     }
+}
+
+// As BuildMenu on Windows: with Essentials menus on, a menu keeps only what ui::kEssentialMenuItems names
+// (Undo and Redo by their action, since their labels say what they undo) and any "Cancel ..." item
+// while its work runs, then loses the separators left leading, trailing or doubled. The Layout menu is
+// left as it is.
+std::vector<MenuItem> BarMenu(int m) {
+    std::vector<MenuItem> items = FullBarMenu(m);
+    if (!g.settings.essentialMenus || m == ui::kLayoutMenu) return items;
+    std::vector<MenuItem> kept;
+    for (MenuItem& item : items) {
+        if (item.separator) {
+            if (!kept.empty() && !kept.back().separator) kept.push_back(std::move(item));
+        } else if (item.action == kUndo || item.action == kRedo || item.label.rfind("Cancel ", 0) == 0 ||
+                   ui::EssentialMenuItem(item.label.c_str())) {
+            kept.push_back(std::move(item));
+        }
+    }
+    if (!kept.empty() && kept.back().separator) kept.pop_back();
+    return kept;
 }
 
 // The menus the bar shows, left to right: all of them.
@@ -426,6 +457,7 @@ void OpenRowMenu(float x, float y) {
     bool np = Active().kind == PlaylistKind::NowPlaying;
     std::vector<MenuItem> items{Item("Play", kPlay), Item("Play next", kPlayNext, "Ctrl+Enter"), Item("Add to queue", kAddToQueue, "Q"),
                                  Item("Add to Now Playing", kAddToNowPlaying, "Shift+Q")};
+    AppendFollowUpItems(items, SelectedTracks());
     if (np) items.push_back(Item("Remove from Now Playing", kRemoveFromNowPlaying, "Del"));
     if (Active().kind == PlaylistKind::Inbox) items.push_back(Item("Add to library", kAcceptInbox));
     if (Active().kind == PlaylistKind::Inbox || Active().kind == PlaylistKind::Library)
@@ -645,6 +677,8 @@ void RunAction(const MenuItem& item) {
         case kExcludeLibrary: ExcludeFromLibrary(SelectedTracks()); break;
         case kRating: SetRating(SelectedTracks(), (uint8_t)std::clamp(item.arg, 0, 100)); break;
         case kFavorite: ToggleFavorites(SelectedTracks()); break;
+        case kFollowUp: ApplyFollowUp(false); break;
+        case kFollowUpClear: ApplyFollowUp(true); break;
         case kMix: OpenMix((MixPreset)std::clamp(item.arg, 0, (int)MixPreset::Count - 1)); break;
         case kSectionPlay: case kSectionLoop: case kSectionStart: case kSectionEnd: case kSectionClear:
             SectionAction(item.action); break;
@@ -771,9 +805,66 @@ void RunAction(const MenuItem& item) {
         case kViewSize: SetViewSize((ViewSize)item.arg); break;
         case kLayout: OpenLayout(); break;
         case kLayoutPreset: case kLayoutBlank: case kLayoutSave: case kLayoutSaved: case kLayoutForget:
-        case kLayoutDock: case kLayoutWave: case kLayoutWaveRow: case kLayoutPart: case kLayoutBar: case kColumnBrowser:
+        case kLayoutDock: case kLayoutWave: case kLayoutWaveRow: case kLayoutPart: case kLayoutBar:
+        case kQuickBarToggle: case kQuickBarEdit: case kQuickBarWidget: case kQuickBarTokenOp:
+        case kLayoutKeepDefault: case kAccentPreset: case kResetCustomTheme: case kColumnBrowser:
             RunLayoutAction(item.action, item.arg);
             break;
+        case kAlbumSort: {
+            const auto next = (ui::AlbumSort)std::clamp(item.arg, 0, (int)ui::AlbumSort::Count - 1);
+            if (next == ui::AlbumSort::Random) g.settings.albumSortSeed = g.settings.albumSortSeed * 1664525u + 1013904223u;
+            g.settings.albumSort = next;
+            SaveSettings();
+            CanvasRebuild();
+            break;
+        }
+        case kQuickFilterToggle:
+            g.settings.quickFilters = !g.settings.quickFilters;
+            SaveSettings();
+            g.redraw = true;
+            break;
+        case kQuickFilterPick: {
+            int idx = std::clamp(item.arg, 0, (int)std::size(ui::kQuickFilters) - 1);
+            g.settings.activeQuickFilter = idx;
+            if (g.active != 0) SetActiveTab(0);
+            g.search = compat::Widen(ui::kQuickFilters[idx].query);
+            RebuildRows();
+            g.redraw = true;
+            break;
+        }
+        case kQueueSavePlaylist: {
+            if (g.queue.empty()) break;
+            std::vector<TrackId> tracks(g.queue.begin(), g.queue.end());
+            NewPlaylist();
+            Active().name = UniquePlaylistName(g.playlists, L"Up next");
+            Active().items = std::move(tracks);
+            g.libraryDirty = true;
+            RebuildRows();
+            ShowMessage(L"Saved " + std::to_wstring(Active().items.size()) + L" queued tracks to \"" + Active().name + L"\".");
+            break;
+        }
+        case kPlayingShowArtist:
+        case kPlayingShowAlbum: {
+            if (g.playing == kNone || !g_lib.Contains(g.playing)) break;
+            const Track& tr = g_lib[g.playing];
+            if (item.action == kPlayingShowArtist) {
+                StringPool::Handle artist = tr.albumArtist ? tr.albumArtist : tr.artist;
+                if (!artist) { RevealPlaying(); break; }
+                SetActiveTab(0);
+                std::wstring name = g_lib.Str(artist);
+                std::erase(name, L'"');
+                g.search = L"person:\"" + name + L"\"";
+                RebuildRows();
+                SetLibraryMode(LibraryMode::AlbumTracks);
+            } else {
+                SetActiveTab(0);
+                g.search.clear();
+                RebuildRows();
+                if (g.settings.libraryMode != LibraryMode::Albums) SetLibraryMode(LibraryMode::Albums);
+                CanvasShowTrack(g.playing);
+            }
+            break;
+        }
         case kPacks: OpenPacks(); break;
         case kPackPlaylist: AddPackAutoPlaylist((size_t)item.arg); break;
         case kHelpers: OpenHelpers(); break;

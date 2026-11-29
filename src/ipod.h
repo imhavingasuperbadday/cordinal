@@ -9,7 +9,6 @@
 
 #include <array>
 #include <cstdint>
-#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
@@ -19,7 +18,7 @@
 namespace ipod {
 
 struct Device {
-    std::filesystem::path mountpoint;
+    std::wstring mountpoint;
     std::wstring name;
     std::string model;
     uint64_t capacity = 0, free = 0;
@@ -29,7 +28,7 @@ struct Device {
 
 // Everything the worker needs from one library track, copied on the UI thread.
 struct SourceTrack {
-    std::filesystem::path path;
+    std::wstring path;
     std::string title, artist, album, albumArtist, genre, composer;
     uint64_t size = 0;
     uint32_t durationMs = 0, year = 0;
@@ -59,15 +58,17 @@ using Progress = std::function<bool(size_t done, size_t total, const std::wstrin
 
 // Enumerates mounted drives and the optional CORDINAL_IPOD_PATH override.
 std::vector<Device> Detect();
-std::optional<Device> Inspect(const std::filesystem::path& mountpoint);
+std::optional<Device> Inspect(const std::wstring& mountpoint);
 
 // Copies the tracks into the master playlist. The caller must pass an iPod
 // mount point and decide explicitly whether an empty device may be initialized.
-SyncResult Sync(const std::vector<SourceTrack>& tracks, const std::filesystem::path& mountpoint,
+SyncResult Sync(const std::vector<SourceTrack>& tracks, const std::wstring& mountpoint,
                 const SyncOptions& options, const Progress& progress);
 
-bool IsSupportedAudio(const std::filesystem::path& path);
-bool IsProtectedAudio(const std::filesystem::path& path);
+bool IsSupportedAudio(std::wstring_view path);
+bool IsSupportedAudio(std::string_view path);
+bool IsProtectedAudio(std::wstring_view path);
+bool IsProtectedAudio(std::string_view path);
 
 // The libgpod subset's SHA-1, shared so the CD disc id (cdrip.cpp) needs no second copy.
 std::array<uint8_t, 20> Sha1(std::string_view bytes);

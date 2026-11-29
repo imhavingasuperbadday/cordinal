@@ -135,7 +135,7 @@ CsvColumns MapCsvHeader(const std::vector<std::string>& cells) {
 unsigned NumberText(std::string_view text) {
     unsigned long long value = 0;
     for (char c : text)
-        if (c >= '0' && c <= '9') value = value * 10 + (unsigned)(c - '0');
+        if (c >= '0' && c <= '9') value = std::min<unsigned long long>(value, 360000000ull) * 10 + (unsigned)(c - '0');
         else if (c != ' ' && c != '\t') break;  // a stray unit or prefix stops the number
     return (unsigned)std::min<unsigned long long>(value, 3600000000ull);
 }
@@ -148,15 +148,15 @@ unsigned DurationCell(std::string_view text, bool columnSeconds) {
         unsigned long long seconds = 0, part = 0;
         for (char c : cell) {
             if (c == ':') {
-                seconds = seconds * 60 + part;
+                seconds = std::min<unsigned long long>(seconds, 3600000ull) * 60 + part;
                 part = 0;
             } else if (c >= '0' && c <= '9') {
-                part = part * 10 + (unsigned)(c - '0');
+                part = std::min<unsigned long long>(part, 3600000ull) * 10 + (unsigned)(c - '0');
             } else {
                 return 0;
             }
         }
-        seconds = seconds * 60 + part;
+        seconds = std::min<unsigned long long>(seconds, 3600000ull) * 60 + part;
         return (unsigned)std::min<unsigned long long>(seconds * 1000, 3600000000ull);
     }
     const unsigned value = NumberText(cell);

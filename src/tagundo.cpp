@@ -11,6 +11,7 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -232,18 +233,23 @@ bool SaveTagJournal(const std::wstring& dir, TagJournal& journal, std::wstring& 
     if (!journal.time) journal.time = (uint64_t)std::time(nullptr);
     if (!existing.empty()) journal.time = std::max(journal.time, existing.back().first + 1);
     std::wstring file = dir + kPathSep + std::to_wstring(journal.time) + L".cdu";
-    std::wstring tmp = file + L".tmp";
+    static std::atomic<unsigned> serial{0};
+    std::wstring tmp = file + L".tmp-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(++serial);
     std::string data = Encode(journal);
-    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         error = L"Couldn't write the tag undo journal to " + dir;
         return false;
     }
-    DWORD written = 0;
-    bool ok = WriteFile(h, data.data(), (DWORD)data.size(), &written, nullptr) && written == data.size() &&
-              FlushFileBuffers(h);
+    bool ok = true;
+    for (size_t pos = 0; ok && pos < data.size();) {
+        DWORD chunk = (DWORD)std::min<size_t>(data.size() - pos, 1u << 24), written = 0;
+        ok = WriteFile(h, data.data() + pos, chunk, &written, nullptr) && written == chunk;
+        pos += written;
+    }
+    ok = ok && FlushFileBuffers(h);
     CloseHandle(h);
-    if (!ok || !MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    if (!ok || !MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmp.c_str());
         error = L"Couldn't write the tag undo journal to " + dir;
         return false;
@@ -257,18 +263,22 @@ bool SaveTagJournal(const std::wstring& dir, TagJournal& journal, std::wstring& 
 bool FindNewestTagJournal(const std::wstring& dir, std::wstring& file, uint32_t& fileCount, uint64_t* time) {
     fileCount = 0;
     auto journals = ListJournals(dir);
-    if (journals.empty()) return false;
-    file = journals.back().second;
-    if (time) *time = journals.back().first;
-    HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    unsigned char head[kHeaderBytes];
-    DWORD got = 0;
-    bool ok = ReadFile(h, head, sizeof(head), &got, nullptr) && got == sizeof(head);
-    CloseHandle(h);
-    if (!ok || std::memcmp(head, kMagic, 4) != 0) return false;
-    fileCount = (uint32_t)head[12] | (uint32_t)head[13] << 8 | (uint32_t)head[14] << 16 | (uint32_t)head[15] << 24;
-    return fileCount > 0;
+    for (auto it = journals.rbegin(); it != journals.rend(); ++it) {
+        HANDLE h = CreateFileW(it->second.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        unsigned char head[kHeaderBytes];
+        DWORD got = 0;
+        bool ok = ReadFile(h, head, sizeof(head), &got, nullptr) && got == sizeof(head);
+        CloseHandle(h);
+        if (!ok || std::memcmp(head, kMagic, 4) != 0) continue;
+        uint32_t count = (uint32_t)head[12] | (uint32_t)head[13] << 8 | (uint32_t)head[14] << 16 | (uint32_t)head[15] << 24;
+        if (count == 0) continue;
+        file = it->second;
+        if (time) *time = it->first;
+        fileCount = count;
+        return true;
+    }
+    return false;
 }
 
 bool LoadTagJournal(const std::wstring& file, TagJournal& journal) {

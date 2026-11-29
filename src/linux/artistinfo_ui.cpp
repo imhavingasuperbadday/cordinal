@@ -11,6 +11,7 @@
 #include "libview.h"
 #include "metadata_fetch.h"
 #include "release_radar.h"
+#include "steam.h"
 #include "webfetch.h"
 
 #include <algorithm>
@@ -268,8 +269,9 @@ void PlayMissingAlbum(int startRow) {
     if (list.tracks.empty()) return;
 
     StopPlayWorker();
-    const bool permanent = online::Config().searchSave == 1 && !g.settings.folders.empty();
-    const std::wstring libRoot = permanent ? g.settings.folders.front() : std::wstring();
+    const std::wstring saveRoot = FirstSaveFolder(g.settings.folders);
+    const bool permanent = online::Config().searchSave == 1 && !saveRoot.empty();
+    const std::wstring libRoot = permanent ? saveRoot : std::wstring();
     const std::wstring dataDir = g.dataDir;
     const uint64_t gen = p.gen.Next();
     const unsigned seq = ++p.seq;

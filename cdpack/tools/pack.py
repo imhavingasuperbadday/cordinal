@@ -355,6 +355,30 @@ def relocation_bytes(targets):
     return blob
 
 
+STUB_IMPORTS = (
+    b"VirtualAlloc",
+    b"VirtualFree",
+    b"VirtualProtect",
+    b"FlushInstructionCache",
+    b"TerminateProcess",
+    b"LoadLibraryA",
+    b"GetProcAddress",
+    b"RtlAddFunctionTable",
+    b"RtlDeleteFunctionTable",
+    b"RtlPcToFileHeader",
+    b"CreateThread",
+    b"WaitForSingleObject",
+    b"CloseHandle",
+    b"CreateEventW",
+    b"SetEvent",
+    b"ResetEvent",
+    b"AddVectoredExceptionHandler",
+    b"GetSystemInfo",
+    b"GetCurrentThreadId",
+    b"K32QueryWorkingSetEx",
+)
+
+
 def dependency_imports(pe, new_rva):
     at, size = pe.directory(1)
     descriptors = pe.at(at, size) if size else b""
@@ -365,36 +389,52 @@ def dependency_imports(pe, new_rva):
             break
         raw = pe.offset(name)
         library = pe.data[raw:pe.data.index(0, raw) + 1]
+        if library.lower() == b"kernel32.dll\0":
+            continue  # covered by the stub's own kernel32.dll descriptor below
         item = u64(pe.at(lookup or iat, 8), 0)
         require(item, "empty import descriptor")
         symbol = None
         if not item >> 63:
             raw = pe.offset(item)
             symbol = pe.data[raw:pe.data.index(0, raw + 2) + 1]
-        libraries.append((library, item, symbol))
-    if not libraries:
-        # Windows can omit TLS dispatch for an importless DLL. ntdll is already implicit in
-        # every Windows process; this dependency keeps ordinary loader initialization active.
-        libraries.append((b"ntdll.dll\0", 0, b"\0\0NtProtectVirtualMemory\0"))
+        libraries.append((library, [(item, symbol)]))
+    # Put the stub's standard kernel32.dll imports first so Windows binds them directly into the
+    # IAT before cdp_tls or cdp_entry runs (no PEB walk or export hashing in the stub).
+    stub_entries = [(0, b"\0\0" + name + b"\0") for name in STUB_IMPORTS]
+    libraries.insert(0, (b"KERNEL32.dll\0", stub_entries))
     directory_bytes = (len(libraries) + 1) * 20
     data = bytearray(directory_bytes)
-    tables = []
-    for index, (library, item, symbol) in enumerate(libraries):
+    names_and_hints = []
+    for library, entries in libraries:
         name_rva = new_rva + len(data)
         data += library
-        if symbol is not None:
-            item = new_rva + len(data)
-            data += symbol
-        data += b"\0" * (align(len(data), 8) - len(data))
-        table = new_rva + len(data)
-        tables.append(table)
-        data += struct.pack("<QQ", item, 0)
-        struct.pack_into("<5I", data, index * 20, table, 0, 0, name_rva, table)
-    # The IAT directory names exactly the thunks Windows writes. Without it, the Windows loader
-    # makes the whole section holding them writable while it binds imports, and every page of
-    # CDP1 (the packed stream, 1.5 MB in the player) became private memory instead of staying
-    # shared with the file (measured November 9, 2026).
-    return data, directory_bytes, (tables[0], tables[-1] + 16 - tables[0])
+        thunks = []
+        for item, symbol in entries:
+            if symbol is not None:
+                if len(data) & 1:
+                    data += b"\0"
+                item = new_rva + len(data)
+                data += symbol
+            thunks.append(item)
+        names_and_hints.append((name_rva, thunks))
+    data += b"\0" * (align(len(data), 8) - len(data))
+    # Emit read-only OriginalFirstThunk (ILT) arrays before the writable FirstThunk (IAT) arrays,
+    # keeping the IAT directory tightly bounded to the bound thunks so the rest of CDP1 stays shared.
+    ilts = []
+    for _, thunks in names_and_hints:
+        ilts.append(new_rva + len(data))
+        for item in thunks:
+            data += struct.pack("<Q", item)
+        data += struct.pack("<Q", 0)
+    iat_start = new_rva + len(data)
+    for index, ((name_rva, thunks), ilt_rva) in enumerate(zip(names_and_hints, ilts)):
+        iat_rva = new_rva + len(data)
+        for item in thunks:
+            data += struct.pack("<Q", item)
+        data += struct.pack("<Q", 0)
+        struct.pack_into("<5I", data, index * 20, ilt_rva, 0, 0, name_rva, iat_rva)
+    iat_end = new_rva + len(data)
+    return data, directory_bytes, (iat_start, iat_end - iat_start), iat_start
 
 
 def lzma_raw(data):
@@ -664,7 +704,7 @@ def pack_image(native, loader, chunks=None, cold=None, profile=None, detach=Fals
     aux += export
     aux.extend(b"\0" * (align(len(aux), 16) - len(aux)))
     import_offset = tls_offset + len(aux)
-    dependency_data, import_bytes, iat = dependency_imports(pe, data_rva + import_offset)
+    dependency_data, import_bytes, iat, stub_iat = dependency_imports(pe, data_rva + import_offset)
     aux += dependency_data
     compressed_offset = align(tls_offset + len(aux), 16)
     data_bytes = compressed_offset + len(compressed)
@@ -688,7 +728,8 @@ def pack_image(native, loader, chunks=None, cold=None, profile=None, detach=Fals
     tls_fixups = [tls_rva + 56 + target - template_rva for target in native_targets
                   if template_rva <= target and target + 8 <= template_rva + len(template)]
     relocation = relocation_bytes([tls_rva + i for i in (0, 8, 16, 24, 40)] + tls_fixups)
-    struct.pack_into("<4I", stub, anchor + 16, stub_rva + anchor, data_rva, metadata_bytes, workspace_rva)
+    struct.pack_into("<6I", stub, anchor + 16, stub_rva + anchor, data_rva, metadata_bytes, workspace_rva,
+                     stub_iat, 0)
     for source, destination, count in copies:
         extra += struct.pack("<III", resource_rva + source, destination, count)
     for chunk in table:
@@ -711,18 +752,17 @@ def pack_image(native, loader, chunks=None, cold=None, profile=None, detach=Fals
                  (b".reloc", reloc_rva, len(relocation), relocation, 0x42000040)]
     image_end = align(reloc_rva + len(relocation))
     pad = 0
-    if detached and image_end < pe.size:
-        # Read-only zero pages, so the packed image spans at least the native one: Windows' module
-        # entry keeps the packed size, and the loader reserves that much for the native image, so
-        # every native address falls inside the module. Read-only, they cost no commit. RCDATA
-        # payloads, which only the restored image holds, point here and read as zeros from the file,
-        # as they read from CDP0 in an attached image.
-        pad = pe.size - image_end
-        sections.append((b"CDPZ", image_end, pad, b"", 0x40000080))
-        for leaf in leaves:
-            if leaf["path"][0] == "#10" and leaf["bytes"] <= pad:
-                w32(resources, leaf["entry"], image_end)
-        image_end = pe.size
+    if detached:
+        # RCDATA payloads live only in the restored native image; if any exist, reserve just enough
+        # read-only zero pages so their packed .rsrc entries stay inside the image bounds.
+        rcdata_max = align(max((leaf["bytes"] for leaf in leaves if leaf["path"][0] == "#10"), default=0))
+        if rcdata_max:
+            pad = rcdata_max
+            sections.append((b"CDPZ", image_end, pad, b"", 0x40000080))
+            for leaf in leaves:
+                if leaf["path"][0] == "#10":
+                    w32(resources, leaf["entry"], image_end)
+            image_end += pad
     header_bytes = align(pe.table + len(sections) * 40, 512)
     require(not detached or header_bytes <= stub_rva, "packed headers overlap CDPX")
     result = bytearray(header_bytes)

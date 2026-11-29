@@ -311,7 +311,15 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
         OpenBarMenu(bar);
         return;
     }
-    if (LayoutBarMouseDown(x, y)) return;
+    if (e.button == SDL_BUTTON_LEFT && LayoutBarMouseDown(x, y)) return;
+    if (QuickBarMouseDown(x, y, e.button)) return;
+    if (e.button == SDL_BUTTON_LEFT && L.sideSplit.w > 0 && L.sideSplit.In(x, y)) {
+        g_drag = Drag::SideSplit;
+        g_dragStart = x;
+        g_dragStartValue = (float)g.settings.layout.sideWidth;
+        SDL_CaptureMouse(true);
+        return;
+    }
     if (AlternateMouseDown(x, y, e.button, e.clicks)) return;
     if (PresentationMouseDown(x, y, e.button, e.clicks)) return;
     if (e.button == SDL_BUTTON_LEFT && g.searchFocused && !g_searchSuggest.empty() && L.search.w > 0 && !InternetRadio().active) {
@@ -393,8 +401,13 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
     else if (L.buttons[kBtnRepeat].In(x, y)) CycleRepeat();
     else if (L.buttons[kBtnResume].In(x, y)) SetResumeOn(!g.settings.resumeOn);
     else if (L.chip.w > 0 && L.chip.In(x, y)) OpenPoints();
-    else if (L.cover.In(x, y) || L.title.In(x, y) || L.subtitle.In(x, y)) {
+    else if (L.cover.In(x, y) || L.title.In(x, y)) {
         if (!Resume()) RevealPlaying();
+    } else if (L.subtitle.In(x, y)) {
+        if (!Resume()) {
+            bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+            RunAction(Item("", shift ? kPlayingShowArtist : kPlayingShowAlbum));
+        }
     }
     else if (Rect{L.speaker.x, L.volume.y, L.speaker.w, L.volume.h}.In(x, y)) ToggleMute();
     else if (L.volume.In(x, y) && g.settings.softwareVolume) {  // off: the system sets the level
@@ -434,6 +447,19 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
                 if (i < (int)LibraryMode::Count) SetLibraryMode((LibraryMode)i);
                 else ToggleBrowser();
             }
+    } else if (L.filterRow.h > 0 && L.filterRow.In(x, y)) {
+        float px = L.filterRow.x + S(8), bh = S(20), by = L.filterRow.y + (L.filterRow.h - bh) / 2;
+        for (int i = 0; i < (int)std::size(ui::kQuickFilters); ++i) {
+            float bw = TextWidth(Font::Normal, ui::kQuickFilters[i].label) + S(14);
+            if (px + bw > L.filterRow.R() - S(8)) break;
+            if (Rect{px, by, bw, bh}.In(x, y)) {
+                MenuItem it = Item("", kQuickFilterPick);
+                it.arg = i;
+                RunAction(it);
+                return;
+            }
+            px += bw + S(5);
+        }
     } else if (L.splitter.h > 0 && L.splitter.In(x, y)) {
         g_drag = Drag::Splitter;
         g_dragStart = y;
@@ -585,7 +611,22 @@ void MouseMove(const SDL_MouseMotionEvent& e) {
             break;
         case Drag::Tracks: break;
         case Drag::Splitter: SetBrowserHeight(g_dragStartValue + y - g_dragStart); break;
+        case Drag::SideSplit: {
+            float delta = (x - g_dragStart) / g.scale;
+            if (!g.settings.layout.panelsLeft) delta = -delta;
+            int nextW = std::clamp((int)std::lround(g_dragStartValue + delta), 180, 480);
+            if (nextW != g.settings.layout.sideWidth) {
+                g.settings.layout.sideWidth = nextW;
+                g.redraw = true;
+            }
+            break;
+        }
         case Drag::None: {
+            if (L.sideSplit.w > 0 && L.sideSplit.In(x, y)) {
+                static SDL_Cursor* sideCur = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_EW_RESIZE);
+                SDL_SetCursor(sideCur);
+                break;
+            }
             if (L.splitter.h > 0 && L.splitter.In(x, y)) {
                 static SDL_Cursor* rows = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_NS_RESIZE);
                 SDL_SetCursor(rows);
@@ -646,6 +687,11 @@ void MouseUp(const SDL_MouseButtonEvent& e) {
     if (g_drag == Drag::Seek && g_seekPreview >= 0) SeekTo(g_seekPreview);
     if (g_drag == Drag::ColumnPress && g_dragColumn < (int)ActiveColumnTypes().size()) SortBy(ActiveColumnTypes()[g_dragColumn]);
     if (g_drag == Drag::ColumnMove && ui::MoveColumn(ActiveColumnTypes(), g_dragColumn, g_columnSlot)) SaveSettings();
+    if (g_drag == Drag::SideSplit) {
+        SDL_CaptureMouse(false);
+        g.settings.defaultLayout.sideWidth = g.settings.layout.sideWidth;
+        SaveSettings();
+    }
     if (g_drag == Drag::Volume || g_drag == Drag::ColumnEdge || g_drag == Drag::Splitter) SaveSettings();
     g_seekPreview = -1;
     g_drag = Drag::None;

@@ -11,7 +11,11 @@
 #include "streamfile.h"
 #include "aac_encoder.h"
 #include "audio_encode.h"
+#include "encode/alac_encoder.h"
+#include "encode/ape_encoder.h"
 #include "encode/flac_encoder.h"
+#include "encode/tta_encoder.h"
+#include "encode/wavpack_encoder.h"
 
 #include <algorithm>
 #include <charconv>
@@ -261,6 +265,433 @@ std::string Tags(const ExportTags& tags, bool mp4, unsigned sourceRate) {
     }
     if (body.size() > 0xFFFFFF) return {};
     return mp4 ? body : std::string("ID3\4\0\0", 6) + Integer(body.size(), 4, true) + body;
+}
+
+// Build Matroska Tags (0x1254C367) and Attachments (0x1941A469) elements from export tags.
+bool WebmMetadata(const ExportTags& tags, unsigned sourceRate, std::string& tagsElem, std::string& attachElem) {
+    tagsElem.clear();
+    attachElem.clear();
+    std::string simpleTags;
+    for (const auto& comment : tags.comments) {
+        const size_t equal = comment.find('=');
+        const std::string_view key(comment.data(), equal);
+        std::string value = comment.substr(equal + 1);
+        if (sourceRate && key == "WAVEFORMATEXTENSIBLE_CHANNEL_MASK") continue;
+        if (sourceRate && (key == "LOOPSTART" || key == "LOOPEND" || key == "LOOPLENGTH")) {
+            uint64_t n = 0;
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), n);
+            if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size()) {
+                const long double scaled = std::round((long double)n * 48000 / sourceRate);
+                if (scaled < (long double)UINT64_MAX) value = std::to_string((uint64_t)scaled);
+            }
+        }
+        ebml::SimpleTag(simpleTags, key, value);
+    }
+    if (!simpleTags.empty()) {
+        std::string tagBody("\x63\xC0\x84\x68\xCA\x81\x32", 7), tagElem;
+        tagBody += simpleTags;
+        ebml::Elem(tagElem, 0x7373, tagBody);
+        ebml::Elem(tagsElem, 0x1254C367, tagElem);
+    }
+    std::string files;
+    uint64_t uid = 1;
+    for (const auto& picture : tags.pictures) {
+        uint8_t type = 0;
+        std::string_view image;
+        cord::ParsePicture(picture, type, image);
+        ebml::CoverAttachment(files, image, uid++);
+    }
+    if (!files.empty()) ebml::Elem(attachElem, 0x1941A469, files);
+    return tagsElem.size() <= (16u << 20) && attachElem.size() <= (64u << 20);
+}
+
+// Build a standard APEv2 tag (header + items + footer) for TTA, WavPack, Monkey's Audio and Musepack.
+bool BuildApeV2Tag(const ExportTags& tags, unsigned sourceRate, std::string& out) {
+    out.clear();
+    if (tags.comments.empty() && tags.pictures.empty()) return true;
+    std::string items;
+    uint32_t count = 0;
+    auto addItem = [&](std::string_view key, std::string_view value, uint32_t flags) {
+        if (key.empty() || value.empty()) return;
+        cord::PutLe(items, value.size(), 4);
+        cord::PutLe(items, flags, 4);
+        items.append(key.data(), key.size());
+        items.push_back('\0');
+        items.append(value.data(), value.size());
+        ++count;
+    };
+    for (const auto& comment : tags.comments) {
+        const size_t eq = comment.find('=');
+        const std::string key = comment.substr(0, eq);
+        std::string value = comment.substr(eq + 1);
+        if (sourceRate && key == "WAVEFORMATEXTENSIBLE_CHANNEL_MASK") continue;
+        if (sourceRate && (key == "LOOPSTART" || key == "LOOPEND" || key == "LOOPLENGTH")) {
+            uint64_t n = 0;
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), n);
+            if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size()) {
+                const long double scaled = std::round((long double)n * 48000 / sourceRate);
+                if (scaled < (long double)UINT64_MAX) value = std::to_string((uint64_t)scaled);
+            }
+        }
+        addItem(key, value, 0);
+    }
+    bool frontWritten = false;
+    for (const auto& picture : tags.pictures) {
+        uint8_t type = 0;
+        std::string_view image;
+        if (!cord::ParsePicture(picture, type, image) || image.empty()) continue;
+        const bool png = image.size() >= 8 && memcmp(image.data(), "\x89PNG\r\n\x1A\n", 8) == 0;
+        std::string val = png ? "cover.png" : "cover.jpg";
+        val.push_back('\0');
+        val.append(image.data(), image.size());
+        const bool isFront = (type == 3 || !frontWritten);
+        if (isFront) frontWritten = true;
+        addItem(isFront ? "Cover Art (Front)" : "Cover Art (Other)", val, 2u);
+    }
+    if (!count) return true;
+    const uint64_t tagSize = items.size() + 32;
+    if (tagSize > (32u << 20)) return false;
+    auto writeHdr = [&](uint32_t flags) {
+        out.append("APETAGEX", 8);
+        cord::PutLe(out, 2000, 4);
+        cord::PutLe(out, tagSize, 4);
+        cord::PutLe(out, count, 4);
+        cord::PutLe(out, flags, 4);
+        out.append(8, '\0');
+    };
+    out.reserve((size_t)tagSize + 32);
+    writeHdr(0xA0000000u);  // header
+    out += items;
+    writeHdr(0x80000000u);  // footer
+    return true;
+}
+
+std::string Utf8ToUtf16LeZ(std::string_view utf8) {
+    std::string out;
+    out.reserve(utf8.size() * 2 + 2);
+    auto put16 = [&](uint16_t u) {
+        out.push_back((char)(u & 0xFF));
+        out.push_back((char)(u >> 8));
+    };
+    for (size_t i = 0; i < utf8.size();) {
+        uint32_t cp = (uint8_t)utf8[i++];
+        if (cp >= 0x80) {
+            int more = 0;
+            if ((cp & 0xE0) == 0xC0) { cp &= 0x1F; more = 1; }
+            else if ((cp & 0xF0) == 0xE0) { cp &= 0x0F; more = 2; }
+            else if ((cp & 0xF8) == 0xF0) { cp &= 0x07; more = 3; }
+            else { cp = 0xFFFD; }
+            while (more-- > 0 && i < utf8.size() && ((uint8_t)utf8[i] & 0xC0) == 0x80)
+                cp = (cp << 6) | ((uint8_t)utf8[i++] & 0x3F);
+        }
+        if (cp <= 0xFFFF) {
+            put16((uint16_t)cp);
+        } else if (cp <= 0x10FFFF) {
+            cp -= 0x10000;
+            put16((uint16_t)(0xD800 + (cp >> 10)));
+            put16((uint16_t)(0xDC00 + (cp & 0x3FF)));
+        }
+    }
+    put16(0);
+    return out;
+}
+
+// Build ASF Content Description + Extended Content Description objects for WMA export.
+bool BuildAsfMetadata(const ExportTags& tags, unsigned sourceRate, std::vector<std::string>& objects) {
+    objects.clear();
+    static constexpr char kAsfContent[] = "\x33\x26\xB2\x75\x8E\x66\xCF\x11\xA6\xD9\x00\xAA\x00\x62\xCE\x6C";
+    static constexpr char kAsfExtContent[] = "\x40\xA4\xD0\xD2\x07\xE3\xD2\x11\x97\xF0\x00\xA0\xC9\x5E\xA8\x50";
+    auto asfObj = [](const char guid[16], std::string_view body) {
+        std::string obj;
+        obj.reserve(24 + body.size());
+        obj.append(guid, 16);
+        cord::PutLe(obj, 24 + body.size(), 8);
+        obj.append(body.data(), body.size());
+        return obj;
+    };
+    auto valueOf = [&](std::string_view key) {
+        const std::string prefix = std::string(key) + "=";
+        for (const auto& c : tags.comments)
+            if (c.starts_with(prefix)) return c.substr(prefix.size());
+        return std::string();
+    };
+
+    std::string title, artist, comment;
+    std::string extBody;
+    uint16_t extCount = 0;
+    auto addExt = [&](std::string_view name, uint16_t type, std::string_view val) {
+        const std::string name16 = Utf8ToUtf16LeZ(name);
+        if (name16.size() > 65535 || val.size() > 65535 || extCount == 65535) return;
+        cord::PutLe(extBody, name16.size(), 2);
+        extBody += name16;
+        cord::PutLe(extBody, type, 2);
+        cord::PutLe(extBody, val.size(), 2);
+        extBody.append(val.data(), val.size());
+        ++extCount;
+    };
+
+    for (const auto& c : tags.comments) {
+        const size_t eq = c.find('=');
+        const std::string key = c.substr(0, eq);
+        std::string val = c.substr(eq + 1);
+        if (sourceRate && key == "WAVEFORMATEXTENSIBLE_CHANNEL_MASK") continue;
+        if (sourceRate && (key == "LOOPSTART" || key == "LOOPEND" || key == "LOOPLENGTH")) {
+            uint64_t n = 0;
+            const auto parsed = std::from_chars(val.data(), val.data() + val.size(), n);
+            if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size()) {
+                const long double scaled = std::round((long double)n * 48000 / sourceRate);
+                if (scaled < (long double)UINT64_MAX) val = std::to_string((uint64_t)scaled);
+            }
+        }
+        if (key == "TITLE" && title.empty()) { title = val; continue; }
+        if (key == "ARTIST") {
+            if (artist.empty()) artist = val;
+            else artist += "; " + val;
+            continue;
+        }
+        if (key == "COMMENT" && comment.empty()) { comment = val; continue; }
+        std::string asfKey = key;
+        if (key == "ALBUM") asfKey = "WM/AlbumTitle";
+        else if (key == "ALBUMARTIST") asfKey = "WM/AlbumArtist";
+        else if (key == "GENRE") asfKey = "WM/Genre";
+        else if (key == "DATE") asfKey = "WM/Year";
+        else if (key == "COMPOSER") asfKey = "WM/Composer";
+        else if (key == "GROUPING") asfKey = "WM/ContentGroupDescription";
+        else if (key == "LABEL") asfKey = "WM/Publisher";
+        else if (key == "BPM") asfKey = "WM/BeatsPerMinute";
+        else if (key == "COMPILATION") asfKey = "WM/IsCompilation";
+        else if (key == "LYRICS") asfKey = "WM/Lyrics";
+        else if (key == "TRACKNUMBER") {
+            asfKey = "WM/TrackNumber";
+            const auto total = valueOf("TRACKTOTAL");
+            if (!total.empty()) val += "/" + total;
+        } else if (key == "DISCNUMBER") {
+            asfKey = "WM/PartOfSet";
+            const auto total = valueOf("DISCTOTAL");
+            if (!total.empty()) val += "/" + total;
+        }
+        addExt(asfKey, 0, Utf8ToUtf16LeZ(val));
+    }
+
+    for (const auto& picture : tags.pictures) {
+        uint8_t ptype = 0;
+        std::string_view image;
+        if (!cord::ParsePicture(picture, ptype, image) || image.empty()) continue;
+        const bool png = image.size() >= 8 && memcmp(image.data(), "\x89PNG\r\n\x1A\n", 8) == 0;
+        std::string pic;
+        pic.push_back((char)ptype);
+        cord::PutLe(pic, image.size(), 4);
+        pic += Utf8ToUtf16LeZ(png ? "image/png" : "image/jpeg");
+        pic.append(2, '\0');  // empty UTF-16LE description
+        pic.append(image.data(), image.size());
+        if (pic.size() <= 65535) addExt("WM/Picture", 1, pic);
+    }
+
+    if (!title.empty() || !artist.empty() || !comment.empty()) {
+        const std::string t16 = title.empty() ? std::string() : Utf8ToUtf16LeZ(title);
+        const std::string a16 = artist.empty() ? std::string() : Utf8ToUtf16LeZ(artist);
+        const std::string d16 = comment.empty() ? std::string() : Utf8ToUtf16LeZ(comment);
+        if (t16.size() > 65535 || a16.size() > 65535 || d16.size() > 65535) return false;
+        std::string body;
+        cord::PutLe(body, t16.size(), 2);
+        cord::PutLe(body, a16.size(), 2);
+        cord::PutLe(body, 0, 2);
+        cord::PutLe(body, d16.size(), 2);
+        cord::PutLe(body, 0, 2);
+        body += t16 + a16 + d16;
+        objects.push_back(asfObj(kAsfContent, body));
+    }
+    if (extCount) {
+        std::string body;
+        cord::PutLe(body, extCount, 2);
+        body += extBody;
+        objects.push_back(asfObj(kAsfExtContent, body));
+    }
+    return true;
+}
+
+std::string Base64Encode(std::string_view data) {
+    static constexpr char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((data.size() + 2) / 3 * 4);
+    for (size_t i = 0; i < data.size(); i += 3) {
+        const uint32_t a = (uint8_t)data[i];
+        const uint32_t b = i + 1 < data.size() ? (uint8_t)data[i + 1] : 0;
+        const uint32_t c = i + 2 < data.size() ? (uint8_t)data[i + 2] : 0;
+        const uint32_t n = (a << 16) | (b << 8) | c;
+        out.push_back(kAlphabet[(n >> 18) & 63]);
+        out.push_back(kAlphabet[(n >> 12) & 63]);
+        out.push_back(i + 1 < data.size() ? kAlphabet[(n >> 6) & 63] : '=');
+        out.push_back(i + 2 < data.size() ? kAlphabet[n & 63] : '=');
+    }
+    return out;
+}
+
+// Build Vorbis comments for Ogg containers (Opus / Vorbis), scaling loop points to 48 kHz and
+// encoding pictures as base64 METADATA_BLOCK_PICTURE entries.
+bool OggComments(const ExportTags& tags, unsigned sourceRate, std::vector<std::string>& out) {
+    out.clear();
+    size_t total = 0;
+    for (const auto& comment : tags.comments) {
+        const size_t equal = comment.find('=');
+        const std::string key = comment.substr(0, equal);
+        std::string value = comment.substr(equal + 1);
+        if (sourceRate && key == "WAVEFORMATEXTENSIBLE_CHANNEL_MASK") continue;
+        if (sourceRate && (key == "LOOPSTART" || key == "LOOPEND" || key == "LOOPLENGTH")) {
+            uint64_t n = 0;
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), n);
+            if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size()) {
+                const long double scaled = std::round((long double)n * 48000 / sourceRate);
+                if (scaled < (long double)UINT64_MAX) value = std::to_string((uint64_t)scaled);
+            }
+        }
+        out.push_back(key + "=" + value);
+        total += out.back().size() + 4;
+    }
+    for (const auto& picture : tags.pictures) {
+        std::string block;
+        if (!FlacPicture(picture, block)) return false;
+        out.push_back("METADATA_BLOCK_PICTURE=" + Base64Encode(block));
+        total += out.back().size() + 4;
+    }
+    return total <= (64u << 20);
+}
+
+// Reassembles the second logical packet (index 1: OpusTags or Vorbis comment header) from an Ogg file
+// so verification can check metadata integrity even when large cover art spans multiple Ogg pages.
+bool ReadOggPacket1(FileSource& file, std::string& packet) {
+    packet.clear();
+    uint64_t at = 0;
+    unsigned pktIndex = 0;
+    bool inPkt = false;
+    while (at + 27 <= file.Size()) {
+        std::string hdr;
+        if (!file.Read(at, 27, hdr) || hdr.compare(0, 4, "OggS") != 0) return false;
+        const unsigned segs = (uint8_t)hdr[26];
+        std::string table;
+        if (at + 27 + segs > file.Size() || !file.Read(at + 27, segs, table)) return false;
+        size_t payload = 0;
+        for (unsigned i = 0; i < segs; ++i) payload += (uint8_t)table[i];
+        uint64_t dataAt = at + 27 + segs;
+        if (dataAt + payload > file.Size()) return false;
+        size_t off = 0;
+        for (unsigned i = 0; i < segs; ++i) {
+            const unsigned n = (uint8_t)table[i];
+            if (!inPkt) inPkt = true;
+            if (pktIndex == 1 && n) {
+                std::string piece;
+                if (!file.Read(dataAt + off, n, piece)) return false;
+                packet += piece;
+            }
+            off += n;
+            if (n < 255) {
+                if (pktIndex == 1) return true;
+                ++pktIndex;
+                inPkt = false;
+            }
+        }
+        at = dataAt + payload;
+    }
+    return false;
+}
+
+std::string Extended80(unsigned rate) {
+    std::string out(10, '\0');
+    if (!rate) return out;
+    unsigned msb = 0;
+    for (unsigned r = rate; r > 1; r >>= 1) ++msb;
+    const uint16_t exp = (uint16_t)(16383 + msb);
+    const uint64_t mant = (uint64_t)rate << (63 - msb);
+    out[0] = (char)(exp >> 8);
+    out[1] = (char)(exp & 0xFF);
+    for (int i = 0; i < 8; ++i) out[2 + i] = (char)((mant >> ((7 - i) * 8)) & 0xFF);
+    return out;
+}
+
+bool AiffHeader(const PcmFormat& f, const std::string& tags, std::string& head) {
+    const unsigned bytes = (f.bits + 7) / 8;
+    const uint64_t audio = f.frames * f.channels * bytes;
+    const uint64_t id3Chunk = tags.empty() ? 0 : (8 + tags.size() + (tags.size() & 1));
+    const uint64_t formSize = 4 + 26 + id3Chunk + 16 + audio + (audio & 1);
+    if (f.frames > UINT32_MAX || 8 + audio > UINT32_MAX || formSize > UINT32_MAX) return false;
+    head = "FORM";
+    Be(head, formSize, 4);
+    head += "AIFF";
+    head += "COMM";
+    Be(head, 18, 4);
+    Be(head, f.channels, 2);
+    Be(head, f.frames, 4);
+    Be(head, f.bits, 2);
+    head += Extended80(f.rate);
+    if (!tags.empty()) {
+        head += "ID3 ";
+        Be(head, tags.size(), 4);
+        head += tags;
+        if (tags.size() & 1) head += '\0';
+    }
+    head += "SSND";
+    Be(head, 8 + audio, 4);
+    Be(head, 0, 4);  // offset
+    Be(head, 0, 4);  // blockSize
+    return true;
+}
+
+std::string FullBoxBe(std::string_view name, uint32_t versionFlags, std::string_view body) {
+    return Box(name, Integer(versionFlags, 4) + std::string(body));
+}
+
+std::string AlacMoov(const cordinal::encode::AlacEncoder& encoder, const PcmFormat& f,
+                     const std::vector<uint32_t>& sizes, uint32_t lastFrames, uint32_t mdatData,
+                     uint64_t totalBytes, const std::string& metadata) {
+    const std::string matrix = Integer(0x10000, 4) + std::string(12, '\0') + Integer(0x10000, 4) +
+                               std::string(12, '\0') + Integer(0x40000000, 4);
+    const bool wide = f.frames > UINT32_MAX;
+    const std::string mvhd = wide
+        ? FullBoxBe("mvhd", 0x01000000, std::string(16, '\0') + Integer(f.rate, 4) + Integer(f.frames, 8) +
+                    Integer(0x10000, 4) + Integer(0x100, 2) + std::string(10, '\0') + matrix + std::string(24, '\0') + Integer(2, 4))
+        : FullBoxBe("mvhd", 0, std::string(8, '\0') + Integer(f.rate, 4) + Integer(f.frames, 4) +
+                    Integer(0x10000, 4) + Integer(0x100, 2) + std::string(10, '\0') + matrix + std::string(24, '\0') + Integer(2, 4));
+    const std::string tkhd = wide
+        ? FullBoxBe("tkhd", 0x01000007, std::string(16, '\0') + Integer(1, 4) + std::string(4, '\0') + Integer(f.frames, 8) +
+                    std::string(8, '\0') + std::string(4, '\0') + Integer(0x100, 2) + std::string(2, '\0') + matrix + std::string(8, '\0'))
+        : FullBoxBe("tkhd", 7, std::string(8, '\0') + Integer(1, 4) + std::string(4, '\0') + Integer(f.frames, 4) +
+                    std::string(8, '\0') + std::string(4, '\0') + Integer(0x100, 2) + std::string(2, '\0') + matrix + std::string(8, '\0'));
+    const uint32_t avgBitrate = f.frames ? (uint32_t)std::min<uint64_t>(UINT32_MAX, totalBytes * 8 * f.rate / f.frames) : 0;
+    const std::string cookie = encoder.SpecificConfig(encoder.MaxFrameBytes(), avgBitrate);
+    const uint32_t stsdRate = (f.rate <= 65535 ? f.rate : 44100u) << 16;
+    const std::string alacEntry = Box("alac", std::string(6, '\0') + Integer(1, 2) + std::string(8, '\0') +
+                                      Integer(f.channels, 2) + Integer(16, 2) + std::string(4, '\0') +
+                                      Integer(stsdRate, 4) + FullBoxBe("alac", 0, cookie));
+    std::string sttsBody;
+    if (sizes.size() == 1) {
+        sttsBody = Integer(1, 4) + Integer(1, 4) + Integer(lastFrames, 4);
+    } else if (lastFrames == cordinal::encode::AlacEncoder::kFrameLength) {
+        sttsBody = Integer(1, 4) + Integer(sizes.size(), 4) + Integer(cordinal::encode::AlacEncoder::kFrameLength, 4);
+    } else {
+        sttsBody = Integer(2, 4) + Integer(sizes.size() - 1, 4) + Integer(cordinal::encode::AlacEncoder::kFrameLength, 4) +
+                   Integer(1, 4) + Integer(lastFrames, 4);
+    }
+    std::string stsz = Integer(0, 4) + Integer(sizes.size(), 4);
+    stsz.reserve(stsz.size() + sizes.size() * 4);
+    for (uint32_t s : sizes) stsz += Integer(s, 4);
+    const std::string stbl = Box("stbl", FullBoxBe("stsd", 0, Integer(1, 4) + alacEntry) +
+                                         FullBoxBe("stts", 0, sttsBody) +
+                                         FullBoxBe("stsc", 0, Integer(1, 4) + Integer(1, 4) + Integer(sizes.size(), 4) + Integer(1, 4)) +
+                                         FullBoxBe("stsz", 0, stsz) +
+                                         FullBoxBe("stco", 0, Integer(1, 4) + Integer(mdatData, 4)));
+    const std::string minf = Box("minf", FullBoxBe("smhd", 0, std::string(4, '\0')) +
+                                         Box("dinf", FullBoxBe("dref", 0, Integer(1, 4) + FullBoxBe("url ", 1, ""))) + stbl);
+    const std::string mdhd = wide
+        ? FullBoxBe("mdhd", 0x01000000, std::string(16, '\0') + Integer(f.rate, 4) + Integer(f.frames, 8) + Integer(0x55C4, 2) + std::string(2, '\0'))
+        : FullBoxBe("mdhd", 0, std::string(8, '\0') + Integer(f.rate, 4) + Integer(f.frames, 4) + Integer(0x55C4, 2) + std::string(2, '\0'));
+    const std::string mdia = Box("mdia", mdhd + FullBoxBe("hdlr", 0, std::string(4, '\0') + "soun" + std::string(12, '\0') + std::string("SoundHandler", 13)) + minf);
+    std::string udta;
+    if (!metadata.empty()) {
+        const std::string ilst = Box("ilst", metadata);
+        const std::string meta = FullBoxBe("meta", 0, FullBoxBe("hdlr", 0, std::string(4, '\0') + "mdirappl" + std::string(9, '\0')) + ilst);
+        udta = Box("udta", meta);
+    }
+    return Box("moov", mvhd + Box("trak", tkhd + mdia) + udta);
 }
 
 // An MP3 Info frame (Xing's layout for constant bitrates) with a LAME tag, as LAME and FFmpeg write
@@ -544,35 +975,405 @@ static bool ExportCord(const std::wstring& from, const std::wstring& to, std::ws
     return VerifyCord(*source, to, error, cancel);
 }
 
+static bool ExportAlac(const std::wstring& from, const std::wstring& to, std::wstring& error, const std::atomic<bool>& cancel) {
+    error.clear();
+    if (cancel) { error = L"Cancelled."; return false; }
+    FileSource input(from);
+    auto source = OpenPcmReader(from, error);
+    if (!input.Valid() || !source) { if (error.empty()) error = L"Couldn't read this file."; return false; }
+    const PcmFormat f = source->Format();
+    if (!cordinal::encode::AlacEncoder::Supports(f.rate, f.channels, f.bits, f.frames)) {
+        error = L"ALAC supports 16-, 20-, 24- or 32-bit PCM, 1 to 8 channels, up to 384 kHz.";
+        return false;
+    }
+    if (GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        error = L"The destination already exists; move it first or choose another folder.";
+        return false;
+    }
+    ExportTags tags;
+    std::string unused;
+    if (!Metadata(from, input, f, unused, &tags)) { error = L"The source's tags are damaged or unsupported."; return false; }
+    const std::string metadata = Tags(tags, true, 0);
+    if (metadata.empty() && (!tags.comments.empty() || !tags.pictures.empty())) {
+        error = L"The tags are too large for M4A.";
+        return false;
+    }
+    Output out(to);
+    const std::string ftyp = Box("ftyp", std::string("M4A ") + Integer(0, 4) + "M4A mp42isom");
+    const std::string mdatHeader = Integer(0, 4) + "mdat";
+    const uint32_t mdatData = (uint32_t)(ftyp.size() + mdatHeader.size());
+    error = L"Couldn't write the ALAC file. Check free space and folder permissions.";
+    if (!out.Write(ftyp) || !out.Write(mdatHeader)) return false;
+
+    constexpr uint32_t kBlock = cordinal::encode::AlacEncoder::kFrameLength;
+    std::vector<int32_t> pcm((size_t)kBlock * f.channels);
+    cordinal::encode::AlacEncoder encoder(f.rate, f.channels, f.bits);
+    std::vector<uint32_t> sizes;
+    std::string packet;
+    uint64_t totalAudioBytes = 0;
+    uint32_t lastFrames = 0;
+    while (!cancel) {
+        uint32_t n = 0;
+        while (n < kBlock) {
+            const size_t got = source->Read(pcm.data() + (size_t)n * f.channels, kBlock - n);
+            if (!got) break;
+            n += (uint32_t)got;
+        }
+        if (!n) break;
+        encoder.EncodeFrame(pcm.data(), n, packet);
+        if (packet.empty() || !out.Write(packet)) return false;
+        sizes.push_back((uint32_t)packet.size());
+        totalAudioBytes += packet.size();
+        lastFrames = n;
+        if (n < kBlock) break;
+    }
+    if (cancel) { error = L"Cancelled."; return false; }
+    if (source->Damaged() || sizes.empty()) { error = L"The source audio is damaged. Nothing was exported."; return false; }
+    const uint64_t mdatSize = totalAudioBytes + 8;
+    if (mdatSize >= (1ull << 32)) {
+        error = L"This file is too large for a 32-bit M4A box (4 GB limit).";
+        return false;
+    }
+    const std::string moov = AlacMoov(encoder, f, sizes, lastFrames, mdatData, totalAudioBytes, metadata);
+    if (!out.Write(moov)) return false;
+    std::string prefix = ftyp + Integer(mdatSize, 4) + "mdat";
+    if (!out.Finish(prefix)) return false;
+
+    bool same = false;
+    if (f.channels <= 2 && f.bits <= 24) {
+        std::wstring readErr;
+        if (auto back = OpenPcmReader(out.Path(), readErr)) {
+            while (!cancel && back->Read(pcm.data(), kBlock)) {}
+            const PcmFormat& b = back->Format();
+            same = !cancel && !back->Damaged() && back->Digest() == source->Digest() &&
+                   b.frames == f.frames && b.rate == f.rate && b.bits == f.bits && b.channels == f.channels;
+        }
+    } else if (auto back = OpenAlacDecoder(out.Path())) {
+        std::vector<float> decoded(kBlock * 2);
+        uint64_t gotFrames = 0;
+        bool finite = true;
+        while (!cancel) {
+            const size_t got = back->Read(decoded.data(), kBlock);
+            if (!got) break;
+            gotFrames += got;
+            for (size_t i = 0; i < got * 2; ++i) finite &= std::isfinite(decoded[i]);
+        }
+        same = !cancel && finite && !back->Failed() && back->Rate() == f.rate && gotFrames == f.frames;
+    }
+    if (same && !metadata.empty()) {
+        FileSource check(out.Path());
+        same = false;
+        for (uint64_t at = 0; check.Size() - at >= 8;) {
+            std::string atom;
+            if (!check.Read(at, 8, atom)) break;
+            const auto* p = (const uint8_t*)atom.data();
+            const uint64_t n = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+            if (n < 8 || n > check.Size() - at) break;
+            if (atom.substr(4) == "moov") {
+                same = n <= (64u << 20) && check.Read(at, (size_t)n, atom) && atom.find(metadata) != atom.npos;
+                break;
+            }
+            at += n;
+        }
+        check.Close();
+    }
+    if (!same || cancel) {
+        error = cancel ? L"Cancelled." : L"The ALAC audio or tags didn't verify. Nothing was exported.";
+        return false;
+    }
+    if (!out.Commit(to)) { error = L"Couldn't publish the ALAC file; existing files are never overwritten."; return false; }
+    error.clear();
+    return true;
+}
+
+static bool ExportTta(const std::wstring& from, const std::wstring& to, std::wstring& error, const std::atomic<bool>& cancel) {
+    error.clear();
+    if (cancel) { error = L"Cancelled."; return false; }
+    FileSource input(from);
+    auto source = OpenPcmReader(from, error);
+    if (!input.Valid() || !source) { if (error.empty()) error = L"Couldn't read this file."; return false; }
+    const PcmFormat f = source->Format();
+    if (!cordinal::encode::TtaEncoder::Supports(f.rate, f.channels, f.bits, f.frames)) {
+        error = L"TTA supports 8-, 16- or 24-bit PCM, 1 to 8 channels, up to 768 kHz.";
+        return false;
+    }
+    if (GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        error = L"The destination already exists; move it first or choose another folder.";
+        return false;
+    }
+    ExportTags tags;
+    std::string unused;
+    if (!Metadata(from, input, f, unused, &tags)) { error = L"The source's tags are damaged or unsupported."; return false; }
+    std::string apeTag;
+    if (!BuildApeV2Tag(tags, 0, apeTag)) { error = L"The tags are too large for APEv2."; return false; }
+
+    cordinal::encode::TtaEncoder encoder(f.rate, f.channels, f.bits, (uint32_t)f.frames);
+    const std::string header = encoder.Header();
+    const uint32_t frameCount = encoder.FrameCount();
+    const uint32_t spf = encoder.SamplesPerFrame();
+    std::string seekPlaceholder(size_t(frameCount) * 4 + 4, '\0');
+
+    Output out(to);
+    error = L"Couldn't write the TTA file. Check free space and folder permissions.";
+    if (!out.Write(header) || !out.Write(seekPlaceholder)) return false;
+
+    std::vector<int32_t> pcm((size_t)spf * f.channels);
+    std::vector<uint32_t> sizes;
+    sizes.reserve(frameCount);
+    std::string frame;
+    while (!cancel) {
+        uint32_t n = 0;
+        while (n < spf) {
+            const size_t got = source->Read(pcm.data() + (size_t)n * f.channels, spf - n);
+            if (!got) break;
+            n += (uint32_t)got;
+        }
+        if (!n) break;
+        encoder.EncodeFrame(pcm.data(), n, frame);
+        if (frame.size() < 4 || !out.Write(frame)) return false;
+        sizes.push_back((uint32_t)frame.size());
+        if (n < spf) break;
+    }
+    if (cancel) { error = L"Cancelled."; return false; }
+    if (source->Damaged() || sizes.size() != frameCount) {
+        error = L"The source audio is damaged. Nothing was exported.";
+        return false;
+    }
+    if (!apeTag.empty() && !out.Write(apeTag)) return false;
+    const std::string prefix = header + encoder.SeekTable(sizes);
+    if (!out.Finish(prefix)) return false;
+
+    bool same = false;
+    if (f.channels <= 2) {
+        std::wstring readErr;
+        if (auto back = OpenPcmReader(out.Path(), readErr)) {
+            while (!cancel && back->Read(pcm.data(), std::min<size_t>(4096, spf))) {}
+            const PcmFormat& b = back->Format();
+            same = !cancel && !back->Damaged() && back->Digest() == source->Digest() &&
+                   b.frames == f.frames && b.rate == f.rate && b.bits == f.bits && b.channels == f.channels;
+        }
+    } else if (auto back = OpenTtaDecoder(out.Path())) {
+        std::vector<float> decoded(4096 * 2);
+        uint64_t gotFrames = 0;
+        bool finite = true;
+        while (!cancel) {
+            const size_t got = back->Read(decoded.data(), 4096);
+            if (!got) break;
+            gotFrames += got;
+            for (size_t i = 0; i < got * 2; ++i) finite &= std::isfinite(decoded[i]);
+        }
+        same = !cancel && finite && !back->Failed() && back->Rate() == f.rate && gotFrames == f.frames;
+    }
+    if (same && !apeTag.empty()) {
+        FileSource check(out.Path());
+        std::string tail;
+        same = check.Size() >= apeTag.size() && check.Read(check.Size() - apeTag.size(), apeTag.size(), tail) && tail == apeTag;
+        check.Close();
+    }
+    if (!same || cancel) {
+        error = cancel ? L"Cancelled." : L"The TTA audio or tags didn't verify. Nothing was exported.";
+        return false;
+    }
+    if (!out.Commit(to)) { error = L"Couldn't publish the TTA file; existing files are never overwritten."; return false; }
+    error.clear();
+    return true;
+}
+
+static bool ExportWavPack(const std::wstring& from, const std::wstring& to, std::wstring& error, const std::atomic<bool>& cancel) {
+    error.clear();
+    if (cancel) { error = L"Cancelled."; return false; }
+    FileSource input(from);
+    auto source = OpenPcmReader(from, error);
+    if (!input.Valid() || !source) { if (error.empty()) error = L"Couldn't read this file."; return false; }
+    const PcmFormat f = source->Format();
+    if (!cordinal::encode::WavPackEncoder::Supports(f.rate, f.channels, f.bits, f.frames)) {
+        error = L"WavPack supports 8-, 16-, 24- or 32-bit PCM, 1 to 8 channels, up to 768 kHz.";
+        return false;
+    }
+    if (GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        error = L"The destination already exists; move it first or choose another folder.";
+        return false;
+    }
+    ExportTags tags;
+    std::string unused;
+    if (!Metadata(from, input, f, unused, &tags)) { error = L"The source's tags are damaged or unsupported."; return false; }
+    std::string apeTag;
+    if (!BuildApeV2Tag(tags, 0, apeTag)) { error = L"The tags are too large for APEv2."; return false; }
+
+    cordinal::encode::WavPackEncoder encoder(f.rate, f.channels, f.bits, f.frames);
+    constexpr uint32_t kBlock = cordinal::encode::WavPackEncoder::kBlockFrames;
+    Output out(to);
+    error = L"Couldn't write the WavPack file. Check free space and folder permissions.";
+
+    std::vector<int32_t> pcm((size_t)kBlock * f.channels);
+    std::string block;
+    uint64_t writtenFrames = 0;
+    while (!cancel) {
+        uint32_t n = 0;
+        while (n < kBlock) {
+            const size_t got = source->Read(pcm.data() + (size_t)n * f.channels, kBlock - n);
+            if (!got) break;
+            n += (uint32_t)got;
+        }
+        if (!n) break;
+        encoder.EncodeBlock(pcm.data(), n, writtenFrames, block);
+        if (block.empty() || !out.Write(block)) return false;
+        writtenFrames += n;
+        if (n < kBlock) break;
+    }
+    if (cancel) { error = L"Cancelled."; return false; }
+    if (source->Damaged() || writtenFrames != f.frames) {
+        error = L"The source audio is damaged. Nothing was exported.";
+        return false;
+    }
+    if ((!apeTag.empty() && !out.Write(apeTag)) || !out.Close()) return false;
+
+    bool same = false;
+    if (f.channels <= 2 && f.bits <= 24) {
+        std::wstring readErr;
+        if (auto back = OpenPcmReader(out.Path(), readErr)) {
+            while (!cancel && back->Read(pcm.data(), 4096)) {}
+            const PcmFormat& b = back->Format();
+            same = !cancel && !back->Damaged() && back->Digest() == source->Digest() &&
+                   b.frames == f.frames && b.rate == f.rate && b.bits == f.bits && b.channels == f.channels;
+        }
+    } else if (auto back = OpenWavPackDecoder(out.Path())) {
+        std::vector<float> decoded(4096 * 2);
+        uint64_t gotFrames = 0;
+        bool finite = true;
+        while (!cancel) {
+            const size_t got = back->Read(decoded.data(), 4096);
+            if (!got) break;
+            gotFrames += got;
+            for (size_t i = 0; i < got * 2; ++i) finite &= std::isfinite(decoded[i]);
+        }
+        same = !cancel && finite && !back->Failed() && back->Rate() == f.rate && gotFrames == f.frames;
+    }
+    if (same && !apeTag.empty()) {
+        FileSource check(out.Path());
+        std::string tail;
+        same = check.Size() >= apeTag.size() && check.Read(check.Size() - apeTag.size(), apeTag.size(), tail) && tail == apeTag;
+        check.Close();
+    }
+    if (!same || cancel) {
+        error = cancel ? L"Cancelled." : L"The WavPack audio or tags didn't verify. Nothing was exported.";
+        return false;
+    }
+    if (!out.Commit(to)) { error = L"Couldn't publish the WavPack file; existing files are never overwritten."; return false; }
+    error.clear();
+    return true;
+}
+
+static bool ExportApe(const std::wstring& from, const std::wstring& to, std::wstring& error, const std::atomic<bool>& cancel) {
+    error.clear();
+    if (cancel) { error = L"Cancelled."; return false; }
+    FileSource input(from);
+    auto source = OpenPcmReader(from, error);
+    if (!input.Valid() || !source) { if (error.empty()) error = L"Couldn't read this file."; return false; }
+    const PcmFormat f = source->Format();
+    if (!cordinal::encode::ApeEncoder::Supports(f.rate, f.channels, f.bits, f.frames)) {
+        error = L"Monkey's Audio supports 8-, 16- or 24-bit mono or stereo PCM, up to 768 kHz.";
+        return false;
+    }
+    if (GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        error = L"The destination already exists; move it first or choose another folder.";
+        return false;
+    }
+    ExportTags tags;
+    std::string unused;
+    if (!Metadata(from, input, f, unused, &tags)) { error = L"The source's tags are damaged or unsupported."; return false; }
+    std::string apeTag;
+    if (!BuildApeV2Tag(tags, 0, apeTag)) { error = L"The tags are too large for APEv2."; return false; }
+
+    cordinal::encode::ApeEncoder encoder(f.rate, f.channels, f.bits, f.frames);
+    const size_t prefixBytes = encoder.PrefixBytes();
+    std::string placeholder(prefixBytes, '\0');
+    Output out(to);
+    error = L"Couldn't write the Monkey's Audio file. Check free space and folder permissions.";
+    if (!out.Write(placeholder)) return false;
+
+    constexpr uint32_t kBlock = cordinal::encode::ApeEncoder::kBlocksPerFrame;
+    std::vector<int32_t> pcm((size_t)kBlock * f.channels);
+    std::vector<uint32_t> offsets;
+    offsets.reserve(encoder.FrameCount());
+    std::string frame;
+    uint64_t audioBytes = 0;
+    while (!cancel) {
+        uint32_t n = 0;
+        while (n < kBlock) {
+            const size_t got = source->Read(pcm.data() + (size_t)n * f.channels, kBlock - n);
+            if (!got) break;
+            n += (uint32_t)got;
+        }
+        if (!n) break;
+        const uint64_t pos = prefixBytes + audioBytes;
+        if (pos > UINT32_MAX) { error = L"This file is too large for an APE seek table (4 GB limit)."; return false; }
+        offsets.push_back((uint32_t)pos);
+        encoder.EncodeFrame(pcm.data(), n, frame);
+        if (frame.empty() || !out.Write(frame)) return false;
+        audioBytes += frame.size();
+        if (n < kBlock) break;
+    }
+    if (cancel) { error = L"Cancelled."; return false; }
+    if (source->Damaged() || offsets.size() != encoder.FrameCount()) {
+        error = L"The source audio is damaged. Nothing was exported.";
+        return false;
+    }
+    if (!apeTag.empty() && !out.Write(apeTag)) return false;
+    const std::string header = encoder.Header(offsets, audioBytes);
+    if (!out.Finish(header)) return false;
+
+    bool same = false;
+    std::wstring readErr;
+    if (auto back = OpenPcmReader(out.Path(), readErr)) {
+        while (!cancel && back->Read(pcm.data(), 4096)) {}
+        const PcmFormat& b = back->Format();
+        same = !cancel && !back->Damaged() && back->Digest() == source->Digest() &&
+               b.frames == f.frames && b.rate == f.rate && b.bits == f.bits && b.channels == f.channels;
+    }
+    if (same && !apeTag.empty()) {
+        FileSource check(out.Path());
+        std::string tail;
+        same = check.Size() >= apeTag.size() && check.Read(check.Size() - apeTag.size(), apeTag.size(), tail) && tail == apeTag;
+        check.Close();
+    }
+    if (!same || cancel) {
+        error = cancel ? L"Cancelled." : L"The Monkey's Audio output or tags didn't verify. Nothing was exported.";
+        return false;
+    }
+    if (!out.Commit(to)) { error = L"Couldn't publish the Monkey's Audio file; existing files are never overwritten."; return false; }
+    error.clear();
+    return true;
+}
+
 bool ExportAudio(const std::wstring& from, const std::wstring& to, CordExport format, std::wstring& error,
                  const std::atomic<bool>& cancel, unsigned threads) {
     if (format == CordExport::Flac) return ExportFlac(from, to, error, cancel);
+    if (format == CordExport::Alac) return ExportAlac(from, to, error, cancel);
+    if (format == CordExport::Tta) return ExportTta(from, to, error, cancel);
+    if (format == CordExport::WavPack) return ExportWavPack(from, to, error, cancel);
+    if (format == CordExport::Ape) return ExportApe(from, to, error, cancel);
     if (format == CordExport::None) return ExportCord(from, to, error, cancel, threads);
     error.clear();
     if (format >= CordExport::Count) { error = L"Choose a format."; return false; }
     const bool wave = format == CordExport::Wav;
+    const bool aiff = format == CordExport::Aiff;
+    const bool pcmOut = wave || aiff;
     if (cancel) { error = L"Cancelled."; return false; }
     FileSource input(from);
-    // Lossy copies don't need exact samples: a source cordinal only decodes (MP3, AAC, Opus...) is
-    // decoded in full first instead, which checks it and measures the length the copy must match.
+    // Lossy copies don't need exact samples: lossless sources still verify exact integrity first,
+    // while lossy sources open once here to read their native rate and let the encoder do the single
+    // full-file decode (checking source integrity and reporting exact 48 kHz frames).
     auto source = OpenPcmReader(from, error);
-    if (!input.Valid() || (!source && wave)) { if (error.empty()) error = L"Couldn't read this file."; return false; }
+    if (!input.Valid() || (!source && pcmOut)) { if (error.empty()) error = L"Couldn't read this file."; return false; }
     PcmFormat f;
     if (source) f = source->Format();
     else {
         auto decoder = OpenTrackDecoder(from, 48000, error);
         if (!decoder || !decoder->Rate()) { if (error.empty()) error = L"Couldn't decode this file."; return false; }
         f.rate = decoder->Rate();
-        std::vector<float> decoded(4096 * 2);
-        while (!cancel)
-            if (const size_t n = decoder->Read(decoded.data(), 4096)) f.frames += n;
-            else break;
-        if (cancel || decoder->Failed() || !f.frames) {
-            error = cancel ? L"Cancelled." : L"The source audio is damaged. Nothing was exported.";
-            return false;
-        }
     }
-    const double expected = (double)f.frames / f.rate;
+    double expected = source ? (double)f.frames / f.rate : 0.0;
     error.clear();
     if (GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) {
         error = L"The destination already exists; move it first or choose another folder.";
@@ -581,19 +1382,61 @@ bool ExportAudio(const std::wstring& from, const std::wstring& to, CordExport fo
     ExportTags tags;
     std::string unused;
     if (!Metadata(from, input, f, unused, &tags)) { error = L"The source's tags are damaged or unsupported."; return false; }
-    const bool aac = format == CordExport::Aac128 || format == CordExport::Aac192;
-    const std::string metadata = Tags(tags, aac, wave ? 0 : f.rate);
-    if (metadata.empty() && (!tags.comments.empty() || !tags.pictures.empty())) {
-        error = L"The tags are too large for this export format.";
-        return false;
+    const bool aacLc = format == CordExport::Aac128 || format == CordExport::Aac192;
+    const bool heAac = format == CordExport::HeAac64 || format == CordExport::HeAac48;
+    const bool aac = aacLc || heAac;
+    const bool webm = format == CordExport::Webm128 || format == CordExport::Webm192;
+    const bool oggOpus = format == CordExport::Opus128 || format == CordExport::Opus192;
+    const bool oggVorbis = format == CordExport::Vorbis128 || format == CordExport::Vorbis192;
+    const bool oggAny = oggOpus || oggVorbis;
+    const bool ac3 = format == CordExport::Ac3_192;
+    const bool eac3 = format == CordExport::Eac3_192;
+    const bool ac3Any = ac3 || eac3;
+    const bool wma = format == CordExport::Wma128 || format == CordExport::Wma192;
+    const bool mpc = format == CordExport::Mpc160 || format == CordExport::Mpc224;
+    std::string metadata, webmTags, webmAttach, mpcTag;
+    std::vector<std::string> oggComments, asfMeta;
+    if (webm) {
+        if (!WebmMetadata(tags, f.rate, webmTags, webmAttach)) {
+            error = L"The tags are too large for this export format.";
+            return false;
+        }
+    } else if (oggAny) {
+        if (!OggComments(tags, f.rate, oggComments)) {
+            error = L"The tags are too large for this export format.";
+            return false;
+        }
+    } else if (wma) {
+        if (!BuildAsfMetadata(tags, f.rate, asfMeta)) {
+            error = L"The tags are too large for this export format.";
+            return false;
+        }
+    } else if (mpc) {
+        if (!BuildApeV2Tag(tags, f.rate, mpcTag)) {
+            error = L"The tags are too large for this export format.";
+            return false;
+        }
+    } else {
+        metadata = Tags(tags, aac, pcmOut ? 0 : f.rate);
+        if (metadata.empty() && (!tags.comments.empty() || !tags.pictures.empty())) {
+            error = L"The tags are too large for this export format.";
+            return false;
+        }
     }
     if (source && f.frames > (UINT64_MAX - metadata.size() - 256) / (4 * f.channels)) {
         error = L"This file is too long to export.";
         return false;
     }
+    std::string head;
+    if (wave) head = WaveHeader(f, metadata);
+    else if (aiff) {
+        if (!AiffHeader(f, metadata, head)) {
+            error = L"This file is too large for AIFF (4 GB limit).";
+            return false;
+        }
+    } else if (!aac && !webm && !oggAny && !ac3Any && !wma && !mpc) head = metadata;
     Output out(to);
     std::vector<int32_t> pcm(4096 * std::max(1u, f.channels));
-    std::string head = wave ? WaveHeader(f, metadata) : aac ? std::string() : metadata;
     error = L"Couldn't write the export. Check free space and folder permissions.";
     if (!out.Write(head)) return false;
     const unsigned bytes = (f.bits + 7) / 8;
@@ -601,11 +1444,16 @@ bool ExportAudio(const std::wstring& from, const std::wstring& to, CordExport fo
     while (source && !cancel) {
         const size_t n = source->Read(pcm.data(), 4096);
         if (!n) break;
-        if (wave) {
+        if (pcmOut) {
             block.clear();
             for (size_t i = 0; i < n * f.channels; ++i) {
-                const uint32_t value = ((uint32_t)pcm[i] << (bytes * 8 - f.bits)) + (bytes == 1 ? 128u : 0u);
-                cord::PutLe(block, value, bytes);
+                if (wave) {
+                    const uint32_t value = ((uint32_t)pcm[i] << (bytes * 8 - f.bits)) + (bytes == 1 ? 128u : 0u);
+                    cord::PutLe(block, value, bytes);
+                } else {
+                    const uint32_t value = (uint32_t)pcm[i] << (bytes * 8 - f.bits);
+                    Be(block, value, bytes);
+                }
             }
             if (!out.Write(block)) return false;
         }
@@ -616,16 +1464,33 @@ bool ExportAudio(const std::wstring& from, const std::wstring& to, CordExport fo
     }
     error.clear();
     bool finished = false;
-    if (wave) finished = (!((f.frames * f.channels * bytes) & 1) || out.Write(std::string_view("\0", 1))) && out.Close();
-    else if (aac) {
-        finished = out.Close() && EncodeM4a(from, out.Path(), kCordExports[(unsigned)format].kbps, cancel, error, metadata);
+    uint64_t encodedFrames = 0;
+    if (pcmOut) finished = (!((f.frames * f.channels * bytes) & 1) || out.Write(std::string_view("\0", 1))) && out.Close();
+    else if (aacLc) {
+        finished = out.Close() && EncodeM4a(from, out.Path(), kCordExports[(unsigned)format].kbps, cancel, error, metadata, &encodedFrames);
+    } else if (heAac) {
+        finished = out.Close() && EncodeHeAacM4a(from, out.Path(), kCordExports[(unsigned)format].kbps,
+                                                 format == CordExport::HeAac48, cancel, error, metadata, &encodedFrames);
+    } else if (webm) {
+        finished = out.Close() && EncodeWebm(from, out.Path(), kCordExports[(unsigned)format].kbps, cancel, error, webmTags, webmAttach, &encodedFrames);
+    } else if (oggOpus) {
+        finished = out.Close() && EncodeOggOpus(from, out.Path(), kCordExports[(unsigned)format].kbps, cancel, error, oggComments, &encodedFrames);
+    } else if (oggVorbis) {
+        finished = out.Close() && EncodeOggVorbis(from, out.Path(), kCordExports[(unsigned)format].kbps, cancel, error, oggComments, &encodedFrames);
+    } else if (ac3Any) {
+        // Omit an empty 10-byte ID3 header on untagged raw AC-3 / E-AC-3 so files start at 0x0B77.
+        head = metadata.size() > 10 ? metadata : std::string{};
+        finished = out.Close() && EncodeAc3(from, out.Path(), kCordExports[(unsigned)format].kbps, eac3, cancel, error, head, &encodedFrames);
+    } else if (wma) {
+        finished = out.Close() && EncodeWma(from, out.Path(), kCordExports[(unsigned)format].kbps, cancel, error, asfMeta, &encodedFrames);
+    } else if (mpc) {
+        finished = out.Close() && EncodeMpc(from, out.Path(), kCordExports[(unsigned)format].kbps, cancel, error, mpcTag, &encodedFrames);
     } else {
         // A placeholder for the Info frame goes after the ID3 tag; it is written for real once the
         // frame count and the length are known.
         const unsigned kbps = kCordExports[(unsigned)format].kbps, frameBytes = kbps * 3;  // 144 * kbps / 48 kHz
         const size_t tagBytes = head.size();
         head.append(frameBytes, '\0');
-        uint64_t frames = 0;
         uint32_t audioFrames = 0;
         uint64_t audioBytes = 0;
         uint8_t first[4] = {};
@@ -636,9 +1501,9 @@ bool ExportAudio(const std::wstring& from, const std::wstring& to, CordExport fo
                                         audioBytes += n;
                                         return out.Write({p, n});
                                     },
-                                    frames, error, 0, ::aac::kMp3Latency);
+                                    encodedFrames, error, 0, ::aac::kMp3Latency);
         // A decoder keeps frames * 1152 - delay - padding samples after skipping delay + 529.
-        const uint64_t padding = (uint64_t)audioFrames * 1152 - ::aac::kMp3Delay - frames;
+        const uint64_t padding = (uint64_t)audioFrames * 1152 - ::aac::kMp3Delay - encodedFrames;
         if (finished) {
             if (first[0] != 0xFF || padding < 529 || padding > 4095 || frameBytes + audioBytes > UINT32_MAX) {
                 error = L"The MP3 encoder's output couldn't be described for gapless playback.";
@@ -651,17 +1516,19 @@ bool ExportAudio(const std::wstring& from, const std::wstring& to, CordExport fo
             }
         }
     }
+    if (!source) expected = (double)encodedFrames / 48000.0;
     if (!finished) {
         if (error.empty()) error = L"Couldn't finish writing the export. Check free space and folder permissions.";
         return false;
     }
     bool same = false;
-    if (wave) {
+    if (pcmOut) {
         if (auto back = OpenPcmExact(out.Path())) {
             while (!cancel && back->Read(pcm.data(), 4096)) {}
             const PcmFormat& b = back->Format();
             same = !back->Damaged() && back->Digest() == source->Digest() && b.frames == f.frames &&
-                   b.rate == f.rate && b.bits == f.bits && b.channels == f.channels && b.channelMask == f.channelMask;
+                   b.rate == f.rate && b.bits == f.bits && b.channels == f.channels &&
+                   (aiff || b.channelMask == f.channelMask);
         }
     } else if (auto back = OpenDecoder(out.Path(), 48000, error)) {
         std::vector<float> decoded(4096 * 2);
@@ -674,8 +1541,10 @@ bool ExportAudio(const std::wstring& from, const std::wstring& to, CordExport fo
             for (size_t i = 0; i < n * 2; ++i) finite &= std::isfinite(decoded[i]);
         }
         const double duration = (double)frames / back->Rate();
-        same = finite && frames && !back->Failed() && back->Rate() == 48000 &&
-               std::fabs(duration - expected) <= 1.0 / 48000;  // both write gapless headers
+        const bool lenOk = ac3Any ? (duration >= expected && duration <= expected + 2048.0 / 48000.0)
+                         : wma    ? (duration >= expected && duration <= expected + 4096.0 / 48000.0)
+                                  : (std::fabs(duration - expected) <= 1.0 / 48000);
+        same = finite && frames && !back->Failed() && back->Rate() == 48000 && lenOk;
     }
     FileSource check(out.Path());
     if (aac && same && !metadata.empty()) {
@@ -693,6 +1562,32 @@ bool ExportAudio(const std::wstring& from, const std::wstring& to, CordExport fo
             }
             at += n;
         }
+    } else if (webm && same && (!webmTags.empty() || !webmAttach.empty())) {
+        const size_t headerScan = (size_t)std::min<uint64_t>(check.Size(), webmTags.size() + webmAttach.size() + 4096);
+        std::string chunk;
+        same = check.Read(0, headerScan, chunk) &&
+               (webmTags.empty() || chunk.find(webmTags) != chunk.npos) &&
+               (webmAttach.empty() || chunk.find(webmAttach) != chunk.npos);
+    } else if (oggAny && same && !oggComments.empty()) {
+        std::string pkt1;
+        const std::string_view magic = oggOpus ? std::string_view("OpusTags", 8) : std::string_view("\x03vorbis", 7);
+        same = ReadOggPacket1(check, pkt1) && pkt1.starts_with(magic);
+        for (const auto& c : oggComments) {
+            if (!same) break;
+            same = pkt1.find(c) != pkt1.npos;
+        }
+    } else if (wma && same && !asfMeta.empty()) {
+        size_t totalMeta = 0;
+        for (const auto& obj : asfMeta) totalMeta += obj.size();
+        std::string hdr;
+        same = check.Read(0, (size_t)std::min<uint64_t>(check.Size(), totalMeta + 1024), hdr);
+        for (const auto& obj : asfMeta) {
+            if (!same) break;
+            same = hdr.find(obj) != hdr.npos;
+        }
+    } else if (mpc && same && !mpcTag.empty()) {
+        std::string tail;
+        same = check.Size() >= mpcTag.size() && check.Read(check.Size() - mpcTag.size(), mpcTag.size(), tail) && tail == mpcTag;
     } else {
         for (size_t at = 0; same && at < head.size();) {
             const size_t n = std::min<size_t>(65536, head.size() - at);

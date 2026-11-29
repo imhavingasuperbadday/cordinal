@@ -62,7 +62,7 @@ struct Info {
     uint32_t blockLength = 0;      // frames per block: the unit of seeking, whose state starts afresh
     uint32_t frameLength = 0;      // frames per frame: the unit of coding choices, dividing a block
     std::array<uint8_t, 16> md5{};
-    uint64_t Blocks() const { return (frames + blockLength - 1) / blockLength; }
+    uint64_t Blocks() const { return frames ? (frames - 1) / blockLength + 1 : 0; }
 };
 constexpr size_t kInfoBytes = 52;
 // Limits the decoder relies on: they bound its block buffer at 2 MB.

@@ -394,6 +394,17 @@ std::unique_ptr<Bus> Bus::OpenUser(int timeoutMs) {
         std::string path = std::string(run) + "/bus";
         if (path.size() < sizeof(sockaddr_un::sun_path)) addresses.push_back({false, path});
     }
+    return Open(addresses, deadline);
+}
+
+std::unique_ptr<Bus> Bus::OpenSystem(int timeoutMs) {
+    int64_t deadline = Now() + timeoutMs;
+    const char* env = getenv("DBUS_SYSTEM_BUS_ADDRESS");
+    std::vector<Address> addresses = env && *env ? ParseAddresses(env) : std::vector<Address>{{false, "/run/dbus/system_bus_socket"}};
+    return Open(addresses, deadline);
+}
+
+std::unique_ptr<Bus> Bus::Open(const std::vector<Address>& addresses, int64_t deadline) {
     for (const Address& a : addresses) {
         std::unique_ptr<Bus> bus(new Bus);
         if (!bus->Connect(a, deadline) || !bus->Authenticate(deadline)) continue;

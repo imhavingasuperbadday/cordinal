@@ -167,7 +167,10 @@ void Draw(const Palette& p) {
         ? "The library switches to each new file once it's checked, with its plays, ratings and playlists; the originals "
           "go to the trash or stay, as set in Preferences. Library > Undo last conversion brings them back."
         : "Copies get the originals' tags and covers, and the originals and the library stay as they are.";
-    const char* more = info.kbps ? "MP3 and AAC copies are 48 kHz stereo, and play without gaps."
+    const bool fixedFrame = g_conv.format == CordExport::Ac3_192 || g_conv.format == CordExport::Eac3_192 ||
+                            g_conv.format == CordExport::Wma128 || g_conv.format == CordExport::Wma192;
+    const char* more = info.kbps ? (fixedFrame ? "Lossy copies are 48 kHz stereo."
+                                               : "Lossy copies are 48 kHz stereo, and play without gaps.")
                                  : "Lossless files start from FLAC, WAV, AIFF, ALAC, WavPack, Monkey's Audio, TTA or .cord.";
     DrawText(Font::Normal, help, G.help.x, G.help.y, p.sub, G.help.w);
     DrawText(Font::Normal, more, G.help.x, G.help.y + 2 * (lh + S(2)), p.sub, G.help.w);

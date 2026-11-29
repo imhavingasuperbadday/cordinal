@@ -14,7 +14,7 @@
 
 #include <cstdint>
 #include <ctime>
-#include <filesystem>
+#include "gpod/path.hpp"
 #include <map>
 #include <memory>
 #include <optional>
@@ -64,7 +64,7 @@ enum class ThumbSource : std::uint8_t { Invalid, File, Memory, Ipod };
 
 struct IpodThumbItem {
     const ArtworkFormat* format = nullptr;
-    std::filesystem::path filename;
+    gpod::fs::path filename;
     std::uint32_t offset = 0;
     std::uint32_t size = 0;
     std::int16_t width = 0;
@@ -76,7 +76,7 @@ struct IpodThumbItem {
 struct Thumb {
     ThumbSource source = ThumbSource::Invalid;
     unsigned rotation = 0;
-    std::filesystem::path filename;
+    gpod::fs::path filename;
     std::vector<std::uint8_t> image_data;
     std::shared_ptr<Image> image;
     std::vector<IpodThumbItem> ipod_items;
@@ -224,7 +224,7 @@ public:
     [[nodiscard]] std::unique_ptr<Track> clone() const;
     [[nodiscard]] bool has_thumbnails() const noexcept;
     void remove_thumbnails() noexcept;
-    [[nodiscard]] std::filesystem::path filename_on_ipod() const;
+    [[nodiscard]] gpod::fs::path filename_on_ipod() const;
 };
 
 class Playlist {
@@ -279,7 +279,7 @@ public:
     Device(Device&&) = delete;
     Device& operator=(Device&&) = delete;
 
-    std::filesystem::path mountpoint;
+    gpod::fs::path mountpoint;
     std::int32_t musicdirs = 0;
     ByteOrder byte_order = ByteOrder::Little;
     std::map<std::string, std::string, std::less<>> sysinfo;
@@ -310,7 +310,7 @@ public:
     [[nodiscard]] ShadowDbVersion shadow_db_version() const;
     [[nodiscard]] std::string sysinfo_value(std::string_view field) const;
     void set_sysinfo(std::string field, std::string value);
-    void set_mountpoint(const std::filesystem::path& path);
+    void set_mountpoint(const gpod::fs::path& path);
     [[nodiscard]] std::string uuid() const;
     [[nodiscard]] std::string firewire_id() const;
 };
@@ -326,7 +326,7 @@ public:
 
     std::vector<std::unique_ptr<Track>> tracks;
     std::vector<std::unique_ptr<Playlist>> playlists;
-    std::filesystem::path filename;
+    gpod::fs::path filename;
     std::unique_ptr<Device> device;
     std::uint32_t version = 0;
     std::uint64_t id = 0;
@@ -348,8 +348,8 @@ public:
     std::vector<Playlist*> mhsd5_playlists;
 
     [[nodiscard]] static std::unique_ptr<Itdb> create();
-    [[nodiscard]] static std::unique_ptr<Itdb> parse(const std::filesystem::path& mountpoint);
-    [[nodiscard]] static std::unique_ptr<Itdb> parse_file(const std::filesystem::path& filename);
+    [[nodiscard]] static std::unique_ptr<Itdb> parse(const gpod::fs::path& mountpoint);
+    [[nodiscard]] static std::unique_ptr<Itdb> parse_file(const gpod::fs::path& filename);
 
     // Complete mount-point sync: refresh ArtworkDB, write iTunesDB/iTunesCDB and
     // iTunesSD, then generate the SQLite shadow databases when the device uses
@@ -358,7 +358,7 @@ public:
     void write();
     // Write the track database to an explicit path.  The SQLite shadow databases
     // still go to the device mount point when loaded; no ArtworkDB is written.
-    void write_file(const std::filesystem::path& filename);
+    void write_file(const gpod::fs::path& filename);
 
     [[nodiscard]] std::size_t track_count() const noexcept { return tracks.size(); }
     [[nodiscard]] std::uint32_t non_transferred_track_count() const noexcept;
@@ -382,8 +382,8 @@ public:
                            std::optional<std::size_t> position = std::nullopt);
     void remove_playlist(Playlist* playlist);
 
-    void set_mountpoint(const std::filesystem::path& mountpoint);
-    [[nodiscard]] const std::filesystem::path& mountpoint() const;
+    void set_mountpoint(const gpod::fs::path& mountpoint);
+    [[nodiscard]] const gpod::fs::path& mountpoint() const;
     [[nodiscard]] int musicdirs() const;
 };
 
@@ -431,8 +431,8 @@ public:
     std::vector<std::unique_ptr<PhotoAlbum>> photoalbums;
     std::unique_ptr<Device> device;
 
-    [[nodiscard]] static std::unique_ptr<PhotoDb> create(const std::filesystem::path& mountpoint);
-    [[nodiscard]] static std::unique_ptr<PhotoDb> parse(const std::filesystem::path& mountpoint);
+    [[nodiscard]] static std::unique_ptr<PhotoDb> create(const gpod::fs::path& mountpoint);
+    [[nodiscard]] static std::unique_ptr<PhotoDb> parse(const gpod::fs::path& mountpoint);
     void write();
     [[nodiscard]] PhotoAlbum* album_by_name(std::string_view name) noexcept;
 };

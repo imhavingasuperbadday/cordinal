@@ -106,12 +106,16 @@ bool ListAudioFilesChunked(const std::wstring& dir, const std::function<void(std
             batch.clear();
         }
     };
+    auto join = [](const std::wstring& a, const wchar_t* b) {
+        if (!a.empty() && (a.back() == L'\\' || a.back() == L'/')) return a + b;
+        return a + kPathSep + b;
+    };
     while (!stack.empty()) {
         if (cancel && *cancel) return false;
         std::wstring cur = std::move(stack.back());
         stack.pop_back();
         WIN32_FIND_DATAW fd;
-        HANDLE h = FindFirstFileExW((cur + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
+        HANDLE h = FindFirstFileExW(join(cur, L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
                                     FIND_FIRST_EX_LARGE_FETCH);
         if (h == INVALID_HANDLE_VALUE) {
             complete = false;
@@ -126,7 +130,7 @@ bool ListAudioFilesChunked(const std::wstring& dir, const std::function<void(std
             }
             const wchar_t* name = fd.cFileName;
             if (name[0] == L'.' && (!name[1] || (name[1] == L'.' && !name[2]))) continue;
-            std::wstring path = cur + kPathSep + name;
+            std::wstring path = join(cur, name);
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 // No links (they can loop) and no hidden system folders ($RECYCLE.BIN, ...).
                 bool hiddenSystem = (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) ==
@@ -302,7 +306,10 @@ void FolderScanner::Run() {
                 auto* p = reinterpret_cast<const BYTE*>(w.buf.data());
                 for (;;) {
                     auto* info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(p);
-                    std::wstring full = w.root + L"\\" + std::wstring(info->FileName, info->FileNameLength / sizeof(wchar_t));
+                    std::wstring rel(info->FileName, info->FileNameLength / sizeof(wchar_t));
+                    std::wstring full = (!w.root.empty() && (w.root.back() == L'\\' || w.root.back() == L'/'))
+                                            ? w.root + rel
+                                            : w.root + L"\\" + rel;
                     DWORD attrs = GetFileAttributesW(full.c_str());
                     bool gone = info->Action == FILE_ACTION_REMOVED || info->Action == FILE_ACTION_RENAMED_OLD_NAME;
                     // Audio files dirty their folder; so does a folder appearing or disappearing.
@@ -349,21 +356,33 @@ void FolderScanner::Run() {
     std::vector<bool> up(roots_.size(), false);
     constexpr uint32_t kMask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_CLOSE_WRITE | IN_DELETE_SELF |
                                IN_MOVE_SELF | IN_ONLYDIR;
-    std::function<void(const std::wstring&)> watchTree = [&](const std::wstring& dir) {
+    auto joinSlash = [](const std::wstring& a, const std::wstring& b) {
+        return (!a.empty() && a.back() == L'/') ? a + b : a + L"/" + b;
+    };
+    auto watchTree = [&](const std::wstring& start) {
         if (fd < 0 || quit_) return;
-        int wd = inotify_add_watch(fd, compat::Narrow(dir.c_str()).c_str(), kMask);
-        if (wd < 0) return;
-        dirs[wd] = dir;
-        WIN32_FIND_DATAW data;
-        HANDLE h = FindFirstFileW((dir + L"/*").c_str(), &data);
-        if (h == INVALID_HANDLE_VALUE) return;
-        do {
-            const wchar_t* name = data.cFileName;
-            if (name[0] == L'.') continue;  // ".", "..", hidden folders
-            if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
-                watchTree(dir + L"/" + name);
-        } while (FindNextFileW(h, &data));
-        FindClose(h);
+        std::vector<std::pair<std::wstring, int>> stack;
+        stack.push_back({start, 0});
+        while (!stack.empty() && !quit_) {
+            auto [dir, depth] = std::move(stack.back());
+            stack.pop_back();
+            int wd = inotify_add_watch(fd, compat::Narrow(dir.c_str()).c_str(), kMask);
+            if (wd < 0) continue;
+            dirs[wd] = dir;
+            if (depth >= 64) continue;
+            WIN32_FIND_DATAW data;
+            HANDLE h = FindFirstFileW(joinSlash(dir, L"*").c_str(), &data);
+            if (h == INVALID_HANDLE_VALUE) continue;
+            std::vector<std::wstring> subdirs;
+            do {
+                const wchar_t* name = data.cFileName;
+                if (name[0] == L'.') continue;  // ".", "..", hidden folders
+                if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                    subdirs.push_back(joinSlash(dir, name));
+            } while (FindNextFileW(h, &data));
+            FindClose(h);
+            for (auto& sub : subdirs) stack.push_back({std::move(sub), depth + 1});
+        }
     };
     for (size_t i = 0; i < roots_.size(); ++i)
         if (Reachable(roots_[i])) {
@@ -425,7 +444,7 @@ void FolderScanner::Run() {
                     continue;
                 }
                 if (!e->len) continue;
-                std::wstring full = it->second + L"/" + compat::Widen(e->name);
+                std::wstring full = joinSlash(it->second, compat::Widen(e->name));
                 bool isDir = e->mask & IN_ISDIR;
                 if (isDir && (e->mask & (IN_CREATE | IN_MOVED_TO))) watchTree(full);
                 // Audio files dirty their folder; so does a folder appearing or disappearing.

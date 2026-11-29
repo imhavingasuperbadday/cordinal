@@ -121,6 +121,12 @@ bool SDL_UpdateWindowSurfaceRects(SDL_Window* window, const SDL_Rect* rects, int
 // and update only part of the window. False once the platform layer gave the pixels back (a window
 // left alone keeps none on Wayland) or has none yet: draw the whole window then.
 bool SDL_WindowFrameKept(SDL_Window* window);
+// Not SDL's: draws the next frame into part of the window on its own (a Wayland subsurface; on X11
+// the window's own pixels, sent alone), so the window's pixels can be given back while only that
+// part changes. `slot` (0 to 3) names the part. True: `part`, inside `want`, is what to draw, every
+// drawing call is clipped to it, and SDL_UpdateWindowSurfaceRects shows it; the part must be drawn
+// whole, since what was there before isn't kept. False: draw the whole window as usual.
+bool SDL_BeginWindowPart(SDL_Window* window, int slot, const SDL_Rect* want, SDL_Rect* part);
 
 // --- rendering ------------------------------------------------------------------------------------------------------
 
@@ -158,6 +164,10 @@ bool SDL_RenderPresent(SDL_Renderer* renderer);
 SDL_Texture* SDL_CreateTexture(SDL_Renderer* renderer, SDL_PixelFormat format, SDL_TextureAccess access, int w, int h);
 void SDL_DestroyTexture(SDL_Texture* texture);
 bool SDL_UpdateTexture(SDL_Texture* texture, const SDL_Rect* rect, const void* pixels, int pitch);
+// The whole texture's pixels as 0xAARRGGBB words, to read or write in place. Unlike SDL, a static
+// texture locks too and the old contents are always there; ABGR8888, stored converted, doesn't lock.
+bool SDL_LockTexture(SDL_Texture* texture, const SDL_Rect* rect, void** pixels, int* pitch);
+void SDL_UnlockTexture(SDL_Texture* texture);
 bool SDL_GetTextureSize(SDL_Texture* texture, float* w, float* h);
 bool SDL_SetTextureBlendMode(SDL_Texture* texture, SDL_BlendMode mode);
 bool SDL_SetTextureScaleMode(SDL_Texture* texture, SDL_ScaleMode mode);

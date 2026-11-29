@@ -7,6 +7,7 @@
 // low-pass filter, vibrato and constant-power pan; channels follow the General MIDI controllers
 // (volume, expression, pan, sustain, modulation, pitch bend and its range).
 #include "audio_file.h"
+#include "sort.h"
 #include "library.h"
 #include "native_audio.h"
 #include "tags.h"
@@ -289,18 +290,20 @@ bool LoadDls(Bank& bank) {
     if (!all) return false;
     const Span f{all, (size_t)bank.file.Size()};
     if (!f.is(0, "RIFF") || !f.is(8, "DLS ")) return false;
-    size_t lins = 0, linsSize = 0, ptbl = 0, wvpl = 0, wvplSize = 0;
+    size_t lins = 0, linsSize = 0, ptbl = 0, ptblSize = 0, wvpl = 0, wvplSize = 0;
     Chunks(f, 12, f.n, [&](size_t at, size_t body, size_t size) {
-        if (f.is(at, "LIST") && f.is(body, "lins")) { lins = body + 4; linsSize = size - 4; }
-        else if (f.is(at, "LIST") && f.is(body, "wvpl")) { wvpl = body + 4; wvplSize = size - 4; }
-        else if (f.is(at, "ptbl")) ptbl = body;
+        if (size >= 4 && f.is(at, "LIST") && f.is(body, "lins")) { lins = body + 4; linsSize = size - 4; }
+        else if (size >= 4 && f.is(at, "LIST") && f.is(body, "wvpl")) { wvpl = body + 4; wvplSize = size - 4; }
+        else if (f.is(at, "ptbl")) { ptbl = body; ptblSize = size; }
     });
-    if (!lins || !ptbl || !wvpl) return false;
+    if (!lins || !ptbl || ptblSize < 8 || !wvpl) return false;
     // Every wave into one 16-bit pool; `waves` remembers where each starts and how it loops.
     struct Wave { size_t at = 0; uint32_t frames = 0, rate = 22050; int unity = 60; double tune = 0, gain = 0;
                   bool loop = false; uint32_t loopStart = 0, loopLength = 0; };
     std::vector<Wave> waves;
-    const size_t cues = f.u32(ptbl + 4);
+    const size_t ptblHdr = f.u32(ptbl);
+    const size_t maxCues = ptblHdr <= ptblSize ? (ptblSize - ptblHdr) / 4 : 0;
+    const size_t cues = std::min<size_t>(f.u32(ptbl + 4), maxCues);
     auto readWsmp = [&](size_t body, int& unity, double& tune, double& gain, bool& loop, uint32_t& ls, uint32_t& ll) {
         const size_t header = f.u32(body);
         unity = (int)f.u16(body + 4);
@@ -339,7 +342,7 @@ bool LoadDls(Bank& bank) {
     }
     bank.pcm.push_back(0);  // a guard after the last wave
     Chunks(f, lins, lins + linsSize, [&](size_t at, size_t body, size_t size) {
-        if (!f.is(at, "LIST") || !f.is(body, "ins ")) return;
+        if (size < 4 || !f.is(at, "LIST") || !f.is(body, "ins ")) return;
         Instrument ins;
         DlsArt global;
         std::vector<std::pair<size_t, size_t>> regions;
@@ -349,11 +352,12 @@ bool LoadDls(Bank& bank) {
                 ins.drums = (locale & 0x80000000u) != 0;
                 ins.bank = (int)(locale >> 8 & 0x7F);
                 ins.program = (int)(f.u32(b + 8) & 0x7F);
-            } else if (f.is(c, "LIST") && f.is(b, "lrgn")) {
+            } else if (n >= 4 && f.is(c, "LIST") && f.is(b, "lrgn")) {
                 Chunks(f, b + 4, b + n, [&](size_t r, size_t rb, size_t rn) {
-                    if (f.is(r, "LIST") && (f.is(rb, "rgn ") || f.is(rb, "rgn2"))) regions.push_back({rb + 4, rn - 4});
+                    if (rn >= 4 && f.is(r, "LIST") && (f.is(rb, "rgn ") || f.is(rb, "rgn2")))
+                        regions.push_back({rb + 4, rn - 4});
                 });
-            } else if (f.is(c, "LIST") && (f.is(b, "lart") || f.is(b, "lar2"))) {
+            } else if (n >= 4 && f.is(c, "LIST") && (f.is(b, "lart") || f.is(b, "lar2"))) {
                 Chunks(f, b + 4, b + n, [&](size_t a, size_t ab, size_t an) {
                     if (f.is(a, "art1") || f.is(a, "art2")) ReadArt(f, ab, an, global);
                 });
@@ -379,7 +383,7 @@ bool LoadDls(Bank& bank) {
                     readWsmp(b, unity, tune, gain, loop, ls, ll);
                 } else if (f.is(c, "wlnk")) {
                     wave = f.u32(b + 8);
-                } else if (f.is(c, "LIST") && (f.is(b, "lart") || f.is(b, "lar2"))) {
+                } else if (n >= 4 && f.is(c, "LIST") && (f.is(b, "lart") || f.is(b, "lar2"))) {
                     DlsArt own;
                     Chunks(f, b + 4, b + n, [&](size_t a, size_t ab, size_t an) {
                         if (f.is(a, "art1") || f.is(a, "art2")) ReadArt(f, ab, an, own);
@@ -401,9 +405,12 @@ bool LoadDls(Bank& bank) {
             r.start = (uint32_t)w.at;
             r.end = (uint32_t)(w.at + w.frames);
             if (loop && ll > 1 && ls < w.frames) {
-                r.loopMode = 1;
-                r.loopStart = r.start + ls;
-                r.loopEnd = r.start + std::min(w.frames, ls + ll);
+                const uint32_t end = (uint32_t)std::min<uint64_t>(w.frames, (uint64_t)ls + ll);
+                if (end > ls + 1) {
+                    r.loopMode = 1;
+                    r.loopStart = r.start + ls;
+                    r.loopEnd = r.start + end;
+                }
             }
             r.rate = w.rate;
             r.root = std::min(unity, 127);
@@ -578,10 +585,11 @@ bool ParseSmf(const uint8_t* p, size_t n, Song& song) {
             }
         }
     }
-    std::stable_sort(raw.begin(), raw.end(), [](const Raw& x, const Raw& y) { return x.tick < y.tick; });
+    SortObjects(raw.begin(), raw.end(), [](const Raw& x, const Raw& y) { return x.tick < y.tick; });
     // Ticks to samples through the tempo map (or the SMPTE rate).
     const bool smpte = division & 0x8000;
     const double ticksPerSecond = smpte ? (double)(256 - (division >> 8)) * (division & 0xFF) : 0;
+    if (smpte && ticksPerSecond <= 0) return false;
     double tempo = 500000, seconds = 0;
     uint64_t lastTick = 0;
     for (const Raw& r : raw) {

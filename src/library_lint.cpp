@@ -1,4 +1,5 @@
 #include "library_lint.h"
+#include "sort.h"
 
 #include "metadata_fetch.h"
 #include "tags.h"
@@ -380,7 +381,7 @@ void FindSplitAlbums(const Library& lib, std::vector<LintFinding>& out) {
         std::string alb = FoldSimple(lib.View(t.album));
         if (!alb.empty()) entries.push_back({t.dir, std::move(alb), id});
     }
-    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+    SortObjects(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
         return a.dir != b.dir ? a.dir < b.dir : (a.albumFold != b.albumFold ? a.albumFold < b.albumFold : a.id < b.id);
     });
 
@@ -470,7 +471,7 @@ void FindNearDuplicateArtists(const Library& lib, std::vector<LintFinding>& out)
         if (t.artist) handles.push_back(t.artist);
         if (t.albumArtist && t.albumArtist != t.artist) handles.push_back(t.albumArtist);
     }
-    std::sort(handles.begin(), handles.end());
+    SortObjects(handles.begin(), handles.end());
 
     struct Variant {
         std::string key;
@@ -487,7 +488,7 @@ void FindNearDuplicateArtists(const Library& lib, std::vector<LintFinding>& out)
         if (!key.empty()) variants.push_back({std::move(key), handles[i], std::string(sv), j - i});
         i = j;
     }
-    std::sort(variants.begin(), variants.end(), [](const Variant& a, const Variant& b) {
+    SortObjects(variants.begin(), variants.end(), [](const Variant& a, const Variant& b) {
         if (a.key != b.key) return a.key < b.key;
         if (a.count != b.count) return a.count > b.count;
         bool na = HasNonAscii(a.name), nb = HasNonAscii(b.name);
@@ -706,7 +707,7 @@ void AuditCoverTracks(const std::vector<CoverTrackInfo>& inLib, const CoverReenc
         out.push_back(std::move(f));
     }
 
-    std::sort(covers.begin(), covers.end(), [&](const TrackCover& a, const TrackCover& b) {
+    SortObjects(covers.begin(), covers.end(), [&](const TrackCover& a, const TrackCover& b) {
         const auto &ia = inLib[a.infoIdx], &ib = inLib[b.infoIdx];
         return ia.dir != ib.dir ? ia.dir < ib.dir : ia.albumFold < ib.albumFold;
     });

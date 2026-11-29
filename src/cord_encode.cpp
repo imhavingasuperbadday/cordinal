@@ -609,10 +609,20 @@ public:
         if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
         if (!path_.empty()) DeleteFileW(path_.c_str());
     }
-    bool Open(const std::wstring& path) {
-        path_ = path;
-        handle_ = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        return handle_ != INVALID_HANDLE_VALUE;
+    bool Open(const std::wstring& dest) {
+        static std::atomic<uint32_t> serial{0};
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            std::wstring candidate = dest + L".cordinal-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                     std::to_wstring(++serial) + L".tmp";
+            HANDLE h = CreateFileW(candidate.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                path_ = std::move(candidate);
+                handle_ = h;
+                return true;
+            }
+            if (GetLastError() != ERROR_FILE_EXISTS) return false;
+        }
+        return false;
     }
     bool Write(const void* p, size_t n) {
         buffer_.append((const char*)p, n);
@@ -672,7 +682,7 @@ bool cord::Encode(PcmReader& source, const std::wstring& path, std::wstring& err
     info.frameLength = kFrameLength;
     const uint64_t blocks = info.Blocks();
     Output out;
-    if (!out.Open(path + L".cordinal-tmp")) {
+    if (!out.Open(path)) {
         error = L"Couldn't create the file next to its destination.";
         return false;
     }

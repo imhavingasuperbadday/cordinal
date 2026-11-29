@@ -15,7 +15,6 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
-#include <random>
 #include <thread>
 
 using Microsoft::WRL::ComPtr;
@@ -258,8 +257,11 @@ void Play(Sfx sound, int arg, bool ducked, float gain) {
     if (gain <= 0) return;
     std::lock_guard lock(g_mx);
     if (g_suppressed) return;
-    static std::mt19937 seeds{std::random_device{}()};
-    g_pending.push_back({sound, arg, ducked, gain, seeds()});
+    static uint32_t seed = (uint32_t)(GetTickCount64() ^ 0x9E3779B9u) | 1u;
+    seed ^= seed << 13;
+    seed ^= seed >> 17;
+    seed ^= seed << 5;
+    g_pending.push_back({sound, arg, ducked, gain, seed});
     EnsureRunning();  // a stream that just went idle has already let go
 }
 

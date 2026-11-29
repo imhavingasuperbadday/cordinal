@@ -97,14 +97,27 @@ constexpr VkName kVkNames[] = {
 constexpr UINT kNumLockOff[11] = {VK_INSERT, VK_END, VK_DOWN, VK_NEXT, VK_LEFT, VK_CLEAR, VK_RIGHT, VK_HOME, VK_UP, VK_PRIOR, VK_DELETE};
 
 // Every listed command's name by id, built once per use: CommandName walks the whole menu bar.
-std::unordered_map<int, std::wstring> CommandNames() {
-    std::unordered_map<int, std::wstring> names;
+// A sorted list rather than a hash map: it's built and read a few times per change, for far less code.
+struct CommandNameList {
+    std::vector<std::pair<int, std::wstring>> rows;  // by command; the first place a command is listed wins
+    const std::wstring* Find(int command) const {
+        auto it = std::lower_bound(rows.begin(), rows.end(), command, [](const auto& r, int c) { return r.first < c; });
+        return it != rows.end() && it->first == command ? &it->second : nullptr;
+    }
+};
+
+CommandNameList CommandNames() {
+    CommandNameList names;
     for (const MenuCommandInfo& c : AllMenuCommands()) {
-        if (names.count(c.command)) continue;
         std::wstring path = c.path;
         std::replace(path.begin(), path.end(), L'\x203A', L'>');
-        names[c.command] = path.empty() ? c.label : path + L" > " + c.label;
+        names.rows.push_back({c.command, path.empty() ? c.label : path + L" > " + c.label});
     }
+    SortObjects(names.rows.begin(), names.rows.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    size_t write = 0;  // a stable sort: each command's first listing leads its run
+    for (size_t i = 0; i < names.rows.size(); ++i)
+        if (!write || names.rows[write - 1].first != names.rows[i].first) names.rows[write++] = std::move(names.rows[i]);
+    names.rows.resize(write);
     return names;
 }
 
@@ -164,12 +177,9 @@ void SetKeyChanges(std::vector<Binding> changes) {
     s.changes = std::move(changes);
     Save();
     if (!g.hwnd) return;
-    // A fresh menu bar, so a shortcut text you took away comes back with cordinal's key.
-    HMENU old = MainMenuBar();
-    ReplaceMenuBar(BuildMenu());
-    if (old) DestroyMenu(old);
-    if (g.accel) DestroyAcceleratorTable(g.accel);
-    g.accel = BuildAccelerators();  // registers the global keys again, and the menus show your keys
+    // A fresh menu bar, so a shortcut text you took away comes back with cordinal's key. Its new
+    // accelerators register the global keys again, and the menus show your keys.
+    RebuildMenuBar();
     LightweightPreferencesChanged();  // the numpad hook takes the keys it now has
 }
 
@@ -185,10 +195,10 @@ std::vector<Binding> DefaultBindings() {
     std::vector<Binding> out = keymap::DefaultGlobal();
     const auto names = CommandNames();
     for (const ACCEL& a : BuiltInAccelerators()) {
-        auto found = names.find(a.cmd);
+        const std::wstring* found = names.Find(a.cmd);
         // A key whose command no menu lists (Ctrl+H cycles the shuffle button) still counts as cordinal's,
         // so you can clear it; "#id" names nothing you could bind.
-        std::wstring name = found != names.end() ? found->second : L"#" + std::to_wstring(a.cmd);
+        std::wstring name = found ? *found : L"#" + std::to_wstring(a.cmd);
         uint8_t mods = (a.fVirt & FCONTROL ? keymap::kCtrl : 0) | (a.fVirt & FALT ? keymap::kAlt : 0) |
                        (a.fVirt & FSHIFT ? keymap::kShift : 0);
         Binding b;
@@ -280,14 +290,14 @@ void NumpadKeyPressed(int index, bool repeat) {
 // Each item's shortcut text follows your changes: a key you moved or cleared leaves the item that showed
 // it, and a key you gave a command shows on that command's item. Other items keep the text they were built
 // with (Space for Play / Pause is the track list's own key, not an accelerator).
-static void ApplyLabels(HMENU menu, const std::vector<Binding>& effective, const std::unordered_map<int, std::wstring>& names);
+static void ApplyLabels(HMENU menu, const std::vector<Binding>& effective, const CommandNameList& names);
 
 void ApplyShortcutLabels(HMENU menu) {
     if (!menu || KeyChanges().empty()) return;
     ApplyLabels(menu, EffectiveBindings(Scope::Window), CommandNames());
 }
 
-static void ApplyLabels(HMENU menu, const std::vector<Binding>& effective, const std::unordered_map<int, std::wstring>& names) {
+static void ApplyLabels(HMENU menu, const std::vector<Binding>& effective, const CommandNameList& names) {
     for (int i = 0, n = GetMenuItemCount(menu); i < n; ++i) {
         if (HMENU sub = GetSubMenu(menu, i)) {
             ApplyLabels(sub, effective, names);
@@ -302,9 +312,9 @@ static void ApplyLabels(HMENU menu, const std::vector<Binding>& effective, const
             shown = label.substr(tab + 1);
             label.resize(tab);
         }
-        auto found = names.find((int)id);
-        if (found == names.end()) continue;
-        const std::wstring& name = found->second;
+        const std::wstring* found = names.Find((int)id);
+        if (!found) continue;
+        const std::wstring& name = *found;
         Key old;
         const bool changedOld = !shown.empty() && keymap::Parse(shown, old) &&
                                 std::any_of(KeyChanges().begin(), KeyChanges().end(), [&](const Binding& b) {

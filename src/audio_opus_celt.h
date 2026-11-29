@@ -3,10 +3,35 @@
 // history that must persist across packets; State is a copyable snapshot of it.
 #pragma once
 #include "audio_opus_range.h"
+#include <array>
 #include <memory>
 #include <vector>
 
 namespace nativeaudio {
+using CeltBands = std::array<int, 21>;
+using CeltPulseTable = std::array<std::array<uint32_t, 178>, 177>;
+
+// Shared RFC 6716 CELT primitives used by both the decoder (audio_opus_celt.cpp)
+// and the encoder (encode/opus_encoder.cpp) to avoid duplicating code and the 126 KiB PVQ table.
+const CeltPulseTable& CeltPulseCounts();
+int CeltCosine(int angle);
+int CeltLogTan(int sine, int cosine);
+int CeltLogCost(unsigned count);
+
+struct CeltAllocation {
+    CeltBands shape{}, fine{}, priority{};
+    int coded = 0, intensity = 0, balance = 0;
+    bool dual = false;
+};
+struct CeltAllocCoder {
+    bool (*skipBit)(void*) = nullptr;
+    int (*intensity)(void*, int count) = nullptr;
+    bool (*dualBit)(void*) = nullptr;
+    void* ctx = nullptr;
+};
+CeltAllocation CeltAllocate(const CeltAllocCoder& coder, int first, int last, int channels, int lm, int trim,
+                            int budget, const CeltBands& boost, const CeltBands& caps);
+
 class OpusCelt {
 public:
     OpusCelt();

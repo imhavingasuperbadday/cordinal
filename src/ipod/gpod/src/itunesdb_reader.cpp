@@ -43,6 +43,7 @@
 #include "gpod/time.hpp"
 #include "gpod/types.hpp"
 #include "gpod/zlib.hpp"
+#include "sort.h"
 
 namespace gpod {
 namespace {
@@ -100,7 +101,7 @@ enum MhodId : std::uint32_t {
     kMhodAlbumArtistMhii = 300,
 };
 
-[[noreturn]] void corrupt(const std::filesystem::path& filename, std::string detail) {
+[[noreturn]] void corrupt(const gpod::fs::path& filename, std::string detail) {
     fail(ErrorCode::Corrupt,
          "iTunesDB corrupt ('" + filename.string() + "'): " + std::move(detail));
 }
@@ -110,12 +111,12 @@ enum MhodId : std::uint32_t {
 // boilerplate that upstream spread over check_seek() and the CHECK_ERROR macro.
 class Db {
 public:
-    Db(Bytes data, std::filesystem::path filename)
+    Db(Bytes data, gpod::fs::path filename)
         : data_(std::move(data)), filename_(std::move(filename)) {}
 
     void set_order(ByteOrder order) noexcept { order_ = order; }
     [[nodiscard]] ByteOrder order() const noexcept { return order_; }
-    [[nodiscard]] const std::filesystem::path& filename() const noexcept { return filename_; }
+    [[nodiscard]] const gpod::fs::path& filename() const noexcept { return filename_; }
     [[nodiscard]] std::size_t size() const noexcept { return data_.size(); }
     [[nodiscard]] const std::uint8_t* data() const noexcept { return data_.data(); }
 
@@ -227,7 +228,7 @@ public:
 
 private:
     Bytes data_;
-    std::filesystem::path filename_;
+    gpod::fs::path filename_;
     ByteOrder order_ = ByteOrder::Little;
 };
 
@@ -306,14 +307,14 @@ private:
 // Resolves one path component the way upstream's itdb_resolve_path() does for a
 // single element: a vfat volume can keep a different case than the name the
 // code was given.
-[[nodiscard]] std::optional<std::filesystem::path> find_existing(
-    const std::filesystem::path& directory, std::string_view name) {
+[[nodiscard]] std::optional<gpod::fs::path> find_existing(
+    const gpod::fs::path& directory, std::string_view name) {
     std::error_code error;
-    const std::filesystem::path direct = directory / std::filesystem::path(std::string(name));
-    if (std::filesystem::is_regular_file(direct, error) && !error) {
+    const gpod::fs::path direct = directory / gpod::fs::path(std::string(name));
+    if (gpod::fs::is_regular_file(direct, error) && !error) {
         return direct;
     }
-    for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
+    for (const auto& entry : gpod::fs::directory_iterator(directory, error)) {
         if (error) {
             break;
         }
@@ -327,9 +328,9 @@ private:
     return std::nullopt;
 }
 
-[[nodiscard]] std::uintmax_t file_size_or_zero(const std::filesystem::path& path) {
+[[nodiscard]] std::uintmax_t file_size_or_zero(const gpod::fs::path& path) {
     std::error_code error;
-    const std::uintmax_t size = std::filesystem::file_size(path, error);
+    const std::uintmax_t size = gpod::fs::file_size(path, error);
     return error ? 0 : size;
 }
 
@@ -374,7 +375,7 @@ struct MhodData {
 
 class Parser {
 public:
-    Parser(Bytes data, std::filesystem::path filename, std::unique_ptr<Itdb> itdb,
+    Parser(Bytes data, gpod::fs::path filename, std::unique_ptr<Itdb> itdb,
            bool compressed)
         : db_(std::move(data), std::move(filename)),
           itdb_(std::move(itdb)),
@@ -1002,10 +1003,10 @@ private:
         // The mhips are stored in reverse order; insert newest-last so member
         // order matches the position MHODs.
         const auto add_members = [this](Playlist& target) {
-            std::sort(positions_.begin(), positions_.end(),
-                      [](const PosEntry& left, const PosEntry& right) {
-                          return left.track_pos > right.track_pos;
-                      });
+            SortRecords(positions_.begin(), positions_.end(),
+                        [](const PosEntry& left, const PosEntry& right) {
+                            return left.track_pos > right.track_pos;
+                        });
             for (const PosEntry& entry : positions_) {
                 const auto found = id_tree_.find(entry.track_id);
                 if (found != id_tree_.end()) {
@@ -1344,7 +1345,7 @@ private:
     // --- recent play counts -------------------------------------------------
 
     void read_recent_playcounts() {
-        const std::filesystem::path dir = db_.filename().parent_path();
+        const gpod::fs::path dir = db_.filename().parent_path();
         if (dir.empty()) {
             return;
         }
@@ -1375,7 +1376,7 @@ private:
         }
     }
 
-    void read_playcounts(Bytes data, const std::filesystem::path& path) {
+    void read_playcounts(Bytes data, const gpod::fs::path& path) {
         Db db(std::move(data), path);
         if (!is_playcounts_header(db)) {
             db.set_order(ByteOrder::Big);
@@ -1415,7 +1416,7 @@ private:
         }
     }
 
-    void read_itunes_stats(Bytes data, const std::filesystem::path& path) {
+    void read_itunes_stats(Bytes data, const gpod::fs::path& path) {
         Db db(std::move(data), path);
         playcounts_.clear();
 
@@ -1463,7 +1464,7 @@ private:
 
     // iTunes 8+ keeps recent play counts in a property list keyed by the
     // persistent track id instead of a flat "Play Counts" file.
-    void read_playcounts_plist(const std::filesystem::path& path) {
+    void read_playcounts_plist(const gpod::fs::path& path) {
         const plist::Value root = plist::parse_file(path);
         const plist::Value* tracks = root.find("tracks");
         if (tracks == nullptr || !tracks->is_array()) {
@@ -1535,7 +1536,7 @@ private:
     // --- On-The-Go playlists ------------------------------------------------
 
     void read_otg_playlists() {
-        const std::filesystem::path dir = db_.filename().parent_path();
+        const gpod::fs::path dir = db_.filename().parent_path();
         if (dir.empty()) {
             return;
         }
@@ -1555,7 +1556,7 @@ private:
         }
     }
 
-    void read_otg_playlist(const std::filesystem::path& path, std::uint32_t number) {
+    void read_otg_playlist(const gpod::fs::path& path, std::uint32_t number) {
         Db db(read_file(path), path);
         if (!is_otg_header(db)) {
             db.set_order(ByteOrder::Big);
@@ -1604,13 +1605,13 @@ private:
 
 // Derives the iPod mount point from "<mount>/iPod_Control/iTunes/iTunesDB" so a
 // repository or backup file can still resolve track paths.
-[[nodiscard]] std::optional<std::filesystem::path> infer_mountpoint(
-    const std::filesystem::path& filename) {
-    const std::filesystem::path itunes = filename.parent_path();
+[[nodiscard]] std::optional<gpod::fs::path> infer_mountpoint(
+    const gpod::fs::path& filename) {
+    const gpod::fs::path itunes = filename.parent_path();
     if (itunes.empty() || !ascii_iequals(itunes.filename().string(), "iTunes")) {
         return std::nullopt;
     }
-    const std::filesystem::path control = itunes.parent_path();
+    const gpod::fs::path control = itunes.parent_path();
     if (control.empty() || !ascii_iequals(control.filename().string(), "iPod_Control")) {
         return std::nullopt;
     }
@@ -1619,17 +1620,17 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Itdb> parse_itunesdb(const std::filesystem::path& mountpoint) {
-    const std::filesystem::path compressed_path = itunescdb_path(mountpoint);
-    const std::filesystem::path plain_path = itunesdb_path(mountpoint);
+std::unique_ptr<Itdb> parse_itunesdb(const gpod::fs::path& mountpoint) {
+    const gpod::fs::path compressed_path = itunescdb_path(mountpoint);
+    const gpod::fs::path plain_path = itunesdb_path(mountpoint);
 
     bool compressed = false;
-    std::filesystem::path filename;
+    gpod::fs::path filename;
     std::error_code error;
-    if (std::filesystem::is_regular_file(compressed_path, error) && !error) {
+    if (gpod::fs::is_regular_file(compressed_path, error) && !error) {
         filename = compressed_path;
         compressed = true;
-    } else if (std::filesystem::is_regular_file(plain_path, error) && !error) {
+    } else if (gpod::fs::is_regular_file(plain_path, error) && !error) {
         filename = plain_path;
     } else {
         fail(ErrorCode::NotFound, "couldn't find an iPod database on '" +
@@ -1653,7 +1654,7 @@ std::unique_ptr<Itdb> parse_itunesdb(const std::filesystem::path& mountpoint) {
     return Parser(std::move(data), filename, std::move(itdb), compressed).run();
 }
 
-std::unique_ptr<Itdb> parse_itunesdb_file(const std::filesystem::path& filename) {
+std::unique_ptr<Itdb> parse_itunesdb_file(const gpod::fs::path& filename) {
     Bytes data = read_file(filename);
     auto itdb = std::make_unique<Itdb>();
     itdb->filename = filename;

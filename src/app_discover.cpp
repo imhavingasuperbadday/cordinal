@@ -142,7 +142,7 @@ void DiscoverMaybe() {
     if (pending || !discovery::ShouldDiscover(online::Config().discoverRadio, g.radio, true, pending,
                                                offeredBefore, sinceOffer))
         return;
-    if (g.libraryFolders.empty()) return;
+    if (SaveFolder().empty()) return;
     StartLook();
 }
 
@@ -230,13 +230,14 @@ bool DiscoverCanKeep() {
 bool DiscoverKeepTrack(TrackId id, std::wstring* keptOut) {
     Preview* found = ById(id);
     if (!found || found->kept) return false;
-    if (g.libraryFolders.empty()) {
-        ShowMessage(L"Add a library folder first, so the song has somewhere to stay.");
+    const std::wstring root = SaveFolder();
+    if (root.empty()) {
+        ShowMessage(L"Add a library folder outside Steam first, so the song has somewhere to stay.");
         return false;
     }
     std::wstring kept;
     std::string error;
-    if (!WebFetchKeep(found->track, found->file, g.libraryFolders.front(), g.dataDir, kept, error)) {
+    if (!WebFetchKeep(found->track, found->file, root, g.dataDir, kept, error)) {
         ShowMessage(L"Couldn't keep the song: " + FromUtf8(error) + L".");
         return false;
     }

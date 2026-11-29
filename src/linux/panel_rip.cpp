@@ -7,6 +7,7 @@
 
 #include "cdrip.h"
 #include "metadata_fetch.h"
+#include "steam.h"
 
 #include <memory>
 
@@ -500,7 +501,7 @@ void OpenRipCd() {
     g_rip.drives = cdrip::ListDrives();
     g_rip.flac = g.settings.ripFlac;
     std::wstring folder = g.settings.ripFolder;
-    if (folder.empty() && !g.settings.folders.empty()) folder = g.settings.folders.front();
+    if (folder.empty()) folder = FirstSaveFolder(g.settings.folders);
     g_rip.fields[kFolder].text = folder;
     g_kind = Kind::Rip;
     Focus(kTitle);

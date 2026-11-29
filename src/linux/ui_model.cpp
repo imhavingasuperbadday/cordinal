@@ -2,6 +2,7 @@
 #include "alternate_ui.h"
 #include "search_online_ui.h"
 #include "ui_internal.h"
+#include "text.h"
 
 namespace lx {
 
@@ -16,6 +17,8 @@ int NowPlayingIndex() {
 // The title-format fields, with the playing track's position and remaining time.
 FieldLookup Lookup(TrackId id, bool withPlayback) {
     return [id, withPlayback](const std::wstring& name, std::wstring& out) {
+        if (withPlayback && (name == L"playback_time" || name == L"playback_time_remaining") && g_noteTimeFields)
+            g_timeFieldShown = true;  // the clock's part frames can't redraw this (RenderClock)
         if (withPlayback && name == L"playback_time") {
             out = FormatDuration(g.engine.Position());
             return true;
@@ -263,6 +266,62 @@ void ToggleFavorites(const std::vector<TrackId>& ids) {
     RebuildRows();
 }
 
+namespace {
+
+// Always play after pairs two tracks: with two selected, the second always plays after the first;
+// with one, it always plays after the track playing now (as on Windows).
+std::pair<TrackId, TrackId> FollowUpPairFor(const std::vector<TrackId>& selected) {
+    if (!g.settings.followUps) return {kNone, kNone};
+    if (selected.size() == 2 && selected[0] != selected[1]) return {selected[0], selected[1]};
+    if (selected.size() == 1 && g.playing != kNone && g.playing != selected[0] && !RadioPlaying())
+        return {g.playing, selected[0]};
+    return {kNone, kNone};
+}
+
+// A title for a menu label or message: quoted and kept short.
+std::wstring QuotedTitle(TrackId id) {
+    if (!g_lib.Contains(id)) return {};
+    std::wstring s = TrackTitle(id);
+    if (s.size() > 40) s = s.substr(0, 39) + L"\x2026";
+    return L"\x201C" + s + L"\x201D";
+}
+
+}  // namespace
+
+void AppendFollowUpItems(std::vector<MenuItem>& items, const std::vector<TrackId>& selected) {
+    auto [from, to] = FollowUpPairFor(selected);
+    if (from != kNone) {
+        bool on = g_lib.FollowUp(from) == to;
+        items.push_back(Item(selected.size() == 2 ? std::string("Always play the second after the first")
+                                                  : "Always play after " + Utf8(QuotedTitle(from)), kFollowUp, {}, on));
+    }
+    if (g.settings.followUps && selected.size() == 1) {
+        TrackId after = g_lib.FollowUp(selected[0]);
+        if (g_lib.Contains(after) && !(from == selected[0] && to == after))
+            items.push_back(Item("Don't always play " + Utf8(QuotedTitle(after)) + " after this", kFollowUpClear));
+    }
+}
+
+void ApplyFollowUp(bool clear) {
+    const auto selected = SelectedTracks();
+    std::wstring message;
+    if (clear) {
+        if (selected.size() != 1 || !g_lib.Contains(g_lib.FollowUp(selected[0]))) return;
+        message = QuotedTitle(g_lib.FollowUp(selected[0])) + L" no longer always plays after " + QuotedTitle(selected[0]) + L".";
+        g_lib.SetFollowUp(selected[0], kNone);
+    } else {
+        auto [from, to] = FollowUpPairFor(selected);
+        if (from == kNone) return;
+        bool on = g_lib.FollowUp(from) == to;
+        g_lib.SetFollowUp(from, on ? kNone : to);
+        message = QuotedTitle(to) + (on ? L" no longer always plays after " : L" will always play after ") + QuotedTitle(from) + L".";
+    }
+    g.libraryDirty = true;
+    RefreshNext();
+    ShowMessage(message);
+    g.redraw = true;
+}
+
 void ExcludeFromLibrary(const std::vector<TrackId>& ids) {
     if (ids.empty()) return;
     g_exclude.ids = ids;
@@ -457,6 +516,20 @@ void UpdateInboxTab() {
 void InvalidateCellCache() {
     g_cells.clear();
     g_cellsRevision = g_lib.Revision();
+}
+
+void ReleaseUiCaches() {
+    decltype(g_cells)().swap(g_cells);  // with its buckets: up to 20,000 cells after a long scroll
+    ReleaseTextCaches();
+    ReleaseIdleCoverFade();
+    // Album covers kept for scrolling back (TrimThumbs keeps up to 4 MiB): only the ones the last
+    // frame drew stay, so the window looks the same, and the rest decode again if scrolled to.
+    for (auto it = g_thumbs.begin(); it != g_thumbs.end();) {
+        if (!it->second.done || it->second.used >= g_frame) { ++it; continue; }
+        if (it->second.texture) SDL_DestroyTexture(it->second.texture);
+        g_thumbBytes -= it->second.bytes;
+        it = g_thumbs.erase(it);
+    }
 }
 
 // The playing track, when Now Playing lists only its album (as app_playlists.cpp on Windows): Now

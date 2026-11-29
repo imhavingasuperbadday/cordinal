@@ -89,6 +89,7 @@ void StopAppWorkers(HWND hwnd) {
     StopLyrics();
     StopBackup();
     StopWebServer();
+    StopSpeakers(hwnd);
     g.headsets.Stop();
     StopBackgroundJobs();
     StopSteamDiscovery();

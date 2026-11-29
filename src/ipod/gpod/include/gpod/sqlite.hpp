@@ -37,7 +37,7 @@
 #ifndef GPOD_SQLITE_HPP
 #define GPOD_SQLITE_HPP
 
-#include <filesystem>
+#include "gpod/path.hpp"
 #include <optional>
 #include <string>
 #include <string_view>
@@ -53,7 +53,7 @@ class Itdb;
 
 // Directory the generators write into: <mountpoint>/iPod_Control/iTunes/
 // "iTunes Library.itlp".  The directory is not required to exist.
-[[nodiscard]] std::filesystem::path sqlite_directory(const std::filesystem::path& mountpoint);
+[[nodiscard]] gpod::fs::path sqlite_directory(const gpod::fs::path& mountpoint);
 
 // Generate all six files below the device mount point, creating the
 // "iTunes Library.itlp" directory when it is missing.  Files are built in a
@@ -69,7 +69,7 @@ void generate_sqlite_databases(Itdb& itdb);
 // Same, but writes the six files directly into @output_directory (which is
 // created when missing) without needing a device.  This is the entry point for
 // tests and for copying a shadow database elsewhere.
-void generate_sqlite_databases(Itdb& itdb, const std::filesystem::path& output_directory);
+void generate_sqlite_databases(Itdb& itdb, const gpod::fs::path& output_directory);
 
 // One column value of a query result: a string for any non-NULL value (numbers
 // in their SQLite text form, blobs as their raw bytes) and nullopt for NULL.
@@ -83,7 +83,7 @@ using SqliteRow = std::vector<SqliteCell>;
 // Throws Error(ErrorCode::Unsupported) when no SQLite library is available,
 // Error(ErrorCode::NotFound) when the file is missing and ErrorCode::Sqlite
 // when the statement fails to compile or run.
-[[nodiscard]] std::vector<SqliteRow> sqlite_query(const std::filesystem::path& database,
+[[nodiscard]] std::vector<SqliteRow> sqlite_query(const gpod::fs::path& database,
                                                   std::string_view sql);
 
 }  // namespace gpod

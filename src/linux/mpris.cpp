@@ -165,7 +165,7 @@ void GetProperty(std::string_view p, Writer& w) {
     // As the DLNA sink answers: the formats cordinal's own decoders open.
     else if (p == "SupportedMimeTypes")
         w.Strings({"audio/flac", "audio/mpeg", "audio/ogg", "audio/wav", "audio/aiff", "audio/mp4", "audio/aac",
-                   "audio/opus", "audio/x-ape", "audio/x-wavpack", "audio/x-ms-wma"});
+                   "audio/opus", "audio/webm", "audio/x-ape", "audio/x-wavpack", "audio/x-ms-wma"});
     else w.B(true);  // CanPlay, CanPause, CanControl, CanQuit, CanRaise
 }
 

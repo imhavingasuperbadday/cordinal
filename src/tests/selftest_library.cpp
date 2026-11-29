@@ -369,7 +369,8 @@ void TestAudioHashSection(const std::wstring& scratch) {
 }
 
 // The heart beside a track: its own library.cdb section survives a save and load (also when saved
-// ids renumber), compaction carries it with the track, and the title format can show it.
+// ids renumber), compaction carries it with the track, and the title format can show it. Always play
+// after pairs ride along the same way in their own section.
 void TestFavoritesSection(const std::wstring& scratch) {
     testlog::Batch batch;
     std::wstring file = scratch + L"-favorites.cdb";
@@ -385,6 +386,9 @@ void TestFavoritesSection(const std::wstring& scratch) {
     g_lib.SetFavorite(c, true);
     g_lib.SetFavorite(c, false);
     g_lib.SetFavorite(heartOnly, true);
+    g_lib.SetFollowUp(a, b);
+    g_lib.SetFollowUp(c, a);
+    g_lib.SetFollowUp(c, c);  // pairing a track with itself clears it
     batch.Next(L"LIBRARYDB favorites round trip with renumbered ids, and a cleared heart stays cleared");
     std::vector<Playlist> none;
     bool saved = SaveLibrary(file, none);
@@ -399,13 +403,18 @@ void TestFavoritesSection(const std::wstring& scratch) {
           L"LIBRARYDB favorites round trip (saved=%d loaded=%d a=%d b=%d c=%d count=%zu)", saved, loaded,
           a2 != UINT32_MAX && g_lib.Favorite(a2), b2 != UINT32_MAX && g_lib.Favorite(b2),
           c2 != UINT32_MAX && g_lib.Favorite(c2), g_lib.FavoriteCount());
+    Check(loaded && g_lib.FollowUp(a2) == b2 && g_lib.FollowUp(b2) == UINT32_MAX && g_lib.FollowUp(c2) == UINT32_MAX &&
+              g_lib.FollowUps().size() == 1,
+          L"LIBRARYDB always-play-after pairs round trip with renumbered ids, and one cleared stays cleared");
     DeleteFileW(file.c_str());
     DeleteFileW((file + L".bak").c_str());
 
     batch.Next(L"LIBRARYDB a favorite survives compaction with its track and titles can show it");
-    std::vector<TrackId> live{a2, b2, c2, h2};
+    std::vector<TrackId> live{a2, c2, h2};  // b2 stays: the track a2 always plays before it
     auto mapping = g_lib.Compact(live);
     TrackId kept = mapping[a2];
+    Check(kept != kInvalidTrack && mapping[b2] != kInvalidTrack && g_lib.FollowUp(kept) == mapping[b2],
+          L"LIBRARYDB compaction keeps a follow-up's track and remaps the pair");
     Check(kept != kInvalidTrack && g_lib.Favorite(kept) && !g_lib.Favorite(mapping[b2]) &&
               !g_lib.Favorite(mapping[c2]) && g_lib.Favorite(mapping[h2]) && g_lib.Count() == 4,
           L"LIBRARYDB compaction remaps the heart to the kept track");
@@ -616,8 +625,10 @@ void TestLibraryDb(const std::wstring& scratch) {
     std::vector<Playlist> fromCopy;
     const std::wstring used = LoadNewestSnapshot(file, fromCopy);
     Check(!copies.empty() && copies.size() > 1 && used == copies[1] && fromCopy.size() == 5 &&
-              g_lib.Find(pathA) != UINT32_MAX,
-          L"LIBRARY DB a start falls back to the newest dated copy that reads (%ls)", FileNameOf(used).c_str());
+              g_lib.Find(pathA) != UINT32_MAX &&
+              GetFileAttributesW(copies[0].c_str()) != INVALID_FILE_ATTRIBUTES,
+          L"LIBRARY DB a start falls back to the newest dated copy that reads without mutating damaged snapshots (%ls)",
+          FileNameOf(used).c_str());
     LoadLibrary(live, back);
     DeleteFileW(live.c_str());
 
@@ -642,6 +653,53 @@ void TestLibraryDb(const std::wstring& scratch) {
               GetFileAttributesW(recovery.c_str()) == INVALID_FILE_ATTRIBUTES &&
               GetFileAttributesW(failedRecovery.c_str()) != INVALID_FILE_ATTRIBUTES,
           L"LIBRARY DB unreadable recovery changes are kept and named for the user");
+    // Invalid UTF-8 and oversized lyrics/credits must be sanitized at ingestion so SaveLibrary
+    // never writes a library.cdb that ValidateLibrary rejects on the next launch.
+    {
+        g_lib = Library();
+        TrackId bad = g_lib.Add(L"C:\\Music\\utf8-test.mp3");
+        g_lib[bad].flags |= Track::kInLibrary;
+        TagData td{};
+        td.title = std::string("Caf\xE9 ") + std::string(1, '\0') + "Bad\xFF";
+        td.comment = std::string("Note\x80\x81");
+        g_lib.ApplyTags(bad, td);
+        std::string hugeLrc(70000, 'a');
+        hugeLrc[65535] = '\xC3';  // 2-byte UTF-8 char straddling the 65536-byte cap
+        hugeLrc[65536] = '\xA9';
+        std::string cleaned = CleanSearchableLyrics(hugeLrc + "\xFF");
+        g_lib.SetLyrics(bad, std::string(140000, 'x') + "\xFE");
+        std::vector<TagCredit> manyCredits;
+        manyCredits.reserve(4100);
+        for (int i = 0; i < 4100; ++i) manyCredits.push_back({"Role\xFF", "Name\x80"});
+        g_lib.SetCredits(bad, manyCredits);
+        std::vector<Playlist> uPls;
+        Playlist p;
+        p.name = L"Library";
+        p.kind = PlaylistKind::Library;
+        p.items = {bad};
+        uPls.push_back(p);
+        bool uSaved = SaveLibrary(file, uPls);
+        g_lib = Library();
+        std::vector<Playlist> uLoaded;
+        std::wstring uPreserved;
+        bool reloaded = LoadLibrary(file, uLoaded, &uPreserved);
+        Check(uSaved && reloaded && uPreserved.empty() && g_lib.Count() == 1 &&
+                  g_lib.CreditsCount(0) == 4096 && g_lib.View(g_lib.Lyrics(0)).size() <= 131072 &&
+                  cleaned.size() <= 65536 &&
+                  MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cleaned.data(), (int)cleaned.size(), nullptr, 0) > 0,
+              L"LIBDB invalid UTF-8 and oversized lyrics/credits sanitize cleanly and survive Save/Load");
+
+        // Compacting a non-global Library must not wipe g_albumMeasurements.
+        g_albumMeasurements.clear();
+        if (g_lib.Count() > 0) g_albumMeasurements[AlbumKeyOf(g_lib[0])] = {int16_t(-600), uint16_t(18000), uint8_t(8), {0}};
+        Library local;
+        TrackId lid = local.Add(L"C:\\Music\\other.mp3");
+        local.Compact({lid});
+        Check(g_lib.Count() > 0 && g_albumMeasurements.size() == 1,
+              L"LIBDB local Library::Compact leaves g_albumMeasurements intact");
+        g_albumMeasurements.clear();
+    }
+
     app::g.libraryPath.clear();
     app::g.playlists.clear();
 

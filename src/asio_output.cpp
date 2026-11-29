@@ -2,6 +2,7 @@
 // from Steinberg's SDK: the interface is declared in asio.h from the ABI the drivers implement, and the
 // registry layout, threading and callbacks are handled directly.
 #include "asio.h"
+#include "sort.h"
 
 #ifdef _WIN32
 #include "audio_output.h"
@@ -118,7 +119,7 @@ std::vector<AsioDriverInfo> ListAsioDrivers() {
         drivers.push_back(std::move(info));
     }
     RegCloseKey(root);
-    std::sort(drivers.begin(), drivers.end(),
+    SortObjects(drivers.begin(), drivers.end(),
               [](const AsioDriverInfo& a, const AsioDriverInfo& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0; });
     return drivers;
 }

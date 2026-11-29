@@ -10,6 +10,7 @@
 // opened with cordinal) is installed after the user has seen what it holds, and View > Packs >
 // Make a pack writes the current setup out as a pack to edit.
 #include "app.h"
+#include "sort.h"
 #include "native_audio.h"
 #include "app_packfiles.h"
 
@@ -171,7 +172,7 @@ int ReadAll() {
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
-    std::sort(found.begin(), found.end(), [](auto& a, auto& b) { return _wcsicmp(a.first.c_str(), b.first.c_str()) < 0; });
+    SortObjects(found.begin(), found.end(), [](auto& a, auto& b) { return _wcsicmp(a.first.c_str(), b.first.c_str()) < 0; });
     if (found.size() > (size_t)kMaxPacks) found.resize(kMaxPacks);
     auto onList = SplitList(IniRead(L"Packs", L"On", L"")), known = SplitList(IniRead(L"Packs", L"Known", L""));
     auto listed = [](const std::vector<std::wstring>& list, const std::wstring& id) {
@@ -300,11 +301,7 @@ void Refresh(const ThemeMemo& memo) {
         ClearCellCache();
         RefreshViewKeepingSelection();
     }
-    HMENU old = MainMenuBar();
-    ReplaceMenuBar(BuildMenu());
-    if (old) DestroyMenu(old);
-    if (g.accel) DestroyAcceleratorTable(g.accel);
-    g.accel = BuildAccelerators();
+    RebuildMenuBar();
     UpdateNowPlaying();
     UpdateStatus();
     SavePreferences();

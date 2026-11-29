@@ -32,7 +32,7 @@
 #define GPOD_IMAGE_HPP
 
 #include <cstdint>
-#include <filesystem>
+#include "gpod/path.hpp"
 #include <span>
 
 #include "gpod/model.hpp"
@@ -70,7 +70,7 @@ enum class ImageFileFormat { Unknown, Png, Jpeg };
 // Read @path and decode it.  The file is read with read_file(), so a missing
 // path gives ErrorCode::NotFound and an unreadable one ErrorCode::Io; the
 // decoding failures are the same as decode_image().
-[[nodiscard]] Image load_image(const std::filesystem::path& path);
+[[nodiscard]] Image load_image(const gpod::fs::path& path);
 
 }  // namespace gpod
 

@@ -3,6 +3,7 @@
 // Musepack (SV7 and SV8 stream headers).
 #include "tags_read.h"
 
+#include <cmath>
 #include <cstring>
 
 namespace tagread {
@@ -156,7 +157,11 @@ static void ParseId3Frame(int version, sv id, uint16_t fflags, sv f, TagData& t,
             }
             break;
         }
-        case Id3Kind::Bpm: t.bpm = (uint32_t)(atof(text().c_str()) + 0.5); break;
+        case Id3Kind::Bpm: {
+            double bpm = atof(text().c_str());
+            if (std::isfinite(bpm) && bpm >= 0.5 && bpm <= 9999.0) t.bpm = (uint32_t)(bpm + 0.5);
+            break;
+        }
         case Id3Kind::Compilation: t.compilation = (text() == "1"); break;
         case Id3Kind::User: {
             sv rest;
@@ -209,7 +214,12 @@ void ParseId3v2(sv tag, TagData& t, ArtSink& art) {
         b = clean;
     }
     size_t p = 0;
-    if (flags & 0x40) p += version == 4 ? Syncsafe(b, 0) : BE32(b, 0) + 4;  // extended header
+    if (flags & 0x40) {
+        if (b.size() < 4) return;
+        uint64_t extLen = version == 4 ? (uint64_t)Syncsafe(b, 0) : (uint64_t)BE32(b, 0) + 4;
+        if (extLen > b.size()) return;
+        p = (size_t)extLen;
+    }
     const size_t idLen = version == 2 ? 3 : 4, headLen = version == 2 ? 6 : 10;
     while (p + headLen <= b.size()) {
         sv id = b.substr(p, idLen);
@@ -217,7 +227,7 @@ void ParseId3v2(sv tag, TagData& t, ArtSink& art) {
         size_t len = version == 2 ? BE24(b, p + 3) : version == 4 ? Syncsafe(b, p + 4) : BE32(b, p + 4);
         uint16_t fflags = version == 2 ? 0 : (uint16_t)BE16(b, p + 8);
         p += headLen;
-        if (len == 0 || p + len > b.size()) break;
+        if (len == 0 || len > b.size() - p) break;
         sv f = b.substr(p, len);
         p += len;
         if (WantsId3Frame(id, art)) ParseId3Frame(version, id, fflags, f, t, art);
@@ -244,7 +254,9 @@ void ParseId3v2File(const File& file, uint64_t tagPos, TagData& t, ArtSink& art)
     if (flags & 0x40) {
         std::string ext = file.Read(p, 4);
         if (ext.size() < 4) return;
-        p += version == 4 ? Syncsafe(ext, 0) : BE32(ext, 0) + 4;
+        uint64_t extLen = version == 4 ? (uint64_t)Syncsafe(ext, 0) : (uint64_t)BE32(ext, 0) + 4;
+        if (extLen > end - p) return;
+        p += extLen;
     }
     const size_t idLen = version == 2 ? 3 : 4, headLen = version == 2 ? 6 : 10;
     while (p + headLen <= end) {
@@ -316,6 +328,51 @@ static bool ParseMpegAudio(const File& f, uint64_t start, uint64_t audioEnd, Tag
 }
 
 static bool ScanMpegHead(sv b, bool complete, uint64_t start, uint64_t audioEnd, TagData& t) {
+    // Raw AC-3 or E-AC-3 syncframe (0x0B 0x77) right after any leading ID3v2 tag.
+    if (b.size() >= 7 && U8(b, 0) == 0x0B && U8(b, 1) == 0x77) {
+        static constexpr unsigned kAc3Rates[3] = {48000, 44100, 32000};
+        static constexpr unsigned kAc3Bitrates[19] = {32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640};
+        static constexpr unsigned kAc3Ch[8] = {2, 1, 2, 3, 3, 4, 4, 5};
+        const unsigned bsid = U8(b, 5) >> 3;
+        const uint64_t audioBytes = audioEnd > start ? audioEnd - start : 0;
+        if (bsid <= 10) {
+            const unsigned fscod = U8(b, 4) >> 6, frmsizecod = U8(b, 4) & 63;
+            if (fscod < 3 && frmsizecod < 38) {
+                const unsigned kbps = kAc3Bitrates[frmsizecod / 2];
+                const unsigned words = fscod == 0 ? kbps * 2 : fscod == 2 ? kbps * 3 : kbps * 320 / 147 + (frmsizecod & 1);
+                const unsigned frameBytes = words * 2;
+                const unsigned shift = bsid > 8 ? bsid - 8 : 0;
+                const unsigned rate = kAc3Rates[fscod] >> shift;
+                const unsigned acmod = U8(b, 6) >> 5;
+                unsigned lfeBit = 3;
+                if ((acmod & 1) && acmod != 1) lfeBit += 2;
+                if (acmod & 4) lfeBit += 2;
+                if (acmod == 2) lfeBit += 2;
+                const unsigned lfe = (U8(b, 6 + lfeBit / 8) >> (7 - (lfeBit % 8))) & 1;
+                t.codec = Codec::AC3;
+                t.sampleRate = rate;
+                t.channels = kAc3Ch[acmod] + lfe;
+                t.bitrate = kbps;
+                if (frameBytes && rate) t.duration = (double)(audioBytes / frameBytes) * 1536.0 / rate;
+                return true;
+            }
+        } else if (bsid <= 16) {
+            const unsigned frmsiz = (((unsigned)U8(b, 2) & 7u) << 8) | U8(b, 3);
+            const unsigned fscod = U8(b, 4) >> 6, numblkscod = (U8(b, 4) >> 4) & 3;
+            const unsigned acmod = (U8(b, 4) >> 1) & 7, lfe = U8(b, 4) & 1;
+            const unsigned frameBytes = (frmsiz + 1) * 2;
+            const unsigned blocks = numblkscod == 3 ? 6 : numblkscod + 1;
+            if (fscod < 3 && frameBytes) {
+                const unsigned rate = kAc3Rates[fscod];
+                t.codec = Codec::AC3;
+                t.sampleRate = rate;
+                t.channels = kAc3Ch[acmod] + lfe;
+                t.duration = (double)(audioBytes / frameBytes) * (blocks * 256.0) / rate;
+                if (t.duration > 0) t.bitrate = Kbps(audioBytes, t.duration);
+                return true;
+            }
+        }
+    }
     static const int kBitrates[2][3][15] = {
         {{0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448},
          {0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384},

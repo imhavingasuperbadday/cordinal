@@ -319,6 +319,11 @@ void Font::Quads(std::string_view text, std::vector<Quad>* out) {
     }
 }
 
+void Font::ReleaseCaches() {
+    decltype(images_)().swap(images_);
+    decltype(lines_)().swap(lines_);
+}
+
 const GlyphImage& Font::Image(uint16_t glyph) {
     auto it = images_.find(glyph);
     if (it != images_.end()) return it->second;

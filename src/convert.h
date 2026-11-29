@@ -16,13 +16,30 @@
 class PcmReader;
 
 // The formats Convert writes. None is cordinal's own .cord (named so for the settings and menus
-// that predate the other formats).
-enum class CordExport : uint8_t { None, Flac, Wav, Mp3_192, Mp3_320, Aac128, Aac192, Count };
+// that predate the other formats). Append-only: settings store the index.
+enum class CordExport : uint8_t {
+    None, Flac, Wav, Mp3_192, Mp3_320, Aac128, Aac192, Webm128, Webm192,
+    Aiff, Opus128, Opus192, Alac, Tta, WavPack, Ape, Vorbis128, Vorbis192,
+    HeAac64, HeAac48, Ac3_192, Eac3_192, Wma128, Wma192, Mpc160, Mpc224,
+    Count
+};
 struct CordExportInfo { const wchar_t *label, *extension; unsigned kbps; };
 inline constexpr CordExportInfo kCordExports[] = {
     {L".cord (lossless, cordinal's own)", L"cord", 0}, {L"FLAC (lossless)", L"flac", 0}, {L"WAV (lossless)", L"wav", 0},
     {L"MP3 192 kb/s (lossy)", L"mp3", 192}, {L"MP3 320 kb/s (lossy)", L"mp3", 320},
     {L"AAC 128 kb/s (.m4a, lossy)", L"m4a", 128}, {L"AAC 192 kb/s (.m4a, lossy)", L"m4a", 192},
+    {L"Opus 128 kb/s (.webm, lossy)", L"webm", 128}, {L"Opus 192 kb/s (.webm, lossy)", L"webm", 192},
+    {L"AIFF (lossless)", L"aiff", 0},
+    {L"Ogg Opus 128 kb/s (.opus, lossy)", L"opus", 128}, {L"Ogg Opus 192 kb/s (.opus, lossy)", L"opus", 192},
+    {L"ALAC (.m4a, lossless)", L"m4a", 0},
+    {L"TTA (.tta, lossless)", L"tta", 0},
+    {L"WavPack (.wv, lossless)", L"wv", 0},
+    {L"Monkey's Audio (.ape, lossless)", L"ape", 0},
+    {L"Ogg Vorbis 128 kb/s (.ogg, lossy)", L"ogg", 128}, {L"Ogg Vorbis 192 kb/s (.ogg, lossy)", L"ogg", 192},
+    {L"HE-AAC 64 kb/s (.m4a, lossy)", L"m4a", 64}, {L"HE-AAC v2 48 kb/s (.m4a, lossy)", L"m4a", 48},
+    {L"AC-3 192 kb/s (.ac3, lossy)", L"ac3", 192}, {L"E-AC-3 192 kb/s (.eac3, lossy)", L"eac3", 192},
+    {L"WMA 128 kb/s (.wma, lossy)", L"wma", 128}, {L"WMA 192 kb/s (.wma, lossy)", L"wma", 192},
+    {L"Musepack 160 kb/s (.mpc, lossy)", L"mpc", 160}, {L"Musepack 224 kb/s (.mpc, lossy)", L"mpc", 224},
 };
 
 // Copy leaves the original and the library alone. Replace switches the library to the new file and

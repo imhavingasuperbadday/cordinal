@@ -614,6 +614,11 @@ FontData MapFile(const std::string& path) {
     close(fd);
     if (map == MAP_FAILED) return nullptr;
     size_t size = (size_t)st.st_size;
+    // As the program's own code (memory.cpp, SplitCodeMappings): 16 KiB mappings, so a glyph looked
+    // up brings in that much of the file and not the kernel's 64 KiB around it. Only the UI's own
+    // faces, a few hundred KB each: a CJK fallback of 20 MB would cost a thousand mappings.
+    if (size <= ((size_t)2 << 20))
+        for (size_t at = 16 << 10; at < size; at += 32 << 10) madvise((char*)map + at, std::min<size_t>(16 << 10, size - at), MADV_DONTDUMP);
     return FontData(new std::string_view((const char*)map, size), [map, size](const std::string_view* v) {
         munmap(map, size);
         delete v;

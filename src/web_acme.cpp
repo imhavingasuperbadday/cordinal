@@ -28,6 +28,7 @@ struct Parser {
         while (at < s.size()) {
             char c = s[at++];
             if (c == '"') return true;
+            if ((unsigned char)c < 0x20) return false;
             if (c != '\\') { out += c; continue; }
             if (at >= s.size()) return false;
             char e = s[at++];
@@ -45,10 +46,13 @@ struct Parser {
                 };
                 uint32_t cp = 0, low = 0;
                 if (!hex(cp)) return false;
-                if (cp >= 0xD800 && cp < 0xDC00 && s.substr(at, 2) == "\\u") {
+                if (cp >= 0xD800 && cp < 0xDC00) {
+                    if (s.substr(at, 2) != "\\u") return false;
                     at += 2;
                     if (!hex(low) || low < 0xDC00 || low > 0xDFFF) return false;
                     cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                    return false;
                 }
                 if (cp < 0x80) out += (char)cp;
                 else if (cp < 0x800) { out += (char)(0xC0 | cp >> 6); out += (char)(0x80 | (cp & 63)); }
@@ -86,13 +90,31 @@ struct Parser {
             }
         } else if (c == '"') {
             v.kind = JsonValue::Kind::String; ok = Text(v.text);
+        } else if (s.substr(at, 4) == "true") {
+            v.kind = JsonValue::Kind::Bool; v.text = "true"; at += 4; ok = true;
+        } else if (s.substr(at, 5) == "false") {
+            v.kind = JsonValue::Kind::Bool; v.text = "false"; at += 5; ok = true;
+        } else if (s.substr(at, 4) == "null") {
+            v.kind = JsonValue::Kind::Null; v.text = "null"; at += 4; ok = true;
         } else {
             size_t start = at;
-            while (at < s.size() && s[at] && strchr("+-.0123456789eEtrufalsn", s[at])) ++at;
+            auto digit = [](char ch) { return ch >= '0' && ch <= '9'; };
+            if (at < s.size() && s[at] == '-') ++at;
+            if (at < s.size() && s[at] == '0') { ++at; ok = true; }
+            else if (at < s.size() && s[at] >= '1' && s[at] <= '9') { while (at < s.size() && digit(s[at])) ++at; ok = true; }
+            if (ok && at < s.size() && s[at] == '.') {
+                ++at;
+                if (at >= s.size() || !digit(s[at])) ok = false;
+                else while (at < s.size() && digit(s[at])) ++at;
+            }
+            if (ok && at < s.size() && (s[at] == 'e' || s[at] == 'E')) {
+                ++at;
+                if (at < s.size() && (s[at] == '+' || s[at] == '-')) ++at;
+                if (at >= s.size() || !digit(s[at])) ok = false;
+                else while (at < s.size() && digit(s[at])) ++at;
+            }
+            v.kind = JsonValue::Kind::Number;
             v.text = std::string(s.substr(start, at - start));
-            v.kind = v.text == "true" || v.text == "false" ? JsonValue::Kind::Bool : v.text == "null" ? JsonValue::Kind::Null :
-                JsonValue::Kind::Number;
-            ok = !v.text.empty() && (v.kind != JsonValue::Kind::Number || strchr("-0123456789", v.text[0]));
         }
         --depth;
         return ok;

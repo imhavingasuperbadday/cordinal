@@ -167,8 +167,13 @@ void Place(bool opening) {
     GetWindowRect(p.hwnd, &now);
     int x = now.left, y = now.top;
     if (opening) {
+        // Where it was last dragged to, as long as that still sits inside the window. A place saved
+        // with a bigger window (or another theme's size) would hang off its edge, so it opens
+        // centred again instead.
         std::vector<int> at = ParseInts(IniRead(L"Player", L"SpotsAt", L""));
-        if (at.size() == 2) {
+        bool fits = at.size() == 2 && at[0] >= 0 && at[1] >= 0 && at[0] + width <= owner.right - owner.left &&
+                    at[1] + height <= owner.bottom - owner.top;
+        if (fits) {
             x = owner.left + at[0];
             y = owner.top + at[1];
         } else {

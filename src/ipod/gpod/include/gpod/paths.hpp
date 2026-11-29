@@ -1,32 +1,32 @@
 // Canonical iPod directory layout.  These replace the gchar* helpers from
-// itdb_itunesdb.c with std::filesystem::path.
+// itdb_itunesdb.c with gpod::fs::path.
 
 #ifndef GPOD_PATHS_HPP
 #define GPOD_PATHS_HPP
 
-#include <filesystem>
+#include "gpod/path.hpp"
 
 namespace gpod {
 
-[[nodiscard]] std::filesystem::path control_dir(const std::filesystem::path& mountpoint);
-[[nodiscard]] std::filesystem::path itunes_dir(const std::filesystem::path& mountpoint);
-[[nodiscard]] std::filesystem::path music_dir(const std::filesystem::path& mountpoint);
-[[nodiscard]] std::filesystem::path artwork_dir(const std::filesystem::path& mountpoint);
-[[nodiscard]] std::filesystem::path photos_dir(const std::filesystem::path& mountpoint);
-[[nodiscard]] std::filesystem::path photos_thumb_dir(const std::filesystem::path& mountpoint);
-[[nodiscard]] std::filesystem::path device_dir(const std::filesystem::path& mountpoint);
-[[nodiscard]] std::filesystem::path itunesdb_path(const std::filesystem::path& mountpoint);
-[[nodiscard]] std::filesystem::path itunescdb_path(const std::filesystem::path& mountpoint);
-[[nodiscard]] std::filesystem::path itunessd_path(const std::filesystem::path& mountpoint);
-[[nodiscard]] std::filesystem::path artworkdb_path(const std::filesystem::path& mountpoint);
-[[nodiscard]] std::filesystem::path photodb_path(const std::filesystem::path& mountpoint);
-[[nodiscard]] std::filesystem::path path_in(const std::filesystem::path& directory,
-                                           const std::filesystem::path& file);
+[[nodiscard]] gpod::fs::path control_dir(const gpod::fs::path& mountpoint);
+[[nodiscard]] gpod::fs::path itunes_dir(const gpod::fs::path& mountpoint);
+[[nodiscard]] gpod::fs::path music_dir(const gpod::fs::path& mountpoint);
+[[nodiscard]] gpod::fs::path artwork_dir(const gpod::fs::path& mountpoint);
+[[nodiscard]] gpod::fs::path photos_dir(const gpod::fs::path& mountpoint);
+[[nodiscard]] gpod::fs::path photos_thumb_dir(const gpod::fs::path& mountpoint);
+[[nodiscard]] gpod::fs::path device_dir(const gpod::fs::path& mountpoint);
+[[nodiscard]] gpod::fs::path itunesdb_path(const gpod::fs::path& mountpoint);
+[[nodiscard]] gpod::fs::path itunescdb_path(const gpod::fs::path& mountpoint);
+[[nodiscard]] gpod::fs::path itunessd_path(const gpod::fs::path& mountpoint);
+[[nodiscard]] gpod::fs::path artworkdb_path(const gpod::fs::path& mountpoint);
+[[nodiscard]] gpod::fs::path photodb_path(const gpod::fs::path& mountpoint);
+[[nodiscard]] gpod::fs::path path_in(const gpod::fs::path& directory,
+                                           const gpod::fs::path& file);
 
 // Convert between the ":"-separated paths stored in iTunesDB and a native
 // filesystem path.
-[[nodiscard]] std::filesystem::path ipod_path_to_fs(std::string_view ipod_path);
-[[nodiscard]] std::string fs_path_to_ipod(const std::filesystem::path& path);
+[[nodiscard]] gpod::fs::path ipod_path_to_fs(std::string_view ipod_path);
+[[nodiscard]] std::string fs_path_to_ipod(const gpod::fs::path& path);
 
 }  // namespace gpod
 

@@ -202,7 +202,12 @@ struct Remote::Impl {
         int refused = 0;  // the router's error for a port it wouldn't open
         if (upnp && main) {
             for (auto [port, inside] : {std::pair{config.httpsPort, httpsLocal}, std::pair{config.httpPort, httpLocal}}) {
-                int code = MapPort(Session(), gateway, port, inside, 3600);
+                if (stop) return;
+                void* s = Session();
+#ifdef _WIN32
+                if (!s) return;
+#endif
+                int code = MapPort(s, gateway, port, inside, 3600);
                 bool ours = std::find(mapped.begin(), mapped.end(), port) != mapped.end();
                 if (code == 718 && ours) code = 0;  // some routers call renewing our own mapping a conflict
                 if (!code && !ours) mapped.push_back(port);

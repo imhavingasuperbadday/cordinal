@@ -5,12 +5,12 @@
 
 #include "playlog.h"
 #include "sections.h"
+#include "sort.h"
 #include "textcase.h"
 
 #include <algorithm>
 #include <cmath>
 #include <iterator>
-#include <unordered_set>
 
 namespace {
 
@@ -21,10 +21,16 @@ constexpr uint32_t kYearSeconds = 365 * 86400u;
 PointsState g_state;
 bool g_initialized = false;
 
-// Album keys (album + album artist, lowercase) with at least one collected track, as 64-bit
-// hashes: the same albums as the old lowercased strings, without a heap node and string each.
-std::unordered_set<uint64_t> g_albums;
+// Album keys (album + album artist, lowercase) with at least one collected track, kept sorted.
+std::vector<uint64_t> g_albums;
 bool g_albumsBuilt = false;
+
+bool InsertAlbum(uint64_t key) {
+    auto it = std::lower_bound(g_albums.begin(), g_albums.end(), key);
+    if (it != g_albums.end() && *it == key) return false;
+    g_albums.insert(it, key);
+    return true;
+}
 
 // The album run in progress. It lives in memory only: a restart starts a new run.
 struct AlbumRun {
@@ -114,9 +120,11 @@ void EnsureAlbums() {
         const Track& t = g_lib[id];
         if (t.flags & Track::kCollected) {
             uint64_t key = AlbumKey(t);
-            if (key) g_albums.insert(key);
+            if (key) g_albums.push_back(key);
         }
     }
+    SortRecords(g_albums.begin(), g_albums.end());
+    g_albums.erase(std::unique(g_albums.begin(), g_albums.end()), g_albums.end());
     g_albumsBuilt = true;
 }
 
@@ -290,7 +298,7 @@ PointsAward AwardLibraryAddsAt(uint32_t now, const std::vector<TrackId>& ids) {
         t.flags |= Track::kCollected;
         AddEvent(a, now, PointsKind::Collection, id, 200);
         uint64_t key = AlbumKey(t);
-        if (key && g_albums.insert(key).second) AddEvent(a, now, PointsKind::NewAlbum, id, 2000);
+        if (key && InsertAlbum(key)) AddEvent(a, now, PointsKind::NewAlbum, id, 2000);
     }
     Commit(a, now);
     return a;
@@ -311,7 +319,7 @@ PointsAward GrantBackPayAt(uint32_t now) {
         t.flags |= Track::kCollected;
         sum += 200;
         uint64_t key = AlbumKey(t);
-        if (key && g_albums.insert(key).second) sum += 2000;
+        if (key && InsertAlbum(key)) sum += 2000;
     }
     for (TrackId id = 0; id < (TrackId)g_lib.Count(); ++id) {
         const Track& t = g_lib[id];

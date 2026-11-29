@@ -650,21 +650,30 @@ struct PsState {
         bool enableHeader = b.Get(1) != 0;
         static constexpr int kParBands[6] = {10, 20, 34, 10, 20, 34};
         if (enableHeader) {
-            headerSeen = true;
-            enableIid = b.Get(1) != 0;
-            if (enableIid) {
-                iidMode = (unsigned)b.Get(3);
-                if (iidMode > 5) return false;
-                iidQuant = iidMode >= 3 ? 1u : 0u;
+            bool enIid = b.Get(1) != 0;
+            unsigned newIidMode = iidMode, newIidQuant = iidQuant;
+            if (enIid) {
+                newIidMode = (unsigned)b.Get(3);
+                if (newIidMode > 5) return false;
+                newIidQuant = newIidMode >= 3 ? 1u : 0u;
             }
-            enableIcc = b.Get(1) != 0;
-            if (enableIcc) {
-                iccMode = (unsigned)b.Get(3);
-                if (iccMode > 5) return false;
+            bool enIcc = b.Get(1) != 0;
+            unsigned newIccMode = iccMode;
+            if (enIcc) {
+                newIccMode = (unsigned)b.Get(3);
+                if (newIccMode > 5) return false;
             }
+            bool newExt = b.Get(1) != 0;
+            if (!b.Good()) return false;
+            enableIid = enIid;
+            iidMode = newIidMode;
+            iidQuant = newIidQuant;
+            enableIcc = enIcc;
+            iccMode = newIccMode;
             use34 = (enableIid && (iidMode == 2 || iidMode == 5)) ||
                     (enableIcc && (iccMode == 2 || iccMode == 5));
-            enableExt = b.Get(1) != 0;
+            enableExt = newExt;
+            headerSeen = true;
         }
         if (!headerSeen) return false;
         frameClass = b.Get(1) != 0;
@@ -1493,12 +1502,19 @@ bool SbrDecoder::Parse(Bits& b, unsigned elemIdx, unsigned elemChannels, bool cr
         }
         if (!b.Good()) return false;
         bool changed = !el.headerSeen || !(h == el.header);
-        el.header = h;
-        el.headerSeen = true;
         if (changed) {
+            const SbrHeader prevHeader = el.header;
+            el.header = h;
             el.kxPrev = el.kx;
             el.mPrev = el.M;
-            if (!el.BuildTables(coreRate_ * 2)) return false;
+            if (!el.BuildTables(coreRate_ * 2)) {
+                el.header = prevHeader;
+                el.headerSeen = false;
+                el.M = 0;
+                el.kx = 0;
+                return false;
+            }
+            el.headerSeen = true;
             if (el.kxPrev == 0) {
                 el.kxPrev = el.kx;
                 el.mPrev = el.M;

@@ -5,6 +5,7 @@
 // playlists (Library/Inbox/Auto) are computed from the library; static ones own their items.
 // Album grouping adds two header rows per album, so a list row is not a view position.
 #include "app.h"
+#include "sort.h"
 #include "archive.h"
 #include "column_layout.h"
 #include "peaks.h"
@@ -485,16 +486,20 @@ void SetSortArrow(int type, bool ascending) {
 // added since come after, in their current order; tracks removed since are skipped. `mapping` is old
 // slot -> new slot, as SortItems makes it.
 static void RestoreOrder(std::vector<TrackId>& items, const std::vector<TrackId>& wanted, std::vector<uint32_t>& mapping) {
-    std::unordered_map<TrackId, std::deque<uint32_t>> slots;
-    for (uint32_t i = 0; i < items.size(); ++i) slots[items[i]].push_back(i);
+    // Each track's slots in order, as (track, slot) pairs sorted by both; a used slot is crossed out.
+    // Sorted pairs rather than a hash map of queues: the same work in a fraction of the code.
+    std::vector<std::pair<TrackId, uint32_t>> slots(items.size());
+    for (uint32_t i = 0; i < items.size(); ++i) slots[i] = {items[i], i};
+    SortRecords(slots.begin(), slots.end());
     mapping.assign(items.size(), UINT32_MAX);
     std::vector<TrackId> out;
     out.reserve(items.size());
     for (TrackId id : wanted) {
-        auto it = slots.find(id);
-        if (it == slots.end() || it->second.empty()) continue;
-        mapping[it->second.front()] = (uint32_t)out.size();
-        it->second.pop_front();
+        auto it = std::lower_bound(slots.begin(), slots.end(), std::pair<TrackId, uint32_t>{id, 0});
+        while (it != slots.end() && it->first == id && it->second == UINT32_MAX) ++it;
+        if (it == slots.end() || it->first != id) continue;
+        mapping[it->second] = (uint32_t)out.size();
+        it->second = UINT32_MAX;
         out.push_back(id);
     }
     for (uint32_t i = 0; i < items.size(); ++i)
@@ -617,16 +622,20 @@ void RemoveDeadItems() {
     std::vector<TrackId> previous = items;
     size_t before = items.size();
     std::vector<uint32_t> mapping(before, UINT32_MAX);
-    std::unordered_map<TrackId, bool> missing;
+    // Per library track: 0 not looked at yet, 1 there, 2 gone. Each file is checked once.
+    std::vector<uint8_t> state(g_lib.Count(), 0);
     size_t write = 0;
     for (size_t i = 0; i < before; ++i) {
         TrackId id = items[i];
-        auto [it, inserted] = missing.try_emplace(id, false);
-        if (inserted && GetFileAttributesW(ContainerOf(AudioFileOf(g_lib.Path(id))).c_str()) == INVALID_FILE_ATTRIBUTES) {
-            DWORD error = GetLastError();
-            it->second = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+        if (id >= state.size()) continue;  // not a library track: nothing to keep it by
+        if (!state[id]) {
+            state[id] = 1;
+            if (GetFileAttributesW(ContainerOf(AudioFileOf(g_lib.Path(id))).c_str()) == INVALID_FILE_ATTRIBUTES) {
+                DWORD error = GetLastError();
+                if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) state[id] = 2;
+            }
         }
-        if (!it->second) { mapping[i] = (uint32_t)write; items[write++] = id; }
+        if (state[id] == 1) { mapping[i] = (uint32_t)write; items[write++] = id; }
     }
     items.resize(write);
     RemapOccurrences(g.active, mapping);
@@ -708,6 +717,65 @@ void ShowListContextMenu(POINT pt) {
     DestroyMenu(m);
 }
 
+// Always play after (Preferences > Playback) pairs two tracks: with two selected, the second always
+// plays after the first; with one, it always plays after the track playing now.
+FollowUpPair FollowUpPairFor(const std::vector<TrackId>& selected) {
+    if (!g.followUps) return {};
+    if (selected.size() == 2 && selected[0] != selected[1]) return {selected[0], selected[1]};
+    if (selected.size() == 1 && g.playing != kNone && g.playing != selected[0] && !RadioPlaying())
+        return {g.playing, selected[0]};
+    return {};
+}
+
+namespace {
+
+// A title for a menu label (`menu`: & doubled so it isn't read as an access key) or a message:
+// quoted and kept short.
+std::wstring MenuTitle(TrackId id, bool menu = true) {
+    if (!g_lib.Contains(id)) return {};
+    const Track& t = g_lib[id];
+    std::wstring s = t.title ? g_lib.Str(t.title) : StemOf(g_lib.Str(t.file));
+    if (s.size() > 40) s = s.substr(0, 39) + L"\x2026";
+    if (menu)
+        for (size_t i = s.find(L'&'); i != std::wstring::npos; i = s.find(L'&', i + 2)) s.insert(i, 1, L'&');
+    return L"\x201C" + s + L"\x201D";
+}
+
+}  // namespace
+
+// The row menu's Always play after items: pair the selection, and undo the one selected track's
+// pairing. Nothing shows while the preference is off.
+void AppendFollowUpItems(HMENU m, const std::vector<TrackId>& selected) {
+    const FollowUpPair pair = FollowUpPairFor(selected);
+    if (pair.from != kNone) {
+        const bool on = g_lib.FollowUp(pair.from) == pair.to;
+        std::wstring label = selected.size() == 2 ? L"Al&ways play the second after the first"
+                                                  : L"Al&ways play after " + MenuTitle(pair.from);
+        AppendMenuW(m, MF_STRING | (on ? MF_CHECKED : 0), IDM_FOLLOW_UP, label.c_str());
+    }
+    if (g.followUps && selected.size() == 1) {
+        const TrackId after = g_lib.FollowUp(selected[0]);
+        if (g_lib.Contains(after) && !(pair.from == selected[0] && pair.to == after))
+            AppendMenuW(m, MF_STRING, IDM_FOLLOW_UP_CLEAR,
+                        (L"Do&n't always play " + MenuTitle(after) + L" after this").c_str());
+    }
+}
+
+// IDM_FOLLOW_UP pairs the selection (or unpairs it when it already is); IDM_FOLLOW_UP_CLEAR drops the
+// one selected track's follow-up. The library saves the pairing beside ratings and play counts.
+void ApplyFollowUp(bool clear) {
+    const std::vector<TrackId> selected = SelectedTracks();
+    FollowUpPair pair = FollowUpPairFor(selected);
+    if (clear) pair = selected.size() == 1 ? FollowUpPair{selected[0], g_lib.FollowUp(selected[0])} : FollowUpPair{};
+    if (pair.from == kNone || !g_lib.Contains(pair.to)) return;
+    const bool on = clear || g_lib.FollowUp(pair.from) == pair.to;
+    g_lib.SetFollowUp(pair.from, on ? kNone : pair.to);
+    g.dirty = true;
+    RefreshNext();
+    ShowMessage(MenuTitle(pair.to, false) + (on ? L" no longer always plays after " : L" will always play after ") +
+                MenuTitle(pair.from, false) + L".");
+}
+
 // A row's right-click menu for the selection. Every item has its own access key, so one letter runs
 // it (the self-test checks), and the same command keeps the same name it has in the menu bar.
 HMENU BuildListContextMenu() {
@@ -718,6 +786,7 @@ HMENU BuildListContextMenu() {
     SetMenuDefaultItem(m, IDM_PLAY_SEL, FALSE);
     AppendMenuW(m, MF_STRING | en, IDM_QUEUE_NEXT, L"Play ne&xt\tCtrl+Enter");
     AppendMenuW(m, MF_STRING | en, IDM_QUEUE_ADD, L"Add to &queue\tCtrl+Q");
+    AppendFollowUpItems(m, selected);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     PlaylistKind kind = Active().kind;
     bool addedListOps = false;
@@ -1250,7 +1319,7 @@ void BeginTrackDrag(int row, POINT pt) {
             if (pos >= 0) g_trackDrag.sources.push_back((int)g.view[pos]);
         }
     }
-    std::sort(g_trackDrag.sources.begin(), g_trackDrag.sources.end());
+    SortObjects(g_trackDrag.sources.begin(), g_trackDrag.sources.end());
     g_trackDrag.sources.erase(std::unique(g_trackDrag.sources.begin(), g_trackDrag.sources.end()),
                               g_trackDrag.sources.end());
     if (g_trackDrag.sources.empty()) return;

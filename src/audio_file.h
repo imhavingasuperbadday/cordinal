@@ -81,7 +81,14 @@ public:
         return view_ ? view_ + (size_t)(at - base_) : nullptr;
     }
 private:
+#ifdef _WIN32
     static constexpr size_t kRead = 262144;
+#else
+    // Linux counts these pages against a player of 8 MB playing, where 192 KB is more than the reads
+    // it saves are worth: 64 KiB is still 16 reads a second of the largest FLAC at realtime, and the
+    // whole-file scans (ReplayGain, waveforms) lose under 1% to the extra read calls.
+    static constexpr size_t kRead = 65536;
+#endif
     // A borrowed buffer has no mapping, and unmapping a pointer into the image would unmap the exe.
     void Unmap() {
         if (view_ && map_) UnmapViewOfFile(view_);

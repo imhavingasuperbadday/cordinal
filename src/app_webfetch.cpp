@@ -117,6 +117,17 @@ bool EnsureWebSave() {
     return online::Config().saveMusic;
 }
 
+// The folder a run saves into, or empty after the status line says why there is none. Steam game
+// folders are skipped: Steam can wipe what lands there.
+std::wstring SaveRoot() {
+    std::wstring root = SaveFolder();
+    if (root.empty())
+        SetWindowTextW(w.status, g.libraryFolders.empty()
+                                     ? L"Add a library folder first (Library > Library folders...)."
+                                     : L"Add a library folder outside Steam to save into (Library > Library folders...).");
+    return root;
+}
+
 // The library's own answer to "is this song already mine?", captured in one pass so the
 // import split and the finished playlists can match rows without touching the live
 // library again.
@@ -310,14 +321,12 @@ void StartImport(std::vector<import::ImportList> lists, std::vector<std::string>
         return;
     }
     if (!EnsureWebSave()) return;
-    if (g.libraryFolders.empty()) {
-        SetWindowTextW(w.status, L"Add a library folder first (Library > Library folders...).");
-        return;
-    }
+    const std::wstring root = SaveRoot();
+    if (root.empty()) return;
     WebFetchRun run;
     for (const import::ImportPlanList& list : plan.lists) run.importLists.push_back({list.title, list.missing});
     run.links = plan.albumLinks;
-    run.libraryRoot = g.libraryFolders.front();
+    run.libraryRoot = root;
     run.dataDir = g.dataDir;
     run.cancel = &w.cancel;
     w.plan = std::move(plan);
@@ -392,13 +401,11 @@ void TrySave() {
         return;
     }
     if (!EnsureWebSave()) return;
-    if (g.libraryFolders.empty()) {
-        SetWindowTextW(w.status, L"Add a library folder first (Library > Library folders...).");
-        return;
-    }
+    const std::wstring root = SaveRoot();
+    if (root.empty()) return;
     WebFetchRun run;
     run.links = links;
-    run.libraryRoot = g.libraryFolders.front();
+    run.libraryRoot = root;
     run.dataDir = g.dataDir;
     run.cancel = &w.cancel;
     w.plan = import::ImportPlan{};
@@ -629,13 +636,11 @@ void ShowWebFetchLists(std::vector<WebFetchTrackList> lists) {
         return;
     }
     if (!EnsureWebSave()) return;
-    if (g.libraryFolders.empty()) {
-        SetWindowTextW(w.status, L"Add a library folder first (Library > Library folders...).");
-        return;
-    }
+    const std::wstring root = SaveRoot();
+    if (root.empty()) return;
     WebFetchRun run;
     for (WebFetchTrackList& list : lists) run.importLists.push_back(std::move(list));
-    run.libraryRoot = g.libraryFolders.front();
+    run.libraryRoot = root;
     run.dataDir = g.dataDir;
     run.cancel = &w.cancel;
     w.plan = import::ImportPlan{};

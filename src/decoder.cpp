@@ -166,6 +166,20 @@ std::unique_ptr<Decoder> OpenLooped(std::unique_ptr<Decoder> inner, int64_t loop
     return std::make_unique<LoopDecoder>(std::move(inner), ls, le, fadeFrom, total);
 }
 
+// A file that was deleted or uninstalled (a removed Steam game's folder, say) must not read as a
+// damaged one, so the file system is asked first and the stream is blamed only when it opens.
+const wchar_t* WhyFileWontOpen(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) {
+        const DWORD why = GetLastError();
+        return why == ERROR_FILE_NOT_FOUND || why == ERROR_PATH_NOT_FOUND ? L": the file isn't there anymore."
+                                                                         : L": the file can't be read.";
+    }
+    return !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !info.nFileSizeHigh && !info.nFileSizeLow
+               ? L": the file is empty."
+               : L": unsupported or damaged audio stream.";
+}
+
 // Opens the decoder for a library path. On failure `error` is set to a user-readable line and null
 // is returned. `fallbackRate` is a hint only; a decoder that knows its own rate ignores it.
 std::unique_ptr<Decoder> OpenDecoder(const std::wstring& path, unsigned fallbackRate, std::wstring& error) {
@@ -193,7 +207,7 @@ std::unique_ptr<Decoder> OpenDecoder(const std::wstring& path, unsigned fallback
     else if (ext == L"ac3") d = OpenAc3Decoder(path);
     else if (ext == L"eac3" || ext == L"ec3") d = OpenEac3Decoder(path);
     else if (ext == L"tta") d = OpenTtaDecoder(path);
-    else if (ext == L"mka") d = OpenMatroskaDecoder(path);
+    else if (ext == L"mka" || ext == L"webm") d = OpenMatroskaDecoder(path);
     else if (ext == L"ape") d = OpenApeDecoder(path);
     else if (ext == L"mpc" || ext == L"mp+" || ext == L"mpp") d = OpenMusepackDecoder(path);
     else if (ext == L"au" || ext == L"snd") d = OpenPcmDecoder(path);
@@ -228,13 +242,7 @@ std::unique_ptr<Decoder> OpenDecoder(const std::wstring& path, unsigned fallback
     }
     // A file type cordinal doesn't play itself may belong to a helper program (helpers.h).
     else if (HelperForExtension(ext)) return OpenHelperDecoder(path, error);
-    if (!d) {
-        WIN32_FILE_ATTRIBUTE_DATA info{};
-        bool empty = GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info) &&
-                     !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !info.nFileSizeHigh && !info.nFileSizeLow;
-        error = L"Couldn't play " + FileNameOf(path) +
-                (empty ? L": the file is empty." : L": unsupported or damaged audio stream.");
-    }
+    if (!d) error = L"Couldn't play " + FileNameOf(path) + WhyFileWontOpen(path);
     return d;
 }
 

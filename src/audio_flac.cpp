@@ -31,12 +31,14 @@ constexpr auto crc16Table = CrcTable<0x8005, 16>();
 // iteration instead of one. Derived on first use into .bss instead of being folded
 // into the image.
 using CrcSlices = std::array<std::array<uint16_t, 256>, 8>;
-CrcSlices crcSlices;
+const CrcSlices* crcSlices;
 // Two short Rice residuals share one byte lookup. Each entry holds the consumed
 // length and two unsigned nibbles; all three tables fit comfortably in L1.
-std::array<std::array<uint16_t,256>,3> riceGroups;
+using RiceGroups = std::array<std::array<uint16_t,256>,3>;
+const RiceGroups* riceGroups;
 void InitRiceGroups() {
     static const bool ready=[] {
+        auto* rg = new RiceGroups{};
         for (unsigned k=0;k<3;++k) for (unsigned prefix=0;prefix<256;++prefix) {
             unsigned at=0,count=0,packed=0,consumed=0;
             while (count<2 && at<8) {
@@ -48,8 +50,9 @@ void InitRiceGroups() {
                 if (v>15) break;
                 at+=k;packed|=v<<(count*4);++count;consumed=at;
             }
-            riceGroups[k][prefix]=count==2?(uint16_t)((packed<<4)|consumed):0;
+            (*rg)[k][prefix]=count==2?(uint16_t)((packed<<4)|consumed):0;
         }
+        riceGroups = rg;
         return true;
     }();
     (void)ready;
@@ -65,21 +68,24 @@ uint8_t Crc8(const uint8_t* p, size_t n) {
 namespace nativeaudio {
 uint16_t Crc16(const uint8_t* p, size_t n) {
     static const bool ready=[] {
-        crcSlices[0] = crc16Table;
+        auto* cs = new CrcSlices{};
+        (*cs)[0] = crc16Table;
         for (unsigned row = 1; row < 8; ++row)
             for (unsigned i = 0; i < 256; ++i) {
-                unsigned v = crcSlices[row - 1][i];
-                crcSlices[row][i] = (uint16_t)((v << 8) ^ crcSlices[0][v >> 8]);
+                unsigned v = (*cs)[row - 1][i];
+                (*cs)[row][i] = (uint16_t)((v << 8) ^ (*cs)[0][v >> 8]);
             }
+        crcSlices = cs;
         return true;
     }();
     (void)ready;
+    const auto& cs = *crcSlices;
     // Continues a table CRC v over n more bytes.
-    auto table = [](uint16_t v, const uint8_t* p, size_t n) {
+    auto table = [&cs](uint16_t v, const uint8_t* p, size_t n) {
         while (n >= 8) {
-            v = crcSlices[7][p[0] ^ (v >> 8)] ^ crcSlices[6][p[1] ^ (v & 255)] ^
-                crcSlices[5][p[2]] ^ crcSlices[4][p[3]] ^ crcSlices[3][p[4]] ^
-                crcSlices[2][p[5]] ^ crcSlices[1][p[6]] ^ crcSlices[0][p[7]];
+            v = cs[7][p[0] ^ (v >> 8)] ^ cs[6][p[1] ^ (v & 255)] ^
+                cs[5][p[2]] ^ cs[4][p[3]] ^ cs[3][p[4]] ^
+                cs[2][p[5]] ^ cs[1][p[6]] ^ cs[0][p[7]];
             p += 8; n -= 8;
         }
         while (n--) v = (uint16_t)((v << 8) ^ crc16Table[(v >> 8) ^ *p++]);
@@ -150,7 +156,7 @@ public:
     template<class T> __forceinline unsigned SmallRice(T* out,unsigned k) {
         if (available_<8) Fill();
         if (available_<8) return 0;
-        unsigned entry=riceGroups[k][cache_>>56];
+        unsigned entry=(*riceGroups)[k][cache_>>56];
         if (!entry) return 0;
         unsigned used=entry&15;cache_<<=used;available_-=used;
         unsigned a=(entry>>4)&15,b=(entry>>8)&15;
@@ -486,8 +492,19 @@ bool FlacDecoder::Open(File file, const std::wstring& path) {
         if (!media_.OpenOggFlac(path)) return false;
         packets_=true;
     }
+    // Some rippers and taggers put ID3v2 tags in front of "fLaC". The stream itself is untouched, so
+    // skip them (several can be stacked) the way the MP3 and TTA decoders do.
+    uint64_t base = 0;
+    while (!packets_) {
+        const uint8_t* id3 = file_.View(base, 10);
+        if (!id3 || memcmp(id3, "ID3", 3)) break;
+        if ((id3[6] | id3[7] | id3[8] | id3[9]) & 0x80) return false;
+        base += 10 + ((uint64_t)id3[6] << 21) + ((uint64_t)id3[7] << 14) + ((uint64_t)id3[8] << 7) + id3[9] +
+                ((id3[5] & 0x10) ? 10 : 0);
+        if (base >= file_.Size()) return false;
+    }
     auto view=[&](uint64_t offset,size_t size)->const uint8_t* {
-        if (!packets_) return file_.View(offset,size);
+        if (!packets_) return file_.View(base+offset,size);
         if (offset>media_.config.size() || size>media_.config.size()-offset) return nullptr;
         return media_.config.data()+offset;
     };
@@ -501,7 +518,7 @@ bool FlacDecoder::Open(File file, const std::wstring& path) {
         unsigned type = p[0] & 127, n = (unsigned)p[1] << 16 | (unsigned)p[2] << 8 | p[3];
         bool last = (p[0] & 128) != 0;
         at += 4;
-        uint64_t metadataSize=packets_?media_.config.size():file_.Size();
+        uint64_t metadataSize=packets_?media_.config.size():file_.Size()-base;
         if (at > metadataSize || n > metadataSize - at || type == 127 || (first && type != 0)) return false;
         if (type == 0) {
             if (!first || n != 34) return false;
@@ -520,14 +537,17 @@ bool FlacDecoder::Open(File file, const std::wstring& path) {
             if (!rate_ || bits_ < 4 || bits_ > 32) return false;
         } else if (type == 3) {
             if (n % 18) return false;
-            // At most one entry per roughly two seconds is needed; bound metadata memory.
+            // The seek table is only a hint. Editors that cut a track out of a longer rip often leave
+            // unresolved template points behind (offset 0, zero samples, past the end), so skip any point
+            // that can't be used rather than refusing the file, as libFLAC does. Seek checks each frame's
+            // header and CRC, so a wrong offset can't produce bad audio. At most one entry per roughly two
+            // seconds is kept to bound metadata memory.
             for (unsigned i = 0; i < n; i += 18) {
                 p = view(at + i, 18);
                 if (!p) return false;
                 uint64_t sample = U64(p, true), offset = U64(p + 8, true);
-                if (sample == UINT64_MAX) continue;
-                if ((!seek_.empty() && (sample <= seek_.back().sample || offset <= seek_.back().offset)) ||
-                    (total_ && sample >= total_)) return false;
+                if (sample == UINT64_MAX || !U16(p + 16, true) || (total_ && sample >= total_)) continue;
+                if (!seek_.empty() && (sample <= seek_.back().sample || offset <= seek_.back().offset)) continue;
                 if (seek_.empty() || sample - seek_.back().sample >= rate_ * 2ull) seek_.push_back({sample, offset});
             }
         }
@@ -554,9 +574,10 @@ bool FlacDecoder::Open(File file, const std::wstring& path) {
         total_=media_.skip+media_.valid;start_=offset_=0;
         return Frame() && (!media_.skip || Seek(0));
     }
-    start_ = offset_ = at;
-    if (at >= file_.Size()) return total_ == 0;
-    for (auto& point : seek_) { if (point.offset >= file_.Size() - start_) return false; point.offset += start_; }
+    start_ = offset_ = base + at;
+    if (start_ >= file_.Size()) return total_ == 0;
+    std::erase_if(seek_, [&](const Point& point) { return point.offset >= file_.Size() - start_; });
+    for (auto& point : seek_) point.offset += start_;
     if (seek_.empty() || seek_[0].sample != 0) seek_.insert(seek_.begin(), {0, start_});
     // A FLAC frame-size field is 24 bits. Unknown sizes use the full format bound,
     // mapping virtual pages only; physical/private working memory stays block-sized.

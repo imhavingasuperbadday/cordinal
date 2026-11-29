@@ -5,7 +5,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
-#include <fstream>
+#include <cstdio>
 #include <iterator>
 #include <optional>
 #include <span>
@@ -23,183 +23,8 @@ namespace {
 
 #include "device_tables.inc"
 
-// ---------------------------------------------------------------------------
-// Hardcoded artwork capability tables
-//
-// These mirror itdb_device.c: generations whose artwork layout is known get a
-// fixed set of formats, used when the device has no SysInfoExtended file.  The
-// fields left out of an initialiser keep the ArtworkFormat defaults, exactly as
-// the designated C initialisers did upstream.
-// ---------------------------------------------------------------------------
-
-constexpr ArtworkFormat kPhotoCoverArtFormats[] = {
-    {1017, 56, 56, ThumbFormat::Rgb565LE},
-    {1016, 140, 140, ThumbFormat::Rgb565LE},
-};
-
-constexpr ArtworkFormat kPhotoPhotoFormats[] = {
-    {1009, 42, 30, ThumbFormat::Rgb565LE},
-    {1015, 130, 88, ThumbFormat::Rgb565LE},
-    {1013, 220, 176, ThumbFormat::Rgb565BE90},
-    {1019, 720, 480, ThumbFormat::UyvyBE},
-};
-
-constexpr ArtworkFormat kNano1CoverArtFormats[] = {
-    {1031, 42, 42, ThumbFormat::Rgb565LE},
-    {1027, 100, 100, ThumbFormat::Rgb565LE},
-};
-
-constexpr ArtworkFormat kNano1PhotoFormats[] = {
-    {1032, 42, 37, ThumbFormat::Rgb565LE},
-    {1023, 176, 132, ThumbFormat::Rgb565BE},
-};
-
-constexpr ArtworkFormat kNano4CoverArtFormats[] = {
-    {1055, 128, 128, ThumbFormat::Rgb565LE},
-    {1068, 128, 128, ThumbFormat::Rgb565LE},
-    {1071, 240, 240, ThumbFormat::Rgb565LE},
-    {1074, 50, 50, ThumbFormat::Rgb565LE},
-    {1078, 80, 80, ThumbFormat::Rgb565LE},
-    {1084, 240, 240, ThumbFormat::Rgb565LE},
-};
-
-constexpr ArtworkFormat kNano4PhotoFormats[] = {
-    {1024, 320, 240, ThumbFormat::Rgb565LE},
-    {1066, 64, 64, ThumbFormat::Rgb565LE},
-    {1079, 80, 80, ThumbFormat::Rgb565LE},
-    // 1081 is a JPEG format that the thumbnails writer does not implement.
-    {1083, 240, 320, ThumbFormat::Rgb565LE},
-};
-
-constexpr ArtworkFormat kNano4ChapterImageFormats[] = {
-    {1071, 240, 240, ThumbFormat::Rgb565LE},
-};
-
-constexpr ArtworkFormat kNano5CoverArtFormats[] = {
-    {1056, 128, 128, ThumbFormat::Rgb565LE},
-    {1078, 80, 80, ThumbFormat::Rgb565LE},
-    {1073, 240, 240, ThumbFormat::Rgb565LE},
-    {1074, 50, 50, ThumbFormat::Rgb565LE},
-};
-
-constexpr ArtworkFormat kNano5PhotoFormats[] = {
-    {1087, 384, 384, ThumbFormat::Rgb565LE},
-    // 1081 is a JPEG format that the thumbnails writer does not implement.
-    {1079, 80, 80, ThumbFormat::Rgb565LE},
-    {1066, 64, 64, ThumbFormat::Rgb565LE},
-};
-
-constexpr ArtworkFormat kVideoCoverArtFormats[] = {
-    {1028, 100, 100, ThumbFormat::Rgb565LE},
-    {1029, 200, 200, ThumbFormat::Rgb565LE},
-};
-
-constexpr ArtworkFormat kVideoPhotoFormats[] = {
-    {1036, 50, 41, ThumbFormat::Rgb565LE},
-    {1015, 130, 88, ThumbFormat::Rgb565LE},
-    {1024, 320, 240, ThumbFormat::Rgb565LE},
-    {1019, 720, 480, ThumbFormat::UyvyBE},
-};
-
-constexpr ArtworkFormat kMobileCoverArtFormats[] = {
-    {2002, 50, 50, ThumbFormat::Rgb565BE},
-    {2003, 150, 150, ThumbFormat::Rgb565BE},
-};
-
-constexpr ArtworkFormat kTouch1CoverArtFormats[] = {
-    {3001, 256, 256, ThumbFormat::RecRgb555LE},
-    {3002, 128, 128, ThumbFormat::RecRgb555LE},
-    {3003, 64, 64, ThumbFormat::RecRgb555LE},
-    {3005, 320, 320, ThumbFormat::Rgb555LE},
-    {3006, 56, 56, ThumbFormat::Rgb555LE, 8192},    // pad data to  8192 bytes
-    {3007, 88, 88, ThumbFormat::Rgb555LE, 16384},   // pad data to 16384 bytes
-};
-
-constexpr ArtworkFormat kTouch1PhotoFormats[] = {
-    // The album list uses PHOTO_SMALL to represent a whole album; cropping
-    // fills the square completely.
-    {3004, 56, 55, ThumbFormat::Rgb555LE, 8192, true},
-    // Thumbnail view uses PHOTO_LARGE, 79x79 with a 4px white border on the
-    // right and bottom; cropping again fills the square.
-    {3011, 80, 79, ThumbFormat::Rgb555LE, 0, true},
-    {3009, 160, 120, ThumbFormat::Rgb555LE},
-    // PHOTO_TV_SCREEN: the device scales smaller thumbnails to fit, which
-    // matters for images taller than they are wide.
-    {3008, 640, 480, ThumbFormat::Rgb555LE},
-};
-
-// Also used for the 3rd generation nano.
-constexpr ArtworkFormat kClassicCoverArtFormats[] = {
-    {1061, 56, 56, ThumbFormat::Rgb565LE},  // officially 55x55 -- unverified
-    {1055, 128, 128, ThumbFormat::Rgb565LE},
-    {1068, 128, 128, ThumbFormat::Rgb565LE},
-    {1060, 320, 320, ThumbFormat::Rgb565LE},
-};
-
-// Also used for the 3rd generation nano.
-constexpr ArtworkFormat kClassicPhotoFormats[] = {
-    {1067, 720, 480, ThumbFormat::I420LE},
-    {1024, 320, 240, ThumbFormat::Rgb565LE},
-    {1066, 64, 64, ThumbFormat::Rgb565LE},
-};
-
-// Also used for the 3rd generation nano; these match the iPod video formats,
-// which the iPod labels "chapter images".
-constexpr ArtworkFormat kClassicChapterImageFormats[] = {
-    {1055, 128, 128, ThumbFormat::Rgb565LE},
-    {1029, 200, 200, ThumbFormat::Rgb565LE},
-};
-
-enum class ArtworkType : std::uint8_t { CoverArt, Photo, ChapterImage };
-
-struct Capabilities {
-    std::span<const ArtworkFormat> cover_art;
-    std::span<const ArtworkFormat> photo;
-    std::span<const ArtworkFormat> chapter_image;
-};
-
-template <std::size_t N>
-[[nodiscard]] constexpr std::span<const ArtworkFormat> formats_of(
-    const ArtworkFormat (&formats)[N]) noexcept {
-    return std::span<const ArtworkFormat>(formats, N);
-}
-
-[[nodiscard]] Capabilities hardcoded_capabilities(IpodGeneration generation) noexcept {
-    switch (generation) {
-        case IpodGeneration::Photo:
-            return {formats_of(kPhotoCoverArtFormats), formats_of(kPhotoPhotoFormats), {}};
-        case IpodGeneration::Video1:
-        case IpodGeneration::Video2:
-            return {formats_of(kVideoCoverArtFormats), formats_of(kVideoPhotoFormats), {}};
-        case IpodGeneration::Nano1:
-        case IpodGeneration::Nano2:
-            return {formats_of(kNano1CoverArtFormats), formats_of(kNano1PhotoFormats), {}};
-        case IpodGeneration::Nano3:
-        case IpodGeneration::Classic1:
-        case IpodGeneration::Classic2:
-        case IpodGeneration::Classic3:
-            return {formats_of(kClassicCoverArtFormats), formats_of(kClassicPhotoFormats),
-                    formats_of(kClassicChapterImageFormats)};
-        case IpodGeneration::Nano4:
-            return {formats_of(kNano4CoverArtFormats), formats_of(kNano4PhotoFormats),
-                    formats_of(kNano4ChapterImageFormats)};
-        case IpodGeneration::Nano5:
-            return {formats_of(kNano5CoverArtFormats), formats_of(kNano5PhotoFormats), {}};
-        case IpodGeneration::Touch1:
-        case IpodGeneration::Touch2:
-        case IpodGeneration::Touch3:
-        case IpodGeneration::Iphone1:
-        case IpodGeneration::Iphone2:
-        case IpodGeneration::Iphone3:
-            return {formats_of(kTouch1CoverArtFormats), formats_of(kTouch1PhotoFormats), {}};
-        case IpodGeneration::Mobile:
-            return {formats_of(kMobileCoverArtFormats), {}, {}};
-        default:
-            // Older iPods, shuffles and later touch devices have no hardcoded
-            // layout; they rely on SysInfoExtended.
-            return {};
-    }
-}
+// ArtworkDB and PhotoDB are stubbed in optional_stubs.cpp, so hardcoded artwork/photo tables
+// are omitted from the classic-sync subset.
 
 // ---------------------------------------------------------------------------
 // Serial number to model number mapping
@@ -209,8 +34,8 @@ template <std::size_t N>
 // ---------------------------------------------------------------------------
 
 struct SerialModel {
-    std::string_view serial;
-    std::string_view model_number;
+    char serial[4];
+    char model_number[5];
 };
 
 constexpr SerialModel kSerialToModel[] = {
@@ -377,65 +202,27 @@ constexpr SerialModel kSerialToModel[] = {
     return nullptr;
 }
 
-[[nodiscard]] std::span<const ArtworkFormat> extended_formats(const Device& device,
-                                                              ArtworkType type) noexcept {
-    if (device.sysinfo_extended == nullptr) {
-        return {};
-    }
-    const SysInfoExtended& extended = *device.sysinfo_extended;
-    switch (type) {
-        case ArtworkType::CoverArt:
-            return extended.artwork_formats;
-        case ArtworkType::Photo:
-            return extended.photo_formats;
-        case ArtworkType::ChapterImage:
-            return extended.chapter_image_formats;
-    }
-    return {};
-}
-
-// SysInfoExtended wins when present (even when it lists no formats, which
-// means the device supports none); otherwise the hardcoded table applies.
-[[nodiscard]] std::span<const ArtworkFormat> available_formats(const Device& device,
-                                                               ArtworkType type) noexcept {
-    if (device.sysinfo_extended != nullptr) {
-        return extended_formats(device, type);
-    }
-    const Capabilities capabilities = hardcoded_capabilities(device.ipod_info().generation);
-    switch (type) {
-        case ArtworkType::CoverArt:
-            return capabilities.cover_art;
-        case ArtworkType::Photo:
-            return capabilities.photo;
-        case ArtworkType::ChapterImage:
-            return capabilities.chapter_image;
-    }
-    return {};
-}
-
-[[nodiscard]] std::vector<ArtworkFormat> collect_formats(const Device& device,
-                                                         ArtworkType type) {
-    const std::span<const ArtworkFormat> formats = available_formats(device, type);
-    return {formats.begin(), formats.end()};
-}
-
-// Keep the public Device::cover_art_formats/photo_formats/chapter_image_formats
-// members in sync with the model and SysInfoExtended state.
 void refresh_capabilities(Device& device) {
-    device.cover_art_formats = collect_formats(device, ArtworkType::CoverArt);
-    device.photo_formats = collect_formats(device, ArtworkType::Photo);
-    device.chapter_image_formats = collect_formats(device, ArtworkType::ChapterImage);
+    device.cover_art_formats.clear();
+    device.photo_formats.clear();
+    device.chapter_image_formats.clear();
 }
 
-[[nodiscard]] std::optional<ByteOrder> probe_byte_order(const std::filesystem::path& file,
+[[nodiscard]] std::optional<ByteOrder> probe_byte_order(const gpod::fs::path& file,
                                                         std::string_view header) {
-    std::ifstream input(file, std::ios::binary);
+#ifdef _WIN32
+    std::FILE* input = nullptr;
+    _wfopen_s(&input, file.c_str(), L"rb");
+#else
+    std::FILE* input = std::fopen(file.c_str(), "rb");
+#endif
     if (!input) {
         return std::nullopt;
     }
     std::array<char, 4> buffer{};
-    input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-    if (input.gcount() != static_cast<std::streamsize>(buffer.size())) {
+    const std::size_t got = std::fread(buffer.data(), 1, buffer.size(), input);
+    std::fclose(input);
+    if (got != buffer.size()) {
         return std::nullopt;
     }
     const std::string_view magic(buffer.data(), buffer.size());
@@ -452,7 +239,7 @@ void refresh_capabilities(Device& device) {
 // itdb_device_autodetect_endianess() reads the database magic rather than
 // trusting the mount path; iPhone dumps name their directory
 // ".../iTunes/iTunes_Control" with a reversed byte order.
-[[nodiscard]] ByteOrder detect_byte_order(const std::filesystem::path& mountpoint) {
+[[nodiscard]] ByteOrder detect_byte_order(const gpod::fs::path& mountpoint) {
     if (mountpoint.empty()) {
         return ByteOrder::Little;
     }
@@ -488,7 +275,7 @@ std::optional<StorageInfo> Device::storage_info() const {
         return std::nullopt;
     }
     std::error_code error;
-    const std::filesystem::space_info space = std::filesystem::space(mountpoint, error);
+    const gpod::fs::space_info space = gpod::fs::space(mountpoint, error);
     if (error) {
         return std::nullopt;
     }
@@ -542,17 +329,11 @@ IpodInfo Device::ipod_info() const {
     return kIpodInfoTable[1];
 }
 
-bool Device::supports_artwork() const {
-    return !available_formats(*this, ArtworkType::CoverArt).empty();
-}
+bool Device::supports_artwork() const { return false; }
 
-bool Device::supports_chapter_image() const {
-    return !available_formats(*this, ArtworkType::ChapterImage).empty();
-}
+bool Device::supports_chapter_image() const { return false; }
 
-bool Device::supports_photo() const {
-    return !available_formats(*this, ArtworkType::Photo).empty();
-}
+bool Device::supports_photo() const { return false; }
 
 bool Device::supports_video() const {
     switch (ipod_info().generation) {
@@ -732,7 +513,7 @@ void Device::set_sysinfo(std::string field, std::string value) {
     refresh_capabilities(*this);
 }
 
-void Device::set_mountpoint(const std::filesystem::path& path) {
+void Device::set_mountpoint(const gpod::fs::path& path) {
     mountpoint = path;
     if (path.empty()) {
         musicdirs = 0;

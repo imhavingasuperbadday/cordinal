@@ -15,20 +15,21 @@ namespace {
 using namespace nativeaudio;
 using namespace cord;
 
-// Slice-by-8 tables for the zlib CRC-32, derived on first use.
-std::array<std::array<uint32_t, 256>, 8> crcTable;
-void InitCrc() {
-    static const bool ready = [] {
+// Slice-by-8 tables for the zlib CRC-32, heap-allocated on first use.
+using CrcTable = std::array<std::array<uint32_t, 256>, 8>;
+const CrcTable& CordCrcTable() {
+    static const CrcTable* const tablePtr = [] {
+        auto* t = new CrcTable{};
         for (uint32_t i = 0; i < 256; ++i) {
             uint32_t c = i;
             for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1)));
-            crcTable[0][i] = c;
+            (*t)[0][i] = c;
         }
-        for (int t = 1; t < 8; ++t)
-            for (uint32_t i = 0; i < 256; ++i) crcTable[t][i] = (crcTable[t - 1][i] >> 8) ^ crcTable[0][crcTable[t - 1][i] & 255];
-        return true;
+        for (int s = 1; s < 8; ++s)
+            for (uint32_t i = 0; i < 256; ++i) (*t)[s][i] = ((*t)[s - 1][i] >> 8) ^ (*t)[0][(*t)[s - 1][i] & 255];
+        return t;
     }();
-    (void)ready;
+    return *tablePtr;
 }
 
 // The baseline predictor for Reconstruct: 64-bit integer sums over the samples themselves.
@@ -89,7 +90,6 @@ private:
 // Walks the chunks: INFO must come first, INDX before AUDI, and the block sizes INDX lists must
 // add up to AUDI exactly.
 bool CordDecoder::Open(File file) {
-    InitCrc();
     file_ = std::move(file);
     file_.Sequential();
     const uint64_t size = file_.Size();
@@ -115,12 +115,15 @@ bool CordDecoder::Open(File file) {
     }
     if (!info || !audio) return false;
     const uint64_t blocks = info_.Blocks();
-    if (indexBytes != blocks * 4) return false;
-    offsets_.assign(1, audio);
+    constexpr uint64_t kMaxCordBlocks = 16ull << 20;
+    if (blocks > kMaxCordBlocks || (indexBytes & 3) != 0 || indexBytes / 4 != blocks) return false;
+    offsets_.clear();
+    offsets_.reserve((size_t)blocks + 1);
+    offsets_.push_back(audio);
     if (blocks && !(p = file_.View(index, (size_t)indexBytes))) return false;
     for (uint64_t i = 0; i < blocks; ++i) {
         const uint32_t n = Le32(p + i * 4);
-        if (n < 8) return false;  // a CRC and the decisions' length at least
+        if (n < 8 || n > audio + audioBytes - offsets_.back()) return false;  // a CRC and the decisions' length at least
         offsets_.push_back(offsets_.back() + n);
     }
     if (offsets_.back() != audio + audioBytes) return false;
@@ -350,7 +353,7 @@ private:
 uint32_t cord::Crc32(const uint8_t* p, size_t n) { return ~Crc32Update(~0u, p, n); }
 
 uint32_t cord::Crc32Update(uint32_t c, const uint8_t* p, size_t n) {
-    InitCrc();
+    const auto& crcTable = CordCrcTable();
     for (; n >= 8; p += 8, n -= 8) {
         const uint32_t a = c ^ Le32(p), b = Le32(p + 4);
         c = crcTable[7][a & 255] ^ crcTable[6][(a >> 8) & 255] ^ crcTable[5][(a >> 16) & 255] ^ crcTable[4][a >> 24] ^

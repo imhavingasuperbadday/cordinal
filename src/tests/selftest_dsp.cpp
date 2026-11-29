@@ -2269,4 +2269,29 @@ void TestEffects() {
     for (float s : withCrush) crushPeak = std::isfinite(s) ? std::max(crushPeak, std::fabs(s)) : 2;
     Check(withCrush.size() == sine.size() && withCrush != sine && crushPeak < 0.97f,
           L"BITCRUSH through the renderer changes the sound and stays under the limiter's ceiling (peak %.3f)", crushPeak);
+
+    // Switching Reverb from a larger preset (Hall) to a smaller one (Room) mid-block must update
+    // its delay-line mask so it never reads/writes past lines_ and stays finite.
+    {
+        Reverb rev;
+        rev.Configure({ReverbPreset::Hall, 0.5f}, rate);
+        auto buf = tone(440, 0.5, 0.1);
+        rev.Process(buf.data(), buf.size() / 2);
+        rev.Configure({ReverbPreset::Room, 0.5f}, rate);
+        auto big = tone(440, 0.5, 0.2);  // 9600 frames: spans the 30 ms duck + rebuild + >4096 frames
+        rev.Process(big.data(), big.size() / 2);
+        bool allFinite = std::all_of(big.begin(), big.end(), [](float v) { return std::isfinite(v); });
+        Check(allFinite, L"REVERB preset switch from Hall to Room mid-block stays in bounds and finite");
+    }
+
+    // NaN frames must not poison PeakLimiter's gain computer past its lookahead delay.
+    {
+        auto buf = tone(1000, 0.5, 0.2);
+        buf[200] = std::numeric_limits<float>::quiet_NaN();
+        PeakLimiter lim;
+        lim.Configure(rate, 0);
+        lim.Process(buf.data(), buf.size() / 2);
+        bool limFinite = std::all_of(buf.begin() + 2000, buf.end(), [](float v) { return std::isfinite(v); });
+        Check(limFinite, L"DSP PeakLimiter skips NaN in TruePeakLevel without poisoning later output");
+    }
 }

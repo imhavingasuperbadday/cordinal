@@ -315,4 +315,7 @@ private:
     uint64_t value_ = 0;
 };
 
+// Shared standard/URL-safe Base64 decoding.
+std::string DecodeBase64(std::string_view in);
+
 }  // namespace online

@@ -44,6 +44,12 @@ void SetRating(const std::vector<TrackId>& ids, uint8_t rating);
 // Makes every selected track a favorite, or clears them all when they all are one; the library
 // is marked dirty so the choice is saved beside the ratings and play counts.
 void ToggleFavorites(const std::vector<TrackId>& ids);
+// Always play after: what a row menu pairs for `selected` (from -> to; kNone when it pairs nothing),
+// its menu items, and the commands that set or clear a pairing (app_playlists.cpp).
+struct FollowUpPair { TrackId from = kNone, to = kNone; };
+FollowUpPair FollowUpPairFor(const std::vector<TrackId>& selected);
+void AppendFollowUpItems(HMENU m, const std::vector<TrackId>& selected);
+void ApplyFollowUp(bool clear);
 HMENU RatingMenu();
 void BrowserValues(TrackId id, BrowseField field, std::vector<StringPool::Handle>& out);
 void FilterLibrary(std::vector<TrackId>& items);
@@ -102,7 +108,12 @@ void UpdateInboxTab();
 void AcceptInbox(const std::vector<TrackId>& ids);
 void RemoveMissingTracks();
 void ShowLibraryFolders();
+// The question queued when a startup scan finds a Steam game uninstalled (WM_APP_UNINSTALLED_GAMES).
+void AskRemoveUninstalledGames();
 std::wstring MusicFolder();
+// Where downloads, rips and Organize put new music: the first library folder outside Steam's
+// game installs, or empty when every library folder is a Steam one.
+std::wstring SaveFolder();
 void LoadLibrarySettings();
 void SaveLibrarySettings();
 bool PathIsUnder(const std::wstring& path, const std::wstring& dir);

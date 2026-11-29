@@ -2,6 +2,7 @@
 // without SaveState: changes must already be on disk before the application exits.
 #include "selftest_common.h"
 
+#include "battery.h"
 #include "metadata_fetch.h"
 
 namespace {
@@ -1092,6 +1093,79 @@ void TestTweaks(const std::wstring& scratch) {
         Check(offByDefault && kept && !g.gpuDrawing,
               L"drawing with the graphics card starts off, and the choice persists both ways");
     } else Check(false, L"View preferences includes Draw with the graphics card");
+    if (const Tweak* wedge = FindTweak("view.volume_wedge")) {
+        const auto savedTheme = g.themeMode;
+        const ViewSize savedSize = g.size;
+        const int savedVol = g.volumePercent;
+        const bool savedSwVol = g.softwareVolume;
+        SetTweak(*wedge, 1); g.volumeWedge = false; LoadPreferences();
+        const bool kept = g.volumeWedge && IniRead(L"Window", L"VolumeWedge", L"") == L"1";
+        g.themeMode = ThemeMode::Dark; g.size = ViewSize::Normal; ApplyTheme(); Layout();
+        EnableWindow(g.volume, TRUE);
+        SendMessageW(g.volume, TBM_SETPOS, TRUE, 50);
+        RECT client{}; GetClientRect(g.volume, &client);
+        HDC dc = CreateCompatibleDC(nullptr);
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), client.right, -client.bottom, 1, 32, BI_RGB};
+        void* pixels = nullptr;
+        HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+        HGDIOBJ old = bitmap ? SelectObject(dc, bitmap) : nullptr;
+        bool thumbHit = false, rightWedgeHit = false, leftEmptyHit = false;
+        if (dc && bitmap) {
+            SendMessageW(g.volume, WM_PRINTCLIENT, (WPARAM)dc, PRF_CLIENT);
+            int inset = std::min<int>(S(ui::kSliderInset), std::max(0L, (client.right - 1) / 2));
+            int cy = client.bottom / 2;
+            int cx = inset + (int)std::lround(0.5 * (client.right - 2 * inset));
+            int wh = std::min<int>(S(11), std::max(4, (int)client.bottom - S(6)));
+            int yBot = cy + wh / 2, yTop = yBot - wh;
+            thumbHit = GetPixel(dc, cx, cy) == Ref(P().accent);
+            rightWedgeHit = GetPixel(dc, client.right - inset - 2, yBot - 2) != ControlBg(g.volume);
+            leftEmptyHit = GetPixel(dc, inset + 2, yTop + 1) == ControlBg(g.volume);
+        }
+        if (old) SelectObject(dc, old);
+        if (bitmap) DeleteObject(bitmap);
+        if (dc) DeleteDC(dc);
+        SendMessageW(g.volume, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(client.right - S(ui::kSliderInset), client.bottom / 2));
+        SendMessageW(g.volume, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(client.right - S(ui::kSliderInset), client.bottom / 2));
+        SendMessageW(g.volume, WM_LBUTTONUP, 0, MAKELPARAM(client.right - S(ui::kSliderInset), client.bottom / 2));
+        const int endPos = (int)SendMessageW(g.volume, TBM_GETPOS, 0, 0);
+        SendMessageW(g.volume, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(S(ui::kSliderInset), client.bottom / 2));
+        SendMessageW(g.volume, WM_LBUTTONUP, 0, MAKELPARAM(S(ui::kSliderInset), client.bottom / 2));
+        const bool dragged = endPos == 100 && SendMessageW(g.volume, TBM_GETPOS, 0, 0) == 0 && GetCapture() != g.volume;
+        SetTweak(*wedge, 0); g.volumeWedge = true; LoadPreferences();
+        g.themeMode = savedTheme; g.size = savedSize; ApplyTheme(); Layout();
+        g.softwareVolume = savedSwVol; SetVolumePercent(savedVol);
+        testlog::Cases cases;
+        cases.Add(wedge->def == 0 && !wcscmp(TweakPage(*wedge), L"View"), L"default/page");
+        cases.Add(kept, L"persist");
+        cases.Add(thumbHit, L"thumb");
+        cases.Add(rightWedgeHit, L"right-wedge");
+        cases.Add(leftEmptyHit, L"left-empty");
+        cases.Add(dragged, L"drag");
+        Check(cases.Passed(),
+              L"wedge volume slider starts off, persists, draws a rising wedge with a block handle and drags%ls",
+              cases.failed.c_str());
+    } else Check(false, L"View preferences includes Wedge volume slider");
+    if (const Tweak* power = FindTweak("view.battery_status")) {
+        SetTweak(*power, 0); g.batteryStatus = true; LoadPreferences();
+        const bool keptOff = !g.batteryStatus && IniRead(L"Window", L"BatteryStatus", L"") == L"0";
+        SetTweak(*power, 1); g.batteryStatus = false; LoadPreferences();
+        const bool keptOn = g.batteryStatus;
+        // The line itself: out-of-range levels dropped, a nameless device named, repeats and long names cut.
+        const std::wstring one = battery::Format({{L"WH-1000XM4", 80}});
+        const std::wstring many = battery::Format({{L"WH-1000XM4", 80}, {L"", 55}, {L"WH-1000XM4", 79},
+                                                   {L"Speaker", 101}, {L"Speaker", -1},
+                                                   {std::wstring(40, L'x'), 5}});
+        testlog::Cases cases;
+        cases.Add(power->def == 1 && !wcscmp(TweakPage(*power), L"View"), L"default/page");
+        cases.Add(keptOff && keptOn, L"persist");
+        cases.Add(one == L"WH-1000XM4 battery 80%", L"one");
+        cases.Add(many == L"WH-1000XM4 battery 80%  \x2022  Headphones battery 55%  \x2022  " +
+                          std::wstring(31, L'x') + L"\x2026 battery 5%", L"many");
+        cases.Add(battery::Format({}).empty(), L"none");
+        Check(cases.Passed(), L"battery levels in the status bar start on, persist, and format each device once%ls",
+              cases.failed.c_str());
+    } else Check(false, L"View preferences includes Battery levels in the status bar");
     {
         // The rows for features that had no registry entry: layout parts and the two library sizes
         // apply to the session at once (startup defaults approves them), while speed, Apollo's
@@ -1669,8 +1743,12 @@ void TestCustomThemeColors() {
     if (lightAccent && darkAccent) {
         SetTweak(*lightAccent, 0x1E64B4);
         SetTweak(*darkAccent, 0x4DA3FF);
-        const bool bothSet = ThemePalette(ThemeMode::Light).accent == 0x1E64B4 &&
-                             ThemePalette(ThemeMode::Dark).accent == 0x4DA3FF &&
+        const Palette lightP = ThemePalette(ThemeMode::Light);
+        const Palette darkP = ThemePalette(ThemeMode::Dark);
+        // Light mode's accent2 darkens the accent; Dark mode's lightens it.
+        const bool accent2Order = (lightP.accent2 & 0xFF) < (lightP.accent & 0xFF) &&
+                                  (darkP.accent2 & 0xFF) >= (darkP.accent & 0xFF);
+        const bool bothSet = lightP.accent == 0x1E64B4 && darkP.accent == 0x4DA3FF && accent2Order &&
                              LightPalette().accent != 0x1E64B4 && DarkPalette().accent != 0x4DA3FF;
         OnCommand(IDM_THEME_RESET_LIGHT, 0, nullptr);
         const bool lightResetOnly = !HasCustomThemeColors(false) && ThemePalette(ThemeMode::Light).accent == LightPalette().accent &&

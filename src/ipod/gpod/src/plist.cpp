@@ -6,13 +6,12 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <iterator>
 #include <optional>
 #include <string>
 #include <utility>
 
 #include "gpod/error.hpp"
+#include "gpod/io.hpp"
 
 namespace gpod::plist {
 namespace {
@@ -928,21 +927,12 @@ Value parse(std::span<const std::uint8_t> data) {
     return parse_xml(std::string_view(reinterpret_cast<const char*>(data.data()), data.size()));
 }
 
-Value parse_file(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        fail(ErrorCode::NotFound, "plist: cannot open '" + path.string() + "'");
-    }
-    const std::string content((std::istreambuf_iterator<char>(input)),
-                              std::istreambuf_iterator<char>());
-    if (!input.eof() && input.fail()) {
-        fail(ErrorCode::Io, "plist: cannot read '" + path.string() + "'");
-    }
-    return parse(std::span<const std::uint8_t>(
-        reinterpret_cast<const std::uint8_t*>(content.data()), content.size()));
+Value parse_file(const gpod::fs::path& path) {
+    const gpod::Bytes content = gpod::read_file(path);
+    return parse(content);
 }
 
-bool try_parse_file(const std::filesystem::path& path, Value& out) noexcept {
+bool try_parse_file(const gpod::fs::path& path, Value& out) noexcept {
     try {
         out = parse_file(path);
         return true;

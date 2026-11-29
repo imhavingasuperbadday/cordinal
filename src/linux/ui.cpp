@@ -126,7 +126,6 @@ SDL_Texture* g_disc = nullptr;  // the cover's disc art, when its album has some
 TrackId g_coverFor = kNone, g_coverWanted = kNone;
 std::string g_coverFile;  // g_coverFor's encoded image, saved for MPRIS
 double g_coverHue = -1;  // the cover's hue (CoverHue), which the player's background takes on
-std::vector<uint32_t> g_coverPixels;
 int g_coverWidth = 0, g_coverHeight = 0;
 uint32_t g_lastRebuild = 0;
 size_t g_sourceCount = 0;  // active tab's tracks before the search
@@ -161,7 +160,8 @@ void FlattenMenu(const std::vector<MenuItem>& items, const std::string& path, st
 std::vector<PaletteCommand> MenuCommands() {
     std::vector<PaletteCommand> out;
     g_paletteItems.clear();
-    for (int m : BarMenus()) FlattenMenu(BarMenu(m), Plain(ui::kMenuBar[m]), out);
+    // Every command, whatever Essentials menus leave in the bar.
+    for (int m : BarMenus()) FlattenMenu(FullBarMenu(m), Plain(ui::kMenuBar[m]), out);
     // The commands only keys and the palette reach, under the menu they belong to, as on Windows
     // (app_keys.cpp, ExtraCommands).
     std::vector<MenuItem> extras(5);
@@ -370,20 +370,27 @@ void SetCover(CoverImage* image) {
     g_coverFile = image->file;
     g_coverHue = image->width > 0 ? CoverHue(image->rgba.data(), (size_t)image->width * image->height, false) : -1;
     MprisSetArt(image->id, image->file);
-    g_coverPixels.clear();
-    g_coverWidth = image->width > 0 ? image->width : 0;
-    g_coverHeight = image->width > 0 ? image->height : 0;
+    g_coverWidth = g_coverHeight = 0;
     if (image->width > 0) {
-        const size_t n = (size_t)image->width * image->height;
-        g_coverPixels.resize(n);
-        for (size_t i = 0; i < n; ++i) {
-            const uint8_t* s = &image->rgba[i * 4];
-            g_coverPixels[i] = (uint32_t)s[0] << 16 | (uint32_t)s[1] << 8 | s[2];
-        }
-        g_cover = SDL_CreateTexture(g.renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, image->width, image->height);
-        if (g_cover) {
-            SDL_UpdateTexture(g_cover, nullptr, image->rgba.data(), image->width * 4);
+        // ARGB, so the cover's change to the next one can read the pixels back (CoverPixels)
+        // instead of keeping a second copy of them.
+        g_cover = SDL_CreateTexture(g.renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, image->width, image->height);
+        void* pixels = nullptr;
+        int pitch = 0;
+        if (g_cover && SDL_LockTexture(g_cover, nullptr, &pixels, &pitch)) {
+            auto* d = (uint32_t*)pixels;
+            const size_t n = (size_t)image->width * image->height;
+            for (size_t i = 0; i < n; ++i) {
+                const uint8_t* s = &image->rgba[i * 4];
+                d[i] = (uint32_t)s[3] << 24 | (uint32_t)s[0] << 16 | (uint32_t)s[1] << 8 | s[2];
+            }
+            SDL_UnlockTexture(g_cover);
             SDL_SetTextureScaleMode(g_cover, SDL_SCALEMODE_LINEAR);
+            g_coverWidth = image->width;
+            g_coverHeight = image->height;
+        } else if (g_cover) {
+            SDL_DestroyTexture(g_cover);
+            g_cover = nullptr;
         }
     }
     if (image->discWidth > 0) {
@@ -395,6 +402,14 @@ void SetCover(CoverImage* image) {
         }
     }
     g.redraw = true;
+}
+
+const uint32_t* CoverPixels() {
+    void* pixels = nullptr;
+    int pitch = 0;
+    if (!g_cover || !g_coverWidth || !SDL_LockTexture(g_cover, nullptr, &pixels, &pitch)) return nullptr;
+    SDL_UnlockTexture(g_cover);  // a software texture: the words stay where they are
+    return (const uint32_t*)pixels;
 }
 
 std::string CoverFileFor(TrackId id) { return id != kNone && id == g_coverFor ? g_coverFile : std::string(); }
@@ -452,9 +467,86 @@ void Render() {
     g.redraw = false;
 }
 
+namespace {
+
+enum PartSlot { kPartBand, kPartStatus, kPartRow };
+
+bool Overlaps(const Rect& a, const Rect& b) {
+    return a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0 && a.x < b.R() && b.x < a.R() && a.y < b.B() && b.y < a.B();
+}
+
+// Whether the clock's parts are all that changes: nothing else animates or shows the time, no
+// dialog, menu or drag is up, and nothing drawn after the band or the status bar overlaps them.
+bool ClockPartsOnly() {
+    if (g.settings.gpuDrawing || MiniActive() || LightweightHidesWindow() || AlternateMode() || L.player.w <= 0) return false;
+    if (g.settings.theme == ThemeMode::Foobar || g.settings.theme == ThemeMode::Apollo) return false;
+    if (g_drag != Drag::None || g.searchFocused || !g_popups.empty() || g_folders.open || g_recent.open || g_aboutOpen ||
+        g_web.open || g_exclude.open || PanelOpen() || StartupReviewOpen())
+        return false;
+    if (PointsChipAnimating() || LyricsShown() || GamesAnimating() || ListWindAnimating() || CoverFading() || PauseFading() ||
+        (FountainStyleShown() && FountainAppearance().motion) || g_timeFieldShown)
+        return false;
+    if (UiAnimating() && !SeekAnimationOnly()) return false;
+    if (!g.message.empty() && SDL_GetTicks() < g.messageUntil + 300) return false;
+    if (g.chapterTrack == g.playing && !g.chapters.empty()) return false;  // the subtitle names the chapter
+    for (const Rect& r : {L.menuBar, L.quickBar, L.layoutBar, L.visuals[0], L.visuals[1], L.status})
+        if (Overlaps(L.player, r)) return false;
+    for (const Rect& r : {L.menuBar, L.quickBar, L.layoutBar})
+        if (Overlaps(L.status, r)) return false;
+    if (g.settings.layout.points && (Overlaps(L.player, L.chip) || Overlaps(L.status, L.chip))) return false;
+    return true;
+}
+
+// Draws `r` as part `slot` of the window. `draw` must cover all of it: what was there isn't kept.
+template <typename Draw> bool DrawPart(int slot, const Rect& r, Draw&& draw) {
+    // Fill's pixels: the floor at the origin and the ceiling at the far edge.
+    const int x0 = (int)std::floor(r.x), y0 = (int)std::floor(r.y);
+    SDL_Rect want{x0, y0, (int)std::ceil(r.R()) - x0, (int)std::ceil(r.B()) - y0}, part;
+    if (want.w <= 0 || want.h <= 0 || !SDL_BeginWindowPart(g.window, slot, &want, &part)) return false;
+    SDL_SetRenderClipRect(g.renderer, &part);
+    draw();
+    SDL_SetRenderClipRect(g.renderer, nullptr);
+    SDL_UpdateWindowSurfaceRects(g.window, &part, 1);
+    return true;
+}
+
+bool RenderParts(bool clock) {
+    if (!ClockPartsOnly()) return false;
+    const Palette p = CurrentPalette();
+    if (!DrawPart(kPartBand, L.player, [&] { DrawBand(p); })) return false;
+    if (!clock) return true;  // the seek bar's frame between the clock's
+    if (L.status.h > 0 && !DrawPart(kPartStatus, L.status, [&] { DrawStatus(p); })) return false;
+    PlayingStrip& s = g_playingStrip;
+    if (s.valid && g.playing != kNone) {
+        const int played = ui::PlayedWidth((int)s.row.w, g.engine.Position(), TrackDuration());
+        if (played < s.drawn) return false;  // went back: only a whole frame takes the old underline away
+        if (played > s.drawn) {
+            // The underline is an opaque fill from the row's left edge, so the part is all of it.
+            Rect line{s.row.x, s.row.B() - S(2), (float)played, S(2)};
+            const float cx0 = (float)s.clip.x, cy0 = (float)s.clip.y;
+            const float x0 = std::max(line.x, cx0), y0 = std::max(line.y, cy0);
+            const float x1 = std::min(line.R(), cx0 + (float)s.clip.w), y1 = std::min(line.B(), cy0 + (float)s.clip.h);
+            if (x1 > x0 && y1 > y0) {
+                const Rect shown{x0, y0, x1 - x0, y1 - y0};
+                if (!DrawPart(kPartRow, shown, [&] { Fill(shown, p.playing); })) return false;
+            }
+            s.drawn = played;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool g_clockDue = false;
+
+bool RenderClock() { return RenderParts(true); }
+
 // The live seek bar's 60 Hz frame: the rest of the software backbuffer is still the last full frame,
-// so copy just this rectangle to the window instead of letting SDL update all of it.
+// so copy just this rectangle to the window instead of letting SDL update all of it. Where the window
+// can draw parts on their own, the band is one, and the window's pixels can go back meanwhile.
 void RenderSeek() {
+    if (RenderParts(false)) return;
     if (!SDL_WindowFrameKept(g.window)) {  // the window's pixels were given back: the whole frame, once
         Render();
         return;
@@ -554,7 +646,8 @@ void OnPeaksReady(uint32_t request) {
     }
     if (!g.settings.waveform || g_wave.track == kNone || !request || request != g_wave.request) return;
     g_wave.ready = RequestPeaks(g_wave.track, g_wave.peaks, g_wave.request);
-    g.redraw = true;
+    g_clockDue = true;  // the waveform is in the seek bar: the band redraws, as for the clock
+    if (g_wave.ready) MemoryWorkDone();  // decoding the whole song brought in code and its file
 }
 
 void OpenTrackMenu(float x, float y) { OpenRowMenu(x, y); }

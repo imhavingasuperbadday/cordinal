@@ -3,6 +3,7 @@
 // the total; the walk explains it, so a regression names what grew instead of only how much.
 #define WIN32_LEAN_AND_MEAN
 #include "memory_report.h"
+#include "sort.h"
 #include "packed_image.h"
 
 #include <windows.h>
@@ -23,11 +24,18 @@ struct Region {
 };
 
 // Heap blocks counted by exact size: a cache of covers shows up as many blocks of one size, a buffer
-// as one large block, strings as many small ones. Open addressing in storage reserved beforehand.
+// as one large block, strings as many small ones. Open addressing in storage reserved beforehand,
+// outside the heaps being measured: a heap block for it would be counted in `heaps` and listed among
+// the player's own largest allocations.
 struct SizeCounts {
-    std::vector<std::pair<size_t, size_t>> slots = std::vector<std::pair<size_t, size_t>>(8192);
+    static constexpr size_t kSlots = 8192;
+    std::pair<size_t, size_t>* slots = static_cast<std::pair<size_t, size_t>*>(
+        VirtualAlloc(nullptr, kSlots * sizeof(std::pair<size_t, size_t>), MEM_COMMIT, PAGE_READWRITE));
+    ~SizeCounts() { if (slots) VirtualFree(slots, 0, MEM_RELEASE); }
+    bool Ready() const { return slots != nullptr; }
     void Add(size_t size) {
-        for (size_t i = (size * 0x9E3779B97F4A7C15ull) >> 51, probes = 0; probes < slots.size(); ++probes, i = (i + 1) % slots.size()) {
+        if (!slots) return;
+        for (size_t i = (size * 0x9E3779B97F4A7C15ull) >> 51, probes = 0; probes < kSlots; ++probes, i = (i + 1) % kSlots) {
             auto& slot = slots[i];
             if (slot.second && slot.first != size) continue;
             slot.first = size;
@@ -108,7 +116,11 @@ std::wstring ModuleName(uintptr_t base) {
 
 double Mb(size_t bytes) { return bytes / 1048576.0; }
 
+bool g_mediaControls = false;
+
 }  // namespace
+
+void ReportMediaControls(bool started) { g_mediaControls = started; }
 
 MemoryReport TakeMemoryReport() {
     MemoryReport r;
@@ -123,9 +135,10 @@ MemoryReport TakeMemoryReport() {
     threadBases.reserve(512);
     SizeCounts sizes;
     HeapBases(heapBases, r.heapInUse, sizes);
-    for (const auto& slot : sizes.slots)
-        if (slot.second) r.topBlocks.push_back(slot);
-    std::sort(r.topBlocks.begin(), r.topBlocks.end(),
+    if (sizes.Ready())
+        for (size_t i = 0; i < SizeCounts::kSlots; ++i)
+            if (sizes.slots[i].second) r.topBlocks.push_back(sizes.slots[i]);
+    SortObjects(r.topBlocks.begin(), r.topBlocks.end(),
               [](const auto& a, const auto& b) { return a.first * a.second > b.first * b.second; });
     if (r.topBlocks.size() > 10) r.topBlocks.resize(10);
     r.threads = ThreadBases(threadBases);
@@ -134,8 +147,8 @@ MemoryReport TakeMemoryReport() {
         r.coldChunks = cold.chunks, r.coldResident = cold.resident, r.coldDecodes = cold.decodes;
         r.coldEvictions = cold.evictions, r.coldBytes = cold.residentBytes;
     }
-    std::sort(heapBases.begin(), heapBases.end());
-    std::sort(threadBases.begin(), threadBases.end());
+    SortObjects(heapBases.begin(), heapBases.end());
+    SortObjects(threadBases.begin(), threadBases.end());
 
     std::vector<Region> regions;
     MEMORY_BASIC_INFORMATION info{};
@@ -193,7 +206,7 @@ MemoryReport TakeMemoryReport() {
     }
     VirtualFree(list, 0, MEM_RELEASE);
     for (auto& [base, size] : libraries) r.topLibraries.emplace_back(ModuleName(base), size);
-    std::sort(r.topLibraries.begin(), r.topLibraries.end(),
+    SortObjects(r.topLibraries.begin(), r.topLibraries.end(),
               [](const auto& a, const auto& b) { return a.second > b.second; });
     if (r.topLibraries.size() > 8) r.topLibraries.resize(8);
     return r;
@@ -258,6 +271,7 @@ std::wstring FormatMemoryReport(const MemoryReport& r) {
     for (const auto& [size, count] : r.topBlocks)
         add(L"  %6.2f MB  %zu x %zu bytes\n", Mb(size * count), count, size);
     add(L"committed %.2f MB, working set %.2f MB\n", Mb(r.privateBytes), Mb(r.workingSet));
+    out += g_mediaControls ? L"media controls: started\n" : L"media controls: not started\n";
     return out;
 }
 

@@ -229,11 +229,12 @@ void StartResolve(const online::SearchTrack& track, ResolveAction action) {
     if (s.shuttingDown) return;
     const bool isAlbum = action == ResolveAction::SaveAlbum;
     if (isAlbum && track.album.empty()) return;
+    const std::wstring saveRoot = SaveFolder();
     const bool wantSavePermanent =
-        action == ResolveAction::SaveToLibrary || (online::Config().searchSave == 1 && !g.libraryFolders.empty());
-    if ((action == ResolveAction::SaveToLibrary || isAlbum) && g.libraryFolders.empty()) {
-        ShowMessage(isAlbum ? L"Add a library folder first, so the album has somewhere to stay."
-                            : L"Add a library folder first, so the song has somewhere to stay.");
+        action == ResolveAction::SaveToLibrary || (online::Config().searchSave == 1 && !saveRoot.empty());
+    if ((action == ResolveAction::SaveToLibrary || isAlbum) && saveRoot.empty()) {
+        ShowMessage(isAlbum ? L"Add a library folder outside Steam first, so the album has somewhere to stay."
+                            : L"Add a library folder outside Steam first, so the song has somewhere to stay.");
         return;
     }
 
@@ -297,7 +298,7 @@ void StartResolve(const online::SearchTrack& track, ResolveAction action) {
     job->searchTrack = track;
     wchar_t tag[48]{};
     swprintf_s(tag, L"\\preview\\%llu-%u", GetTickCount64(), ++s.previewSeq);
-    job->root = wantSavePermanent ? g.libraryFolders.front() : g.dataDir + tag;
+    job->root = wantSavePermanent ? saveRoot : g.dataDir + tag;
     job->dataDir = wantSavePermanent ? g.dataDir : g.dataDir + L"\\preview";
     job->cancel = std::make_shared<online::Cancel>();
     job->target = g.hwnd;

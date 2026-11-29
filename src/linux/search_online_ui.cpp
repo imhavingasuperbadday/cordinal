@@ -7,6 +7,7 @@
 #include "discover_ui.h"
 #include "panels.h"
 #include "radio_ui.h"
+#include "steam.h"
 #include "text.h"
 #include "ui_internal.h"
 #include "webfetch.h"
@@ -215,10 +216,11 @@ void MarkRowSaved(const WebTrack& wt, TrackId id) {
 
 void StartResolve(const online::SearchTrack& track, ResolveAction action) {
     if (s.shuttingDown) return;
+    const std::wstring saveRoot = FirstSaveFolder(g.settings.folders);
     const bool wantSavePermanent =
-        action == ResolveAction::SaveToLibrary || (online::Config().searchSave == 1 && !g.settings.folders.empty());
-    if (action == ResolveAction::SaveToLibrary && g.settings.folders.empty()) {
-        ShowMessage(L"Add a library folder first, so the song has somewhere to stay.");
+        action == ResolveAction::SaveToLibrary || (online::Config().searchSave == 1 && !saveRoot.empty());
+    if (action == ResolveAction::SaveToLibrary && saveRoot.empty()) {
+        ShowMessage(L"Add a library folder outside Steam first, so the song has somewhere to stay.");
         return;
     }
 
@@ -265,7 +267,7 @@ void StartResolve(const online::SearchTrack& track, ResolveAction action) {
 
     const std::wstring previewRoot = g.dataDir + L"/preview";
     const std::wstring targetDir = wantSavePermanent
-                                       ? g.settings.folders.front()
+                                       ? saveRoot
                                        : previewRoot + L"/search-" + std::to_wstring(++s.previewSeq);
     const std::wstring dataDir = wantSavePermanent ? g.dataDir : previewRoot;
 
@@ -302,8 +304,8 @@ void StartResolve(const online::SearchTrack& track, ResolveAction action) {
 
 void StartAlbumSave(const online::SearchTrack& track) {
     if (s.shuttingDown || track.album.empty()) return;
-    if (g.settings.folders.empty()) {
-        ShowMessage(L"Add a library folder first, so the album has somewhere to stay.");
+    if (FirstSaveFolder(g.settings.folders).empty()) {
+        ShowMessage(L"Add a library folder outside Steam first, so the album has somewhere to stay.");
         return;
     }
     if (s.albumWorkerBusy.load()) {

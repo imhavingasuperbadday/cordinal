@@ -59,6 +59,8 @@ void LayoutLibrary(HDWP& dwp, RECT r, bool show) {
     if (OnlineSearchWindow()) ShowWindow(OnlineSearchWindow(), onlineSearch ? SW_SHOWNA : SW_HIDE);
     if (!show || canvas) ReleaseGroupArt();
     g.splitRect = {};
+    g.sideSplitRect = {};
+    SetQuickFilterRect({});
     if (!show) return;
     // The measurements are shared with the Linux port (ui_spec.h).
     int pad = S(normal ? std::clamp(l.pad, 0, 16) : ui::kPad), x0 = r.left, W = r.right - r.left,
@@ -83,11 +85,17 @@ void LayoutLibrary(HDWP& dwp, RECT r, bool show) {
     int lyricsW = std::min(LyricsPanelWidth(), W / 2), nextW = upNext ? std::min(S(sideMax), W / 2) : 0;
     if (int sideW = std::max(lyricsW, nextW)) {
         bool left = normal && l.panelsLeft;
+        const int gap = normal ? S(5) : 0;
         int sx = left ? x0 : (int)r.right - sideW, split = lyricsW && nextW ? yL + (bottom - yL) / 2 : bottom;
         if (nextW) place(UpNextPanel(), sx, yL, sideW, split - yL);
         if (lyricsW) place(lyrics, sx, nextW ? split : yL, sideW, bottom - (nextW ? split : yL));
-        if (left) x0 += sideW;
-        W -= sideW;
+        if (normal) {
+            int dx = left ? x0 + sideW : sx - gap;
+            g.sideSplitRect = {dx, yL, dx + gap, bottom};
+            g.dividers.push_back({dx + gap / 2, yL, dx + gap / 2 + 1, bottom});
+        }
+        if (left) x0 += sideW + gap;
+        W = std::max(0, W - sideW - gap);
     }
     if (radio) {
         place(RadioView(), x0, yL, W, bottom - yL);
@@ -100,6 +108,12 @@ void LayoutLibrary(HDWP& dwp, RECT r, bool show) {
         vx += bw + S(4);
     }
     if (library) yL += S(ui::kViewRow);
+    if (library && g.quickFilters) {
+        SetQuickFilterRect({x0, yL, x0 + W, yL + S(ui::kQuickFilterRowHeight)});
+        yL += S(ui::kQuickFilterRowHeight);
+    } else {
+        SetQuickFilterRect({});
+    }
     if (browser) {
         int h = std::clamp(S(g.browserHeight), S(60), std::max(S(60), bottom - yL - S(120)));
         int px = 0;
@@ -264,7 +278,7 @@ void Layout() {
             LayoutLibrary(dwp, {0, y + large + S(6), W, bottom}, true);
         } else {
             // The normal window: the player docked where the layout says, around the Library.
-            int top = g.layoutBar ? S(ui::kLayoutBarHeight) : 0;
+            int top = (g.layoutBar ? S(ui::kLayoutBarHeight) : 0) + (g.quickBar ? S(ui::kQuickBarHeight) : 0);
             if (FoobarMode()) LayoutFoobar(dwp, {0, top, W, bottom});
             else if (ApolloMode()) LayoutApollo(dwp, {0, top, W, bottom});
             else LayoutNormal(dwp, {0, top, W, bottom});

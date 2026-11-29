@@ -325,6 +325,9 @@ bool InitText(SDL_Renderer* renderer, float scale, const Theme& theme) {
         fonts::Match match;
         if (FindFont(pattern, &match)) addFallback(match);
     }
+    // The index of every installed face (about 600 KB with 600 fonts) only serves the lookups
+    // above. The next InitText, after a theme or scale change, reads it back from its disk cache.
+    fonts::Reload();
     return true;
 }
 
@@ -337,6 +340,15 @@ bool UiSymbolsAvailable() {
 }
 
 void ClearTextCache() { g_cache.clear(); }
+
+void ReleaseTextCaches() {
+    ClearAtlas();  // pages of 4 MiB, resident in every row a glyph landed in
+    decltype(g_slots)().swap(g_slots);
+    decltype(g_cache)().swap(g_cache);
+    for (auto& f : g_fonts)
+        if (f) f->ReleaseCaches();
+    for (auto& f : g_fallbacks) f->ReleaseCaches();
+}
 
 void ShutdownText() {
     ClearTextCache();

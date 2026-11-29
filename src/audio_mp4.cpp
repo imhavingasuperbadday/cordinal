@@ -12,7 +12,7 @@ using Bytes = std::span<const uint8_t>;
 // Four-character box/codec type as an integer, plus big-endian field reads for the format.
 constexpr uint32_t Tag(const char* p) { return uint32_t(uint8_t(p[0]))<<24 | uint32_t(uint8_t(p[1]))<<16 | uint32_t(uint8_t(p[2]))<<8 | uint8_t(p[3]); }
 uint32_t Be(const uint8_t* p) { return U32(p,true); }
-struct Box { uint32_t tag; Bytes bytes; };
+struct Box { uint32_t tag; Bytes bytes; size_t headerSize = 8; };
 // Read one box from the front of `list`, advancing past it. Size 1 selects a 64-bit length.
 bool Next(Bytes& list,Box& box) {
     if (list.size() < 8) return false;
@@ -20,7 +20,7 @@ bool Next(Bytes& list,Box& box) {
     if (n == 1) { if (list.size() < 16) return false; n = U64(list.data()+8,true); head = 16; }
     if (!n) n = list.size();
     if (n < head || n > list.size()) return false;
-    box = {Be(list.data()+4),list.subspan(head,(size_t)n-head)};
+    box = {Be(list.data()+4),list.subspan(head,(size_t)n-head),head};
     list = list.subspan((size_t)n); return true;
 }
 // First child box of the given type, or empty; Path() walks a nested tag sequence.
@@ -169,6 +169,11 @@ bool ReadFragments(PacketFile& out,Bytes track,Bytes movie) {
                     if (runFlags&4) at3+=4;
                     const size_t stride=4*(((runFlags>>8)&1)+((runFlags>>9)&1)+((runFlags>>10)&1)+((runFlags>>11)&1));
                     if (r.size()<at3 || count>8000000 || (count && stride && count>(r.size()-at3)/stride)) return false;
+                    if (!ours && stride==0) {
+                        if (count && (!defDuration || !defSize || defSize>16*1024*1024)) return false;
+                        cursor+=(uint64_t)count*defSize;
+                        continue;
+                    }
                     for (uint32_t i=0;i<count;++i) {
                         uint32_t duration=defDuration,bytes=defSize;
                         if (runFlags&0x100) { duration=Be(r.data()+at3); at3+=4; }
@@ -230,7 +235,7 @@ bool Track(PacketFile& out,Bytes track,Bytes movie,uint32_t movieScale,Fragments
     // The whole sample description box, header included: a rewrite copies it as it is,
     // so the codec setup stays exactly what the source stated.
     if (capture) {
-        const uint8_t* head=entry.bytes.data()-(U32(entry.bytes.data()-4,true)==1?16:8);
+        const uint8_t* head=entry.bytes.data()-entry.headerSize;
         capture->sampleDesc.assign(head,entry.bytes.data()+entry.bytes.size());
     }
 
@@ -416,8 +421,9 @@ bool ReadMp4Fragments(const std::wstring& path, Mp4Fragments& out, std::wstring&
     // compressed audio this rewrite could copy; save must fall back, not break the file.
     {
         const std::vector<uint8_t>& desc=cap.sampleDesc;
-        unsigned version=U16(desc.data()+16,true);
-        size_t children=8+28+(version==1?16:version==2?36:0);
+        const size_t headSize=(desc.size()>=16 && Be(desc.data())==1)?16u:8u;
+        const unsigned version=desc.size()>=headSize+10?U16(desc.data()+headSize+8,true):0;
+        size_t children=headSize+28+(version==1?16:version==2?36:0);
         if (children>desc.size()) children=desc.size();
         Bytes kids{desc.data()+children,desc.size()-children};
         Box k{};

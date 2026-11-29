@@ -49,7 +49,7 @@ void ChooseImportFolder() {
 void ChooseFiles() {
     auto request = NewPathImport();
     if (!request) return;
-    static const SDL_DialogFileFilter filter{"Audio files", "flac;mp3;m4a;mp4;aac;ogg;oga;opus;wav;aiff;aif;wv;ape;mka;mpc;cord;cue;m3u;m3u8;pls"};
+    static const SDL_DialogFileFilter filter{"Audio files", "flac;mp3;m4a;mp4;aac;ogg;oga;opus;wav;aiff;aif;wv;ape;mka;webm;mpc;cord;cue;m3u;m3u8;pls"};
     std::string music = MusicFolder();
     SDL_ShowOpenFileDialog(FilesChosen, request.release(), g.window, &filter, 1, music.c_str(), true);
 }

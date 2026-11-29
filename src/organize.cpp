@@ -4,6 +4,7 @@
 // their tracks with the results.
 #include "organize.h"
 
+#include "archive.h"
 #include "cue.h"
 #include "titleformat.h"
 #include "textcase.h"
@@ -34,9 +35,13 @@ bool IsImage(const std::wstring& path) {
 
 // Removes `dir` and its parents while they are empty, stopping at any folder in `keep`.
 void RemoveEmptyFolders(std::wstring dir, const std::vector<std::wstring>& keep) {
+    auto norm = [](std::wstring p) {
+        while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+        return textcase::Path(p);
+    };
     while (dir.size() > 3) {
-        std::wstring lower = textcase::Path(dir);
-        if (std::any_of(keep.begin(), keep.end(), [&](const std::wstring& k) { return textcase::Path(k) == lower; })) return;
+        std::wstring lower = norm(dir);
+        if (std::any_of(keep.begin(), keep.end(), [&](const std::wstring& k) { return norm(k) == lower; })) return;
         if (!RemoveDirectoryW(dir.c_str())) return;  // not empty (or not ours to remove)
         dir = DirectoryOf(dir);
     }
@@ -126,13 +131,25 @@ std::vector<OrganizeMove> PlanOrganize(const std::vector<TrackId>& ids, const st
             plan.push_back(std::move(m));
             continue;
         }
+        if (IsArchiveMember(m.from)) {
+            m.skip = L"inside an archive";
+            plan.push_back(std::move(m));
+            continue;
+        }
         std::vector<std::wstring> parts = PatternParts(id, pattern);
         std::wstring ext = ExtOf(m.from), dir = root;
         for (size_t i = 0; i + 1 < parts.size(); ++i) dir += parts[i] + kPathSep;
         std::wstring name = parts.back();
-        // Stay under MAX_PATH: shorten the file name first.
+        // Stay under MAX_PATH: shorten the file name first without splitting a surrogate pair
+        // or leaving trailing dots/spaces (invalid on Windows).
         size_t budget = 250 - std::min<size_t>(250, dir.size() + ext.size() + 6);
-        if (name.size() > budget) name.resize(std::min(name.size(), std::max<size_t>(budget, 8)));
+        if (name.size() > budget) {
+            size_t cut = std::min(name.size(), std::max<size_t>(budget, 8));
+            if (cut > 0 && name[cut - 1] >= 0xD800 && name[cut - 1] <= 0xDBFF) --cut;
+            name.resize(cut);
+            while (!name.empty() && (name.back() == L' ' || name.back() == L'.')) name.pop_back();
+            if (name.empty()) name = L"_";
+        }
         m.to = dir + name + L"." + ext;
         if (textcase::Path(m.to) == textcase::Path(m.from)) {
             m.skip = L"already in place";
@@ -162,7 +179,7 @@ OrganizeResult ExecuteOrganize(const std::vector<OrganizeMove>& plan, const std:
     OrganizeResult r;
     SHCreateDirectoryExW(nullptr, logDir.c_str(), nullptr);
     SYSTEMTIME st;
-    GetLocalTime(&st);
+    GetSystemTime(&st);
     static std::atomic<unsigned> serial{0};
     wchar_t name[96];
     swprintf_s(name, L"%c%04u%02u%02u-%02u%02u%02u-%03u-%010u-%010u.log", kPathSep, st.wYear, st.wMonth, st.wDay,
@@ -206,10 +223,10 @@ OrganizeResult ExecuteOrganize(const std::vector<OrganizeMove>& plan, const std:
             destsBySource[textcase::Path(DirectoryOf(m.from))].push_back(DirectoryOf(m.to));
             sourceCase[textcase::Path(DirectoryOf(m.from))] = DirectoryOf(m.from);
         } else {
-            // Nothing reached the destination (a partial cross-volume copy is kept in the log so
-            // the user can still undo it).
+            // Drop the undo entry whenever nothing of ours reached the destination, including when
+            // another program created m.to first (keeping it would let Undo move that unrelated file).
             DWORD error = GetLastError();
-            if (!Exists(m.to)) TruncateLog(log, logBefore);
+            if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS || !Exists(m.to)) TruncateLog(log, logBefore);
             r.failed.emplace_back(m.from, ErrorText(error));
             destsBySource[textcase::Path(DirectoryOf(m.from))].push_back(L"");
         }
@@ -247,7 +264,7 @@ OrganizeResult ExecuteOrganize(const std::vector<OrganizeMove>& plan, const std:
                 }
                 if (!MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH)) {
                     DWORD error = GetLastError();
-                    if (!Exists(to)) TruncateLog(log, logBefore);
+                    if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS || !Exists(to)) TruncateLog(log, logBefore);
                     r.failed.emplace_back(from, ErrorText(error));
                 }
             }

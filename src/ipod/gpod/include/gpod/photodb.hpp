@@ -14,7 +14,7 @@
 #define GPOD_PHOTODB_HPP
 
 #include <cstddef>
-#include <filesystem>
+#include "gpod/path.hpp"
 #include <map>
 #include <memory>
 #include <optional>
@@ -41,7 +41,7 @@ namespace gpod {
 // photos read from the device untouched.  Encoding uses the device's photo
 // formats, so a database whose device description has none keeps those pixels
 // in memory and writes them on the first save that has a format available.
-[[nodiscard]] std::unique_ptr<PhotoDb> parse_photodb(const std::filesystem::path& mountpoint);
+[[nodiscard]] std::unique_ptr<PhotoDb> parse_photodb(const gpod::fs::path& mountpoint);
 void write_photodb(PhotoDb& photodb);
 
 // Photo albums (itdb_photoalbum.c).  New albums get album_type 2 ("normal
@@ -72,7 +72,7 @@ void photodb_photoalbum_unlink(PhotoAlbum& album);
                                          std::optional<std::size_t> pos = std::nullopt,
                                          int rotation = 0);
 [[nodiscard]] Artwork* photodb_add_photo(PhotoDb& db,
-                                         const std::filesystem::path& filename,
+                                         const gpod::fs::path& filename,
                                          std::optional<std::size_t> pos = std::nullopt,
                                          int rotation = 0);
 [[nodiscard]] Artwork* photodb_add_photo_from_data(

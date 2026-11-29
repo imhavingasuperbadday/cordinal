@@ -11,7 +11,6 @@
 #include <d2d1.h>
 #include <dwrite.h>
 
-#include <list>
 #include <span>
 
 namespace app::lv {
@@ -38,6 +37,8 @@ struct Album {
     int editions = 0;
     TrackId artTrack = kNone;
     std::wstring canonicalTitle;
+    uint32_t maxAdded = 0, totalPlays = 0, ratingSum = 0, ratedCount = 0;
+    Codec codec = Codec::Unknown;
 };
 
 // An album artist tile: their albums (indices into v.albums) and total track count.
@@ -57,10 +58,10 @@ struct Item {
     int index;       // album, artist or section letter
 };
 
-// A cached Direct2D cover bitmap plus its node in the LRU list, so eviction is O(1).
+// A cached Direct2D cover bitmap plus a monotonic use stamp for LRU eviction.
 struct Bitmap {
     ComPtr<ID2D1Bitmap> bmp;
-    std::list<uint64_t>::iterator lru;
+    uint64_t used = 0;
     size_t bytes = 0;
     ULONGLONG missAt = 0;  // when "no art" was cached; a new cover.jpg should not stay hidden
     double hue = -1;       // the cover's hue (CoverHue), which an open album's panel is washed with
@@ -98,14 +99,14 @@ struct LibView {
     TrackId anchorTrack = kNone;
 
     // Hover: item index, and the part under the mouse.
-    int hoverItem = -1, hoverRow = -1;
+    int hoverItem = -1, hoverRow = -1, hoverAction = -1;
     bool hoverPlay = false, hoverClose = false;
     bool tracking = false;
 
     ThumbLoader loader;
     bool loaderStarted = false;
     std::unordered_map<uint64_t, Bitmap> bitmaps;  // cover identity ^ size -> bitmap
-    std::list<uint64_t> lru;                       // bitmap keys, most recently used first
+    uint64_t useTick = 0;
     size_t bitmapBytes = 0;
 
     bool busyDrawn = false;     // the last paint drew a busy spinner
@@ -146,6 +147,8 @@ inline D2D1_COLOR_F Mix(Rgb a, Rgb b, float t) {
     return D2D1::ColorF(ca.r + (cb.r - ca.r) * t, ca.g + (cb.g - ca.g) * t, ca.b + (cb.b - ca.b) * t);
 }
 
+constexpr int kPanelActions = 4;  // Play, Play next, Queue, Shuffle
+D2D1_RECT_F PanelActionRect(const Item& it, int action);
 void AssignPool(std::wstring& out, StringPool::Handle h);
 void AppendPool(std::wstring& out, StringPool::Handle h);
 const std::wstring& AlbumTitle(const Album& a);

@@ -4,6 +4,7 @@
 // re-decodes the audio after each step to prove the edit left the samples bit-identical.
 #include "tagwriter.h"
 
+#include "audio_encode.h"
 #include "decoder.h"
 #include "reference_audio.h"
 #include "library.h"
@@ -402,9 +403,15 @@ int TestTagWriterFlacOgg(const std::wstring& fixtures, const std::wstring& scrat
         if (ok) { files.push_back(out); prepared = true; }
     }
     copies.Add(prepared, L"a FLAC without padding");
-    Ready(copies.Passed(), L"scratch copies of the FLAC, Ogg and Opus fixtures and a FLAC without padding "
+    std::wstring webmErr;
+    std::atomic<bool> noCancel = false;
+    const std::wstring webmCopy = dir + L"\\sine.webm";
+    const bool webmReady = EncodeWebm(fixtures + L"\\media\\sine.wav", webmCopy, 128, noCancel, webmErr);
+    copies.Add(webmReady, L"sine.webm " + webmErr);
+    if (webmReady) files.push_back(webmCopy);
+    Ready(copies.Passed(), L"scratch copies of the FLAC, Ogg, Opus and WebM fixtures and a FLAC without padding "
                            L"are prepared");
-    TestTagWriterFiles(files, log, L"tag writing: FLAC, Ogg and Opus", true);
+    TestTagWriterFiles(files, log, L"tag writing: FLAC, Ogg, Opus and WebM", true);
     DeleteTestFolder(dir);
     return testlog::Failures() - before;
 }

@@ -117,6 +117,62 @@ inline constexpr const wchar_t* kMenuBar[] = {L"&File", L"&Edit", L"&Playback", 
                                               L"La&yout", L"&Help"};
 constexpr int kViewMenu = 5, kLayoutMenu = 6, kHelpMenu = 7;  // their places in kMenuBar
 
+// Preferences > View > Menus > Essentials: what the menu bar keeps, by plain label (no '&', no
+// shortcut). Every essential command sits directly in its menu, so a submenu named here stays whole
+// and any other submenu goes. The Layout menu is left as it is, and Cancel items aren't listed: Windows
+// adds them after trimming, beside a command still shown, and Linux keeps any "Cancel ..." item. The rest
+// stays in the command palette with its shortcut. Both ports trim by this one list.
+// One string of '\0'-separated labels rather than an array of pointers, which would cost a pointer
+// and a relocation per label.
+inline constexpr char kEssentialMenuItems[] =
+    // File
+    "Add files...\0Import folder once...\0Open playlist file...\0Save playlist as...\0Preferences...\0Exit\0"
+    // Edit ("Run" holds the tools of the helpers you turned on)
+    "Undo\0Redo\0Select all\0Remove\0Keep only selected tracks\0Clear playlist\0Search\0Edit tags...\0"
+    "Favorite\0Run\0"
+    // Playback ("Output" is the Linux port's shared/exclusive choice)
+    "Play / Pause\0Stop\0Mute\0Previous\0Next\0Shuffle\0Repeat off\0Repeat playlist\0Repeat track\0"
+    "Stop after current\0ReplayGain\0Equalizer...\0Headphones and device settings...\0Output\0"
+    // Playlist
+    "New playlist\0Rename playlist\0Close playlist\0Reveal playing track\0Add selection to playlist\0"
+    "Add auto-playlist from a pack\0"
+    // Library
+    "Library folders...\0Rescan folders\0Watch imported folders\0Add everything in the Inbox\0"
+    "Forget missing files...\0"
+    // View ("Start on login" and "Show on the top bar" are the Linux port's)
+    "Theme\0Group tracks by album\0Lightweight mode\0Always on top\0Command palette...\0Start on login\0"
+    "Show on the top bar\0"
+    // Help
+    "About cordinal\0";
+
+// Calls `f` with each label of kEssentialMenuItems.
+template <class F> constexpr void ForEachEssentialMenuItem(F&& f) {
+    for (const char* item = kEssentialMenuItems; *item; ++item) {
+        f(item);
+        while (*item) ++item;
+    }
+}
+
+// Whether Essentials keeps the item with this label (char or wchar_t, ASCII compared): a plain label,
+// or with `menuText` a menu item's own text, whose '&' marks are skipped and whose shortcut after a tab
+// is ignored ("&Add files...\tCtrl+O").
+// Plain loops rather than lambdas: those compiled to four out-of-line functions.
+template <class Char> constexpr const Char* MatchMenuLabel(const Char* p, const char* item, bool menuText) {
+    for (; *item; ++item, ++p) {  // where `p` stops matching `item`, or null
+        if (menuText && *p == '&' && p[1]) ++p;
+        if (*p != (Char)*item) return nullptr;
+    }
+    return p;
+}
+template <class Char> constexpr bool EssentialMenuItem(const Char* label, bool menuText = false) {
+    for (const char* item = kEssentialMenuItems; *item;) {
+        const Char* end = MatchMenuLabel(label, item, menuText);
+        if (end && (!*end || (menuText && *end == '\t'))) return true;
+        while (*item++) {}
+    }
+    return false;
+}
+
 // Layout > Start from a preset: the built-in arrangements, written as a pack's layout.ini writes one
 // (packs.h ParseIni; a part a preset leaves out keeps its default), so both platforms read one list.
 // The index is the preset's offset from IDM_LAYOUT_PRESET_BASE, so entries are only ever appended.
@@ -155,9 +211,84 @@ inline constexpr MovedCommand kMovedToLayoutMenu[] = {
     {L"view>lyrics panel", L"layout>show>lyrics panel"},
     {L"view>up next", L"layout>up next"},
 };
-// Layout > Save this layout keeps up to this many of your own, "My layout 1" to "My layout 8". Each is
-// saved in the same words on one line, ';' standing for the line breaks.
+// Layout > Save this layout keeps up to this many of your own, "My layout 1" to "My layout 8" (or a
+// descriptive workspace name when saved). Each is saved on one line, ';' standing for line breaks.
 constexpr int kSavedLayouts = 8;
+
+// Customizable Quick Top Bar (optional slim bar above the player/library). Users pin built-in
+// widgets (by id), "|" dividers, or any menu command ("cmd:Playback > Equalizer...").
+constexpr int kQuickBarHeight = 30;
+struct QuickBarWidget {
+    const char* id;
+    const char* label;
+    const char* menuPath;  // empty when handled directly (e.g. theme toggle)
+};
+inline constexpr QuickBarWidget kQuickBarWidgets[] = {
+    {"favorite",   "\xE2\x99\xA5 Favorite", "Edit > Favorite"},
+    {"equalizer",  "EQ",                    "Playback > Equalizer..."},
+    {"replaygain", "RG",                    "Playback > ReplayGain > Enabled"},
+    {"lyrics",     "Lyrics",                "Layout > Show > Lyrics panel"},
+    {"up_next",    "Up next",               "Layout > Up next"},
+    {"browser",    "Browser",               "Layout > Show > Column browser"},
+    {"radio",      "Like this",             "Playback > Keep playing like this"},
+    {"shuffle",    "Shuffle",               "Playback > Shuffle"},
+    {"stop_after", "Stop after",            "Playback > Stop after current"},
+    {"theme",      "Theme",                 ""},
+    {"mini",       "Mini",                  "Layout > Mini player"},
+    {"palette",    "Commands",              "View > Command palette..."},
+    {"search",     "Search",                "Edit > Search"},
+    {"layout_bar", "Customize",             "Layout > Customize layout bar"},
+};
+inline constexpr const char* kDefaultQuickBarItems =
+    "favorite,equalizer,replaygain,|,lyrics,up_next,browser,|,theme,palette,layout_bar";
+inline constexpr const char* kEmptyQuickBar = "-";
+
+inline constexpr const QuickBarWidget* FindQuickBarWidget(const char* id, size_t len) {
+    for (const QuickBarWidget& w : kQuickBarWidgets) {
+        size_t i = 0;
+        while (i < len && w.id[i] && w.id[i] == id[i]) ++i;
+        if (i == len && !w.id[i]) return &w;
+    }
+    return nullptr;
+}
+
+template <class F> constexpr void ForEachQuickBarToken(const char* csv, F&& f) {
+    if (!csv || !*csv) csv = kDefaultQuickBarItems;
+    if (csv[0] == '-' && csv[1] == '\0') return;
+    const char* p = csv;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && *p != ',') ++p;
+        const char* end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) --end;
+        if (end > start) f(start, (size_t)(end - start));
+        if (*p == ',') ++p;
+    }
+}
+
+// Library visual views' sort order (Albums and Albums & Tracks), shared by Windows and Linux.
+enum class AlbumSort : unsigned char { Artist = 0, Album, YearDesc, AddedDesc, PlaysDesc, RatingDesc, Random, Count };
+inline constexpr const char* kAlbumSortNames[] = {
+    "Artist A\xE2\x80\x93Z", "Album A\xE2\x80\x93Z", "Year (newest)", "Recently added",
+    "Most played", "Highest rated", "Random wall",
+};
+
+// Optional one-click quick filter pills for the Library tab (maps straight to inline search syntax).
+constexpr int kQuickFilterRowHeight = 28;
+struct QuickFilterDef {
+    const char* label;
+    const char* query;
+};
+inline constexpr QuickFilterDef kQuickFilters[] = {
+    {"All",            ""},
+    {"Favorites",      "favorite:yes"},
+    {"Unplayed",       "played:never"},
+    {"Recently added", "added:30d"},
+    {"Lossless",       "format:lossless"},
+    {"4\xE2\x98\x85+", "rating:>=4"},
+};
 
 // The normal window, in pixels at 96 DPI. The player band runs across the top: the handle, the
 // transport and order buttons, the elapsed time, the waveform seek bar, the remaining time and the

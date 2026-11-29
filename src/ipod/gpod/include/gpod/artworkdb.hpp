@@ -16,7 +16,7 @@
 #ifndef GPOD_ARTWORKDB_HPP
 #define GPOD_ARTWORKDB_HPP
 
-#include <filesystem>
+#include "gpod/path.hpp"
 
 #include "gpod/model.hpp"
 
@@ -37,7 +37,7 @@ void read_artworkdb(Itdb& itdb);
 // Same, for an explicit file.  The byte order is taken from the mhfd header
 // rather than from Itdb::device, because a reversed header identifies a
 // big-endian database on its own.
-void read_artworkdb_file(Itdb& itdb, const std::filesystem::path& filename);
+void read_artworkdb_file(Itdb& itdb, const gpod::fs::path& filename);
 
 // Rewrite iPod_Control/Artwork/ArtworkDB for @itdb, creating the Artwork
 // directory when needed.  Tracks without thumbnails lose their mhii_link.
@@ -57,7 +57,7 @@ void materialize_artwork_thumbnails(Itdb& itdb);
 // are numbered from 0x64 in track order, and identical artwork within one album
 // shares a single record when the device supports sparse artwork.  Thumbnail
 // items without an ArtworkFormat are skipped because they cannot be described.
-void write_artworkdb_file(Itdb& itdb, const std::filesystem::path& filename);
+void write_artworkdb_file(Itdb& itdb, const gpod::fs::path& filename);
 
 }  // namespace gpod
 

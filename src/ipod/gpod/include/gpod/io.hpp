@@ -7,7 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
+#include "gpod/path.hpp"
 #include <span>
 #include <string>
 #include <string_view>
@@ -19,9 +19,9 @@ namespace gpod {
 
 using Bytes = std::vector<std::uint8_t>;
 
-[[nodiscard]] Bytes read_file(const std::filesystem::path& path);
-void write_file(const std::filesystem::path& path, std::span<const std::uint8_t> data);
-void write_file_atomic(const std::filesystem::path& path,
+[[nodiscard]] Bytes read_file(const gpod::fs::path& path);
+void write_file(const gpod::fs::path& path, std::span<const std::uint8_t> data);
+void write_file_atomic(const gpod::fs::path& path,
                        std::span<const std::uint8_t> data);
 
 class ByteReader {

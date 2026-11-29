@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cwchar>
 #include <map>
+#include <mutex>
 #include <thread>
 
 namespace {
@@ -82,7 +83,7 @@ struct Record {
 std::string JsonEscape(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 8);
-    for (unsigned char c : s) {
+    for (unsigned char c : ToUtf8(FromUtf8(s))) {
         switch (c) {
         case '"': out += "\\\""; break;
         case '\\': out += "\\\\"; break;
@@ -121,8 +122,11 @@ bool LoadRecord(const std::wstring& path, Record& record) {
 // disk, never a torn one. The first write has no original for ReplaceFile to swap, so the
 // temp file is moved in instead - the pattern playlist saves use.
 bool WriteAtomic(const std::wstring& path, const std::string& text) {
-    std::wstring tmp = path + L".cordinal-tmp";
-    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    static std::mutex mx;
+    std::lock_guard<std::mutex> lock(mx);
+    static std::atomic<unsigned> serial{0};
+    std::wstring tmp = path + L".cordinal-tmp-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(++serial);
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     bool ok = true;
     for (size_t pos = 0; ok && pos < text.size();) {
@@ -191,7 +195,16 @@ std::string Hex64(uint64_t value) {
 // goes to "Unknown artist" so it is never lost in the root.
 
 std::wstring ExtOfTrack(const WebTrack& t) {
-    if (!t.ext.empty()) return FromUtf8(t.ext);
+    if (!t.ext.empty()) {
+        std::wstring clean;
+        for (unsigned char c : t.ext) {
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) clean += (wchar_t)c;
+            else if (c >= 'A' && c <= 'Z') clean += (wchar_t)(c + ('a' - 'A'));
+            else { clean.clear(); break; }
+            if (clean.size() > 8) { clean.clear(); break; }
+        }
+        if (!clean.empty()) return clean;
+    }
     // The stream itself names the format: YouTube puts the itag and mime in the URL,
     // SoundCloud's progressive stream is always the MP3 the site plays.
     if (t.site == "youtube" || !t.streamUrl.empty()) {
@@ -253,11 +266,12 @@ bool DownloadToFile(const std::string& url, const std::wstring& file, const std:
     // server that answers 206 is ranged; one that answers 200 to the first piece has
     // ignored ranges and sent the whole file in that one stream already.
     constexpr unsigned long long kPiece = 8u << 20;
+    constexpr unsigned long long kMaxDownload = 512u << 20;
     unsigned long long got = 0, total = 0;
     int lastPercent = -1;
     bool done = false, ok = false;
     while (!done) {
-        if (cancel.load(std::memory_order_relaxed)) break;
+        if (cancel.load(std::memory_order_relaxed) || got >= kMaxDownload) break;
         const unsigned long long from = got;
         char request[80];
         std::snprintf(request, sizeof request, "Range: bytes=%llu-%llu\r\n", from, from + kPiece - 1);
@@ -281,6 +295,7 @@ bool DownloadToFile(const std::string& url, const std::wstring& file, const std:
             return true;
         };
         auto onData = [&](std::string_view bytes) {
+            if (got + bytes.size() > kMaxDownload) return false;
             DWORD at = 0;
             while (at < bytes.size()) {
                 DWORD chunk = (DWORD)std::min<size_t>(bytes.size() - at, 1u << 20);
@@ -316,7 +331,7 @@ bool DownloadToFile(const std::string& url, const std::wstring& file, const std:
             done = true;  // the server ignored ranges and sent everything in one stream
             break;
         }
-        if (total != 0 && got >= total) done = true;
+        if ((total != 0 && got >= total) || (total == 0 && pieceBytes < kPiece)) done = true;
     }
     CloseHandle(out);
     if (!done) {
@@ -336,7 +351,8 @@ bool FetchBytes(const std::string& url, std::string& bytes) {
         return true;
     }
     web::HttpReply reply = web::HttpFetch(nullptr, url, "GET", {}, {}, 30000, 8u << 20);
-    if (reply.status != 200) return false;
+    int w = 0, h = 0;
+    if (reply.status != 200 || online::InspectImage(reply.body, w, h) == online::ImageType::None) return false;
     bytes = std::move(reply.body);
     return true;
 }
@@ -792,7 +808,7 @@ bool RunWebFetch(const WebFetchRun& run, std::vector<WebFetchItem>& items, std::
 
         // The stream lands next to its destination with its real extension, so the tag
         // writer can see what it is writing, and is renamed only once it is whole.
-        const std::wstring ext = ExtOfTrack(it.track);
+        std::wstring ext = ExtOfTrack(it.track);
         std::wstring part = ext.empty() ? target + L".part"
                                         : target.substr(0, target.size() - ext.size() - 1) + L".part." + ext;
         it.state = WebState::Downloading;
@@ -827,7 +843,18 @@ bool RunWebFetch(const WebFetchRun& run, std::vector<WebFetchItem>& items, std::
                 // SoundCloud's refresh keeps the list's identity fields in place.
                 refreshed = soundcloud::RefreshTrack(it.track, cancel, freshError);
             }
-            if (refreshed) ok = save();
+            if (refreshed) {
+                std::wstring newExt = ExtOfTrack(it.track);
+                if (newExt != ext) {
+                    ext = std::move(newExt);
+                    target = TargetPath(it.track, run.libraryRoot, meta ? meta->albumArtist : std::string_view{});
+                    EnsureFolder(FolderOf(target));
+                    if (Exists(target)) target = FirstFreePath(target);
+                    part = ext.empty() ? target + L".part"
+                                       : target.substr(0, target.size() - ext.size() - 1) + L".part." + ext;
+                }
+                ok = save();
+            }
         }
         if (!ok && !IsCancel(run.cancel)) {
             DeleteFileW(part.c_str());
@@ -874,7 +901,7 @@ bool RunWebFetch(const WebFetchRun& run, std::vector<WebFetchItem>& items, std::
             }
         }
         bool tagged = false;
-        const bool canTag = ext == L"mp3" || (ext == L"m4a" && !fragmentedKept);
+        const bool canTag = ext == L"mp3" || ext == L"webm" || (ext == L"m4a" && !fragmentedKept);
         if (canTag) {
             TagEdit edit;
             edit.title = it.track.title;

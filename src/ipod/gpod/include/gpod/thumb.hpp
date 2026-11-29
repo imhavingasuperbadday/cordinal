@@ -12,7 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
+#include "gpod/path.hpp"
 #include <span>
 
 #include "gpod/io.hpp"
@@ -86,7 +86,7 @@ namespace gpod {
 // ":"-separated: artwork thumbnails ("F1007_1.ithmb") are found under
 // iPod_Control/Artwork, photo thumbnails (":Thumbs:F1007_1.ithmb") under
 // iPod_Control/Photos/Thumbs.
-[[nodiscard]] std::filesystem::path ithmb_item_path(const Device& device,
+[[nodiscard]] gpod::fs::path ithmb_item_path(const Device& device,
                                                     const IpodThumbItem& item);
 
 // Read @item's pixels from the device and decode them.

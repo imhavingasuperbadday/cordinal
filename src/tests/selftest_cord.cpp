@@ -296,6 +296,10 @@ void TestCordFormat(const std::wstring& root, const std::wstring& scratch) {
         bad = good;
         bad[cord::kHeaderBytes + cord::kChunkHeaderBytes + 3] = '2';
         test(bad, L"the retired CL02 codec", false, false);
+        // Huge frames near UINT64_MAX must not wrap Blocks() to 0 and open an empty index.
+        bad = good;
+        for (int i = 0; i < 8; ++i) bad[cord::kHeaderBytes + cord::kChunkHeaderBytes + 16 + i] = '\xFF';
+        test(bad, L"a frames count near UINT64_MAX", false, false);
         test(WithChunk(good, "XTRA", "later data"), L"an unknown chunk", true, false);
         Check(damage.Passed(), L"cord refuses a bad index, a cut end, version 0 or 2 and the retired codec; reads damaged "
               L"blocks and a wrong MD5 as damaged; reads a later minor version and an unknown chunk%ls",
@@ -547,16 +551,90 @@ void TestCordConversion(const std::wstring& root, const std::wstring& scratch) {
                         waveBack.format.rate == rate && waveBack.format.channels == channels && waveBack.format.channelMask == mask &&
                         ReadTestBytes(wav).find("MUSICBRAINZ_TRACKID") != std::string::npos,
                     L"WAV " + name + L" " + error);
+        const std::wstring aiffPath = dir + L"\\" + name + L".aiff";
+        const bool aiffSaved = ExportAudio(from, aiffPath, CordExport::Aiff, error, cancel);
+        const Exact aiffBack = ReadAll(aiffPath);
+        formats.Add(aiffSaved && aiffBack.opened && !aiffBack.damaged && aiffBack.samples == samples && aiffBack.format.bits == bits &&
+                        aiffBack.format.rate == rate && aiffBack.format.channels == channels &&
+                        ReadTestBytes(aiffPath).find("MUSICBRAINZ_TRACKID") != std::string::npos,
+                    L"AIFF " + name + L" " + error);
+        if (frames && (bits == 16 || bits == 20 || bits == 24 || bits == 32)) {
+            const std::wstring alacPath = dir + L"\\" + name + L".alac.m4a";
+            const bool alacSaved = ExportAudio(from, alacPath, CordExport::Alac, error, cancel);
+            if (channels <= 2 && bits <= 24) {
+                const Exact alacBack = ReadAll(alacPath);
+                formats.Add(alacSaved && alacBack.opened && !alacBack.damaged && alacBack.samples == samples &&
+                                alacBack.format.bits == bits && alacBack.format.rate == rate && alacBack.format.channels == channels &&
+                                ReadTestBytes(alacPath).find("MUSICBRAINZ_TRACKID") != std::string::npos,
+                            L"ALAC " + name + L" " + error);
+            } else {
+                formats.Add(alacSaved && ReadTestBytes(alacPath).find("MUSICBRAINZ_TRACKID") != std::string::npos,
+                            L"ALAC " + name + L" " + error);
+            }
+        }
+        if (frames && (bits == 8 || bits == 16 || bits == 24)) {
+            const std::wstring ttaPath = dir + L"\\" + name + L".tta";
+            const bool ttaSaved = ExportAudio(from, ttaPath, CordExport::Tta, error, cancel);
+            if (channels <= 2) {
+                const Exact ttaBack = ReadAll(ttaPath);
+                formats.Add(ttaSaved && ttaBack.opened && !ttaBack.damaged && ttaBack.samples == samples &&
+                                ttaBack.format.bits == bits && ttaBack.format.rate == rate && ttaBack.format.channels == channels &&
+                                ReadTestBytes(ttaPath).find("MUSICBRAINZ_TRACKID") != std::string::npos,
+                            L"TTA " + name + L" " + error);
+            } else {
+                formats.Add(ttaSaved && ReadTestBytes(ttaPath).find("MUSICBRAINZ_TRACKID") != std::string::npos,
+                            L"TTA " + name + L" " + error);
+            }
+        }
+        if (frames && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) {
+            const std::wstring wvPath = dir + L"\\" + name + L".wv";
+            const bool wvSaved = ExportAudio(from, wvPath, CordExport::WavPack, error, cancel);
+            if (channels <= 2 && bits <= 24) {
+                const Exact wvBack = ReadAll(wvPath);
+                formats.Add(wvSaved && wvBack.opened && !wvBack.damaged && wvBack.samples == samples &&
+                                wvBack.format.bits == bits && wvBack.format.rate == rate && wvBack.format.channels == channels &&
+                                ReadTestBytes(wvPath).find("MUSICBRAINZ_TRACKID") != std::string::npos,
+                            L"WavPack " + name + L" " + error);
+            } else {
+                formats.Add(wvSaved && ReadTestBytes(wvPath).find("MUSICBRAINZ_TRACKID") != std::string::npos,
+                            L"WavPack " + name + L" " + error);
+            }
+        }
+        if (frames && (bits == 8 || bits == 16 || bits == 24) && channels <= 2) {
+            const std::wstring apePath = dir + L"\\" + name + L".ape";
+            const bool apeSaved = ExportAudio(from, apePath, CordExport::Ape, error, cancel);
+            const Exact apeBack = ReadAll(apePath);
+            formats.Add(apeSaved && apeBack.opened && !apeBack.damaged && apeBack.samples == samples &&
+                            apeBack.format.bits == bits && apeBack.format.rate == rate && apeBack.format.channels == channels &&
+                            ReadTestBytes(apePath).find("MUSICBRAINZ_TRACKID") != std::string::npos,
+                        L"APE " + name + L" " + error);
+        }
         if (bits == 16 && channels == 2 && frames) {
             // This signal has full-scale impulses, silence, noise and a partial final block:
             // exercise the native lossy encoders beyond the steady fixture used below.
-            for (const auto target : {CordExport::Mp3_192, CordExport::Mp3_320, CordExport::Aac128, CordExport::Aac192}) {
+            for (const auto target : {CordExport::Mp3_192, CordExport::Mp3_320, CordExport::Aac128, CordExport::Aac192,
+                                      CordExport::Webm128, CordExport::Webm192, CordExport::Opus128, CordExport::Opus192,
+                                      CordExport::Vorbis128, CordExport::Vorbis192, CordExport::HeAac64, CordExport::HeAac48,
+                                      CordExport::Ac3_192, CordExport::Eac3_192, CordExport::Wma128, CordExport::Wma192,
+                                      CordExport::Mpc160, CordExport::Mpc224}) {
                 const auto& info = kCordExports[(unsigned)target];
                 const auto transientCopy = dir + L"\\transients-" + std::to_wstring((unsigned)target) + L"." + info.extension;
                 const bool made = ExportAudio(from, transientCopy, target, error, cancel);
                 const std::string output = ReadTestBytes(transientCopy);
-                formats.Add(made && output.find("MUSICBRAINZ_TRACKID") != output.npos && output.find("Björk") != output.npos &&
-                                output.find("Second artist") != output.npos, std::wstring(info.label) + L" transients " + error);
+                const bool isWma = target == CordExport::Wma128 || target == CordExport::Wma192;
+                bool tagsOk = false;
+                if (isWma) {
+                    TagData wmaTags;
+                    const bool readOk = ReadTags(transientCopy, wmaTags);
+                    const std::string mb16("M\0U\0S\0I\0C\0B\0R\0A\0I\0N\0Z\0_\0T\0R\0A\0C\0K\0I\0D\0", 38);
+                    const std::string second16("S\0e\0c\0o\0n\0d\0 \0a\0r\0t\0i\0s\0t\0", 26);
+                    tagsOk = readOk && wmaTags.artist.find("Björk") != wmaTags.artist.npos &&
+                             output.find(mb16) != output.npos && output.find(second16) != output.npos;
+                } else {
+                    tagsOk = output.find("MUSICBRAINZ_TRACKID") != output.npos && output.find("Björk") != output.npos &&
+                             output.find("Second artist") != output.npos;
+                }
+                formats.Add(made && tagsOk, std::wstring(info.label) + L" transients " + error);
             }
         }
     }
@@ -613,7 +691,12 @@ void TestCordConversion(const std::wstring& root, const std::wstring& scratch) {
                L"overwrite files");
 
     testlog::Cases copies;
-    for (const auto target : {CordExport::Wav, CordExport::Mp3_192, CordExport::Mp3_320, CordExport::Aac128, CordExport::Aac192}) {
+    for (const auto target : {CordExport::Wav, CordExport::Aiff, CordExport::Alac, CordExport::Tta, CordExport::WavPack,
+                              CordExport::Ape, CordExport::Mp3_192, CordExport::Mp3_320, CordExport::Aac128, CordExport::Aac192,
+                              CordExport::Webm128, CordExport::Webm192, CordExport::Opus128, CordExport::Opus192,
+                              CordExport::Vorbis128, CordExport::Vorbis192, CordExport::HeAac64, CordExport::HeAac48,
+                              CordExport::Ac3_192, CordExport::Eac3_192, CordExport::Wma128, CordExport::Wma192,
+                              CordExport::Mpc160, CordExport::Mpc224}) {
         const auto& info = kCordExports[(unsigned)target];
         const std::wstring output = dir + L"\\copy-" + std::to_wstring((unsigned)target) + L"." + info.extension;
         const auto exportPlan = PlanConvert({{1, cord}}, target);
@@ -765,6 +848,61 @@ void TestCordConversion(const std::wstring& root, const std::wstring& scratch) {
     }
     Check(gapless.Passed(), L"MP3 copies line up with the original to the sample and are exactly as long%ls", gapless.failed.c_str());
 
+    testlog::Cases webmGapless;
+    for (const auto target : {CordExport::Webm128, CordExport::Webm192, CordExport::Opus128, CordExport::Opus192,
+                              CordExport::Vorbis128, CordExport::Vorbis192, CordExport::HeAac64, CordExport::HeAac48,
+                              CordExport::Ac3_192, CordExport::Eac3_192, CordExport::Wma128, CordExport::Wma192,
+                              CordExport::Mpc160, CordExport::Mpc224}) {
+        const auto& info = kCordExports[(unsigned)target];
+        const bool isHeAac = target == CordExport::HeAac64 || target == CordExport::HeAac48;
+        const bool isAc3 = target == CordExport::Ac3_192 || target == CordExport::Eac3_192;
+        const bool isWma = target == CordExport::Wma128 || target == CordExport::Wma192;
+        const std::wstring opusFile = dir + L"\\tonal-" + std::to_wstring((unsigned)target) + L"." + info.extension;
+        const bool made = tonalMade && ExportAudio(tonalCord, opusFile, target, error, cancel);
+        unsigned rate = 0;
+        const auto decoded = DecodeAll(opusFile, rate);
+        const int wantLag = isAc3 ? 256 : 0;
+        const int lag = bestLag(decoded, isAc3 ? 320 : 64);
+        // Compute waveform SNR. For HE-AAC, measure waveform SNR over the core baseband region
+        // (samples 4000..32000, where the chirp is below the 7.5/8.25 kHz SBR crossover) and
+        // check RMS energy match over the SBR high-band region (samples 44000..64000), since SBR
+        // replicates high-band envelopes rather than phase.
+        double sigPower = 0, errPower = 0, hiRefPower = 0, hiDecPower = 0;
+        const size_t snrEnd = isHeAac ? 32000 : (kGapFrames - 4000);
+        const bool lenOk = isAc3 ? (decoded.size() / 2 >= kGapFrames && decoded.size() / 2 <= kGapFrames + 2048)
+                         : isWma ? (decoded.size() / 2 >= kGapFrames && decoded.size() / 2 <= kGapFrames + 4096)
+                                 : (decoded.size() / 2 == kGapFrames);
+        if (lenOk) {
+            for (size_t i = 4000; i < snrEnd; ++i) {
+                const double ref = (double)tonal[i * 2] / 32768.0;
+                const double diff = (double)decoded[(i + (size_t)wantLag) * 2] - ref;
+                sigPower += ref * ref;
+                errPower += diff * diff;
+            }
+            if (isHeAac) {
+                for (size_t i = 44000; i < 64000; ++i) {
+                    const double ref = (double)tonal[i * 2] / 32768.0;
+                    const double dec = (double)decoded[i * 2];
+                    hiRefPower += ref * ref;
+                    hiDecPower += dec * dec;
+                }
+            }
+        }
+        const double snrDb = (sigPower > 0 && errPower > 0) ? 10.0 * std::log10(sigPower / errPower) : 0.0;
+        const bool hiOk = !isHeAac || (hiRefPower > 0 && hiDecPower > hiRefPower * 0.75 && hiDecPower < hiRefPower * 1.35);
+        // Verify seeking inside the encoded file lands accurately too.
+        bool seekOk = false;
+        if (auto dec = OpenDecoder(opusFile, 48000, error)) {
+            std::vector<float> tail(960 * 2);
+            seekOk = dec->Seek(0.5) && dec->Read(tail.data(), 960) == 960 && !dec->Failed();
+        }
+        webmGapless.Add(made && rate == 48000 && lenOk && lag == wantLag && snrDb > 22.0 && hiOk && seekOk,
+                        std::wstring(info.label) + L": " + std::to_wstring(decoded.size() / 2) +
+                            L" frames, lag " + std::to_wstring(lag) + L", SNR " + std::to_wstring((int)snrDb) + L" dB " + error);
+    }
+    Check(webmGapless.Passed(), L"WebM, Ogg Opus, Ogg Vorbis and HE-AAC copies line up to the sample, match length, preserve waveform and seek cleanly%ls",
+          webmGapless.failed.c_str());
+
     batch.Next(L"ALAC, WavPack and TTA read exactly and convert losslessly; copies go into another folder with "
                L"their albums apart, or as .cord; a replacement to FLAC is logged and undone");
     testlog::Cases more;
@@ -846,5 +984,5 @@ void TestCordConversion(const std::wstring& root, const std::wstring& scratch) {
     Check(asCopies.size() == 100001 && copyReady == 100000 && !asCopies.back().skip.empty() && asReplacements.size() == 100001 &&
               asCopies[0].to == dir + L"\\copies\\Artist 0\\Album 0\\1 Song.mp3" && copiesSeconds < 2 && replaceSeconds < 2,
           L"planning 100,000 songs: copies in %.2f s, replacements in %.2f s (target under 2 s each)", copiesSeconds, replaceSeconds);
-    DeleteTestFolder(dir);
+    if (!GetEnvironmentVariableW(L"CORDINAL_KEEP_TEST_FILES", nullptr, 0)) DeleteTestFolder(dir);
 }

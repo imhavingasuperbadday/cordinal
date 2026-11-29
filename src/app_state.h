@@ -97,6 +97,7 @@ constexpr UINT WM_APP_DISCOVER = WM_APP + 75;      // lParam owns a discovered p
 constexpr UINT WM_APP_ONLINE_SEARCH = WM_APP + 76;  // lParam owns online search results (app_search_online.cpp)
 constexpr UINT WM_APP_ONLINE_RESOLVE = WM_APP + 77; // lParam owns a resolved online song (app_search_online.cpp)
 constexpr UINT WM_APP_ARTIST_PLAY = WM_APP + 78;    // lParam owns a resolved album track (app_artistinfo.cpp)
+constexpr UINT WM_APP_UNINSTALLED_GAMES = WM_APP + 79;  // ask about uninstalled Steam games' folders (app_library.cpp)
 constexpr UINT_PTR kSearchTimer = 3;
 constexpr UINT_PTR kOnlineSearchTimer = 7;
 constexpr UINT_PTR kUiTimer = 1;
@@ -179,6 +180,7 @@ enum : int {
     IDM_RATE_BASE = 3260,    // + 0..10 half stars
     IDM_FAVORITE = 3271,     // the heart (library.h favorites), beside the rating range
     IDM_KEEP_DISCOVERY = 3272,  // keep the song discovered by Keep playing like this
+    IDM_FOLLOW_UP, IDM_FOLLOW_UP_CLEAR,  // a row menu's Always play after (library.h FollowUp)
     IDM_LOOPS_BASE = 3280,   // + 0..3 passes through a game-music loop
     IDM_PANEL_BASE = 3285,   // + big mode panel (app_big.cpp)
     IDM_SIZE_BASE = 3290,    // + ViewSize
@@ -239,15 +241,21 @@ enum : int {
     IDM_SPEAKERS = 4350, IDM_SPEAKER_HERE, IDM_SPEAKER_SEARCH,
     IDM_SPEAKER_BASE = 4360,  // + found speaker index, up to kMaxSpeakers
     // The Layout menu's own starts (app_custom.cpp): a blank canvas, and the layouts you saved.
-    IDM_LAYOUT_BLANK = 4400, IDM_LAYOUT_SAVE, IDM_LAYOUT_BAR,
+    IDM_LAYOUT_BLANK = 4400, IDM_LAYOUT_SAVE, IDM_LAYOUT_BAR, IDM_LAYOUT_KEEP_DEFAULT,
     IDM_LAYOUT_SAVED_BASE = 4410,   // + saved layout, up to ui::kSavedLayouts
     IDM_LAYOUT_FORGET_BASE = 4420,  // + saved layout
     IDM_THEME_RESET_LIGHT = 4430, IDM_THEME_RESET_DARK,
+    IDM_QUICKBAR_TOGGLE = 4435, IDM_QUICKBAR_EDIT,
     // Mi&xes (autoplaylist.h): Favorites, On Repeat, Forgotten Favorites, Recently Added,
     // Mix like this song. Each makes a tab, or brings the one with the same rules to the front.
     IDM_MIX_BASE = 4440,     // + MixPreset
     IDM_RELEASE_RADAR = 4450,  // Library > New releases by your favorite artists...
     IDM_LINT = 4451,           // Library > Lint library... (app_lint.cpp)
+    IDM_ALBUM_SORT_BASE = 4500,     // + ui::AlbumSort
+    IDM_QUICK_FILTER_TOGGLE = 4510,
+    IDM_QUICK_FILTER_BASE = 4511,   // + index in ui::kQuickFilters
+    IDM_QUEUE_SAVE_PLAYLIST = 4520,
+    IDM_PLAYING_SHOW_ARTIST, IDM_PLAYING_SHOW_ALBUM,
 };
 constexpr int kMaxPacks = 64, kMaxPackThemes = 64, kMaxPackAutoPlaylists = 64, kMaxPackColumnSets = 30;
 constexpr int kMaxHelpers = 32, kMaxHelperVisualizers = 16, kMaxHelperTools = 40;
@@ -349,6 +357,8 @@ struct TokenInfo {
     TrackId anchor = UINT32_MAX;  // playlist position playback continues from (queued tracks: the
                                   // track before the queue); UINT32_MAX = the track itself
     bool queued = false;          // came from the queue and is still at its head
+    TrackId chainStart = UINT32_MAX;  // an always-play-after follow-up: the track its chain began with
+    uint8_t chain = 0;                // ... and how many follow-ups led here
     bool estimated = false;       // the engine's quick loudness estimate arrived (estimate, LUFS)
     double estimate = 0;
     TrackId Position() const { return anchor != UINT32_MAX ? anchor : id; }
@@ -395,6 +405,8 @@ struct App {
     int waveColor = 0;          // the plain waveform's colour and the moodbar's base: WaveColors (peaks.h)
     int waveRestColor = 0;      // the waveform's unplayed part: WaveRestColors (peaks.h)
     bool smoothSeek = false;    // soften the whole song's outline and blend its moodbar colours
+    bool volumeWedge = false;   // draw the volume slider as a classic rising wedge with a block handle
+    bool batteryStatus = true;  // wireless headphones' and speakers' battery levels in the status bar (battery.h)
     bool smoothScroll = false;  // the library view eases toward wheel and paging moves (off by default)
     bool waveReflection = true; // mirror the waveform below its center line, for the waveform and moodbar styles
     bool waveFullHeight = true; // unmirrored, the waveforms still fill both halves, the lower as bright
@@ -463,6 +475,7 @@ struct App {
     bool skipAwareShuffle = false, radio = false, taste = false;
     Repeat repeat = Repeat::Off;
     bool stopAfterCurrent = false, seeking = false, alwaysOnTop = false;
+    bool essentialMenus = false;  // Preferences > View > Menus: the menu bar keeps only ui::kEssentialMenuItems
     uint8_t output = 0;      // the output wanted, an OutputMode: 0 shared, 1 WASAPI exclusive, 2 ASIO
     std::wstring asioDriver; // ASIO output's driver by its registry name; empty is the first installed
     std::string networkSpeaker;  // the network speaker playing instead of this computer (speakers::DeviceId), or empty
@@ -497,6 +510,14 @@ struct App {
     RECT stripRect{};  // the spotlight's and big mode's playback strip, when shown
     MainLayout layout;
     bool layoutBar = false;        // the live Layout Top Bar (app_custom.cpp)
+    bool quickBar = false;         // optional customizable Quick Top Bar (app_custom.cpp)
+    std::string quickBarItems;     // UTF-8 comma-separated widget/command tokens; empty uses default
+    RECT sideSplitRect{};          // draggable divider between library and side panels
+    bool sideSplitting = false;
+    ui::AlbumSort albumSort = ui::AlbumSort::Artist;
+    uint32_t albumSortSeed = 1;
+    bool quickFilters = false;     // optional one-click quick filter pills row in Library
+    int activeQuickFilter = 0;     // index into ui::kQuickFilters
     RECT gripRect{};               // the normal window's player handle: drag to dock, click for the layout menu
     std::vector<RECT> dividers;    // lines between the docked player and the rest, painted by the window
     RECT playerRect{};             // the docked player's column or band, on its own background
@@ -517,6 +538,7 @@ struct App {
     // follow on their own (kCrossfadeSeconds index), kept gapless within an album unless asked.
     int volumeCurve = 0, crossfade = 0;
     bool softwareVolume = true, crossfadeAlbums = false;
+    bool followUps = true;      // Always play after: a track's chosen follow-up plays before the queue
     std::vector<TrackId> history;
     std::vector<uint32_t> shuffleQueue;  // playlist positions; duplicate tracks remain distinct
     std::deque<TrackId> queue;  // "Play next" / "Add to queue": played before the playlist continues
@@ -562,6 +584,7 @@ struct App {
     bool rgAutoScan = true;  // measure tracks without ReplayGain in the background
     bool musicBrainzLookup = false;  // optional background album-edition lookup (MusicBrainz)
     bool steamSoundEffects = false;  // Add Steam soundtracks also takes games' sound-effect folders
+    bool askRemoveUninstalledGames = true;  // offer to remove an uninstalled Steam game's library folder
     float rgPreamp = 0, rgPreampNoInfo = 0;
     float rgHeadphoneHeadroom = 0;  // explicit per-output reserve for EQ performed inside a headset
     float rgKeep = 0.4f;  // the share of a loud album's cut that is skipped, so loud songs stay louder

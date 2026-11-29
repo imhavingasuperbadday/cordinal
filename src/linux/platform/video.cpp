@@ -133,13 +133,24 @@ public:
         if (px_.size() != (size_t)w * h) px_.assign((size_t)w * h, 0xff000000u);
         return px_.data();
     }
-    void Present(const SDL_Rect*, int) override {}
+    void Present(const SDL_Rect*, int) override { inPart_ = false; }
+    // Parts are drawn into the same pixels, as X11 does, so the checks see what a part frame draws.
+    bool BeginPart(int, const SDL_Rect& want, SDL_Rect& part) override {
+        const SDL_Rect window{0, 0, owner_->pw, owner_->ph};
+        if (px_.size() != (size_t)window.w * window.h || !SDL_GetRectIntersection(&want, &window, &part)) return false;
+        part_ = part;
+        inPart_ = true;
+        return true;
+    }
+    bool PartBounds(SDL_Rect& r) override { return inPart_ && (r = part_, true); }
     void SetCursor(Cursor) override {}
     void SetTextInput(bool, const SDL_Rect*) override {}
 
 private:
     SDL_Window* owner_;
     std::vector<uint32_t> px_;
+    bool inPart_ = false;
+    SDL_Rect part_{};
     int x_ = 0, y_ = 0;
 };
 
@@ -742,6 +753,10 @@ bool SDL_HideWindow(SDL_Window* w) {
 }
 
 bool SDL_WindowFrameKept(SDL_Window* w) { return w && w->native && w->native->FrameKept(); }
+bool SDL_BeginWindowPart(SDL_Window* w, int slot, const SDL_Rect* want, SDL_Rect* part) {
+    return w && w->native && want && part && slot >= 0 && slot < 4 && want->w > 0 && want->h > 0 &&
+           w->native->BeginPart(slot, *want, *part);
+}
 
 bool SDL_SyncWindow(SDL_Window* w) {
     if (!w || !w->native) return false;

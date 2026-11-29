@@ -260,6 +260,25 @@ std::shared_ptr<TlsIdentity> TlsIdentity::Create(const std::vector<std::string>&
     for (size_t i = 1; i < chain.size(); ++i)
         CertAddEncodedCertificateToStore((HCERTSTORE)id->store_, X509_ASN_ENCODING, (const BYTE*)chain[i].data(),
                                          (DWORD)chain[i].size(), CERT_STORE_ADD_ALWAYS, nullptr);
+    // LSASS builds the TLS chain out-of-process and may omit intermediates stored only in a
+    // private memory store; add real (non-self-signed) CA intermediates to CurrentUser\CA so
+    // iOS/AppleCoreMedia always receives the complete chain during the handshake.
+    if (chain.size() > 1) {
+        if (HCERTSTORE ca = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+                                          CERT_SYSTEM_STORE_CURRENT_USER, L"CA")) {
+            for (size_t i = 1; i < chain.size(); ++i) {
+                PCCERT_CONTEXT inter = CertCreateCertificateContext(X509_ASN_ENCODING,
+                    (const BYTE*)chain[i].data(), (DWORD)chain[i].size());
+                if (inter) {
+                    if (!CertCompareCertificateName(X509_ASN_ENCODING, &inter->pCertInfo->Issuer,
+                                                    &inter->pCertInfo->Subject))
+                        CertAddCertificateContextToStore(ca, inter, CERT_STORE_ADD_USE_EXISTING, nullptr);
+                    CertFreeCertificateContext(inter);
+                }
+            }
+            CertCloseStore(ca, 0);
+        }
+    }
     CRYPT_KEY_PROV_INFO provider{const_cast<wchar_t*>(keyName.c_str()), const_cast<wchar_t*>(MS_KEY_STORAGE_PROVIDER),
                                  0, 0, 0, nullptr, 0};
     if (!CertSetCertificateContextProperty(leaf, CERT_KEY_PROV_INFO_PROP_ID, 0, &provider)) {
@@ -373,6 +392,23 @@ bool TlsSession::Encrypt(std::string_view data, std::string& output) {
         data.remove_prefix(n);
     }
     return true;
+}
+void TlsSession::Shutdown(std::string& output) {
+    if (!established_ || !hasContext_) return;
+    PSecurityFunctionTableW sspi = Sspi();
+    DWORD type = SCHANNEL_SHUTDOWN;
+    SecBuffer ctrl{sizeof(type), SECBUFFER_TOKEN, &type};
+    SecBufferDesc ctrlDesc{SECBUFFER_VERSION, 1, &ctrl};
+    if (sspi->ApplyControlToken(&context_, &ctrlDesc) != SEC_E_OK) return;
+    SecBuffer out{0, SECBUFFER_TOKEN, nullptr};
+    SecBufferDesc outDesc{SECBUFFER_VERSION, 1, &out};
+    ULONG attributes = 0;
+    SECURITY_STATUS s = sspi->AcceptSecurityContext(identity_->Credentials(), &context_, nullptr,
+        kAcceptFlags, 0, &context_, &outDesc, &attributes, nullptr);
+    if ((s == SEC_E_OK || s == SEC_I_CONTEXT_EXPIRED) && out.pvBuffer && out.cbBuffer)
+        output.append((const char*)out.pvBuffer, out.cbBuffer);
+    if (out.pvBuffer) sspi->FreeContextBuffer(out.pvBuffer);
+    established_ = false;
 }
 
 std::string Sha256(std::string_view data) {

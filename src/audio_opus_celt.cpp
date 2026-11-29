@@ -15,24 +15,10 @@ namespace {
 namespace d=opusdata;
 constexpr double pi=3.14159265358979323846;
 // One value per CELT band (21 bands); the band edges live in d::bands.
-using Bands=std::array<int,21>;
+using Bands=CeltBands;
 int Width(int band) { return d::bands[band+1]-d::bands[band]; }
-int Ilog(unsigned n) { return n?32-std::countl_zero(n):0; }
 // Q15 multiply with rounding: (a*b + 0.5) >> 15.
 int RoundedProduct(int a,int b) { return (int)((int64_t(a)*b+16384)>>15); }
-// Fixed-point cosine (Q15 out) using CELT's angle convention (16384 = pi/2).
-int Cosine(int angle) {
-    int x=(4096+angle*angle)>>13;
-    int polynomial=8277+RoundedProduct(-626,x);
-    polynomial=-7651+RoundedProduct(x,polynomial);
-    return 32768-x+RoundedProduct(x,polynomial);
-}
-// Fixed-point log(sine/cosine), used to split bits between mid and side.
-int LogTan(int sine,int cosine) {
-    int s=Ilog(sine),c=Ilog(cosine); sine<<=15-s; cosine<<=15-c;
-    return (s-c)*2048+RoundedProduct(sine,7932+RoundedProduct(sine,-2597))-
-        RoundedProduct(cosine,7932+RoundedProduct(cosine,-2597));
-}
 // Decodes a signed Laplace-distributed value (the CELT energy residual): `zero`
 // is the probability mass at zero and `decay` the geometric falloff of the tail.
 int Laplace(OpusRange& range,unsigned zero,unsigned decay) {
@@ -47,130 +33,6 @@ int Laplace(OpusRange& range,unsigned zero,unsigned decay) {
     if (positive) low+=mass;
     range.Update(low,std::min(32768u,low+mass),32768);
     return positive?(int)magnitude:-(int)magnitude;
-}
-int LogCost(unsigned count) {
-    // Conservative base-2 log in eighth bits, as required for uniform symbol budgets.
-    static constexpr int table[]={0,8,13,16,19,21,23,24,26,27,28,29,30,31,32,32,33,34,34,35,36,36,37,37};
-    return count<std::size(table)?table[count]:(int)std::ceil(std::log2(count)*8);
-}
-// Result of the RFC 6716 band allocation: which bands are coded, the per-band
-// shape/fine bit split, the stereo intensity threshold, the independent-stereo
-// ("dual") flag, and the leftover `balance` carried into the band loop.
-struct Allocation {
-    Bands shape{},fine{},priority{};
-    int coded=0,intensity=0,balance=0;
-    bool dual=false;
-};
-// Chooses the band allocation by searching interpolation levels against the bit
-// budget; `boost`/`caps` are the packet's boost and the static per-band caps.
-Allocation Allocate(OpusRange& range,int first,int last,int channels,int lm,int trim,int budget,const Bands& boost,const Bands& caps) {
-    Allocation result;
-    int floor=channels*8,skipReserve=budget>=8?8:0;
-    budget=std::max(0,budget)-skipReserve;
-    int intensityReserve=channels==2?LogCost(last-first):0,dualReserve=0;
-    if (intensityReserve>budget) intensityReserve=0;
-    else { budget-=intensityReserve; if (channels==2 && budget>=8) { dualReserve=8; budget-=8; } }
-    Bands threshold{},tilt{};
-    int stop=first;
-    for (int i=first;i<last;++i) {
-        threshold[i]=std::max(floor,(3*Width(i)*(1<<lm)*8)>>4);
-        tilt[i]=(channels*Width(i)*(trim-5-lm)*(last-i-1)*(1<<(lm+3)))>>6;
-        if ((Width(i)<<lm)==1) tilt[i]-=floor;
-        if (boost[i]) stop=i;
-    }
-    auto Constrain=[&](Bands values) {
-        int active=first-1;
-        for (int i=first;i<last;++i) if (values[i]>=threshold[i]) active=i;
-        for (int i=first;i<last;++i) {
-            if (i>active) values[i]=values[i]>=floor?floor:0;
-            values[i]=std::min(values[i],caps[i]);
-        }
-        return values;
-    };
-    auto Sum=[&](const Bands& values) { return std::accumulate(values.begin()+first,values.begin()+last,0); };
-    // Sum(Constrain(v)) without building the array: bands above the highest one reaching its
-    // threshold keep at most the floor, and every band is capped.
-    auto ConstrainedSum=[&](auto value) {
-        int sum=0,i=last-1;
-        for (;i>=first;--i) { int v=value(i); if (v>=threshold[i]) break; sum+=std::min(v>=floor?floor:0,caps[i]); }
-        for (;i>=first;--i) sum+=std::min(value(i),caps[i]);
-        return sum;
-    };
-    Bands scale{};
-    for (int i=first;i<last;++i) scale[i]=(channels*Width(i))<<lm;
-    auto Weight=[&](int quality,bool offset,int i) {
-        int base=quality==11?caps[i]:(scale[i]*d::allocation[quality][i])>>2;
-        if (base>0) base=std::max(0,base+tilt[i]);
-        return base+(offset?boost[i]:0);
-    };
-    auto Weights=[&](int quality,bool offset) {
-        Bands v{};
-        for (int i=first;i<last;++i) v[i]=Weight(quality,offset,i);
-        return v;
-    };
-    int lo=0,hi=11;
-    while (lo+1<hi) {
-        int mid=(lo+hi)/2;
-        if (ConstrainedSum([&](int i) { return Weight(mid,true,i); })<=budget) lo=mid; else hi=mid;
-    }
-    Bands low=Weights(lo,lo!=0),high=Weights(hi,true),delta{};
-    for (int i=first;i<last;++i) delta[i]=std::max(0,high[i]-low[i]);
-    auto Interpolate=[&](int fraction) { Bands v=low; for (int i=first;i<last;++i) v[i]+=(fraction*delta[i])>>6; return Constrain(v); };
-    lo=0;hi=64;
-    for (int i=0;i<6;++i) {
-        int mid=(lo+hi)/2;
-        if (ConstrainedSum([&](int i) { return low[i]+((mid*delta[i])>>6); })<=budget) lo=mid; else hi=mid;
-    }
-    Bands bits=Interpolate(lo); int used=Sum(bits),coded=last;
-    for (;;) {
-        int band=coded-1;
-        if (band<=stop) { budget+=skipReserve; break; }
-        int left=budget-used,width=d::bands[coded]-d::bands[first];
-        int per=left/width,remainder=left-width*per;
-        int available=bits[band]+per*Width(band)+std::max(0,remainder-(d::bands[band]-d::bands[first]));
-        if (available>=std::max(threshold[band],floor+8)) {
-            if (range.Bit(1)) break;
-            used+=8; available-=8;
-        }
-        used-=bits[band]+intensityReserve;
-        if (intensityReserve) intensityReserve=LogCost(band-first);
-        used+=intensityReserve;
-        bits[band]=available>=floor?floor:0; used+=bits[band]; --coded;
-    }
-    result.coded=coded;
-    result.intensity=intensityReserve?first+(int)range.Uniform(coded+1-first):0;
-    if (result.intensity<=first) { budget+=dualReserve; dualReserve=0; }
-    result.dual=dualReserve && range.Bit(1);
-    int left=budget-used,width=d::bands[coded]-d::bands[first],per=left/width,remainder=left-width*per;
-    for (int i=first;i<coded;++i) { int extra=std::min(remainder,Width(i)); bits[i]+=per*Width(i)+extra; remainder-=extra; }
-    int balance=0;
-    for (int i=first;i<coded;++i) {
-        int n=Width(i)<<lm,total=bits[i]+balance,excess;
-        if (n>1) {
-            excess=std::max(0,total-caps[i]); bits[i]=total-excess;
-            int degrees=channels*n+(channels==2 && n>2 && !result.dual && i<result.intensity);
-            int log=degrees*(d::logN400[i]+8*lm),offset=(log>>1)-degrees*21;
-            if (n==2) offset+=degrees*2;
-            if (bits[i]+offset<degrees*16) offset+=log>>2;
-            else if (bits[i]+offset<degrees*24) offset+=log>>3;
-            int fine=std::max(0,(bits[i]+offset+degrees*4)/(degrees*8));
-            fine=std::min({fine,8,bits[i]/(channels*8)});
-            result.fine[i]=fine; result.priority[i]=fine*degrees*8>=bits[i]+offset;
-            bits[i]-=fine*channels*8;
-        } else {
-            excess=std::max(0,total-floor); bits[i]=total-excess; result.priority[i]=1;
-        }
-        if (excess>0) {
-            int extra=std::min(excess/(channels*8),8-result.fine[i]);
-            result.fine[i]+=extra; int consumed=extra*channels*8;
-            result.priority[i]=consumed>=excess-balance; excess-=consumed;
-        }
-        balance=excess;
-    }
-    result.balance=balance;
-    for (int i=coded;i<last;++i) { result.fine[i]=bits[i]/(channels*8); result.priority[i]=result.fine[i]<1; bits[i]=0; }
-    result.shape=bits;
-    return result;
 }
 // Overlap-adds one inverse MDCT into `wave`, reading the DCT-IV output `dct` (block values)
 // with the MDCT's mirrored order instead of materializing the 2*block time signal: CELT keeps
@@ -318,21 +180,9 @@ namespace {
 // executable's image for players who never open Opus. Row n holds every count the decoder reads
 // while n dimensions remain, so its searches stay in one row. Counts above 32 bits saturate to
 // UINT32_MAX; no valid codebook reaches them.
-using PulseTable=std::array<std::array<uint32_t,178>,177>;
-const PulseTable* pulseCounts;  // kept for the life of the process once built
-void InitPulseCounts() {
-    static const bool filled=[] {
-        auto* table=new PulseTable{};
-        PulseTable& t=*table;
-        t[0][0]=1;
-        for (int n=1;n<=176;++n) for (int k=1;k<=177;++k)
-            t[n][k]=(uint32_t)std::min<uint64_t>(UINT32_MAX,uint64_t(t[n-1][k])+t[n][k-1]+t[n-1][k-1]);
-        pulseCounts=table;
-        return true;
-    }();
-    (void)filled;
-}
-inline const PulseTable& PulseCounts() { return *pulseCounts; }
+// Shared combinadic table U(n,k) lives in audio_opus.cpp (CeltPulseCounts).
+using PulseTable=CeltPulseTable;
+inline const PulseTable& PulseCounts() { return CeltPulseCounts(); }
 // Decodes codeword `index` of k pulses in n dimensions into y (the enumeration of RFC 6716
 // 4.3.4.2, in the U form libopus uses) and returns the sum of squares. Codewords from
 // U(n,k+1) on have a negative first value. The pulses left after this dimension are then the
@@ -573,7 +423,7 @@ unsigned OpusCelt::Impl::Frame::Band(float* x,float* y,int n,int budget,int bloc
         int imid,iside,delta;
         if (!theta) { imid=32767;iside=0;delta=-16384;fill&=(1u<<blocks)-1; }
         else if (theta==16384) { imid=0;iside=32767;delta=16384;fill&=((1u<<blocks)-1)<<blocks; }
-        else { imid=Cosine(theta);iside=Cosine(16384-theta);delta=RoundedProduct((n-1)*128,LogTan(iside,imid)); }
+        else { imid=CeltCosine(theta);iside=CeltCosine(16384-theta);delta=RoundedProduct((n-1)*128,CeltLogTan(iside,imid)); }
         mid=imid*(1.0f/32768);side=iside*(1.0f/32768);
         if (stereo && n==2) {
             int sideBits=theta && theta!=16384?8:0; remaining-=sideBits;
@@ -722,7 +572,13 @@ bool OpusCelt::Impl::Decode(OpusRange& range,unsigned channels,unsigned lm,unsig
         int trim=range.TellFraction()+48<=total?(int)range.Icdf(d::trim_icdf,7):5;
         int available=bits*8-range.TellFraction()-1;
         int antiReserve=transient && lm>=2 && available>=int(lm+2)*8?8:0;
-        Allocation allocation=Allocate(range,first,last,channels,lm,trim,available-antiReserve,boost,caps);
+        const CeltAllocCoder coder{
+            [](void* p) { return static_cast<OpusRange*>(p)->Bit(1); },
+            [](void* p, int n) { return (int)static_cast<OpusRange*>(p)->Uniform((uint32_t)n); },
+            [](void* p) { return static_cast<OpusRange*>(p)->Bit(1); },
+            &range,
+        };
+        CeltAllocation allocation=CeltAllocate(coder,first,last,channels,lm,trim,available-antiReserve,boost,caps);
         frame.intensity=allocation.intensity;
         // Fine energy refinement: one uniform value per coded band, in units of 2^-fine.
         for (unsigned i=first;i<last;++i) if (allocation.fine[i]) for (unsigned ch=0;ch<channels;++ch)
@@ -925,7 +781,7 @@ void OpusCelt::Impl::Synthesis(float spectrum[2][960],unsigned channels,unsigned
     position+=n;
 }
 
-OpusCelt::OpusCelt():impl_(std::make_unique<Impl>()) { InitPulseCounts(); }  // build the combinadics once, off the decode path
+OpusCelt::OpusCelt():impl_(std::make_unique<Impl>()) { (void)CeltPulseCounts(); }  // build the combinadics once, off the decode path
 OpusCelt::~OpusCelt()=default;
 void OpusCelt::Reset() { impl_->Reset(); }
 std::shared_ptr<const OpusCelt::State> OpusCelt::Save() const { return std::make_shared<State>(*impl_); }

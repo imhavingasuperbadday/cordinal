@@ -357,6 +357,13 @@ bool TlsSession::Encrypt(std::string_view data, std::string& output) {
     Drain(e, output);
     return !(br_ssl_engine_current_state(e) & BR_SSL_CLOSED);
 }
+void TlsSession::Shutdown(std::string& output) {
+    auto* engine = (ServerEngine*)engine_;
+    if (!engine || !established_) return;
+    br_ssl_engine_close(&engine->server.eng);
+    Drain(&engine->server.eng, output);
+    established_ = false;
+}
 
 AccountKey::~AccountKey() { Release(); }
 void AccountKey::Release() {
@@ -879,7 +886,7 @@ bool RadioHttpStream(const std::string& initial, const std::atomic<bool>& cancel
         }
         // A live stream has no end, so curl gets no overall time limit; the reads below keep theirs.
         if (viaCurl) {
-            if (!stream.Curl(url, "GET", "User-Agent: cordinal/0.1.19\r\nIcy-MetaData: 1\r\n" + requestHeaders, {}, 0))
+            if (!stream.Curl(url, "GET", "User-Agent: cordinal/0.1.20\r\nIcy-MetaData: 1\r\n" + requestHeaders, {}, 0))
                 return false;
         } else {
             std::string request = "GET " + target + " HTTP/1.1\r\nHost: " + authority +

@@ -19,11 +19,13 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace lx {
 
@@ -31,6 +33,7 @@ namespace {
 
 struct GivingBack {
     bool first = true;  // startup's trim hasn't happened yet
+    bool paused = false;  // as the last tick saw it
     uint64_t started = 0, sampled = 0, due = 0;
     TrimWatch watch;
 } gb;
@@ -114,35 +117,65 @@ size_t DropCleanFilePages() {
     return dropped;
 }
 
-// linux/code-profile.sh asks for this (CORDINAL_CODE_PROFILE): every page of the program's code
-// becomes a mapping of its own, by alternating read-ahead advice, and the kernel never maps a page
-// around a fault beyond its mapping. After the first trim, then, the code pages resident are exactly
-// the ones the player ran since, which is what linux/hot-code.ld links together.
-void PrepareCodeProfile() {
-    if (!getenv("CORDINAL_CODE_PROFILE")) return;
+// The kernel maps up to 64 KiB of a file around every page fault, but never past the end of the
+// mapping the fault is in. So the program's code is cut into mappings of 16 KiB, by giving every
+// other piece MADV_DONTDUMP (which changes nothing else: core dumps leave out file-backed code
+// anyway): a call into cold code brings in at most 16 KiB of it instead of 64, which was about
+// 1 MB of an album view's resident code. linux/hot-code.ld keeps the hot code together, so those
+// pieces fill up as before. The read-only data after the code goes the same way (about 700 KB came
+// in 64 KiB at a time), except the relocated data the loader wrote and made read-only: its pages
+// are the process's own, and a core dump needs them. About 1,100 mappings for the 21 MB program.
+// linux/code-profile.sh asks for one page per mapping (CORDINAL_CODE_PROFILE), by alternating
+// read-ahead advice: after the first trim the code pages resident are exactly the ones the player
+// ran since, which is what linux/hot-code.ld links together.
+void SplitCodeMappings() {
+    const bool profile = getenv("CORDINAL_CODE_PROFILE") != nullptr;
     char exe[4096];
     const ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
     if (n <= 0) return;
     exe[n] = 0;
     const long page = sysconf(_SC_PAGESIZE);
-    const std::string maps = ReadProcFile("/proc/self/maps");
-    for (size_t at = 0; at < maps.size();) {
-        size_t end = maps.find('\n', at);
-        if (end == std::string::npos) end = maps.size();
-        const std::string line = maps.substr(at, end - at);
+    const std::string smaps = ReadProcFile("/proc/self/smaps");
+    struct Range {
+        unsigned long long a, b;
+    };
+    std::vector<Range> ranges;
+    bool mine = false, code = false;
+    unsigned long long a = 0, b = 0;
+    size_t from = 0;  // where the current mapping's "Key: value" lines start
+    auto finish = [&](size_t to) {
+        if (!mine || (profile && !code)) return;
+        if (Field(std::string_view(smaps).substr(from, to - from), "Anonymous:")) return;  // written to
+        ranges.push_back({a, b});
+    };
+    for (size_t at = 0; at < smaps.size();) {
+        size_t end = smaps.find('\n', at);
+        if (end == std::string::npos) end = smaps.size();
+        const std::string_view line = std::string_view(smaps).substr(at, end - at);
+        uintptr_t start = 0, stop = 0;
+        bool candidate = false;
+        if (MappingLine(line, start, stop, candidate)) {
+            finish(at);
+            const std::string text(line);
+            char perms[5] = {};
+            sscanf(text.c_str(), "%*llx-%*llx %4s", perms);
+            mine = candidate && text.size() > (size_t)n && text.compare(text.size() - (size_t)n, (size_t)n, exe) == 0;
+            code = perms[2] == 'x';
+            a = start, b = stop, from = end;
+        }
         at = end + 1;
-        unsigned long long a = 0, b = 0;
-        char perms[5] = {};
-        if (line.size() <= (size_t)n || line.compare(line.size() - (size_t)n, (size_t)n, exe) != 0 ||
-            sscanf(line.c_str(), "%llx-%llx %4s", &a, &b, perms) != 3 || perms[2] != 'x')
-            continue;
-        for (unsigned long long p = a + page; p < b; p += 2 * page) madvise((void*)(uintptr_t)p, page, MADV_RANDOM);
     }
+    finish(smaps.size());
+    const unsigned long long piece = profile ? (unsigned long long)page : 16 << 10;
+    for (const Range& r : ranges)
+        for (unsigned long long p = r.a + piece; p < r.b; p += 2 * piece)
+            madvise((void*)(uintptr_t)p, (size_t)std::min(piece, r.b - p), profile ? MADV_RANDOM : MADV_DONTDUMP);
 }
 
 void GiveMemoryBack() {
+    ReleaseUiCaches();
+    DropCleanFilePages();  // first: its copy of smaps (about 1 MB with the code's pieces) goes back below
     malloc_trim(0);
-    DropCleanFilePages();
 }
 
 size_t ResidentBytes() {
@@ -164,10 +197,19 @@ void MemoryTrackStarted() {
     if (g.settings.lightweightTrim && !gb.first && !gb.due) gb.due = SDL_GetTicks() + kAfterStart;
 }
 
+void MemoryWorkDone() {
+    if (g.settings.lightweightTrim && !gb.first && !gb.due) gb.due = SDL_GetTicks() + kSoon;
+}
+
 void MemoryTick() {
     if (!g.settings.lightweightTrim || g.quit) return;
     const uint64_t now = SDL_GetTicks();
     if (!gb.started) gb.started = now;
+    // Pausing draws the paused band and stops the decoders: what that brought in goes once it's done,
+    // as after a song starts (MemoryTrackStarted).
+    const bool paused = g.playing != kNone && IsPaused();
+    if (paused && !gb.paused && !gb.first && !gb.due) gb.due = now + 5000;
+    gb.paused = paused;
     if (gb.due) {
         if (now >= gb.due && !InUse()) GiveBack();
         return;

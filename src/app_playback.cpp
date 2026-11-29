@@ -5,6 +5,7 @@
 #include "app.h"
 #include "asio.h"
 #include "audio_output.h"
+#include "battery.h"
 #include "cue.h"
 #include "discart.h"
 #include "game_music.h"
@@ -183,7 +184,8 @@ int ComputeNext(unsigned long long fromToken, bool manual, int& plOut) {
         g.shufflePl = pl;
         g.shuffleStarted = false;
     }
-    if (!g.shuffleStarted || (fromToken != g.shuffleToken && (it == g.tokens.end() || !it->second.queued))) {
+    if (!g.shuffleStarted ||
+        (fromToken != g.shuffleToken && (it == g.tokens.end() || (!it->second.queued && it->second.chainStart == kNone)))) {
         auto occurrence = std::find(g.shuffleQueue.begin(), g.shuffleQueue.end(), (uint32_t)cur);
         if (g.shuffle == kShuffleAlbums && g.shuffleStarted) {
             // A manual jump continues from that album's position in this pass. If it already
@@ -225,6 +227,7 @@ int ComputeNext(unsigned long long fromToken, bool manual, int& plOut) {
 std::vector<TrackId> UpcomingTracks() {
     constexpr size_t kAhead = 3;
     std::vector<TrackId> out;
+    if (TrackId follow = FollowUpAfter(g.playingToken, false); follow != kNone) out.push_back(follow);
     for (TrackId id : g.queue) {
         if (out.size() >= kAhead) return out;
         out.push_back(id);
@@ -248,10 +251,9 @@ std::vector<TrackId> UpcomingTracks() {
     return out;
 }
 
-// The token for playing the head of the queue after `fromToken`: it keeps the playlist and the
-// position the playlist continues from once the queue is done.
-unsigned long long QueuedToken(unsigned long long fromToken) {
-    TrackId id = g.queue.front();
+// A token for playing `id` between `fromToken` and the rest of its playlist: it keeps the playlist
+// and the position the playlist continues from afterwards.
+static unsigned long long AnchoredToken(unsigned long long fromToken, TrackId id) {
     auto it = g.tokens.find(fromToken);
     int pl = it != g.tokens.end() ? it->second.pl : g.playingPl >= 0 ? g.playingPl : g.active;
     TrackId anchor = it != g.tokens.end() ? it->second.Position() : kNone;
@@ -261,7 +263,45 @@ unsigned long long QueuedToken(unsigned long long fromToken) {
     g.tokens[token].anchor = anchor;
     g.tokens[token].anchorIndex = anchorIndex;
     g.tokens[token].following = following;
+    return token;
+}
+
+// The token for playing the head of the queue after `fromToken`.
+unsigned long long QueuedToken(unsigned long long fromToken) {
+    unsigned long long token = AnchoredToken(fromToken, g.queue.front());
     g.tokens[token].queued = true;
+    return token;
+}
+
+// Always play after (Preferences > Playback): the track chosen to follow the one `fromToken` plays,
+// else kNone. It comes before the queue. Repeat track still repeats, and a chain stops before it
+// returns to the track it began with (or after a few links), so tracks paired both ways play once.
+TrackId FollowUpAfter(unsigned long long fromToken, bool manual) {
+    if (!g.followUps || RadioPlaying() || (!manual && (g.stopAfterCurrent || g.repeat == Repeat::One))) return kNone;
+    auto it = g.tokens.find(fromToken);
+    if (it == g.tokens.end() || it->second.id >= g_lib.Count() || it->second.chain >= 8) return kNone;
+    TrackId next = g_lib.FollowUp(it->second.id);
+    TrackId start = it->second.chainStart != kNone ? it->second.chainStart : it->second.id;
+    if (next >= g_lib.Count() || next == start || g_lib[next].Failed()) return kNone;
+    return next;
+}
+
+// The token for playing `id`, the follow-up of `fromToken`. When the playlist plays it next anyway
+// (an intro and its song, in album order) it is simply the playlist's next track, so the song isn't
+// heard twice; otherwise the playlist resumes after the track the follow-up came from.
+unsigned long long FollowUpToken(unsigned long long fromToken, TrackId id) {
+    auto it = g.tokens.find(fromToken);
+    if (it != g.tokens.end() && !g.shuffle && !g.radio && it->second.pl >= 0 && it->second.pl < (int)g.playlists.size()) {
+        int cur = TokenIndex(fromToken, it->second.pl);
+        const auto& items = g.playlists[it->second.pl].items;
+        if (cur >= 0 && cur + 1 < (int)items.size() && items[cur + 1] == id)
+            return NewToken(id, it->second.pl, (uint32_t)cur + 1);
+    }
+    TrackId start = it != g.tokens.end() ? (it->second.chainStart != kNone ? it->second.chainStart : it->second.id) : kNone;
+    uint8_t chain = it != g.tokens.end() ? it->second.chain : 0;
+    unsigned long long token = AnchoredToken(fromToken, id);
+    g.tokens[token].chainStart = start;
+    g.tokens[token].chain = (uint8_t)(chain + 1);
     return token;
 }
 
@@ -285,6 +325,14 @@ void AnswerNext(unsigned long long token) {
     // The queue comes first. It's only popped when the track starts, so re-answering (after the
     // order or playlist changed) offers the same head again.
     EnsureTastePicks(token);
+    if (TrackId follow = FollowUpAfter(token, false); follow != kNone) {
+        // A chosen pairing is joined gaplessly, never crossfaded: it's meant to run straight on.
+        unsigned long long next = FollowUpToken(token, follow);
+        PlayItem item = MakeItem(next, follow);
+        g.engine.SetNext(token, &item);
+        PrefetchWaveform(follow);
+        return;
+    }
     if (!g.queue.empty()) {
         unsigned long long next = QueuedToken(token);
         PlayItem item = MakeItem(next, g.queue.front());
@@ -631,14 +679,26 @@ void Stop() {
 
 void Next() {
     if (RadioPlaying()) return;
-    if (!g.queue.empty()) {
+    while (!g.queue.empty() && g.queue.front() >= g_lib.Count()) {
+        g.queue.pop_front();
+        g.queuePicks = std::min(g.queuePicks, g.queue.size());
+    }
+    const TrackId follow = FollowUpAfter(g.playingToken, true);
+    if (follow != kNone || !g.queue.empty()) {
         RememberSpot();
         FinishListening(true);
-        unsigned long long token = QueuedToken(g.playingToken);
+        if (g.playing != kNone) {
+            g.history.push_back(g.playing);
+            if (g.history.size() > 256) g.history.erase(g.history.begin());
+        }
+        g.consecutiveErrors = 0;
+        const TrackId nextId = follow != kNone ? follow : g.queue.front();
+        g_lib[nextId].flags &= ~Track::kFailed;
+        unsigned long long token = follow != kNone ? FollowUpToken(g.playingToken, follow) : QueuedToken(g.playingToken);
         g.firstValidToken = token;
         g.decodingToken = token;
-        PrepareWaveform(g.queue.front());
-        g.engine.Play(MakeItem(token, g.queue.front()));
+        PrepareWaveform(nextId);
+        g.engine.Play(MakeItem(token, nextId));
         return;
     }
     int pl = 0;
@@ -675,15 +735,16 @@ void Previous() {
 bool Resume() {
     TrackId id = g.resumeTrack;
     if (!g.resumeOn || g.playing != kNone || id == kNone || id >= g_lib.Count()) return false;
-    double pos = g.resumePos;
+    double pos = g.resumePos, duration = g_lib[id].Duration();
+    if (pos <= 1 || (duration > 0 && pos >= duration - 2)) pos = 0;
     int pl = g.resumePl, k = IndexIn(pl, id);
     if (k < 0) {
         pl = FindPlaylist(PlaylistKind::NowPlaying);
         k = IndexIn(pl, id);
     }
-    if (k >= 0) PlayTrack(pl, k, true);
-    else PlayList({id}, 0);
-    g.resumeToken = pos > 1 && pos < g_lib[id].Duration() - 2 ? g.decodingToken : 0;
+    if (k >= 0) PlayTrack(pl, k, true, pos);
+    else PlayList({id}, 0, pos);
+    g.resumeToken = 0;
     g.resumePos = pos;
     return true;
 }
@@ -838,6 +899,33 @@ static std::wstring EndsAtText(double pos, double dur) {
         !GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &local, nullptr, buf, (int)std::size(buf)))
         return L"";
     return std::wstring(L"ends at ") + buf;
+}
+
+// Battery levels for the status bar: a supported USB headset (through the headphones worker), then
+// whatever Bluetooth gear reports a level. Waits until playback starts so cold startup never maps
+// setupapi.dll or hid.dll, and only runs while the preference is on.
+static std::wstring BatteryText() {
+    static bool started = false;
+    if (g.playing != kNone || RadioPlaying()) started = true;
+    const bool watch = g.batteryStatus && started;
+    battery::Watch(watch);
+    if (!watch) return L"";
+    // The headset worker reads the battery only on a detailed pass, so ask for one about once a minute.
+    // Starting it with no saved output profiles keeps the global EQ (SyncOutputEq falls back to it).
+    static ULONGLONG nextHeadsetRead = 0;
+    if (const ULONGLONG now = GetTickCount64(); now >= nextHeadsetRead) {
+        nextHeadsetRead = now + 60000;
+        g.headsets.Start();
+        g.headsets.Refresh();
+    }
+    std::vector<battery::Device> devices;
+    if (HeadsetInfo h = g.headsets.Snapshot(); h.hardware && h.battery >= 0) {
+        std::wstring name = !h.model.empty() ? h.model : h.name;
+        if (name.size() > 6 && name.ends_with(L" (USB)")) name.resize(name.size() - 6);
+        devices.push_back({name, h.battery});
+    }
+    for (battery::Device& d : battery::Latest()) devices.push_back(std::move(d));
+    return battery::Format(devices);
 }
 
 void RevealPlayingTrack() {
@@ -1025,6 +1113,7 @@ void UpdateStatus() {
             if (!rate.empty()) text += L"  \x2022  " + rate;
         }
         if (std::wstring end = active && !FoobarMode() ? EndsAtText(pos, dur) : L""; !end.empty()) text += L"  \x2022  " + end;
+        if (std::wstring power = BatteryText(); !power.empty()) text += L"  \x2022  " + power;
         SetStatusPart(0, text);
     }
 
@@ -1241,6 +1330,7 @@ void ShowAsioDrivers() {
 static std::vector<speakers::Speaker> g_speakers;  // the last search's, which the menu ids index
 static ULONGLONG g_speakersAt = 0;                   // when it finished
 static bool g_searchingSpeakers = false;
+static std::thread g_speakerWorker;
 
 static void SpeakerMenu() {
     speakers::Speaker chosen;
@@ -1275,24 +1365,34 @@ void ShowSpeakers(bool search) {
         return;
     }
     if (g_searchingSpeakers) return;
+    if (g_speakerWorker.joinable()) g_speakerWorker.join();
     g_searchingSpeakers = true;
     ShowMessage(L"Looking for network speakers...");
     HWND hwnd = g.hwnd;
-    std::thread([hwnd] {
+    g_speakerWorker = std::thread([hwnd] {
         auto found = std::make_unique<std::vector<speakers::Speaker>>(speakers::Discover(2500));
         if (PostMessageW(hwnd, WM_APP_SPEAKERS, 0, (LPARAM)found.get())) found.release();
-    }).detach();
+    });
 }
 
 void OnSpeakersFound(LPARAM result) {
     std::unique_ptr<std::vector<speakers::Speaker>> found(reinterpret_cast<std::vector<speakers::Speaker>*>(result));
     g_searchingSpeakers = false;
+    if (!found || g.closing) return;
     g_speakers = std::move(*found);
     g_speakersAt = GetTickCount64();
     ShowMessage(g_speakers.empty() ? L"No network speakers answered. They have to be on this computer's network."
                                    : std::to_wstring(g_speakers.size()) + (g_speakers.size() == 1 ? L" network speaker" : L" network speakers") +
                                          L" found.");
-    SpeakerMenu();
+    if (GetForegroundWindow() == g.hwnd) SpeakerMenu();
+}
+
+void StopSpeakers(HWND hwnd) {
+    if (g_speakerWorker.joinable()) g_speakerWorker.join();
+    g_searchingSpeakers = false;
+    MSG msg;
+    while (PeekMessageW(&msg, hwnd, WM_APP_SPEAKERS, WM_APP_SPEAKERS, PM_REMOVE))
+        delete reinterpret_cast<std::vector<speakers::Speaker>*>(msg.lParam);
 }
 
 void SpeakerCommand(int id) {
@@ -1521,7 +1621,7 @@ void OnEngineEvent(EngineEvent e, unsigned long long token) {
             break;
         case EngineEvent::Error: {
             std::wstring msg = std::move(problem);
-            if (it != g.tokens.end()) g_lib[it->second.id].flags |= Track::kFailed;
+            if (it != g.tokens.end() && it->second.id < g_lib.Count()) g_lib[it->second.id].flags |= Track::kFailed;
             ShowMessage(msg.empty() ? L"Couldn't play the file." : msg);
             // A track adopted for a paused reopen never became audible: it is not playing, so the
             // Continue offer comes back for it instead of a dead pause.
@@ -1537,17 +1637,12 @@ void OnEngineEvent(EngineEvent e, unsigned long long token) {
             }
             InvalidateRect(g.list, nullptr, FALSE);
             LibViewInvalidate();
-            int total = it != g.tokens.end() && it->second.pl >= 0 ? (int)g.playlists[it->second.pl].items.size() : 1;
+            const int total = it != g.tokens.end() && it->second.pl >= 0 && it->second.pl < (int)g.playlists.size()
+                                  ? (int)g.playlists[it->second.pl].items.size()
+                                  : 1;
             g.decodingToken = token;
-            int pl = 0;
-            int k = ++g.consecutiveErrors >= std::clamp(total, 1, 50) ? -1 : ComputeNext(token, true, pl);
-            if (k >= 0) {
-                TrackId id = g.playlists[pl].items[k];
-                PlayItem item = MakeItem(NewToken(id, pl, (uint32_t)k), id);
-                g.engine.SetNext(token, &item);
-            } else {
-                g.engine.SetNext(token, nullptr);
-            }
+            if (++g.consecutiveErrors < std::clamp(total, 1, 50)) AnswerNext(token);
+            else g.engine.SetNext(token, nullptr);
             break;
         }
         case EngineEvent::Damaged: {
@@ -1607,6 +1702,8 @@ void OnEngineEvent(EngineEvent e, unsigned long long token) {
             break;
         }
         case EngineEvent::Ended:
+            // Ended carries token 0 by protocol; ignore a stale Ended arriving after Stop().
+            if (g.playing == kNone && g.decodingToken == 0) break;
             g.resumeTrack = kNone;  // the playlist is over; nothing to continue
             if (g.playing != kNone) ForgetSpot(g.playing);
             CancelSeekPreview();

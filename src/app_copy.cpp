@@ -205,16 +205,20 @@ void Start() {
     settings.staging = std::wstring(temp) + L"cordinal-copy-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
     if (PlaylistCopy() && Button_GetCheck(c.playlist) == BST_CHECKED) {
         // Every occurrence, in the playlist's order, by its path relative to the playlist file.
-        std::unordered_map<TrackId, std::string> where;
-        for (const CopyItem& item : c.plan)
-            if (item.skip.empty()) {
-                std::wstring rel = item.rel;
-                std::replace(rel.begin(), rel.end(), L'\\', L'/');
-                where[item.id] = ToUtf8(rel);
-            }
+        // Each copied track's plan entry, found through (track, plan index) pairs sorted by track; for a
+        // track planned twice the last entry wins, as before.
+        std::vector<std::pair<TrackId, uint32_t>> where;
+        for (uint32_t i = 0; i < c.plan.size(); ++i)
+            if (c.plan[i].skip.empty()) where.push_back({c.plan[i].id, i});
+        SortRecords(where.begin(), where.end());
         std::vector<std::pair<TrackId, std::string>> entries;
-        for (TrackId id : c.ids)
-            if (auto w = where.find(id); w != where.end()) entries.push_back({id, w->second});
+        for (TrackId id : c.ids) {
+            auto w = std::upper_bound(where.begin(), where.end(), std::pair<TrackId, uint32_t>{id, UINT32_MAX});
+            if (w == where.begin() || (--w)->first != id) continue;
+            std::wstring rel = c.plan[w->second].rel;
+            std::replace(rel.begin(), rel.end(), L'\\', L'/');
+            entries.push_back({id, ToUtf8(rel)});
+        }
         settings.playlistName = c.playlistName;
         settings.playlist = M3UText(entries);
     }

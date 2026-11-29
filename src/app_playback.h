@@ -36,6 +36,7 @@ void ShowAsioDrivers();
 // `search`); choosing one plays there. OnSpeakersFound takes the search's result (WM_APP_SPEAKERS).
 void ShowSpeakers(bool search);
 void OnSpeakersFound(LPARAM result);
+void StopSpeakers(HWND hwnd);
 void SpeakerCommand(int id);  // IDM_SPEAKER_HERE or IDM_SPEAKER_BASE + index
 // Plays on a network speaker (a speakers::DeviceId), or on this computer for empty: saved, applied, announced.
 void SetSpeakerOutput(const std::string& id);
@@ -44,6 +45,9 @@ PlayItem MakeItem(unsigned long long token, TrackId id);
 unsigned long long NewToken(TrackId id, int pl, uint32_t index = UINT32_MAX);
 int ComputeNext(unsigned long long fromToken, bool manual, int& plOut);
 std::vector<TrackId> UpcomingTracks();
+// Always play after: the follow-up of the track `fromToken` plays, kNone when none applies now.
+TrackId FollowUpAfter(unsigned long long fromToken, bool manual);
+unsigned long long FollowUpToken(unsigned long long fromToken, TrackId id);  // the token that plays it
 void AnswerNext(unsigned long long token);
 void RefreshNext();
 void PlayTrack(int pl, int index, bool remember, double start = 0, bool paused = false);

@@ -126,11 +126,19 @@ bool VocDecoder::Open(const std::wstring& path) {
     }
     if (!haveFormat) return false;
     // Fold the silences in, in order, scaled to the stream's rate.
-    for (size_t i = silences.size(); i-- > 0;) {
-        const Silence& s = silences[i];
-        const uint64_t frames = (uint64_t)std::llround((double)s.frames * rate_ / s.rate);
-        if (!frames) continue;
-        parts_.insert(parts_.begin() + (ptrdiff_t)s.before, Part{0, frames, 0});
+    if (!silences.empty()) {
+        std::vector<Part> merged;
+        merged.reserve(parts_.size() + silences.size());
+        size_t si = 0;
+        for (size_t pi = 0; pi <= parts_.size(); ++pi) {
+            while (si < silences.size() && silences[si].before <= pi) {
+                const Silence& s = silences[si++];
+                const uint64_t frames = (uint64_t)std::llround((double)s.frames * rate_ / s.rate);
+                if (frames) merged.push_back(Part{0, frames, 0});
+            }
+            if (pi < parts_.size()) merged.push_back(parts_[pi]);
+        }
+        parts_ = std::move(merged);
     }
     total_ = 0;
     for (Part& part : parts_) { part.first = total_; total_ += part.frames; }

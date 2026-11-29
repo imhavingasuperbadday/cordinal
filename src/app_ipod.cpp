@@ -52,7 +52,7 @@ std::wstring Size(uint64_t bytes) {
 std::wstring DeviceText(const ipod::Device& device) {
     std::wstring text = device.name;
     if (!text.empty()) text += L"  ";
-    text += device.mountpoint.wstring();
+    text += device.mountpoint;
     return text;
 }
 
@@ -149,7 +149,7 @@ void PopulateDevices(ScanResult& result) {
         const std::wstring saved = IniRead(L"iPod", L"Mount", L"");
         int selected = w.devices.empty() ? -1 : 0;
         for (int i = 0; i < (int)w.devices.size(); ++i)
-            if (w.devices[(size_t)i].mountpoint.wstring() == saved) selected = i;
+            if (w.devices[(size_t)i].mountpoint == saved) selected = i;
         if (selected >= 0) SendMessageW(w.device, CB_SETCURSEL, selected, 0);
         EnableWindow(w.refresh, TRUE);
         w.scanning = false;
@@ -222,7 +222,7 @@ void StartSync() {
                                        kAppName, MB_OKCANCEL | MB_ICONWARNING);
         if (answer != IDOK) return;
     }
-    IniWrite(L"iPod", L"Mount", device.mountpoint.wstring());
+    IniWrite(L"iPod", L"Mount", device.mountpoint);
     IniWrite(L"iPod", L"Initialize", initialize ? L"1" : L"0");
     const auto tracks = CaptureTracks();
     if (tracks.empty()) {
@@ -232,7 +232,7 @@ void StartSync() {
     g_syncing = true;
     g_cancel = false;
     w.scanning = false;
-    const std::wstring name = device.name.empty() ? device.mountpoint.wstring() : device.name;
+    const std::wstring name = device.name.empty() ? device.mountpoint : device.name;
     DestroyWindow(w.hwnd);
     ShowMessage(L"Syncing " + std::to_wstring(tracks.size()) + L" songs to " + name + L"...");
     if (g_worker.joinable()) g_worker.join();

@@ -536,8 +536,9 @@ void LayoutFoobar(HDWP& dwp, RECT r) {
     auto place = [&](HWND h, int x, int y, int w, int hgt) { Place(dwp, h, x, y, w, hgt); };
     auto show = [](HWND h, bool on) { ShowWindow(h, on ? SW_SHOWNA : SW_HIDE); };
     for (HWND h : {g.npTitle, g.npSub, g.elapsed, g.time, g.speaker, g.pointsChip, g.search, g.buttons[4],
-                   g.buttons[5], GetDlgItem(g.hwnd, IDC_LYRICS), UpNextPanel()})
-        show(h, false);
+                   g.buttons[5], GetDlgItem(g.hwnd, IDC_LYRICS), UpNextPanel(), g.saveSearch, OnlineSearchWindow(),
+                   RadioView(), RadioTab()})
+        show(h, false);  // leaving Radio comes back here, and only LayoutLibrary hides its view
     for (HWND b : g.viewButtons) show(b, false);
     for (auto& pane : g.panes) show(pane.list, false);
     for (HWND h : {g.buttons[0], g.buttons[1], g.buttons[2], g.buttons[3], g.seek, g.volume}) show(h, true);

@@ -133,8 +133,10 @@ std::string ResolveRadioUrl(std::string_view base, std::string_view relative) {
         }
     }
     if (url.size() > 8192 || std::any_of(url.begin(), url.end(), [](unsigned char c) { return c <= 32 || c == 127; })) return {};
-    size_t start = url.find('/', url.find("://") + 3);
-    if (start == url.npos) return url;
+    size_t hostStart = url.find("://") + 3;
+    size_t start = url.find('/', hostStart);
+    size_t queryStart = url.find_first_of("?#", hostStart);
+    if (start == url.npos || (queryStart != url.npos && queryStart < start)) return url;
     size_t tail = url.find_first_of("?#", start);
     std::string suffix = tail == url.npos ? "" : url.substr(tail);
     std::string_view path(url.data() + start, (tail == url.npos ? url.size() : tail) - start);
@@ -372,6 +374,7 @@ bool HlsAudio::Fragment(std::string_view bytes, std::string& out) {
                     if (f & 1024) pos += 4;
                     if (f & 2048) pos += 4;
                     if (pos > run.bytes.size() || !n || n > 8184 || cursor < dataStart || cursor > dataEnd || n > dataEnd - cursor) return false;
+                    if (out.size() + n + 7 > (32u << 20)) return false;
                     unsigned index = config_ >> 4, layout = config_ & 15, len = n + 7;
                     const uint8_t header[] = {255, 241, (uint8_t)(64 | index << 2 | layout >> 2),
                         (uint8_t)((layout & 3) << 6 | len >> 11), (uint8_t)(len >> 3), (uint8_t)((len & 7) << 5 | 31), 252};

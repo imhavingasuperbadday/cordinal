@@ -2,6 +2,7 @@
 // in the archive, the export run, and the import's checks and unpacking. Portable: Windows and Linux
 // (through compat) share all of it but the free-space and file-system questions at the end.
 #include "collection.h"
+#include "sort.h"
 
 #include "archive.h"
 #include "cue.h"
@@ -11,6 +12,7 @@
 #include "textcase.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cwctype>
@@ -231,17 +233,29 @@ bool FileCrc(const std::wstring& path, const std::atomic<bool>& cancel, uint32_t
     return ok && !cancel;
 }
 
+std::wstring UniquePartPath(const std::wstring& path) {
+    static std::atomic<unsigned> serial{0};
+    return path + kPartSuffix + L"-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(++serial);
+}
+
+uint64_t SatAdd(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+
 // Writes a small file whole under a name nothing has: through a temp name, never over a file.
 bool WriteNew(const std::wstring& path, std::string_view bytes, std::wstring& error) {
     SHCreateDirectoryExW(nullptr, DirectoryOf(path).c_str(), nullptr);
-    const std::wstring temp = path + kPartSuffix;
-    HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const std::wstring temp = UniquePartPath(path);
+    HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         error = ErrorText(GetLastError());
         return false;
     }
-    DWORD n = 0;
-    const bool ok = WriteFile(h, bytes.data(), (DWORD)bytes.size(), &n, nullptr) && n == bytes.size() && FlushFileBuffers(h);
+    bool ok = true;
+    for (size_t pos = 0; ok && pos < bytes.size();) {
+        DWORD chunk = (DWORD)std::min<size_t>(bytes.size() - pos, 1u << 24), n = 0;
+        ok = WriteFile(h, bytes.data() + pos, chunk, &n, nullptr) && n == chunk;
+        pos += n;
+    }
+    ok = ok && FlushFileBuffers(h);
     if (!ok) error = ErrorText(GetLastError());
     CloseHandle(h);
     if (ok && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
@@ -361,6 +375,11 @@ std::string ZipWriter::LocalHeader(const Entry& e) const {
 }
 
 bool ZipWriter::Add(std::string_view name, std::string_view bytes, uint32_t unixTime) {
+    if (name.size() > 0xFFFF) {
+        error_ = L"An entry name is too long for a ZIP archive.";
+        ok_ = false;
+        return false;
+    }
     Entry e{std::string(name), bytes.size(), offset_, Crc32((const unsigned char*)bytes.data(), bytes.size()), unixTime,
             DosTime(FileTimeFromUnix(unixTime))};
     if (!Write(LocalHeader(e)) || !Write(bytes)) return false;
@@ -371,6 +390,10 @@ bool ZipWriter::Add(std::string_view name, std::string_view bytes, uint32_t unix
 bool ZipWriter::AddFile(std::string_view name, const std::wstring& file, const std::function<bool(uint64_t)>& chunk,
                         std::wstring& error) {
     if (!ok_) return false;
+    if (name.size() > 0xFFFF) {
+        error = L"The file name is too long for a ZIP archive.";
+        return false;
+    }
     // Sharing delete lets a tag edit replace the file meanwhile; the archive keeps what was read.
     HANDLE in = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                             FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -581,7 +604,7 @@ ExportChoices ListChoices(const Library& library, const std::vector<Playlist>& p
             for (const auto& song : songs) folded.push_back(textcase::Fold(song.title));
             std::vector<size_t> order(songs.size());
             for (size_t k = 0; k < order.size(); ++k) order[k] = k;
-            std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) {
+            SortObjects(order.begin(), order.end(), [&](size_t x, size_t y) {
                 if (ids[i][j][x].order != ids[i][j][y].order) return ids[i][j][x].order < ids[i][j][y].order;
                 return folded[x] < folded[y];
             });
@@ -594,7 +617,7 @@ ExportChoices ListChoices(const Library& library, const std::vector<Playlist>& p
         std::vector<std::pair<std::wstring, size_t>> keys;
         keys.reserve(items.size());
         for (size_t k = 0; k < items.size(); ++k) keys.emplace_back(textcase::Fold(items[k].name), k);
-        std::sort(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
+        SortObjects(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
             const bool ae = items[a.second].name.empty(), be = items[b.second].name.empty();
             if (ae != be) return be;
             return a.first < b.first;
@@ -712,7 +735,7 @@ ExportResult Export(const ExportSource& source, const std::wstring& zip, const s
     std::vector<std::wstring> roots;
     for (const std::wstring& root : source.roots)
         if (!root.empty()) roots.push_back(Trimmed(root));
-    std::sort(roots.begin(), roots.end(), [](const std::wstring& a, const std::wstring& b) { return a.size() > b.size(); });
+    SortObjects(roots.begin(), roots.end(), [](const std::wstring& a, const std::wstring& b) { return a.size() > b.size(); });
     std::unordered_set<std::wstring> tops{textcase::Fold(FromUtf8(kCollectionManifest)), textcase::Fold(FromUtf8(kReadme)), textcase::Fold(kPlaylists),
                                           textcase::Fold(kOther)},
         others;
@@ -734,7 +757,7 @@ ExportResult Export(const ExportSource& source, const std::wstring& zip, const s
         if constexpr (kPathSep != L'/') std::replace(name.begin(), name.end(), kPathSep, L'/');
         item.name = std::move(name);
     }
-    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0; });
+    SortObjects(items.begin(), items.end(), [](const Item& a, const Item& b) { return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0; });
     byPath.clear();
     for (size_t i = 0; i < items.size(); ++i) byPath[PathKey(items[i].path)] = i;
 
@@ -747,14 +770,13 @@ ExportResult Export(const ExportSource& source, const std::wstring& zip, const s
         r.error = SpaceError(needed, avail, L"that drive");
         return r;
     }
-    if (p.totalBytes >= kFatLimit && FatDrive(folder)) {
+    if (needed >= kFatLimit && FatDrive(folder)) {
         r.error = L"That drive uses FAT32, which can't hold a file of 4 GB or more, and the collection is " +
-                  SizeText(p.totalBytes) + L". Choose a drive formatted as NTFS or exFAT.";
+                  SizeText(needed) + L". Choose a drive formatted as NTFS or exFAT.";
         return r;
     }
 
-    const std::wstring part = zip + L".part";
-    DeleteFileW(part.c_str());
+    const std::wstring part = UniquePartPath(zip);
     bool written = false;
     {
         ZipWriter w(part);
@@ -903,7 +925,7 @@ bool ReadCollection(const std::wstring& zip, ImportPlan& plan, std::wstring& err
         if (f.playlist) {
             ++plan.playlists;
         } else {
-            plan.bytes += f.size;
+            plan.bytes = SatAdd(plan.bytes, f.size);
             if (IsNativeAudioType(ExtOf(parts.back()))) ++counted;
             if (parts.size() > 1 && tops.insert(PathKey(parts[0])).second) plan.folders.push_back(parts[0]);
         }
@@ -921,6 +943,10 @@ ImportResult Import(const ImportPlan& plan, const std::wstring& destIn, const st
                     const ProgressFn& progress) {
     ImportResult r;
     const std::wstring dest = Trimmed(destIn);
+    if (dest.empty()) {
+        r.error = L"Choose a destination folder.";
+        return r;
+    }
     FileSource src(plan.zip);
     if (!src.Valid()) {
         r.error = L"Couldn't open " + plan.zip + L" again.";
@@ -934,7 +960,7 @@ ImportResult Import(const ImportPlan& plan, const std::wstring& destIn, const st
     for (const auto& f : plan.files) {
         if (cancel) break;
         uint64_t size = 0;
-        if (!f.playlist && !(Stat(Join(dest, f.rel), size) && size == f.size)) needed += f.size;
+        if (!f.playlist && !(Stat(Join(dest, f.rel), size) && size == f.size)) needed = SatAdd(needed, f.size);
         largest = std::max(largest, f.size);
     }
     if (cancel) {
@@ -942,8 +968,9 @@ ImportResult Import(const ImportPlan& plan, const std::wstring& destIn, const st
         return r;
     }
     const uint64_t avail = FreeSpace(dest);
-    if (avail != UINT64_MAX && needed + (16u << 20) > avail) {
-        r.error = SpaceError(needed + (16u << 20), avail, dest);
+    const uint64_t required = SatAdd(needed, 16u << 20);
+    if (avail != UINT64_MAX && required > avail) {
+        r.error = SpaceError(required, avail, dest);
         return r;
     }
     if (largest >= kFatLimit && FatDrive(dest)) {
@@ -976,12 +1003,12 @@ ImportResult Import(const ImportPlan& plan, const std::wstring& destIn, const st
         const bool beside = target != wanted;
         // The data goes to a temp name beside the file and gets the real name once it checks out.
         std::wstring error;
-        const std::wstring temp = target + kPartSuffix;
+        const std::wstring temp = UniquePartPath(target);
         SHCreateDirectoryExW(nullptr, DirectoryOf(target).c_str(), nullptr);
         ZipEntry entry;
         entry.local = f.local;
         uint64_t offset = ZipDataStart(src, entry);
-        HANDLE out = offset ? CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)
+        HANDLE out = offset ? CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)
                             : INVALID_HANDLE_VALUE;
         bool ok = out != INVALID_HANDLE_VALUE, full = false;
         if (!offset) error = L"It is damaged in the archive.";
@@ -1058,8 +1085,10 @@ ImportResult Import(const ImportPlan& plan, const std::wstring& destIn, const st
             continue;
         }
         ImportResult::List list;
-        std::wstring stored = FromUtf8(f.name.substr(f.name.find('/') + 1));
-        list.name = stored.substr(0, stored.size() - 5);  // without ".m3u8"
+        const std::wstring stored = FileNameOf(f.rel);
+        const size_t dot = stored.rfind(L'.');
+        list.name = dot != std::wstring::npos && dot > 0 ? stored.substr(0, dot) : stored;
+        if (list.name.empty()) list.name = L"Playlist";
         const std::wstring folder = Join(dest, kPlaylists);
         std::string out = "\xEF\xBB\xBF#EXTM3U\n", info;
         if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);

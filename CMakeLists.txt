@@ -9,7 +9,7 @@
 # D-Bus is spoken by its own client (src/linux/dbus.cpp), and sound goes to PipeWire or PulseAudio
 # through their native protocols (src/linux/pw_native.cpp, pulse_native.cpp), not a library.
 cmake_minimum_required(VERSION 3.20)
-project(cordinal VERSION 0.1.19 LANGUAGES C CXX)
+project(cordinal VERSION 0.1.20 LANGUAGES C CXX)
 
 if(WIN32)
     message(FATAL_ERROR "On Windows, build with build.bat")
@@ -17,6 +17,7 @@ endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
@@ -80,7 +81,7 @@ set_source_files_properties(src/audio_avx.cpp PROPERTIES COMPILE_OPTIONS "-mavx2
 add_library(cordinal_core STATIC
     src/album_editions.cpp src/album_editions_db.cpp src/album_editions_edit.cpp src/album_editions_title.cpp src/album_maker.cpp src/album_tagger.cpp src/library_lint.cpp src/archive.cpp src/autoplaylist.cpp src/column_layout.cpp src/cue.cpp src/decoder.cpp src/duplicates.cpp src/dsp.cpp src/upmix.cpp src/engine.cpp src/game_music.cpp src/inflate.cpp src/musicbrainz.cpp src/metadata_fetch.cpp src/coverfetch.cpp src/customcover.cpp src/cover_fade.cpp src/coverupload.cpp src/discart.cpp
     src/discord.cpp src/library.cpp src/librarydb.cpp src/listenbrainz.cpp src/migration.cpp src/migration_importers.cpp src/backup.cpp src/playlog.cpp src/points.cpp src/taste.cpp src/radio.cpp src/radio_browser.cpp src/radio_stream.cpp src/radio_hls.cpp src/rediscover.cpp src/scanner.cpp src/sfx.cpp src/sort.cpp src/steam.cpp src/syncfolder.cpp
-    src/headsets.cpp src/helpers.cpp src/streamfile.cpp src/tag_values.cpp src/tags.cpp src/tags_fields.cpp src/tags_flacogg.cpp src/tags_id3.cpp src/tags_mp4.cpp src/tags_riff.cpp src/tagwriter.cpp src/tagwriter_flacogg.cpp src/tagwriter_mp3mp4.cpp
+    src/headsets.cpp src/helpers.cpp src/streamfile.cpp src/tag_values.cpp src/tags.cpp src/tags_fields.cpp src/tags_flacogg.cpp src/tags_id3.cpp src/tags_mp4.cpp src/tags_riff.cpp src/tagwriter.cpp src/tagwriter_flacogg.cpp src/tagwriter_matroska.cpp src/tagwriter_mp3mp4.cpp
     src/tagwriter_cord.cpp src/tagundo.cpp src/playlist_files.cpp src/playlist.cpp src/search_query.cpp src/md5.cpp src/cord_encode.cpp src/cord_export.cpp
     src/trimwatch.cpp src/convert.cpp src/cdrip.cpp src/organize.cpp src/devicecopy.cpp src/collection.cpp src/linux/recycle.cpp src/linux/fontmatch.cpp
     src/linux/typeface.cpp src/linux/raster.cpp src/linux/shaper.cpp src/linux/textlayout.cpp
@@ -135,7 +136,7 @@ add_executable(cordinal
     src/linux/discover_ui.cpp src/linux/search_online_ui.cpp
     src/linux/ui_draw.cpp src/linux/icons.cpp src/linux/ui_input.cpp src/linux/ui_files.cpp src/linux/ui_checks.cpp src/linux/queue_ui.cpp
     src/tests/selftest_linux_packs.cpp src/tests/selftest_linux_headsets.cpp
-    src/linux/headsets.cpp src/linux/headphones_ui.cpp src/linux/output_profiles.cpp
+    src/linux/headsets.cpp src/linux/headphones_ui.cpp src/linux/output_profiles.cpp src/battery.cpp src/linux/battery.cpp
     src/linux/platform/video.cpp src/linux/platform/render.cpp src/linux/platform/image_write.cpp src/linux/platform/keys.cpp
     src/linux/platform/desktop.cpp src/linux/platform/ime.cpp src/linux/platform/overlay.cpp src/linux/platform/x11.cpp src/linux/platform/x11_wire.cpp src/linux/platform/xkb_keymap.cpp src/linux/platform/wayland_wire.cpp src/linux/platform/wayland.cpp
     src/linux/helper_feed.cpp src/tests/selftest_linux_helpers.cpp)

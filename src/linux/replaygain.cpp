@@ -8,6 +8,7 @@
 #include "background_cpu.h"
 #include "decoder.h"
 #include "panels.h"
+#include "ui.h"
 
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -212,8 +213,11 @@ void SetReplayGain(bool on) {
 // ownership of. Batches of an earlier run (one that gave way) are still applied; only the current
 // run's final batch ends the scan.
 void FinishReplayGain(WPARAM wp, LPARAM lp) {
+    if (wp == 1) {  // only the status bar's progress moved
+        g_clockDue = true;
+        return;
+    }
     g.redraw = true;
-    if (wp == 1) return;
     std::unique_ptr<RgBatch> batch(reinterpret_cast<RgBatch*>(lp));
     std::vector<TrackId> measured;
     for (auto& r : batch->results) {

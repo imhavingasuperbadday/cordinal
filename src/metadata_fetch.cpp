@@ -4,9 +4,11 @@
 // must be complete JPEG or PNG files that the platform decoder accepts, and every request has a
 // timeout. MusicBrainz and the Cover Art Archive share one-per-second slots with musicbrainz.cpp.
 #include "metadata_fetch.h"
+#include "sort.h"
 
 #include "backup.h"
 #include "library.h"
+#include "tags_read.h"
 #include "web_remote.h"
 
 #include <windows.h>
@@ -27,7 +29,7 @@ namespace online {
 
 // The version is kept with the others in tools/check-updates.ps1.
 const char kRequestHeaders[] =
-    "User-Agent: cordinal/0.1.19 (https://github.com/imhavingasuperbadday/cordinal)\r\n"
+    "User-Agent: cordinal/0.1.20 (https://github.com/imhavingasuperbadday/cordinal)\r\n"
     "Accept: application/json\r\n";
 
 namespace {
@@ -60,7 +62,7 @@ int Int(const web::JsonValue& value) { return atoi(value.text.c_str()); }
 
 Cancel::Cancel() {
 #ifdef _WIN32
-    session_ = WinHttpOpen(L"cordinal/0.1.19 (https://github.com/imhavingasuperbadday/cordinal)",
+    session_ = WinHttpOpen(L"cordinal/0.1.20 (https://github.com/imhavingasuperbadday/cordinal)",
                            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 #endif
 }
@@ -108,6 +110,7 @@ bool WaitTurn(std::string_view host, const std::atomic<bool>* stop) {
 std::string UrlEncode(std::string_view text) {
     static const char hex[] = "0123456789ABCDEF";
     std::string out;
+    out.reserve(text.size() + 8);
     for (unsigned char c : text) {
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
             c == '.' || c == '~')
@@ -121,12 +124,14 @@ std::string UrlEncode(std::string_view text) {
     return out;
 }
 
+std::string DecodeBase64(std::string_view in) { return tagread::Base64Decode(in); }
+
 Reply Get(const std::string& start, Cancel& cancel, unsigned timeoutMs, size_t maxBody) {
     Reply reply;
     std::string url = start;
     for (int hop = 0; hop < 5; ++hop) {
         if (!url.starts_with("https://") || cancel.Stopped()) return reply;
-        size_t hostEnd = url.find('/', 8);
+        size_t hostEnd = url.find_first_of("/?#", 8);
         std::string host = url.substr(8, hostEnd == std::string::npos ? std::string::npos : hostEnd - 8);
         if (host == "musicbrainz.org" || host == "coverartarchive.org" || host == "itunes.apple.com")
             if (!WaitTurn(host, &cancel.Flag())) return reply;
@@ -138,7 +143,8 @@ Reply Get(const std::string& start, Cancel& cancel, unsigned timeoutMs, size_t m
         if (cancel.Stopped()) return reply;
         if (r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308) {
             std::string location = r.headers["location"];
-            if (location.starts_with("/")) location = "https://" + host + location;
+            if (location.starts_with("//")) location = "https:" + location;
+            else if (location.starts_with("/")) location = "https://" + host + location;
             if (location.empty()) return reply;
             url = location;
             continue;
@@ -399,7 +405,7 @@ double Score(const CoverQuery& query, const CoverCandidate& c, const std::vector
 
 void RankCovers(const CoverQuery& query, std::vector<CoverCandidate>& candidates, const std::vector<CoverSource>& order) {
     for (auto& c : candidates) c.score = Score(query, c, order);
-    std::stable_sort(candidates.begin(), candidates.end(),
+    SortObjects(candidates.begin(), candidates.end(),
                      [](const CoverCandidate& a, const CoverCandidate& b) { return a.score > b.score; });
 }
 
@@ -580,7 +586,7 @@ void CachePut(const std::string& key, const std::string& value, bool found) {
         std::vector<std::pair<long long, std::string>> order;
         order.reserve(g_cache.entries.size());
         for (const auto& [k, e] : g_cache.entries) order.emplace_back(e.checked, k);
-        std::sort(order.begin(), order.end());
+        SortObjects(order.begin(), order.end());
         for (auto& [checked, k] : order) {
             if (g_cache.bytes <= kCacheBudget) break;
             auto it = g_cache.entries.find(k);
@@ -806,8 +812,12 @@ bool SearchCovers(const CoverSearch& search, Cancel& cancel, const ImageDecoder&
         if (!all.empty() || Clock::now() < deadline) CachePut(key, {}, false);
         return false;
     }
-    CachePut(key, std::to_string((int)best.candidate.source) + '\t' + best.candidate.url + '\t' +
-                      best.candidate.artist + '\t' + best.candidate.album, true);
+    auto cleanTab = [](std::string s) {
+        for (char& c : s) if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+        return s;
+    };
+    CachePut(key, std::to_string((int)best.candidate.source) + '\t' + cleanTab(best.candidate.url) + '\t' +
+                      cleanTab(best.candidate.artist) + '\t' + cleanTab(best.candidate.album), true);
     found(std::move(best));
     return true;
 }
@@ -883,20 +893,6 @@ std::string FindCoverUrl(const CoverQuery& query, const std::string& release, co
 // --- writing ---------------------------------------------------------------------------------------
 
 namespace {
-
-std::string DecodeBase64(std::string_view in) {
-    std::string out;
-    uint32_t acc = 0;
-    int bits = 0;
-    for (char c : in) {
-        int v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52
-              : c == '+' || c == '-' ? 62 : c == '/' || c == '_' ? 63 : -1;
-        if (v < 0) continue;  // padding, line breaks and the %-escapes a browser may leave in
-        acc = acc << 6 | (uint32_t)v;
-        if ((bits += 6) >= 8) out += (char)(acc >> (bits -= 8) & 0xFF);
-    }
-    return out;
-}
 
 }  // namespace
 
@@ -1229,7 +1225,12 @@ bool ParseWikipediaSummary(std::string_view json, std::string& extract, std::str
 namespace {
 
 std::string ArtistValue(const ArtistInfo& i) {
-    return i.mbid + '\t' + i.name + '\t' + i.wikipedia + '\t' + i.official + '\t' + i.wikidata + '\t' + i.summary;
+    auto field = [](std::string s) {
+        for (char& c : s) if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+        return s;
+    };
+    return field(i.mbid) + '\t' + field(i.name) + '\t' + field(i.wikipedia) + '\t' + field(i.official) + '\t' +
+           field(i.wikidata) + '\t' + field(i.summary);
 }
 
 bool ReadArtistValue(const std::string& value, ArtistInfo& i) {
@@ -1266,7 +1267,7 @@ bool FetchArtistInfo(const std::string& name, const std::string& knownId, Cancel
         return reply.status == 200;
     };
     Reply reply;
-    std::string mbid = knownId;
+    std::string mbid = ValidMbid(knownId) ? knownId : std::string{};
     bool reached = false;
     if (mbid.empty()) {
         if (!get("https://musicbrainz.org/ws/2/artist?fmt=json&limit=10&query=" +
@@ -1276,7 +1277,7 @@ bool FetchArtistInfo(const std::string& name, const std::string& knownId, Cancel
         mbid = ParseArtistSearch(reply.body, name);
     }
     ArtistInfo info;
-    if (!mbid.empty() && get("https://musicbrainz.org/ws/2/artist/" + mbid + "?inc=url-rels&fmt=json", reply)) {
+    if (ValidMbid(mbid) && get("https://musicbrainz.org/ws/2/artist/" + mbid + "?inc=url-rels&fmt=json", reply)) {
         reached = true;
         if (!ParseArtistLookup(reply.body, info)) info = {};
     }
@@ -1286,8 +1287,11 @@ bool FetchArtistInfo(const std::string& name, const std::string& knownId, Cancel
         return false;
     }
     std::string title;
-    if (!info.wikipedia.empty()) title = info.wikipedia.substr(30);
-    else if (!info.wikidata.empty() &&
+    if (info.wikipedia.size() > 30) {
+        title = info.wikipedia.substr(30);
+        if (size_t cut = title.find_first_of("?#"); cut != std::string::npos) title.resize(cut);
+        if (title.find("..") != std::string::npos) title.clear();
+    } else if (!info.wikidata.empty() &&
              get("https://www.wikidata.org/w/api.php?action=wbgetentities&props=sitelinks&sitefilter=enwiki&format=json&ids=" +
                      info.wikidata, reply)) {
         title = ParseWikidataTitle(reply.body, info.wikidata);
@@ -1350,7 +1354,7 @@ std::vector<ReleaseGroup> ParseReleaseGroups(std::string_view json, int* total) 
 }
 
 void SortReleaseGroups(std::vector<ReleaseGroup>& groups) {
-    std::stable_sort(groups.begin(), groups.end(), [](const ReleaseGroup& a, const ReleaseGroup& b) {
+    SortObjects(groups.begin(), groups.end(), [](const ReleaseGroup& a, const ReleaseGroup& b) {
         int ya = a.year ? a.year : 99999, yb = b.year ? b.year : 99999;
         return ya != yb ? ya < yb : Lower(a.title) < Lower(b.title);
     });
@@ -1360,7 +1364,7 @@ void MarkOwned(std::vector<ReleaseGroup>& groups, const std::vector<std::string>
     std::vector<std::string> loose;
     loose.reserve(owned.size());
     for (const std::string& title : owned) loose.push_back(LooseTitle(title));
-    std::sort(loose.begin(), loose.end());
+    SortObjects(loose.begin(), loose.end());
     for (ReleaseGroup& r : groups) r.owned = std::binary_search(loose.begin(), loose.end(), LooseTitle(r.title));
 }
 
@@ -1412,7 +1416,7 @@ std::vector<uint32_t> LibraryAlbumTracks(const ::Library& library, std::string_v
     const StringPool::Handle keepAlbum = exactAlbum ? exactAlbum : looseAlbum;
     if (!keepAlbum) return {};
     std::erase_if(out, [&](uint32_t id) { return library[id].album != keepAlbum; });
-    std::sort(out.begin(), out.end(), [&](uint32_t a, uint32_t b) {
+    SortObjects(out.begin(), out.end(), [&](uint32_t a, uint32_t b) {
         const Track& ta = library[a], &tb = library[b];
         const uint32_t da = ta.disc ? ta.disc : 1, db = tb.disc ? tb.disc : 1;
         if (da != db) return da < db;

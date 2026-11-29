@@ -2,6 +2,7 @@
 #include "ipod.h"
 
 #include "library.h"  // ToUtf8/FromUtf8, shared with the rest of cordinal
+#include "sort.h"
 
 #include <gpod/error.hpp>
 #include <gpod/fileops.hpp>
@@ -13,11 +14,10 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <ctime>
-#include <iomanip>
 #include <limits>
 #include <memory>
-#include <sstream>
 #include <string_view>
 #include <system_error>
 
@@ -28,14 +28,10 @@
 namespace ipod {
 namespace {
 
-using namespace std::filesystem;
+using namespace gpod::fs;
 
 std::wstring Wide(const path& value) {
-#ifdef _WIN32
     return value.wstring();
-#else
-    return FromUtf8(value.string());
-#endif
 }
 
 std::string LowerExtension(const path& value) {
@@ -108,22 +104,32 @@ void Error(SyncResult& result, std::string text) {
 
 }  // namespace
 
-bool IsSupportedAudio(const path& file) {
-    return IsClassicAudioExtension(LowerExtension(file));
+bool IsSupportedAudio(std::wstring_view file) {
+    return IsClassicAudioExtension(LowerExtension(path(file)));
 }
 
-bool IsProtectedAudio(const path& file) {
-    const std::string extension = LowerExtension(file);
+bool IsSupportedAudio(std::string_view file) {
+    return IsClassicAudioExtension(LowerExtension(path(file)));
+}
+
+bool IsProtectedAudio(std::wstring_view file) {
+    const std::string extension = LowerExtension(path(file));
     return extension == ".m4p" || extension == ".aa" || extension == ".aax";
 }
 
-std::optional<Device> Inspect(const path& mountpoint) {
+bool IsProtectedAudio(std::string_view file) {
+    const std::string extension = LowerExtension(path(file));
+    return extension == ".m4p" || extension == ".aa" || extension == ".aax";
+}
+
+std::optional<Device> Inspect(const std::wstring& mountpointStr) {
+    const path mountpoint(mountpointStr);
     std::error_code error;
     if (mountpoint.empty() || !is_directory(mountpoint / "iPod_Control", error)) {
         return std::nullopt;
     }
     Device result;
-    result.mountpoint = mountpoint;
+    result.mountpoint = mountpoint.wstring();
     result.initialized = is_regular_file(gpod::itunesdb_path(mountpoint), error) ||
                          is_regular_file(gpod::itunescdb_path(mountpoint), error);
     gpod::Device device;
@@ -156,7 +162,7 @@ std::optional<Device> Inspect(const path& mountpoint) {
 std::vector<Device> Detect() {
     std::vector<Device> devices;
     const auto consider = [&devices](const path& root) {
-        if (const auto device = Inspect(root)) {
+        if (const auto device = Inspect(root.wstring())) {
             const bool duplicate = std::any_of(
                 devices.begin(), devices.end(), [&device](const Device& existing) {
                     return existing.mountpoint == device->mountpoint;
@@ -191,16 +197,17 @@ std::vector<Device> Detect() {
         }
     }
 #endif
-    std::sort(devices.begin(), devices.end(), [](const Device& left, const Device& right) {
+    SortObjects(devices.begin(), devices.end(), [](const Device& left, const Device& right) {
         return left.mountpoint < right.mountpoint;
     });
     return devices;
 }
 
-SyncResult Sync(const std::vector<SourceTrack>& tracks, const path& mountpoint,
+SyncResult Sync(const std::vector<SourceTrack>& tracks, const std::wstring& mountpointStr,
                 const SyncOptions& options, const Progress& progress) {
+    const path mountpoint(mountpointStr);
     SyncResult result;
-    const auto device = Inspect(mountpoint);
+    const auto device = Inspect(mountpointStr);
     if (!device) {
         Error(result, "The selected folder is not an iPod (iPod_Control is missing)");
         return result;
@@ -221,9 +228,9 @@ SyncResult Sync(const std::vector<SourceTrack>& tracks, const path& mountpoint,
         create_directories(gpod::music_dir(mountpoint), error);
         create_directories(gpod::device_dir(mountpoint), error);
         for (int index = 0; index < 20; ++index) {
-            std::ostringstream name;
-            name << 'F' << std::setw(2) << std::setfill('0') << index;
-            create_directories(gpod::music_dir(mountpoint) / name.str(), error);
+            char name[8];
+            std::snprintf(name, sizeof(name), "F%02d", index);
+            create_directories(gpod::music_dir(mountpoint) / name, error);
         }
         if (error) {
             Error(result, "Could not create the iPod folder layout: " + error.message());
@@ -290,13 +297,14 @@ SyncResult Sync(const std::vector<SourceTrack>& tracks, const path& mountpoint,
     std::vector<path> copied;
     for (size_t index = 0; index < tracks.size(); ++index) {
         const SourceTrack& source = tracks[index];
-        if (progress && !progress(index, tracks.size(), Wide(source.path.filename()))) {
+        const path sourcePath(source.path);
+        if (progress && !progress(index, tracks.size(), Wide(sourcePath.filename()))) {
             result.cancelled = true;
             break;
         }
-        if (source.missing || !SameFile(source.path, error)) {
+        if (source.missing || !SameFile(sourcePath, error)) {
             ++result.skippedMissing;
-            Error(result, "Missing: " + ToUtf8(Wide(source.path)));
+            Error(result, "Missing: " + ToUtf8(source.path));
             continue;
         }
         if (source.protectedFile || IsProtectedAudio(source.path)) {
@@ -306,11 +314,11 @@ SyncResult Sync(const std::vector<SourceTrack>& tracks, const path& mountpoint,
         }
         if (!IsSupportedAudio(source.path)) {
             ++result.skippedUnsupported;
-            Error(result, "Not supported by classic iPods: " + ToUtf8(Wide(source.path)));
+            Error(result, "Not supported by classic iPods: " + ToUtf8(source.path));
             continue;
         }
         std::error_code sizeError;
-        const uint64_t byteCount = file_size(source.path, sizeError);
+        const uint64_t byteCount = file_size(sourcePath, sizeError);
         const uint64_t size = sizeError ? source.size : byteCount;
         if (std::any_of(database->tracks.begin(), database->tracks.end(),
                         [&source, size](const std::unique_ptr<gpod::Track>& existing) {
@@ -350,13 +358,13 @@ SyncResult Sync(const std::vector<SourceTrack>& tracks, const path& mountpoint,
         destination->rating = std::min<uint32_t>(source.rating, 100);
         destination->playcount = source.playCount;
         destination->skipcount = source.skipCount;
-        destination->filetype = FileTypeName(source.path);
+        destination->filetype = FileTypeName(sourcePath);
         destination->mediatype = source.audiobook ? gpod::Mediatype::Audiobook : gpod::Mediatype::Audio;
         destination->time_added = std::time(nullptr);
         destination->time_modified = destination->time_added;
         gpod::Track* added = database->add_track(std::move(destination));
         try {
-            gpod::copy_track_to_ipod(*added, source.path);
+            gpod::copy_track_to_ipod(*added, sourcePath);
         } catch (const std::exception& exception) {
             database->remove_track(added);
             ++result.failed;

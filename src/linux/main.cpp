@@ -60,6 +60,7 @@ void Dispatch(const Message& m) {
         case WM_APP_CONVERT: OnConvertMessage(m.wp, m.lp); break;
         case WM_APP_RIP: OnRipMessage(m.wp, m.lp); break;
         case WM_APP_EXPAND: OnExpanded(); break;
+        case WM_APP_UNINSTALLED_GAMES: AskRemoveUninstalledGames(); break;
         case WM_APP_ORGANIZE: OnOrganizeDone(); break;
         case WM_APP_COPY: OnCopyMessage(m.wp, m.lp); break;
         case WM_APP_COLLECTION: OnCollectionMessage(m.wp, m.lp); break;
@@ -243,8 +244,8 @@ int Run(int argc, char** argv) {
         if (!full.empty()) paths.push_back(full);
     }
 
-    PrepareCodeProfile();
-    SDL_SetAppMetadata("cordinal", "0.1.19", "cordinal");
+    SplitCodeMappings();
+    SDL_SetAppMetadata("cordinal", "0.1.20", "cordinal");
     SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_PREFER_LIBDECOR, "1");
     if (parity) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
@@ -437,14 +438,17 @@ int Run(int argc, char** argv) {
             MaybeAutoMeasure(false);
             SyncTick();  // a pass about once a minute while a sync folder is chosen
             MemoryTick();
-            if (g.playing != kNone || RadioPlaying() || g.searchFocused || now < g.messageUntil + 300) g.redraw = true;
+            if (g.searchFocused || now < g.messageUntil + 300) g.redraw = true;
+            else if (g.playing != kNone || RadioPlaying()) g_clockDue = true;
         }
         if (g.libraryDirty && now - g.lastSave > 5 * 60 * 1000) SaveLibraryFile(false);
         const bool seekOnly = SeekAnimationOnly();
         if (UiAnimating() && !seekOnly) g.redraw = true;
         if (!LightweightHidesWindow()) {  // a hidden window keeps its redraw for when it shows again
+            if (g_clockDue && !g.redraw && !RenderClock()) g.redraw = true;
             if (g.redraw) Render();
-            else if (seekOnly) RenderSeek();
+            else if (seekOnly && !g_clockDue) RenderSeek();
+            g_clockDue = false;
         }
     }
 

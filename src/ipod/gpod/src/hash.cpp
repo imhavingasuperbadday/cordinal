@@ -621,7 +621,7 @@ void hash58_write(const Device& device, std::span<std::uint8_t> db) {
 // hash72
 // ---------------------------------------------------------------------------
 
-std::filesystem::path hash_info_path(const Device& device) {
+gpod::fs::path hash_info_path(const Device& device) {
     return device_dir(device.mountpoint) / "HashInfo";
 }
 
@@ -630,9 +630,9 @@ std::optional<HashInfo> read_hash_info(const Device& device) {
     if (!uuid) {
         return std::nullopt;
     }
-    const std::filesystem::path path = hash_info_path(device);
+    const gpod::fs::path path = hash_info_path(device);
     std::error_code error;
-    if (!std::filesystem::is_regular_file(path, error)) {
+    if (!gpod::fs::is_regular_file(path, error)) {
         return std::nullopt;
     }
     Bytes data;
@@ -647,7 +647,7 @@ std::optional<HashInfo> read_hash_info(const Device& device) {
     if (std::memcmp(data.data() + 6, uuid->data(), uuid->size()) != 0) {
         // The cached signature parameters belong to another device; upstream
         // deletes the file so the next parse can rebuild it.
-        std::filesystem::remove(path, error);
+        gpod::fs::remove(path, error);
         return std::nullopt;
     }
 

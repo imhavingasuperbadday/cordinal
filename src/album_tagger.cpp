@@ -2,6 +2,7 @@
 // preview and the edit need; matching is greedy over pair scores, which is exact enough at album
 // sizes and keeps a wrong pairing from ever scoring well, since every pair has to agree on its own.
 #include "album_tagger.h"
+#include "sort.h"
 
 #include "web_remote.h"
 
@@ -200,7 +201,7 @@ Match MatchRelease(const std::vector<LocalTrack>& local, const Release& release)
     for (size_t i = 0; i < local.size(); ++i)
         for (size_t j = 0; j < release.tracks.size(); ++j)
             if (const double s = PairScore(local[i], release.tracks[j]); s >= 0.3) pairs.push_back({s, i, j});
-    std::stable_sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) { return a.score > b.score; });
+    SortObjects(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) { return a.score > b.score; });
     std::vector<bool> taken(release.tracks.size());
     double total = 0;
     for (const auto& p : pairs) {
@@ -262,7 +263,7 @@ std::vector<std::pair<TrackId, TagEdit>> Propose(const std::vector<LocalTrack>& 
 
 void Rank(SearchResult& result) {
     auto& c = result.candidates;
-    std::stable_sort(c.begin(), c.end(), [](const Candidate& a, const Candidate& b) {
+    SortObjects(c.begin(), c.end(), [](const Candidate& a, const Candidate& b) {
         if (a.match.confidence != b.match.confidence) return a.match.confidence > b.match.confidence;
         return a.release.score > b.release.score;
     });
@@ -311,7 +312,7 @@ SearchResult Search(const std::vector<LocalTrack>& local, online::Cancel& cancel
     // Releases with the album's track count come first, then the search's own order. Each lookup
     // takes a second (MusicBrainz's rate limit), so only the five likeliest are fetched.
     found.erase(std::remove_if(found.begin(), found.end(), [](const Release& r) { return r.score < 50; }), found.end());
-    std::stable_sort(found.begin(), found.end(), [&](const Release& a, const Release& b) {
+    SortObjects(found.begin(), found.end(), [&](const Release& a, const Release& b) {
         return (a.trackCount == local.size()) > (b.trackCount == local.size());
     });
     if (found.size() > 5) found.resize(5);

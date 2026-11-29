@@ -39,9 +39,11 @@ struct SDL_Renderer {
     bool clipOn = false;
     SDL_Rect clip{};
     std::set<SDL_Texture*> textures;
-    // This frame's target.
+    // This frame's target, and the part of it drawing may touch: the whole window, or the part
+    // being drawn on its own (NativeWindow::BeginPart).
     uint32_t* px = nullptr;
     int w = 0, h = 0, stride = 0;
+    SDL_Rect bounds{};
 };
 
 namespace lx::platform {
@@ -90,7 +92,7 @@ bool IntersectF(const SDL_FRect& a, const SDL_FRect& b, SDL_FRect& out) {
 uint8_t ColorByte(float c) { return (uint8_t)std::round(std::clamp(c, 0.0f, 1.0f) * 255.0f); }
 
 SDL_Rect ClipRect(const SDL_Renderer* r) {
-    SDL_Rect full{0, 0, r->w, r->h};
+    SDL_Rect full = r->bounds;
     if (!r->clipOn) return full;
     SDL_Rect out;
     Intersect(full, r->clip, out);
@@ -447,7 +449,7 @@ template <class F> void Walk(const Raster& R, F&& f) {
 
 void FillTriangle(SDL_Renderer* r, const TriVertex& v0, const TriVertex& v1, const TriVertex& v2, SDL_BlendMode blend) {
     Raster R;
-    SDL_Rect bounds{0, 0, r->w, r->h};
+    SDL_Rect bounds = r->bounds;
     if (!Setup(v0.dst, v1.dst, v2.dst, &bounds, ClipRect(r), R)) return;
     const SDL_Color c0 = v0.c, c1 = v1.c, c2 = v2.c;
     const bool uniform = !memcmp(&c0, &c1, 4) && !memcmp(&c1, &c2, 4);
@@ -560,6 +562,9 @@ void Copy(SDL_Renderer* r, SDL_Texture* tex, const SDL_FRect& srcF, const SDL_FR
 bool Begin(SDL_Renderer* r) {
     if (!r || !r->window || !r->window->native) return false;
     r->px = r->window->native->Framebuffer(r->w, r->h, r->stride);
+    r->bounds = SDL_Rect{0, 0, r->w, r->h};
+    SDL_Rect part;
+    if (r->px && r->window->native->PartBounds(part)) Intersect(r->bounds, part, r->bounds);
     return r->px != nullptr;
 }
 
@@ -639,7 +644,8 @@ bool SDL_RenderClipEnabled(SDL_Renderer* r) { return r && r->clipOn; }
 bool SDL_RenderClear(SDL_Renderer* r) {
     if (!Begin(r)) return false;
     const uint32_t c = Pack(0xff, r->r, r->g, r->b);
-    for (int y = 0; y < r->h; ++y) std::fill(r->px + (size_t)y * r->stride, r->px + (size_t)y * r->stride + r->w, c);
+    const SDL_Rect& b = r->bounds;
+    for (int y = b.y; y < b.y + b.h; ++y) std::fill(r->px + (size_t)y * r->stride + b.x, r->px + (size_t)y * r->stride + b.x + b.w, c);
     return true;
 }
 
@@ -804,8 +810,9 @@ bool SDL_RenderGeometry(SDL_Renderer* r, SDL_Texture* tex, const SDL_Vertex* v, 
 
 SDL_Surface* SDL_RenderReadPixels(SDL_Renderer* r, const SDL_Rect* rect) {
     if (!Begin(r)) return nullptr;
-    SDL_Rect a = rect ? *rect : SDL_Rect{0, 0, r->w, r->h};
-    if (a.x < 0 || a.y < 0 || a.w <= 0 || a.h <= 0 || a.x + a.w > r->w || a.y + a.h > r->h) {
+    const SDL_Rect& b = r->bounds;
+    SDL_Rect a = rect ? *rect : b;
+    if (a.x < b.x || a.y < b.y || a.w <= 0 || a.h <= 0 || a.x + a.w > b.x + b.w || a.y + a.h > b.y + b.h) {
         SDL_SetError("Tried to read outside of surface bounds");
         return nullptr;
     }
@@ -886,6 +893,18 @@ bool SDL_UpdateTexture(SDL_Texture* t, const SDL_Rect* rect, const void* pixels,
     }
     return true;
 }
+
+bool SDL_LockTexture(SDL_Texture* t, const SDL_Rect* rect, void** pixels, int* pitch) {
+    if (!t || !pixels || !pitch || rect || t->format == SDL_PIXELFORMAT_ABGR8888) {  // ABGR is stored converted
+        SDL_SetError("Only a whole ARGB or XRGB texture can be locked");
+        return false;
+    }
+    *pixels = t->px;
+    *pitch = t->w * 4;
+    return true;
+}
+
+void SDL_UnlockTexture(SDL_Texture*) {}
 
 bool SDL_GetTextureSize(SDL_Texture* t, float* w, float* h) {
     if (!t) return false;

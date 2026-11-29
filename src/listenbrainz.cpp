@@ -82,8 +82,8 @@ namespace {
 // Monotonic clock for retry scheduling, immune to wall-clock changes.
 using Clock = std::chrono::steady_clock;
 
-const wchar_t kUserAgent[] = L"cordinal/0.1.19";
-const char kClientVersion[] = "0.1.19";
+const wchar_t kUserAgent[] = L"cordinal/0.1.20";
+const char kClientVersion[] = "0.1.20";
 
 #ifdef _WIN32
 const wchar_t kSep[] = L"\\";
@@ -162,7 +162,7 @@ struct Client {
     Status g_status;
     std::atomic<bool> cancel{false};
 #ifdef _WIN32
-    HINTERNET session = nullptr;
+    std::atomic<HINTERNET> session{nullptr};
 #endif
     std::wstring authKey, authSecret, authToken;
     std::atomic<unsigned> generation{0};
@@ -198,8 +198,9 @@ struct Client {
         if (token.find_first_of(L"\r\n") != token.npos && service == Service::ListenBrainz) return {};
         if (g_httpForTest) return g_httpForTest(service, "https://" + host + path, method, body, headers);
 #ifdef _WIN32
-        if (!session || cancel) return {};
-        return web::HttpFetch(session, "https://" + host + path, method, body, headers, 10000);
+        HINTERNET s = session.load();
+        if (!s || cancel) return {};
+        return web::HttpFetch(s, "https://" + host + path, method, body, headers, 10000);
 #else
         return web::HttpFetch(&cancel, "https://" + host + path, method, body, headers, 10000);
 #endif
@@ -265,18 +266,24 @@ struct Client {
 
     // Writes to a temp file and swaps it in, so a crash never leaves a half-written file.
     bool WriteWholeFile(const std::wstring& path, const void* data, size_t size) {
-        std::wstring temp = path + L".tmp";
-        HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        static std::atomic<unsigned> serial{0};
+        std::wstring temp = path + L".tmp-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(++serial);
+        HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return false;
-        DWORD written = 0;
-        bool ok = (size == 0 || (WriteFile(h, data, (DWORD)size, &written, nullptr) && written == size));
+        bool ok = true;
+        const auto* bytes = static_cast<const char*>(data);
+        for (size_t pos = 0; ok && pos < size;) {
+            DWORD chunk = (DWORD)std::min<size_t>(size - pos, 1u << 24), written = 0;
+            ok = WriteFile(h, bytes + pos, chunk, &written, nullptr) && written == chunk;
+            pos += written;
+        }
         ok = FlushFileBuffers(h) && ok;
         CloseHandle(h);
-        if (!ok) {
+        if (!ok || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             DeleteFileW(temp.c_str());
             return false;
         }
-        return MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        return true;
     }
 
     // Adds one line to the end of the queue file and flushes it. g_mu held.
@@ -557,13 +564,10 @@ struct Client {
             cancel = true;
         }
 #ifdef _WIN32
-        if (session) WinHttpCloseHandle(session);  // cancels a request in flight
+        if (HINTERNET s = session.exchange(nullptr)) WinHttpCloseHandle(s);  // cancels a request in flight
 #endif
         g_cv.notify_all();
         if (g_worker.joinable()) g_worker.join();
-#ifdef _WIN32
-        session = nullptr;
-#endif
     }
 
     // Trims and stores a new token (or clears it, turning sending off); the queue is left alone.

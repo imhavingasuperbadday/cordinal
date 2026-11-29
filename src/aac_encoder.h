@@ -1,6 +1,7 @@
 // In-process AAC-LC and MP3 encoding, shared by exports, device copies and browser data saver.
 // The codec sources are built into cordinal (encode/); no system encoder or external process is
-// used. PCM arrives in bounded 48 kHz, 16-bit stereo chunks and leaves as ADTS or raw MP3 frames.
+// used. PCM arrives as 48 kHz stereo float32 (direct pipeline) or 16-bit PCM chunks and leaves
+// as ADTS or raw MP3 frames.
 #pragma once
 #include "encode/aac_lc_encoder.h"
 #include "encode/mp3_encoder.h"
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -38,6 +40,40 @@ public:
         }
         open_ = true;
         return block_ > 0 && block_ <= left_.size();
+    }
+
+    // Direct 48 kHz interleaved float32 stereo input: skips int16 quantization/dequantization.
+    bool WriteFloat(const float* interleaved, size_t frameCount, const Sender& send, const std::atomic<bool>& cancel) {
+        if (!open_ || finished_) return false;
+        for (size_t at = 0; at < frameCount && !cancel;) {
+            const size_t n = std::min(block_ - used_, frameCount - at);
+            const float* src = interleaved + at * 2;
+            for (size_t i = 0; i < n; ++i) {
+                const float l = src[i * 2], r = src[i * 2 + 1];
+                left_[used_ + i] = std::isfinite(l) ? std::clamp(l, -1.f, 1.f) : 0.f;
+                right_[used_ + i] = std::isfinite(r) ? std::clamp(r, -1.f, 1.f) : 0.f;
+            }
+            used_ += n;
+            at += n;
+            frames += n;
+            if (used_ == block_ && !Emit(send, cancel)) return false;
+        }
+        return !cancel;
+    }
+
+    // Feed `count` frames of stereo silence without allocating a temporary buffer.
+    bool WriteSilence(size_t frameCount, const Sender& send, const std::atomic<bool>& cancel) {
+        if (!open_ || finished_) return false;
+        while (frameCount && !cancel) {
+            const size_t n = std::min(block_ - used_, frameCount);
+            std::fill(left_.begin() + used_, left_.begin() + used_ + n, 0.f);
+            std::fill(right_.begin() + used_, right_.begin() + used_ + n, 0.f);
+            used_ += n;
+            frameCount -= n;
+            frames += n;
+            if (used_ == block_ && !Emit(send, cancel)) return false;
+        }
+        return !cancel;
     }
 
     bool Write(const char* bytes, size_t size, const Sender& send, const std::atomic<bool>& cancel) {
@@ -82,11 +118,11 @@ private:
     bool Emit(const Sender& send, const std::atomic<bool>& cancel) {
         if (cancel) return false;
         const float* channels[]{left_.data(), right_.data()};
-        std::vector<uint8_t> frame;
-        const bool ok = aac_.Ready() ? aac_.Encode(channels, frame) : mp3_.Encode(channels, frame);
+        frame_.clear();
+        const bool ok = aac_.Ready() ? aac_.Encode(channels, frame_) : mp3_.Encode(channels, frame_);
         used_ = 0;
         if (!ok) return false;
-        return frame.empty() || send((const char*)frame.data(), frame.size());
+        return frame_.empty() || send((const char*)frame_.data(), frame_.size());
     }
 
     cordinal::encode::AacLcEncoder aac_;
@@ -94,5 +130,6 @@ private:
     size_t block_ = 0, used_ = 0;
     bool open_ = false, finished_ = false;
     std::array<float, 1152> left_{}, right_{};
+    std::vector<uint8_t> frame_;
 };
 }  // namespace aac

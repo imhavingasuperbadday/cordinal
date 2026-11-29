@@ -286,12 +286,12 @@ $common = @('/nologo', '/std:c++20', '/Zc:throwingNew', '/W4', '/EHsc', '/GR-', 
 $themeDefine = if ($Themes) { @('/DCORDINAL_EXTRA_THEMES') } else { @() }
 $common += $themeDefine
 $size = @('/O1', '/Oi', '/Gy', '/Gw', '/D_USE_STD_VECTOR_ALGORITHMS=0')
-$hot = @('/O2', '/Ob3', '/Oi', '/Gy', '/Gw', '/D_USE_STD_VECTOR_ALGORITHMS=0')
+$hot = @('/O2', '/Ob2', '/Oi', '/Gy', '/Gw', '/D_USE_STD_VECTOR_ALGORITHMS=0')
 $unicode = @('/DUNICODE', '/D_UNICODE')
-$slowCodecs = @('audio_pcm', 'cord_encode')
-$hotCodecs = @('audio_flac', 'audio_mpeg', 'audio_alac', 'audio_aac', 'audio_sbr', 'audio_resample', 'engine', 'audio_cord',
-    'audio_vorbis', 'audio_wavpack', 'audio_opus_celt', 'audio_tta', 'audio_opus_silk', 'audio_ape',
-    'audio_ac3', 'audio_wma')
+$slowCodecs = @('audio_pcm', 'cord_encode', 'engine', 'audio_ac3', 'audio_sbr', 'audio_wma',
+    'audio_tta', 'audio_wavpack', 'audio_ape', 'audio_alac')
+$hotCodecs = @('audio_flac', 'audio_mpeg', 'audio_aac', 'audio_resample', 'audio_cord',
+    'audio_vorbis', 'audio_opus_celt', 'audio_opus_silk')
 
 $groups = [ordered]@{}
 function Add-Group([string]$Name, [string]$ObjSubdir, [string[]]$Flags, $Sources) {
@@ -319,21 +319,22 @@ $noUnwindNames = @(
     'app', 'app_albummaker', 'app_albumtag', 'app_apollo', 'app_art', 'app_artistinfo',
     'app_badges', 'app_big', 'app_browser', 'app_columns', 'app_commands', 'app_controls',
     'app_convert', 'app_copy', 'app_coverfetch', 'app_custom', 'app_deltarune', 'app_dialogs', 'app_discover',
-    'app_duplicates', 'app_editions', 'app_eq', 'app_foobar', 'app_format', 'app_fountain', 'app_groups', 'app_headphones', 'app_helpers', 'app_import', 'app_ini', 'app_layout', 'app_library',
+    'app_duplicates', 'app_editions', 'app_eq', 'app_foobar', 'app_format', 'app_fountain', 'app_games', 'app_groups', 'app_headphones', 'app_helpers', 'app_import', 'app_ini', 'app_keys', 'app_layout', 'app_library',
     'app_lifecycle', 'app_lightweight', 'app_lint', 'app_lyrics', 'app_memory', 'app_menus', 'app_mini', 'app_organize',
-    'app_packfiles', 'app_packs', 'app_palette', 'app_panels', 'app_playback', 'app_points',
+    'app_packfiles', 'app_packs', 'app_palette', 'app_panels', 'app_playback', 'app_playlists', 'app_points',
     'app_preferences', 'app_radio', 'app_recent', 'app_region', 'app_releaseradar', 'app_review', 'app_rip',
     'app_search_online', 'app_settings', 'app_sizes', 'app_spots', 'app_sync', 'app_tabs', 'app_tabstrip', 'app_tageditor',
     'app_taskbar', 'app_toast', 'app_tray', 'app_tweaks', 'app_ui', 'app_ui_controls', 'app_ui_menu',
     'app_ui_trackbar', 'app_waveform', 'app_web', 'app_webfetch', 'app_window', 'app_workers', 'art',
-    'asio_output', 'audio_kernels', 'cdrip', 'column_layout', 'convert', 'cord_export', 'cover_fade',
+    'asio_output', 'audio_encode', 'audio_kernels', 'audio_output', 'cdrip', 'column_layout', 'convert', 'cord_export', 'cover_fade',
     'coverupload', 'crashdump', 'delayload', 'devicecopy', 'discart',
     'discord', 'duplicates', 'eq_profile', 'headsets', 'inflate', 'keymap', 'library_lint', 'libview', 'libview_draw', 'libview_input', 'md5',
-    'memory_report', 'mp4_remux', 'musicbrainz', 'online_search', 'packed_image', 'playlist_files', 'playlist_import', 'qr',
+    'memory_report', 'mp4_remux', 'musicbrainz', 'online_search', 'packed_image', 'packs', 'playlist_files', 'playlist_import', 'qr',
     'recycle', 'rediscover', 'release_radar', 'replaygain', 'sfx', 'sfx_output', 'smtc',
     'soft_canvas', 'soundcloud', 'speakers', 'spotifylink', 'streamfile', 'syncfolder', 'tag_suggest', 'tagundo', 'tagwriter', 'tagwriter_cord',
-    'tagwriter_flacogg', 'tagwriter_mp3mp4', 'tempo', 'theme_palette', 'theme_win', 'thumbs',
-    'upmix', 'web_library', 'web_remote', 'webfetch', 'ytaudio')
+    'tagwriter_flacogg', 'tagwriter_matroska', 'tagwriter_mp3mp4', 'tempo', 'theme_palette', 'theme_win', 'thumbs',
+    'upmix', 'web_library', 'web_remote', 'webfetch', 'ytaudio', 'audio_live', 'coverfetch', 'discovery',
+    'dsp', 'search_query', 'titleformat', 'trimwatch')
 $noUnwind = @(if (!$env:CORDINAL_UNWIND_ALL) {
     $plainApp | Where-Object {
         if ($noUnwindNames -notcontains $_.BaseName) { return $false }
@@ -351,7 +352,7 @@ Add-Group 'app' '' ($common + $size + $unicode + @('/Ob0', '/GL', '/MP')) $plain
 # C4530/C4577: the standard headers note that unwinding is off; that is the point of this group.
 Add-Group 'ui' '' (@($common | Where-Object { $_ -ne '/EHsc' }) + $size + $unicode +
     @('/Ob0', '/GL', '/MP', '/wd4530', '/wd4577')) $noUnwind
-# Original built-in encoders (MP3, AAC-LC, FLAC): source-only, baseline SSE2, one worker supplied by the caller.
+# Original built-in encoders (MP3, AAC-LC, FLAC, Opus): source-only, baseline SSE2, one worker supplied by the caller.
 Add-Group 'encode' 'encode' ($common + $size + @('/Ob2', '/GL', '/MP', '/D_USE_MATH_DEFINES')) `
     (Get-ChildItem -LiteralPath 'src\encode' -Filter *.cpp -File)
 # Classic iPod sync: cordinal's adapter plus the size-trimmed pure C++ libgpod subset. The
@@ -371,13 +372,40 @@ Add-Group 'mdct' '' ($common + $hot) `
     @($appSources | Where-Object { $_.BaseName -eq 'audio_mdct' })
 # Only this translation unit contains AVX2 instructions; SSE2 remains the baseline.
 Add-Group 'avx' '' (@('/nologo', '/std:c++20', '/O2', '/Ob2', '/arch:AVX2', '/Gy', '/Gw', '/W4',
-        '/EHsc', '/GR-', '/MT', '/utf-8', '/DNOMINMAX')) `
+        '/EHsc', '/GR-', '/MT', '/utf-8', '/DNOMINMAX', '/D_USE_STD_VECTOR_ALGORITHMS=0')) `
     @($appSources | Where-Object { $_.BaseName -eq 'audio_avx' })
 # Test code and the shipping forwarder get their own object folders; /I src resolves "app.h".
 Add-Group 'tests' 'tests' ($common + $size + $unicode + @('/Ob0', '/GL', '/MP', '/I', 'src', '/I', 'src\ipod\gpod\include')) `
     (Get-ChildItem -LiteralPath 'src\tests' -Filter *.cpp -File)
 Add-Group 'stub' 'stub' ($common + $size + $unicode + @('/Ob0', '/GL', '/MP', '/I', 'src')) `
     (Get-ChildItem -LiteralPath 'src\stub' -Filter *.cpp -File)
+
+# Emit build/compile_commands.json from $groups so editors and tools see each TU's exact flags.
+function Write-CompileCommands {
+    $ccPath = Join-Path $root 'build\compile_commands.json'
+    $entries = [Collections.Generic.List[object]]::new()
+    foreach ($name in $groups.Keys) {
+        $group = $groups[$name]
+        foreach ($source in $group.Sources) {
+            $obj = Join-Path $group.ObjDir ($source.BaseName + '.obj')
+            $cmdArgs = [Collections.Generic.List[string]]::new()
+            $cmdArgs.Add('cl.exe')
+            foreach ($flag in $group.Flags) { $cmdArgs.Add([string]$flag) }
+            $cmdArgs.Add('/c')
+            $cmdArgs.Add("/Fo$obj")
+            $cmdArgs.Add((Get-NativeRelative $source.FullName))
+            $entries.Add([ordered]@{
+                directory = $root
+                file = $source.FullName
+                arguments = $cmdArgs.ToArray()
+            })
+        }
+    }
+    $json = ConvertTo-Json -InputObject $entries.ToArray() -Depth 3
+    $utf8NoBom = New-Object Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($ccPath, $json + "`n", $utf8NoBom)
+}
+Write-CompileCommands
 
 # A deleted or renamed source leaves the old object out of the link, but nothing else would ask for a
 # relink. Fingerprint the set of compiled sources so removals relink too.

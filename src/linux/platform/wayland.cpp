@@ -24,8 +24,10 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <numeric>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 namespace lx::platform {
 namespace {
@@ -70,7 +72,7 @@ enum class If {
     Display, Registry, Callback, Compositor, Shm, Pool, Buffer, Surface, Region, Seat, Pointer, Keyboard, Output,
     DataManager, DataDevice, DataOffer, DataSource, WmBase, XdgSurface, Toplevel, DecoManager, Deco, Viewporter,
     Viewport, FracManager, Frac, ShapeManager, ShapeDevice, TextInputManager, TextInput, Activation, ActivationToken,
-    IconManager, Icon, FrameCallback,
+    IconManager, Icon, FrameCallback, Subcompositor, Subsurface,
     Gone,  // destroyed by us, waiting for delete_id
 };
 
@@ -108,6 +110,8 @@ public:
     uint32_t* Framebuffer(int& w, int& h, int& stride) override;
     void Present(const SDL_Rect* rects, int count) override;
     bool FrameKept() override;
+    bool BeginPart(int slot, const SDL_Rect& want, SDL_Rect& part) override;
+    bool PartBounds(SDL_Rect& r) override { return partSlot_ >= 0 && (r = partRect_, true); }
     void SetCursor(Cursor c) override;
     void SetTextInput(bool on, const SDL_Rect* area) override;
 
@@ -176,6 +180,29 @@ private:
     uint64_t frameAskedAt_ = 0;
     bool WaitingForFrame(uint64_t now) const;
     Buffer* TakeBuffer(int w, int h, bool argb);
+    // Parts drawn on their own (BeginPart): each a subsurface above the window with at most two
+    // small buffers, shown while only it changes (the clock and the seek bar while a song plays), so
+    // the window's own buffers go back as an idle window's do. A whole frame hides them again, in
+    // the same commit. A part's pixels go back too once it stops changing; the compositor keeps
+    // what it showed, and the next part frame draws it whole.
+    struct Part {
+        uint32_t surface = 0, sub = 0, viewport = 0;
+        Buffer* buffers[2] = {};
+        SDL_Rect at{};       // where it was last shown, in pixels
+        int scale = 0;       // the buffer scale it was given
+        bool shown = false, emptied = true;
+        uint64_t presentedAt = 0;
+    };
+    Part parts_[4];
+    int partSlot_ = -1;  // the part being drawn, from BeginPart to Present
+    SDL_Rect partRect_{};
+    Buffer* partDraw_ = nullptr;
+    // Pixels to surface coordinates for parts: x * partNum_ / partDen_, exact on multiples of
+    // partStep_ pixels; partScale_ is the parts' buffer scale.
+    int partNum_ = 1, partDen_ = 1, partStep_ = 1, partScale_ = 1;
+    bool PartGeometry();
+    bool PartDue(const Part& p, uint64_t now, int& due) const;
+    void PresentPart(int slot, Buffer* b);
     std::vector<uint8_t> shape_;
     int shapeW_ = 0, shapeH_ = 0;
     bool shapeChanged_ = false, viewportDirty_ = true;
@@ -220,7 +247,7 @@ public:
     bool FlushOut();
     bool Roundtrip(int timeoutMs = 2000);
     bool WaitFor(const std::function<bool()>& done, int timeoutMs);
-    uint32_t compositor = 0, shm = 0, wmBase = 0, decoManager = 0, viewporter = 0, fracManager = 0, shapeManager = 0, iconManager = 0,
+    uint32_t compositor = 0, shm = 0, wmBase = 0, decoManager = 0, viewporter = 0, subcompositor = 0, fracManager = 0, shapeManager = 0, iconManager = 0,
              activation = 0, seat = 0, pointer = 0, dataDevice = 0;
     uint32_t compositorVersion = 0, wmBaseVersion = 0;
     uint32_t inputSerial = 0, pointerSerial = 0;
@@ -540,6 +567,7 @@ void Wayland::Bind(uint32_t name, const std::string& iface, uint32_t version) {
         {"wl_data_device_manager", 3, If::DataManager, &dataManager_},
         {"zxdg_decoration_manager_v1", 1, If::DecoManager, &decoManager},
         {"wp_viewporter", 1, If::Viewporter, &viewporter},
+        {"wl_subcompositor", 1, If::Subcompositor, &subcompositor},
         {"wp_fractional_scale_manager_v1", 1, If::FracManager, &fracManager},
         {"wp_cursor_shape_manager_v1", 1, If::ShapeManager, &shapeManager},
         {"xdg_toplevel_icon_manager_v1", 1, If::IconManager, &iconManager},
@@ -1372,6 +1400,12 @@ void WlWindow::DropRole() {
 
 WlWindow::~WlWindow() {
     if (frameCallback_) wl_.Detach(frameCallback_);
+    for (Part& p : parts_) {
+        if (p.viewport) wl_.Send(Msg(p.viewport, 0)), wl_.Destroyed(p.viewport);
+        if (p.sub) wl_.Send(Msg(p.sub, 0)), wl_.Destroyed(p.sub);
+        if (p.surface) wl_.Send(Msg(p.surface, 0)), wl_.Destroyed(p.surface);
+        for (Buffer* b : p.buffers) FreeShmBuffer(wl_, b);
+    }
     DropRole();
     DropIcon();
     for (Buffer* b : buffers_) FreeShmBuffer(wl_, b);
@@ -1605,6 +1639,13 @@ void WlWindow::Sync() { wl_.Roundtrip(); }
 constexpr uint64_t kGiveBackMs = 600;
 
 uint32_t* WlWindow::Framebuffer(int& w, int& h, int& stride) {
+    if (partSlot_ >= 0) {
+        // The part's own buffer, addressed in window pixels: the renderer keeps to PartBounds.
+        if (!partDraw_) return nullptr;
+        const SDL_Rect& r = partRect_;
+        w = r.x + r.w, h = r.y + r.h, stride = r.w;
+        return (uint32_t*)((uintptr_t)partDraw_->px - ((uintptr_t)r.y * (uintptr_t)r.w + (uintptr_t)r.x) * 4);
+    }
     w = owner_->pw, h = owner_->ph, stride = w;
     const bool argb = !shape_.empty();
     if (draw_ && (draw_->w != w || draw_->h != h || draw_->argb != argb)) draw_ = nullptr;  // resized mid-frame
@@ -1687,17 +1728,40 @@ void WlWindow::Released() {
     OnExposed(owner_);  // the frame that was skipped is drawn now
 }
 
+// When a part's buffers may go back (`due` ms from now), as the window's below.
+bool WlWindow::PartDue(const Part& p, uint64_t now, int& due) const {
+    if (p.emptied || partSlot_ >= 0 || (!p.buffers[0] && !p.buffers[1])) return false;
+    for (const Buffer* b : p.buffers)
+        if (b && b->busy) return false;
+    due = now >= p.presentedAt + kGiveBackMs ? 0 : (int)(p.presentedAt + kGiveBackMs - now);
+    return true;
+}
+
 int WlWindow::GiveBackInMs(uint64_t now) const {
-    if (emptied_ || draw_ || buffers_.empty()) return -1;
+    int soonest = -1, due = 0;
+    for (const Part& p : parts_)
+        if (PartDue(p, now, due) && (soonest < 0 || due < soonest)) soonest = due;
+    if (emptied_ || draw_ || buffers_.empty()) return soonest;
     for (const Buffer* b : buffers_)
-        if (b->busy) return -1;  // its release runs Dispatch, which looks again
-    return now >= presentedAt_ + kGiveBackMs ? 0 : (int)(presentedAt_ + kGiveBackMs - now);
+        if (b->busy) return soonest;  // its release runs Dispatch, which looks again
+    due = now >= presentedAt_ + kGiveBackMs ? 0 : (int)(presentedAt_ + kGiveBackMs - now);
+    return soonest < 0 || due < soonest ? due : soonest;
 }
 
 // The compositor has let go of every buffer, and the protocol says changing or destroying a released
 // buffer leaves the surface as it is: the compositor keeps its copy. The pages go back to the system;
 // the buffers stay, reading as zero, and the next frame is drawn whole (FrameKept is false).
 void WlWindow::GiveBack(uint64_t now) {
+    int due = 0;
+    for (Part& p : parts_) {
+        if (!PartDue(p, now, due) || due > 0) continue;
+        for (Buffer*& b : p.buffers)
+            if (b && madvise(b->px, b->bytes, MADV_REMOVE) != 0) FreeShmBuffer(wl_, std::exchange(b, nullptr));
+        p.emptied = true;
+    }
+    if (emptied_ || draw_ || buffers_.empty() || now < presentedAt_ + kGiveBackMs) return;
+    for (const Buffer* b : buffers_)
+        if (b->busy) return;
     for (Buffer*& b : buffers_)
         if (madvise(b->px, b->bytes, MADV_REMOVE) != 0) {  // a kernel that can't: let the buffer go
             if (b == shown_) shown_ = nullptr;
@@ -1709,7 +1773,108 @@ void WlWindow::GiveBack(uint64_t now) {
     presentedAt_ = now;
 }
 
+// How the window's pixels map to its surface, for parts: a part placed and sized on multiples of
+// partStep_ pixels lands exactly on the window's own pixels. False where that can't be exact (a
+// fractional scale the window's pixel size doesn't divide evenly).
+bool WlWindow::PartGeometry() {
+    partNum_ = partDen_ = partStep_ = partScale_ = 1;
+    if (viewport_ && frac120_ && highDensity_) {
+        if (!wl_.viewporter || (int64_t)owner_->pw * 120 != (int64_t)owner_->w * frac120_ ||
+            (int64_t)owner_->ph * 120 != (int64_t)owner_->h * frac120_)
+            return false;
+        const int g = std::gcd((int)frac120_, 120);
+        partNum_ = 120 / g, partDen_ = (int)frac120_ / g, partStep_ = partDen_;
+    } else if (highDensity_ && !frac120_ && intScale_ > 1) {
+        if (wl_.compositorVersion < 3) return false;
+        partDen_ = partStep_ = partScale_ = intScale_;
+    }
+    return true;
+}
+
+bool WlWindow::BeginPart(int slot, const SDL_Rect& want, SDL_Rect& part) {
+    // Only over a whole frame the compositor has at the window's current size.
+    if (!wl_.subcompositor || !configured || hidden_ || !shape_.empty() || viewportDirty_ || draw_ || skipped_ ||
+        !shown_ || shown_->w != owner_->pw || shown_->h != owner_->ph || !PartGeometry())
+        return false;
+    const SDL_Rect window{0, 0, owner_->pw, owner_->ph};
+    SDL_Rect r;
+    if (!SDL_GetRectIntersection(&want, &window, &r)) return false;
+    const int k = partStep_;
+    const int x0 = (r.x + k - 1) / k * k, y0 = (r.y + k - 1) / k * k, x1 = (r.x + r.w) / k * k, y1 = (r.y + r.h) / k * k;
+    if (x1 <= x0 || y1 <= y0) return false;
+    part = partRect_ = {x0, y0, x1 - x0, y1 - y0};
+    partSlot_ = slot;
+    partDraw_ = nullptr;
+    const uint64_t now = NowMs();
+    if (frameCallback_ && !WaitingForFrame(now)) Retry(now);
+    if (WaitingForFrame(now)) return true;  // not shown: this part frame is skipped, the next comes soon
+    Part& p = parts_[slot];
+    for (Buffer*& b : p.buffers)
+        if (b && !b->busy && (b->w != part.w || b->h != part.h)) FreeShmBuffer(wl_, std::exchange(b, nullptr));
+    for (Buffer* b : p.buffers)
+        if (b && !b->busy) partDraw_ = b;
+    for (Buffer*& b : p.buffers)
+        if (!partDraw_ && !b && (b = NewShmBuffer(wl_, part.w, part.h, false))) b->window = this, partDraw_ = b;
+    if (partDraw_) p.emptied = false;
+    return true;  // with no buffer free, the compositor still reads both: skipped too
+}
+
+void WlWindow::PresentPart(int slot, Buffer* b) {
+    Part& p = parts_[slot];
+    const SDL_Rect& r = partRect_;
+    auto surf = [&](int v) { return (int32_t)((int64_t)v * partNum_ / partDen_); };
+    if (!p.surface) {
+        p.surface = wl_.New(If::Surface);  // its enter and leave events aren't needed
+        wl_.Send(std::move(Msg(wl_.compositor, 0).U(p.surface)));
+        p.sub = wl_.New(If::Subsurface);
+        wl_.Send(std::move(Msg(wl_.subcompositor, 1).U(p.sub).U(p.surface).U(surface_)));  // get_subsurface
+        wl_.Send(Msg(p.sub, 5));  // set_desync: its commits show at once
+        p.at = {-1, -1, 0, 0};
+    }
+    if (partDen_ != 1 && partScale_ == 1) {  // fractional: the part's buffer is sized by a viewport
+        if (!p.viewport) {
+            p.viewport = wl_.New(If::Viewport);
+            wl_.Send(std::move(Msg(wl_.viewporter, 1).U(p.viewport).U(p.surface)));
+            p.at.w = 0;
+        }
+        if (p.at.w != r.w || p.at.h != r.h) wl_.Send(std::move(Msg(p.viewport, 2).I(surf(r.w)).I(surf(r.h))));
+    } else if (p.viewport) {
+        wl_.Send(Msg(p.viewport, 0));
+        wl_.Destroyed(p.viewport);
+        p.viewport = 0;
+    }
+    if (p.scale != partScale_ && wl_.compositorVersion >= 3) {
+        wl_.Send(std::move(Msg(p.surface, 8).I(partScale_)));  // set_buffer_scale
+        p.scale = partScale_;
+    }
+    if (!p.shown || p.at.x != r.x || p.at.y != r.y) {
+        // A subsurface's position applies with its parent's next commit, which changes nothing else.
+        wl_.Send(std::move(Msg(p.sub, 1).I(surf(r.x)).I(surf(r.y))));  // set_position
+        wl_.Send(Msg(surface_, 6));
+    }
+    b->busy = true;
+    wl_.Send(std::move(Msg(p.surface, 1).U(b->id).I(0).I(0)));  // attach
+    if (wl_.compositorVersion >= 4) wl_.Send(std::move(Msg(p.surface, 9).I(0).I(0).I(r.w).I(r.h)));
+    else wl_.Send(std::move(Msg(p.surface, 2).I(0).I(0).I(INT32_MAX).I(INT32_MAX)));
+    if (!frameCallback_) {
+        frameCallback_ = wl_.New(If::FrameCallback, this);
+        frameAskedAt_ = NowMs();
+        wl_.Send(std::move(Msg(p.surface, 3).U(frameCallback_)));  // frame
+    }
+    wl_.Send(Msg(p.surface, 6));  // commit
+    wl_.FlushOut();
+    p.shown = true;
+    p.at = r;
+    p.presentedAt = NowMs();
+}
+
 void WlWindow::Present(const SDL_Rect* rects, int count) {
+    if (partSlot_ >= 0) {
+        const int slot = std::exchange(partSlot_, -1);
+        Buffer* b = std::exchange(partDraw_, nullptr);
+        if (b && !hidden_ && configured) PresentPart(slot, b);
+        return;
+    }
     Buffer* buf = draw_;
     draw_ = nullptr;
     if (!buf) return;  // nothing was drawn: a skipped frame, or no size yet
@@ -1744,6 +1909,17 @@ void WlWindow::Present(const SDL_Rect* rects, int count) {
         rects = nullptr;
     }
     if (shapeChanged_) rects = nullptr, shapeChanged_ = false;
+    // A whole frame has every part's pixels itself: the parts go, in this same commit (a
+    // synchronized subsurface's state waits for its parent's), and show again when they change.
+    bool hid = false;
+    for (Part& p : parts_)
+        if (p.shown) {
+            wl_.Send(Msg(p.sub, 4));  // set_sync
+            wl_.Send(std::move(Msg(p.surface, 1).U(0).I(0).I(0)));  // attach nothing
+            wl_.Send(Msg(p.surface, 6));
+            p.shown = false;
+            hid = true;
+        }
     if (!frameCallback_) {
         frameCallback_ = wl_.New(If::FrameCallback, this);
         frameAskedAt_ = NowMs();
@@ -1756,6 +1932,9 @@ void WlWindow::Present(const SDL_Rect* rects, int count) {
         else wl_.Send(std::move(Msg(surface_, 2).I(0).I(0).I(INT32_MAX).I(INT32_MAX)));
     }
     wl_.Send(Msg(surface_, 6));  // commit
+    if (hid)
+        for (Part& p : parts_)
+            if (p.sub) wl_.Send(Msg(p.sub, 5));  // set_desync again
     wl_.FlushOut();
 }
 

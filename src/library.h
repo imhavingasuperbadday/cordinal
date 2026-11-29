@@ -294,6 +294,12 @@ public:
         favorites_[word] = on ? before | bit : before & ~bit;
     }
     size_t FavoriteCount() const;
+    // Always play after: the track that always plays next once `id` ends, UINT32_MAX for none
+    // (Preferences > Playback). Sparse beside Track like the works; Compact keeps a pair only while
+    // both of its tracks survive, and library.cdb saves it in its own section.
+    TrackId FollowUp(TrackId id) const { const TrackId* f = followUps_.find(id); return f ? *f : UINT32_MAX; }
+    void SetFollowUp(TrackId id, TrackId next);  // UINT32_MAX (or `id` itself) clears it
+    const TrackIdMap<TrackId>& FollowUps() const { return followUps_; }
     const WorkInfo* Work(TrackId id) const { return works_.find(id); }
     void SetWork(TrackId id, const WorkInfo& info);
     const CreditHandle* CreditsBegin(TrackId id) const;
@@ -322,6 +328,7 @@ private:
     StringPool strings_;
     std::vector<uint64_t> favorites_;  // a bit per track id
     TrackIdMap<WorkInfo> works_;       // sparse: only tracks with work/movement tags
+    TrackIdMap<TrackId> followUps_;    // sparse: track -> the track that always plays after it
     TrackIdMap<std::pair<uint32_t, uint32_t>> creditSpans_;  // (offset, count) into creditEntries_
     std::vector<CreditHandle> creditEntries_;
     TrackIdMap<StringPool::Handle> lyrics_;  // sparse: only tracks with indexed local/embedded lyrics

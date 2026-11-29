@@ -261,11 +261,11 @@ void Track::remove_thumbnails() noexcept {
     has_artwork = 0x02;
 }
 
-std::filesystem::path Track::filename_on_ipod() const {
+gpod::fs::path Track::filename_on_ipod() const {
     if (ipod_path.empty()) {
         return {};
     }
-    std::filesystem::path relative = ipod_path_to_fs(ipod_path);
+    gpod::fs::path relative = ipod_path_to_fs(ipod_path);
     // On Windows a path such as "/iPod_Control/..." has a root directory but
     // no root name, so is_absolute() is false.  Strip the root explicitly
     // before appending it to the mountpoint.
@@ -351,7 +351,7 @@ std::unique_ptr<Itdb> Itdb::create() {
     return std::make_unique<Itdb>();
 }
 
-std::unique_ptr<Itdb> Itdb::parse(const std::filesystem::path& mountpoint) {
+std::unique_ptr<Itdb> Itdb::parse(const gpod::fs::path& mountpoint) {
     auto itdb = parse_itunesdb(mountpoint);
     // Artwork is supplementary: a missing or damaged ArtworkDB must not make
     // the track database unreadable (upstream ignores this result too).
@@ -364,7 +364,7 @@ std::unique_ptr<Itdb> Itdb::parse(const std::filesystem::path& mountpoint) {
     return itdb;
 }
 
-std::unique_ptr<Itdb> Itdb::parse_file(const std::filesystem::path& filename) {
+std::unique_ptr<Itdb> Itdb::parse_file(const gpod::fs::path& filename) {
     return parse_itunesdb_file(filename);
 }
 
@@ -386,7 +386,7 @@ void Itdb::write() {
     }
 }
 
-void Itdb::write_file(const std::filesystem::path& target) {
+void Itdb::write_file(const gpod::fs::path& target) {
     if (filename.empty()) {
         filename = target;
     }
@@ -542,15 +542,15 @@ void Itdb::remove_playlist(Playlist* playlist) {
                     playlists.end());
 }
 
-void Itdb::set_mountpoint(const std::filesystem::path& path) {
+void Itdb::set_mountpoint(const gpod::fs::path& path) {
     device->set_mountpoint(path);
     if (filename.empty()) {
         filename = itunesdb_path(path);
     }
 }
 
-const std::filesystem::path& Itdb::mountpoint() const {
-    static const std::filesystem::path empty;
+const gpod::fs::path& Itdb::mountpoint() const {
+    static const gpod::fs::path empty;
     return device ? device->mountpoint : empty;
 }
 
@@ -559,9 +559,9 @@ int Itdb::musicdirs() const {
         return device->musicdirs;
     }
     int count = 0;
-    const std::filesystem::path directory = music_dir(mountpoint());
+    const gpod::fs::path directory = music_dir(mountpoint());
     std::error_code error;
-    for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
+    for (const auto& entry : gpod::fs::directory_iterator(directory, error)) {
         if (!entry.is_directory(error)) {
             continue;
         }
@@ -600,14 +600,14 @@ std::unique_ptr<PhotoAlbum> PhotoAlbum::clone() const {
 PhotoDb::PhotoDb() = default;
 PhotoDb::~PhotoDb() = default;
 
-std::unique_ptr<PhotoDb> PhotoDb::create(const std::filesystem::path& mountpoint) {
+std::unique_ptr<PhotoDb> PhotoDb::create(const gpod::fs::path& mountpoint) {
     auto db = std::make_unique<PhotoDb>();
     db->device = std::make_unique<Device>();
     db->device->set_mountpoint(mountpoint);
     return db;
 }
 
-std::unique_ptr<PhotoDb> PhotoDb::parse(const std::filesystem::path& mountpoint) {
+std::unique_ptr<PhotoDb> PhotoDb::parse(const gpod::fs::path& mountpoint) {
     return parse_photodb(mountpoint);
 }
 

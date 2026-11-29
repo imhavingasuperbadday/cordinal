@@ -573,7 +573,7 @@ void AppendWaveLookMenu(HMENU wave) {
     AppendMenuW(style, MF_STRING, IDM_WAVE_GLOW, L"Fountain &glow");
     AppendMenuW(style, MF_STRING, IDM_WAVE_BLACK, L"Black &surroundings");
     AppendMenuW(wave, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(wave, MF_POPUP, (UINT_PTR)style, L"Waveform &style");
+    AppendMenuW(wave, MF_POPUP, (UINT_PTR)style, L"&Waveform style");
     HMENU colors = CreatePopupMenu();
     const wchar_t* docks[] = {L"At the &top", L"At the &bottom", L"On the &left", L"On the &right"};
     for (int i = 0; i < (int)Dock::Count; ++i) {

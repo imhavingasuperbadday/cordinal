@@ -9,6 +9,7 @@
 // kinds of moments, and a kind of song (an artist, genre, decade or sound) with how much listens in
 // its moments usually earn. Raw totals would mostly measure how much of each kind the library holds.
 #include "taste.h"
+#include "sort.h"
 
 #include "peaks.h"
 #include "playlog.h"
@@ -19,7 +20,6 @@
 #include <array>
 #include <cmath>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 namespace {
@@ -44,8 +44,7 @@ struct Earned {
 };
 
 struct Kinds {
-    std::unordered_map<StringPool::Handle, Earned> artist, genre;
-    std::unordered_map<int, Earned> decade;
+    std::unordered_map<StringPool::Handle, Earned> artist, genre, decade;
 };
 
 void AddMoment(double& weight, double& mean, double& m2, double sample, double sampleWeight) {
@@ -67,7 +66,7 @@ struct Tally {
 };
 
 struct Model {
-    std::unordered_map<TrackId, Acc> acc;
+    TrackIdMap<Acc> acc;
     std::unordered_map<uint64_t, uint32_t> next;
     Kinds day, night;
     double prior = 0;  // two typical listens' credit, so one good listen cannot make a favorite
@@ -173,8 +172,7 @@ bool NightAt(uint32_t now) {
     return hour >= 20 || hour < 6;
 }
 
-template <typename Key>
-void AddEarned(std::unordered_map<Key, Earned>& kinds, Key key, double observed, double expected) {
+void AddEarned(std::unordered_map<StringPool::Handle, Earned>& kinds, StringPool::Handle key, double observed, double expected) {
     if (!key) return;
     Earned& value = kinds[key];
     value.observed += observed;
@@ -182,8 +180,7 @@ void AddEarned(std::unordered_map<Key, Earned>& kinds, Key key, double observed,
 }
 
 // 0 for a kind that earns what its moments usually earn, or less; rising to 1 at 1.75 times as much.
-template <typename Key>
-double Lift(const std::unordered_map<Key, Earned>& kinds, Key key, double prior) {
+double Lift(const std::unordered_map<StringPool::Handle, Earned>& kinds, StringPool::Handle key, double prior) {
     if (!key || !(prior > 0)) return 0;
     auto it = kinds.find(key);
     if (it == kinds.end()) return 0;
@@ -326,7 +323,7 @@ void Rebuild(const Library& library, uint32_t now) {
 
     // Second pass: each listen against songs of its genre in the same kind of moment. The song's own
     // listens stay out of that rate, or a genre of one song would explain its song away.
-    std::unordered_set<uint64_t> days;
+    std::unordered_map<uint64_t, uint32_t> days;
     days.reserve(std::min(log.size(), kLogLimit));
     // Index of the previous counted row. The loop rebinds `event`, so this names the row itself.
     size_t previous = SIZE_MAX;
@@ -353,13 +350,13 @@ void Rebuild(const Library& library, uint32_t now) {
         if (counted) {
             acc.finish += decay * Fraction(track, event) * PlayWorth(overall, here);
             uint32_t day = (uint32_t)std::max<int64_t>(0, LocalDay(event.time));
-            if (days.insert(((uint64_t)event.id << 32) | day).second) ++acc.days;
+            if (days.emplace(((uint64_t)event.id << 32) | day, 0u).second) ++acc.days;
         }
         double observed = decay * Credit(library, track, event.id, event), expected = decay * earns[m];
         Kinds& kinds = NightAt(event.time) ? g_model.night : g_model.day;
         AddEarned(kinds.artist, track.artist, observed, expected);
         AddEarned(kinds.genre, track.genre, observed, expected);
-        AddEarned(kinds.decade, YearOf(library, track.date) / 10, observed, expected);
+        AddEarned(kinds.decade, (StringPool::Handle)(YearOf(library, track.date) / 10), observed, expected);
         if (track.rgTrackGain != kNoGain) {
             g_model.gainEarned.Add(track.rgTrackGain, observed);
             g_model.gainHeard.Add(track.rgTrackGain, expected);
@@ -380,8 +377,8 @@ void Rebuild(const Library& library, uint32_t now) {
 
 double Affinity(const Library& library, TrackId id) {
     const Track& track = library[id];
-    auto found = g_model.acc.find(id);
-    const Acc acc = found == g_model.acc.end() ? Acc{} : found->second;
+    const Acc* found = g_model.acc.find(id);
+    const Acc acc = found ? *found : Acc{};
     bool played = acc.finish > 0 || acc.early > 0 || acc.days > 0;
     double part = PartMultiplier(id);
     double ratingMul = track.rating >= 10 ? std::pow(track.rating / 50.0, 1.7) : 1;
@@ -407,7 +404,7 @@ double TasteFit(const Library& library, const Track& track, bool night) {
     const Kinds& kinds = night ? g_model.night : g_model.day;
     double fit = 0.35 + 1.25 * Lift(kinds.artist, track.artist, g_model.prior) +
                  0.8 * Lift(kinds.genre, track.genre, g_model.prior) +
-                 0.35 * Lift(kinds.decade, YearOf(library, track.date) / 10, g_model.prior);
+                 0.35 * Lift(kinds.decade, (StringPool::Handle)(YearOf(library, track.date) / 10), g_model.prior);
     if (track.rgTrackGain != kNoGain)
         fit *= Tilt(LogTilt(g_model.gainEarned, g_model.gainHeard, track.rgTrackGain, 80), 0.72, 1.2);
     if (track.rgHigh) fit *= Tilt(LogTilt(g_model.highEarned, g_model.highHeard, track.rgHigh, 4), 0.72, 1.2);
@@ -487,7 +484,7 @@ void WriteParts(ByteWriter& writer, const TasteState& state, const std::vector<u
         for (uint16_t bin : row.bin) any = any || bin;
         if (any) parts.push_back({newId[row.id], row.bin});
     }
-    std::sort(parts.begin(), parts.end(), [](const Row& a, const Row& b) { return a.index < b.index; });
+    SortObjects(parts.begin(), parts.end(), [](const Row& a, const Row& b) { return a.index < b.index; });
     parts.erase(std::unique(parts.begin(), parts.end(), [](const Row& a, const Row& b) { return a.index == b.index; }), parts.end());
     writer.U(parts.size());
     uint32_t previous = 0;
@@ -623,8 +620,8 @@ std::vector<double> TasteWeights(const Library& library, const std::vector<Track
         TrackId id = candidates[i];
         if (!library.Contains(id) || id == from) continue;
         const Track& track = library[id];
-        auto found = g_model.acc.find(id);
-        bool played = found != g_model.acc.end() && (found->second.finish > 0 || found->second.early > 0 || found->second.days > 0);
+        const Acc* found = g_model.acc.find(id);
+        bool played = found && (found->finish > 0 || found->early > 0 || found->days > 0);
         // A heart is evidence already: it is not a cold unknown, even before a listen.
         const bool favorite = library.Favorite(id);
         bool cold = !played && track.rating < 10 && !favorite && PartMultiplier(id) <= 1.02;
@@ -683,7 +680,7 @@ std::string EncodeTaste(const TasteState& state, const std::vector<uint32_t>& ne
         if (row.id >= newId.size() || newId[row.id] == UINT32_MAX || !row.mood.Known()) continue;
         moods.push_back({newId[row.id], row.mood});
     }
-    std::sort(moods.begin(), moods.end(), [](const MoodRow& a, const MoodRow& b) { return a.index < b.index; });
+    SortObjects(moods.begin(), moods.end(), [](const MoodRow& a, const MoodRow& b) { return a.index < b.index; });
     moods.erase(std::unique(moods.begin(), moods.end(), [](const MoodRow& a, const MoodRow& b) { return a.index == b.index; }),
                 moods.end());
     writer.U(moods.size());

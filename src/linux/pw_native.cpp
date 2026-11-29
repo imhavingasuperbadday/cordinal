@@ -857,8 +857,9 @@ uint32_t DefaultSinkId(const Session& s) {
 
 class RateAdapter {
 public:
-    explicit RateAdapter(unsigned rate) : rate_(rate) {
-        scratch_.resize(kMaxFrames * 2 * 3);
+    // The buffers are sized for the longest quantum but left untouched (new[], not a vector's
+    // zeroing), so only the part a real quantum writes ever becomes resident.
+    explicit RateAdapter(unsigned rate) : rate_(rate), scratch_(new float[kMaxFrames * 2 * 3]) {
         fifo_.reserve(kMaxFrames * 2 * 4);
         out_.reserve(kMaxFrames * 2 * 4);
     }
@@ -879,9 +880,9 @@ public:
         while (fifo_.size() / 2 < frames) {
             size_t need = frames - fifo_.size() / 2;
             uint32_t in = (uint32_t)std::min<uint64_t>((uint64_t)need * rate_ / graphRate + 16, kMaxFrames);
-            render(scratch_.data(), in);
+            render(scratch_.get(), in);
             rendered += in;
-            rs_.Process(scratch_.data(), in, out_);
+            rs_.Process(scratch_.get(), in, out_);
             fifo_.insert(fifo_.end(), out_.begin(), out_.end());
         }
         memcpy(out, fifo_.data(), (size_t)frames * 2 * sizeof(float));
@@ -903,7 +904,8 @@ public:
 private:
     unsigned rate_, rsOut_ = 0;
     Resampler rs_;
-    std::vector<float> scratch_, fifo_, out_;
+    std::unique_ptr<float[]> scratch_;
+    std::vector<float> fifo_, out_;
 };
 
 // ---- The playback stream: a client node with an output port per channel (two unless upmixing)
@@ -913,7 +915,7 @@ public:
     PwStream(const sound::Params& params, sound::Callbacks cb, std::function<void()> onFailure)
         : params_(params), cb_(std::move(cb)), onFailure_(std::move(onFailure)), adapter_(params.rate) {
         active_ = params.active;
-        mix_.resize(kMaxFrames * 2);
+        mix_.reset(new float[kMaxFrames * 2]);  // untouched until a quantum writes it, as in RateAdapter
         channels_ = params.channels;
         if (channels_.empty()) channels_ = {"FL", "FR"};
         ports_.resize(channels_.size());
@@ -921,7 +923,7 @@ public:
         if (!params.channels.empty()) {
             upmix_ = LayoutFromNames(channels_);
             upmixer_ = std::make_unique<Upmixer>();
-            multi_.resize((size_t)kMaxFrames * channels_.size());
+            multi_.reset(new float[(size_t)kMaxFrames * channels_.size()]);
         }
         wakeFd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     }
@@ -1533,17 +1535,17 @@ private:
             cb_.timing(rendered_ > held ? rendered_ - held : 0, graphRate);
         }
         if (frames) {
-            rendered_ += adapter_.Pull(mix_.data(), frames, graphRate, [&](float* out, uint32_t n) {
+            rendered_ += adapter_.Pull(mix_.get(), frames, graphRate, [&](float* out, uint32_t n) {
                 if (cb_.render) cb_.render(out, n);
                 else memset(out, 0, (size_t)n * 2 * sizeof(float));
             });
             // Upmixing runs after the rate adapter, at the graph's rate.
-            const float* frameData = mix_.data();
+            const float* frameData = mix_.get();
             const uint32_t stride = (uint32_t)channels_.size();
             if (upmixer_) {
                 upmixer_->Configure(upmix_, graphRate ? graphRate : params_.rate);
-                upmixer_->Process(mix_.data(), frames, multi_.data());
-                frameData = multi_.data();
+                upmixer_->Process(mix_.get(), frames, multi_.get());
+                frameData = multi_.get();
             }
             for (uint32_t c = 0; c < stride; ++c) {
                 // The server usually hands the buffers to the port as a whole (mix id SPA_ID_INVALID) and
@@ -1607,7 +1609,7 @@ private:
     uint32_t linkedSink_ = kInvalid;
     std::vector<uint32_t> linkedPorts_;
     RateAdapter adapter_;
-    std::vector<float> mix_, multi_;
+    std::unique_ptr<float[]> mix_, multi_;
     SpeakerLayout upmix_;
     std::unique_ptr<Upmixer> upmixer_;
     uint64_t rendered_ = 0;

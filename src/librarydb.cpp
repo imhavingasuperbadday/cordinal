@@ -42,13 +42,14 @@ constexpr uint64_t kMaxSectionBytes = 1ull << 30;
 // The payloads of the sections a file carries, copied out of the file.
 struct Sections {
     std::string playLog, points, audioHash, views, loudness, albums, firstPlayed, albumEditions, albumArt, taste, tasteParts,
-        favorites, work, credits, lyrics;
+        favorites, work, credits, lyrics, followUps;
     bool hasChecksum = false;
     uint32_t checksum = 0;
     uint64_t checkedBytes = 0;  // the bytes the checksum covers: everything before its tag
     bool hasPlayLog = false, hasPoints = false, hasAudioHash = false, hasViews = false, hasLoudness = false,
          hasAlbums = false, hasFirstPlayed = false, hasAlbumEditions = false, hasAlbumArt = false, hasTaste = false,
-         hasTasteParts = false, hasFavorites = false, hasWork = false, hasCredits = false, hasLyrics = false;
+         hasTasteParts = false, hasFavorites = false, hasWork = false, hasCredits = false, hasLyrics = false,
+         hasFollowUps = false;
 };
 
 // Optional version-2 section: old readers skip it, so the database format stays compatible.
@@ -166,11 +167,47 @@ std::string EncodeFavorites(const Library& library, const std::vector<uint32_t>&
 bool DecodeFavorites(std::string_view data, uint64_t trackCount, const std::vector<TrackId>* savedToId, Library* library) {
     ByteReader r(data);
     uint64_t count = r.U(trackCount);
-    uint32_t index = 0;
+    uint64_t index = 0;
     for (uint64_t i = 0; i < count && r.ok; ++i) {
-        index += (uint32_t)r.U(trackCount);
+        index += r.U(trackCount);
         if (!r.ok || index >= trackCount) return false;
-        if (library) library->SetFavorite(savedToId ? (*savedToId)[index] : (TrackId)index, true);
+        if (library) library->SetFavorite(savedToId ? (*savedToId)[(size_t)index] : (TrackId)index, true);
+    }
+    return r.ok && r.Done();
+}
+
+// The always-play-after section: varint count, then each pair as the gap from the previous source's
+// saved index and the target's saved index. Pairs with either track dropped aren't saved.
+std::string EncodeFollowUps(const Library& library, const std::vector<uint32_t>& newId) {
+    std::string out;
+    ByteWriter w(out);
+    // The map is sorted by id and saved indices ascend with ids, so the pairs are written in order.
+    auto saved = [&](const auto& f) {
+        return f.id < newId.size() && f.value < newId.size() && newId[f.id] != UINT32_MAX && newId[f.value] != UINT32_MAX;
+    };
+    w.U((uint64_t)std::count_if(library.FollowUps().begin(), library.FollowUps().end(), saved));
+    uint32_t previous = 0;
+    for (const auto& f : library.FollowUps())
+        if (saved(f)) {
+            w.U(newId[f.id] - previous);
+            w.U(newId[f.value]);
+            previous = newId[f.id];
+        }
+    return out;
+}
+
+bool DecodeFollowUps(std::string_view data, uint64_t trackCount, const std::vector<TrackId>* savedToId, Library* library) {
+    ByteReader r(data);
+    uint64_t count = r.U(trackCount);
+    uint64_t index = 0;
+    for (uint64_t i = 0; i < count && r.ok; ++i) {
+        index += r.U(trackCount);
+        uint64_t to = r.U(trackCount);
+        if (!r.ok || index >= trackCount || to >= trackCount) return false;
+        if (library) {
+            auto id = [&](uint64_t saved) { return savedToId ? (*savedToId)[(size_t)saved] : (TrackId)saved; };
+            library->SetFollowUp(id(index), id(to));
+        }
     }
     return r.ok && r.Done();
 }
@@ -197,15 +234,15 @@ std::string EncodeLyrics(const Library& library, const std::vector<uint32_t>& ne
 bool DecodeLyrics(std::string_view data, uint64_t trackCount, const std::vector<TrackId>* savedToId, Library* library) {
     ByteReader r(data);
     uint64_t count = r.U(trackCount);
-    uint32_t index = 0;
+    uint64_t index = 0;
     for (uint64_t i = 0; i < count && r.ok; ++i) {
-        index += (uint32_t)r.U(trackCount);
+        index += r.U(trackCount);
         auto text = r.Bytes(131072);
         if (!r.ok || index >= trackCount) return false;
         if (!text.empty() && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), (int)text.size(), nullptr, 0))
             return false;
         if (library) {
-            TrackId id = savedToId ? (*savedToId)[index] : (TrackId)index;
+            TrackId id = savedToId ? (*savedToId)[(size_t)index] : (TrackId)index;
             library->SetLyrics(id, text);
         }
     }
@@ -236,9 +273,9 @@ std::string EncodeWork(const Library& library, const std::vector<uint32_t>& newI
 bool DecodeWork(std::string_view data, uint64_t trackCount, const std::vector<TrackId>* savedToId, Library* library) {
     ByteReader r(data);
     uint64_t count = r.U(trackCount);
-    uint32_t index = 0;
+    uint64_t index = 0;
     for (uint64_t i = 0; i < count && r.ok; ++i) {
-        index += (uint32_t)r.U(trackCount);
+        index += r.U(trackCount);
         auto work = r.Bytes(65536);
         auto movement = r.Bytes(65536);
         uint16_t no = (uint16_t)r.U(65535);
@@ -249,7 +286,7 @@ bool DecodeWork(std::string_view data, uint64_t trackCount, const std::vector<Tr
         if (!movement.empty() && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, movement.data(), (int)movement.size(), nullptr, 0))
             return false;
         if (library) {
-            TrackId id = savedToId ? (*savedToId)[index] : (TrackId)index;
+            TrackId id = savedToId ? (*savedToId)[(size_t)index] : (TrackId)index;
             library->SetWork(id, {library->Intern(work), library->Intern(movement), no, total});
         }
     }
@@ -284,9 +321,9 @@ std::string EncodeCredits(const Library& library, const std::vector<uint32_t>& n
 bool DecodeCredits(std::string_view data, uint64_t trackCount, const std::vector<TrackId>* savedToId, Library* library) {
     ByteReader r(data);
     uint64_t count = r.U(trackCount);
-    uint32_t index = 0;
+    uint64_t index = 0;
     for (uint64_t i = 0; i < count && r.ok; ++i) {
-        index += (uint32_t)r.U(trackCount);
+        index += r.U(trackCount);
         uint64_t n = r.U(4096);
         if (!r.ok || index >= trackCount) return false;
         std::vector<TagCredit> list;
@@ -301,7 +338,7 @@ bool DecodeCredits(std::string_view data, uint64_t trackCount, const std::vector
                 return false;
             if (library) list.push_back({std::string(role), std::string(name)});
         }
-        if (library) library->SetCredits(savedToId ? (*savedToId)[index] : (TrackId)index, list);
+        if (library) library->SetCredits(savedToId ? (*savedToId)[(size_t)index] : (TrackId)index, list);
     }
     return r.ok && r.Done();
 }
@@ -651,7 +688,7 @@ bool ReadSections(Reader& r, Sections& out) {
             (tag == kSectionAlbumArt && out.hasAlbumArt) || (tag == kSectionTaste && out.hasTaste) ||
             (tag == kSectionTasteParts && out.hasTasteParts) || (tag == kSectionFavorites && out.hasFavorites) ||
             (tag == kSectionWork && out.hasWork) || (tag == kSectionCredits && out.hasCredits) ||
-            (tag == kSectionLyrics && out.hasLyrics)) return false;
+            (tag == kSectionLyrics && out.hasLyrics) || (tag == kSectionFollowUps && out.hasFollowUps)) return false;
         if (tag == kSectionPlaylistViews) {
             out.views.assign(body);
             out.hasViews = true;
@@ -697,6 +734,9 @@ bool ReadSections(Reader& r, Sections& out) {
         } else if (tag == kSectionLyrics) {
             out.lyrics.assign(body);
             out.hasLyrics = true;
+        } else if (tag == kSectionFollowUps) {
+            out.followUps.assign(body);
+            out.hasFollowUps = true;
         }
     }
 }
@@ -781,6 +821,7 @@ bool ValidateLibrary(FileSource& input, uint64_t& stringCount, uint64_t& trackCo
         if (sections.hasWork && !DecodeWork(sections.work, trackCount, nullptr, nullptr)) return false;
         if (sections.hasCredits && !DecodeCredits(sections.credits, trackCount, nullptr, nullptr)) return false;
         if (sections.hasLyrics && !DecodeLyrics(sections.lyrics, trackCount, nullptr, nullptr)) return false;
+        if (sections.hasFollowUps && !DecodeFollowUps(sections.followUps, trackCount, nullptr, nullptr)) return false;
         if (sections.hasViews && !DecodeViews(sections.views, playlistCount, trackCount, nullptr, nullptr)) return false;
     }
     return r.ok && r.Remaining() == 0;
@@ -803,9 +844,10 @@ static bool WriteDatabase(const std::wstring& file, const Library& library,
     std::vector<uint32_t> newId(library.Count(), UINT32_MAX);
     for (TrackId id = 0; id < (TrackId)library.Count(); ++id)
         if ((library[id].flags & (Track::kInLibrary | Track::kInbox | Track::kMissing | Track::kExcluded | Track::kCollected)) || library[id].rating ||
-            library.Favorite(id) ||
+            library.Favorite(id) || library.FollowUp(id) != UINT32_MAX ||
             library[id].playCount || library[id].skipCount || library[id].firstPlayed || library[id].lastPlayed) newId[id] = 0;
     for (const auto& e : log) if (e.id < newId.size()) newId[e.id] = 0;
+    for (const auto& f : library.FollowUps()) if (f.value < newId.size()) newId[f.value] = 0;
     if (points) for (const auto& e : points->recent) if (e.id < newId.size()) newId[e.id] = 0;
     for (const auto& pl : playlists)
         if (pl.Editable())
@@ -921,6 +963,10 @@ static bool WriteDatabase(const std::wstring& file, const Library& library,
     if (!library.LyricsMap().empty()) {
         w.U(kSectionLyrics);
         w.Bytes(EncodeLyrics(library, newId));
+    }
+    if (!library.FollowUps().empty()) {
+        w.U(kSectionFollowUps);
+        w.Bytes(EncodeFollowUps(library, newId));
     }
     w.Seal();
     std::vector<uint32_t>().swap(newId);
@@ -1048,6 +1094,8 @@ bool ReadLibraryArchive(const std::wstring& file, LibraryArchive& out) {
         return reject();
     if (sections.hasLyrics && !DecodeLyrics(sections.lyrics, trackCount, savedToId, &data.library))
         return reject();
+    if (sections.hasFollowUps && !DecodeFollowUps(sections.followUps, trackCount, savedToId, &data.library))
+        return reject();
     for (const auto& e : data.log) if (e.flags & PlayEvent::kCounted) {
         auto& first = data.library[e.id].firstPlayed;
         if (!first || e.time < first) first = e.time;
@@ -1079,8 +1127,9 @@ LibraryArchive CaptureLibraryArchive(const std::vector<Playlist>& playlists) {
     data.hasPoints = PointsInitialized();
     data.points = CurrentPointsState();
     // Album keys contain pool handles; the snapshot has its own string pool.
-    for (const auto& [key, album] : g_albumMeasurements) if (!album.members.empty())
-        data.albums[AlbumKeyOf(data.library[album.members.front()])] = album;
+    for (const auto& [key, album] : g_albumMeasurements)
+        if (!album.members.empty() && album.members.front() < data.library.Count())
+            data.albums[AlbumKeyOf(data.library[album.members.front()])] = album;
     // Album groups refer to track ids, which ImportTrack preserves; raw UTF-8 fields need no remap.
     data.albumGroups = g_albumGroups;
     g_trackMusicBrainz.ForEach([&](TrackId id, TrackMusicBrainzTable::Ids ids) {
@@ -1088,6 +1137,21 @@ LibraryArchive CaptureLibraryArchive(const std::vector<Playlist>& playlists) {
     });
     data.taste = CurrentTaste();
     return data;
+}
+
+static void ApplyLibraryArchive(LibraryArchive&& data, std::vector<Playlist>& playlists) {
+    g_lib = std::move(data.library);
+    playlists = std::move(data.playlists);
+    SetPlayLog(std::move(data.log));
+    g_albumMeasurements = std::move(data.albums);
+    g_albumGroups = std::move(data.albumGroups);
+    g_trackMusicBrainz = std::move(data.trackMusicBrainz);
+    AlbumGroupsChanged();
+    if (!data.hasAlbumEditions) AutoGroupAlbums();  // migrate a library written before editions existed
+    else ReconcileAlbumGroups();
+    if (data.hasPoints) SetPointsState(std::move(data.points));
+    else ResetPoints();
+    SetTaste(std::move(data.taste));
 }
 
 bool SaveLibrary(const std::wstring& file, const std::vector<Playlist>& playlists, std::wstring* error) {
@@ -1107,18 +1171,7 @@ bool LoadLibrary(const std::wstring& file, std::vector<Playlist>& playlists, std
         if (MoveFileExW(file.c_str(), original.c_str(), 0) && preserved) *preserved = std::move(original);
         return false;
     }
-    g_lib = std::move(data.library);
-    playlists = std::move(data.playlists);
-    SetPlayLog(std::move(data.log));
-    g_albumMeasurements = std::move(data.albums);
-    g_albumGroups = std::move(data.albumGroups);
-    g_trackMusicBrainz = std::move(data.trackMusicBrainz);
-    AlbumGroupsChanged();
-    if (!data.hasAlbumEditions) AutoGroupAlbums();  // migrate a library written before editions existed
-    else ReconcileAlbumGroups();
-    if (data.hasPoints) SetPointsState(std::move(data.points));
-    else ResetPoints();
-    SetTaste(std::move(data.taste));
+    ApplyLibraryArchive(std::move(data), playlists);
     return true;
 }
 
@@ -1206,7 +1259,12 @@ bool KeepLibrarySnapshot(const std::wstring& file, uint32_t now) {
 }
 
 std::wstring LoadNewestSnapshot(const std::wstring& file, std::vector<Playlist>& playlists) {
-    for (const std::wstring& copy : LibrarySnapshots(file))
-        if (LoadLibrary(copy, playlists)) return copy;
+    for (const std::wstring& copy : LibrarySnapshots(file)) {
+        LibraryArchive data;
+        if (ReadLibraryArchive(copy, data)) {
+            ApplyLibraryArchive(std::move(data), playlists);
+            return copy;
+        }
+    }
     return {};
 }

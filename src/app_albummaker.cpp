@@ -6,6 +6,7 @@
 // The window is modeless: more tracks can be selected in the main window and added with Add
 // selected. Its model (album_maker.h) is shared with the Linux album maker.
 #include "album_maker.h"
+#include "sort.h"
 #include "app.h"
 
 namespace app {
@@ -64,7 +65,7 @@ std::vector<size_t> ListSelection() {
     std::vector<int> rows(count);
     SendMessageW(m.list, LB_GETSELITEMS, count, (LPARAM)rows.data());
     for (int r : rows) out.push_back((size_t)r);
-    std::sort(out.begin(), out.end());
+    SortObjects(out.begin(), out.end());
     return out;
 }
 

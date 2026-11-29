@@ -107,13 +107,59 @@ const MainLayout& BlankCanvas() {
     return blank;
 }
 
-// Your saved layouts, [Layout] Saved1 to Saved8: empty where a slot is free.
+// Your saved layouts / named workspaces, [Layout] Saved1 to Saved8: empty where a slot is free.
 std::wstring SavedKey(int slot) { return L"Saved" + std::to_wstring(slot + 1); }
-std::wstring SavedName(int slot) { return L"My layout " + std::to_wstring(slot + 1); }
-bool SavedLayout(int slot, MainLayout& out) {
+std::wstring SavedName(int slot) {
+    std::wstring text = IniRead(L"Layout", SavedKey(slot).c_str(), L"");
+    if (!text.empty()) {
+        std::string u8 = ToUtf8(text);
+        std::replace(u8.begin(), u8.end(), ';', '\n');
+        auto sections = ParseIni(u8);
+        if (!sections.empty())
+            if (const std::wstring* n = sections.front().Get(L"name"); n && !n->empty()) return *n;
+    }
+    return L"My layout " + std::to_wstring(slot + 1);
+}
+std::wstring AutoWorkspaceName(const MainLayout& l, int slot) {
+    static const wchar_t* const kDocks[] = {L"Top", L"Bottom", L"Left", L"Right"};
+    std::wstring parts;
+    auto add = [&](const wchar_t* s) {
+        if (!parts.empty()) parts += L" \x00B7 ";
+        parts += s;
+    };
+    if (l.player != Dock::Top) add(kDocks[(int)l.player]);
+    if (l.waveOwnRow && l.player != Dock::Left && l.player != Dock::Right) add(L"Wide waveform");
+    else if (l.waveSize == 2) add(L"Tall wave");
+    if (l.largeCover) add(L"Large cover");
+    if (l.upNext) add(L"Up next");
+    if (!l.menuBar) add(L"Clean");
+    if (g.quickBar) add(L"Quick bar");
+    if (parts.empty()) return L"Workspace " + std::to_wstring(slot + 1);
+    return parts;
+}
+bool SavedLayout(int slot, MainLayout& out, bool* outQuickBar = nullptr, std::string* outQuickItems = nullptr,
+                 bool* outHasQuick = nullptr) {
+    if (outHasQuick) *outHasQuick = false;
     std::wstring text = IniRead(L"Layout", SavedKey(slot).c_str(), L"");
     if (text.empty()) return false;
-    out = LayoutOfText(ToUtf8(text));
+    std::string u8 = ToUtf8(text);
+    std::replace(u8.begin(), u8.end(), ';', '\n');
+    auto sections = ParseIni(u8);
+    if (sections.empty()) {
+        out = MainLayout{};
+        return true;
+    }
+    out = LayoutOfPack(sections.front());
+    if (const std::wstring* qb = sections.front().Get(L"quick_bar")) {
+        if (outHasQuick) *outHasQuick = true;
+        if (outQuickBar)
+            *outQuickBar = !(*qb == L"0" || _wcsicmp(qb->c_str(), L"no") == 0 || _wcsicmp(qb->c_str(), L"off") == 0 ||
+                             _wcsicmp(qb->c_str(), L"false") == 0);
+        if (outQuickItems) {
+            const std::wstring* qi = sections.front().Get(L"quick_bar_items");
+            *outQuickItems = qi ? ToUtf8(*qi) : std::string();
+        }
+    }
     return true;
 }
 
@@ -395,6 +441,7 @@ void LoadMainLayout() {
     if (revision < 1) l.points = false;
     if (revision < 2) l.statusDetails = true;
     g.defaultLayout = l;
+    g.quickBarItems = ToUtf8(IniRead(L"Layout", L"QuickBarItems", L""));
     LoadWaveLook();
 }
 
@@ -406,6 +453,8 @@ std::wstring LayoutIniText(const MainLayout& l) {
                      L"\nwaveform row = " + (l.waveOwnRow ? L"1" : L"0") + L"\nside panels left = " + (l.panelsLeft ? L"1" : L"0") + L"\n";
     if (l.sideWidth != 300) s += L"side width = " + std::to_wstring(l.sideWidth) + L"\n";
     if (l.pad != ui::kPad) s += L"pad = " + std::to_wstring(l.pad) + L"\n";
+    s += g.quickBar ? L"quick bar = 1\n" : L"quick bar = 0\n";
+    if (!g.quickBarItems.empty()) s += L"quick bar items = " + FromUtf8(g.quickBarItems) + L"\n";
     for (const Part& p : kLayoutParts) s += std::wstring(p.key) + L" = " + (l.*p.on ? L"1" : L"0") + L"\n";
     return s;
 }
@@ -420,6 +469,8 @@ void SaveMainLayout() {
     IniWrite(L"Layout", L"Pad", std::to_wstring(l.pad));
     IniWrite(L"Layout", L"Parts", PartKey(l));
     IniWrite(L"Layout", L"Revision", std::to_wstring(kLayoutRevision));
+    if (g.quickBarItems.empty()) IniDelete(L"Layout", L"QuickBarItems");
+    else IniWrite(L"Layout", L"QuickBarItems", FromUtf8(g.quickBarItems));
 }
 
 // A layout setting changed: the menu bar, the seek bar's orientation and every place follow.
@@ -452,10 +503,28 @@ void LayoutNormal(HDWP& dwp, RECT r) {
 namespace {
 HMENU PresetsMenu();
 HMENU PartsMenu();
+
+bool LayoutCanSave() {
+    const MainLayout& l = g.layout;
+    for (int i = 0; i < kPresetCount; ++i)
+        if (PresetLayouts()[i] == l) return false;
+    for (const PackLayout* pack : PackPresetsInMenu())
+        if (LayoutOfPack(pack->values) == l) return false;
+    if (l == BlankCanvas()) return false;
+    MainLayout saved;
+    for (int i = 0; i < ui::kSavedLayouts; ++i) {
+        bool qb = false, hasQ = false;
+        std::string qi;
+        if (SavedLayout(i, saved, &qb, &qi, &hasQ) && saved == l &&
+            (!hasQ || (qb == g.quickBar && qi == g.quickBarItems)))
+            return false;
+    }
+    return true;
+}
 }
 
 // Interactive Layout Top Bar: live one-click customization of presets, player dock, waveform,
-// parts, Light/Dark theme & accent colour, and Save/Reset/Done.
+// parts, Light/Dark theme & accent colour, and Keep/Save/Reset/Done.
 namespace {
 enum BarId {
     kBarPresets = 1,
@@ -463,7 +532,8 @@ enum BarId {
     kBarWave0, kBarWave1, kBarWave2, kBarWaveRow,
     kBarParts,
     kBarLight, kBarDark, kBarAccent, kBarColours,
-    kBarSave, kBarReset, kBarDone,
+    kBarMore,
+    kBarKeep, kBarSave, kBarReset, kBarDone,
 };
 
 struct BarItem {
@@ -478,9 +548,11 @@ struct BarItem {
 };
 
 int barHover = 0;
+bool barTracking = false;
 
-std::vector<BarItem> BuildBarItems(int W) {
+std::vector<BarItem> BuildBarItems(int W, std::vector<BarItem>* overflowOut = nullptr) {
     std::vector<BarItem> out;
+    if (overflowOut) overflowOut->clear();
     const MainLayout& l = g.layout;
     const int barH = S(ui::kLayoutBarHeight), pad = S(8), bh = S(24), y = (barH - bh) / 2, gap = S(4);
     HDC dc = GetDC(g.hwnd);
@@ -492,43 +564,73 @@ std::vector<BarItem> BuildBarItems(int W) {
     };
 
     // Right-aligned action buttons first so we know how much width remains on the left.
-    const std::pair<int, const wchar_t*> rightDefs[] = {
-        {kBarDone, L"Done"},
-        {kBarReset, L"Reset"},
-        {kBarSave, L"Save"},
+    const bool unsavedDefault = g.layout != g.defaultLayout;
+    const bool canSave = LayoutCanSave();
+    std::vector<std::tuple<int, const wchar_t*, bool, bool>> rightDefs = {
+        {kBarDone, L"Done", true, false},
+        {kBarReset, L"Reset", false, false},
+        {kBarSave, L"Save", false, !canSave},
     };
+    if (unsavedDefault) rightDefs.push_back({kBarKeep, L"Keep", false, false});
     int rx = W - pad;
     std::vector<BarItem> rightItems;
-    for (const auto& d : rightDefs) {
-        int bw = measure(d.second);
+    for (const auto& [id, label, primary, disabled] : rightDefs) {
+        int bw = measure(label);
         if (rx - bw < pad) break;
         rx -= bw;
-        rightItems.push_back({{rx, y, rx + bw, y + bh}, d.first, d.second, false, d.first == kBarDone, false});
+        rightItems.push_back({{rx, y, rx + bw, y + bh}, id, label, false, primary, disabled});
         rx -= gap;
     }
 
+    const int moreW = measure(L"\x00BB");
     int x = pad;
-    auto push = [&](int id, const std::wstring& label, bool active, bool hasDot = false, Rgb dot = 0, int space = 4) {
+    std::vector<BarItem> leftAll;
+    std::vector<int> leftSpaces;
+    auto add = [&](int id, const std::wstring& label, bool active, bool disabled = false, bool hasDot = false,
+                   Rgb dot = 0, int space = 4) {
         int bw = measure(label, hasDot ? S(12) : 0);
-        if (x + bw > rx) return false;
-        out.push_back({{x, y, x + bw, y + bh}, id, label, active, false, false, hasDot, dot});
-        x += bw + S(space);
-        return true;
+        leftAll.push_back({{0, y, bw, y + bh}, id, label, active, false, disabled, hasDot, dot});
+        leftSpaces.push_back(space);
     };
 
-    push(kBarPresets, L"Presets \x25BE", false, false, 0, 8);
+    add(kBarPresets, L"Presets \x25BE", false, false, false, 0, 8);
     const wchar_t* docks[] = {L"Top", L"Bot", L"Left", L"Right"};
-    for (int i = 0; i < 4; ++i) push(kBarDock0 + i, docks[i], (int)l.player == i, false, 0, i == 3 ? 8 : 2);
+    for (int i = 0; i < 4; ++i) add(kBarDock0 + i, docks[i], (int)l.player == i, false, false, 0, i == 3 ? 8 : 2);
     const wchar_t* waves[] = {L"Slim", L"Med", L"Tall"};
-    for (int i = 0; i < 3; ++i) push(kBarWave0 + i, waves[i], l.waveSize == i && l.wave, false, 0, 2);
-    push(kBarWaveRow, L"Row", !Side() && l.wave && l.waveOwnRow, false, 0, 8);
-    push(kBarParts, L"Parts \x25BE", false, false, 0, 8);
+    const int effWave = !Side() && g.bandWaveSize >= 1 && g.bandWaveSize <= 3 ? g.bandWaveSize - 1
+                        : (!Side() && g.bandWaveSize > 3 ? -1 : (int)l.waveSize);
+    for (int i = 0; i < 3; ++i) add(kBarWave0 + i, waves[i], effWave == i && l.wave, false, false, 0, 2);
+    add(kBarWaveRow, L"Row", !Side() && l.wave && l.waveOwnRow, Side() || !l.wave, false, 0, 8);
+    add(kBarParts, L"Parts \x25BE", false, false, false, 0, 8);
     const bool lightActive = g.themeMode == ThemeMode::Light || (g.themeMode == ThemeMode::System && !g.dark);
     const bool darkActive = g.themeMode == ThemeMode::Dark || (g.themeMode == ThemeMode::System && g.dark);
-    push(kBarLight, L"Light", lightActive, false, 0, 2);
-    push(kBarDark, L"Dark", darkActive, false, 0, 2);
-    push(kBarAccent, L"Accent \x25BE", false, true, P().accent, 2);
-    push(kBarColours, L"Colours...", false, false, 0, 4);
+    add(kBarLight, L"Light", lightActive, false, false, 0, 2);
+    add(kBarDark, L"Dark", darkActive, false, false, 0, 2);
+    add(kBarAccent, L"Accent \x25BE", false, false, true, P().accent, 2);
+    add(kBarColours, L"Colours...", false, false, false, 0, 4);
+
+    // Check if everything fits without an overflow button.
+    int totalLeft = 0;
+    for (size_t i = 0; i < leftAll.size(); ++i)
+        totalLeft += (int)leftAll[i].rect.right + (i + 1 < leftAll.size() ? S(leftSpaces[i]) : 0);
+    const bool needMore = x + totalLeft > rx;
+    const int limit = needMore ? rx - moreW - gap : rx;
+    bool overflowing = false;
+    for (size_t i = 0; i < leftAll.size(); ++i) {
+        int bw = (int)leftAll[i].rect.right;
+        if (x + bw <= limit && !overflowing) {
+            BarItem item = leftAll[i];
+            item.rect = {x, y, x + bw, y + bh};
+            out.push_back(std::move(item));
+            x += bw + S(leftSpaces[i]);
+        } else {
+            overflowing = true;
+            if (overflowOut) overflowOut->push_back(leftAll[i]);
+        }
+    }
+    if (overflowing && x + moreW <= rx) {
+        out.push_back({{x, y, x + moreW, y + bh}, kBarMore, L"\x00BB", false, false, false});
+    }
 
     SelectObject(dc, old);
     ReleaseDC(g.hwnd, dc);
@@ -572,6 +674,7 @@ void ShowAccentPopup(POINT pt) {
 }
 
 void RunBarItem(const BarItem& item) {
+    if (item.disabled) return;
     POINT pt{item.rect.left, item.rect.bottom};
     ClientToScreen(g.hwnd, &pt);
     switch (item.id) {
@@ -590,6 +693,10 @@ void RunBarItem(const BarItem& item) {
             break;
         case kBarWave0: case kBarWave1: case kBarWave2:
             if (!g.layout.wave) g.layout.wave = true;
+            if (!Side() && g.bandWaveSize != 0) {
+                g.bandWaveSize = 0;
+                IniWrite(L"Window", L"BandWaveSize", L"0");
+            }
             OnCommand(IDM_LAYOUT_WAVE_BASE + (item.id - kBarWave0), 0, nullptr);
             break;
         case kBarWaveRow:
@@ -615,6 +722,28 @@ void RunBarItem(const BarItem& item) {
         case kBarColours:
             ShowPreferences(g.dark ? "theme.dark_accent" : "theme.light_accent");
             break;
+        case kBarMore: {
+            RECT rc;
+            GetClientRect(g.hwnd, &rc);
+            std::vector<BarItem> overflow;
+            BuildBarItems(rc.right, &overflow);
+            HMENU m = CreatePopupMenu();
+            for (size_t i = 0; i < overflow.size(); ++i) {
+                UINT flags = MF_STRING | (overflow[i].active ? MF_CHECKED : 0) | (overflow[i].disabled ? MF_GRAYED : 0);
+                AppendMenuW(m, flags, 500 + (UINT)i, overflow[i].label.c_str());
+            }
+            int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
+            DestroyMenu(m);
+            if (cmd >= 500 && cmd < 500 + (int)overflow.size()) {
+                BarItem chosen = overflow[cmd - 500];
+                chosen.rect = item.rect;
+                RunBarItem(chosen);
+            }
+            break;
+        }
+        case kBarKeep:
+            OnCommand(IDM_LAYOUT_KEEP_DEFAULT, 0, nullptr);
+            break;
         case kBarSave:
             OnCommand(IDM_LAYOUT_SAVE, 0, nullptr);
             break;
@@ -626,39 +755,342 @@ void RunBarItem(const BarItem& item) {
             break;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Customizable Quick Top Bar: user-chosen widgets, dividers, and palette commands.
+struct QuickItem {
+    RECT rect{};
+    std::string token;     // widget id, "|", or "cmd:<Menu > Path>"
+    std::wstring label;
+    int tokenIndex = -1;   // position in parsed token list (-1 for overflow / + button)
+    bool separator = false;
+    bool active = false;
+    bool isMore = false;
+    bool isEdit = false;
+};
+
+int quickHover = -2;  // tokenIndex, -3 for More, -4 for Edit, -2 for none
+RECT quickFilterRect{};
+int quickFilterHover = -1;
+
+struct FilterPill {
+    RECT rect{};
+    int index = 0;
+    std::wstring label;
+    bool active = false;
+};
+
+std::vector<FilterPill> BuildFilterPills() {
+    std::vector<FilterPill> out;
+    if (IsRectEmpty(&quickFilterRect)) return out;
+    const int pad = S(8), bh = S(20), y = quickFilterRect.top + (quickFilterRect.bottom - quickFilterRect.top - bh) / 2,
+              gap = S(5);
+    HDC dc = GetDC(g.hwnd);
+    HGDIOBJ old = SelectObject(dc, g.font);
+    int x = quickFilterRect.left + pad;
+    for (int i = 0; i < (int)std::size(ui::kQuickFilters); ++i) {
+        std::wstring lbl = FromUtf8(ui::kQuickFilters[i].label);
+        RECT r{};
+        DrawTextW(dc, lbl.c_str(), -1, &r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        int bw = (int)r.right + S(14);
+        if (x + bw > quickFilterRect.right - pad) break;
+        std::wstring q = FromUtf8(ui::kQuickFilters[i].query);
+        bool active = (i == 0 && g.filter.empty()) || (i > 0 && _wcsicmp(g.filter.c_str(), q.c_str()) == 0);
+        out.push_back({{x, y, x + bw, y + bh}, i, std::move(lbl), active});
+        x += bw + gap;
+    }
+    SelectObject(dc, old);
+    ReleaseDC(g.hwnd, dc);
+    return out;
+}
+
+std::vector<std::string> ParseQuickTokens() {
+    std::vector<std::string> out;
+    ui::ForEachQuickBarToken(g.quickBarItems.c_str(), [&](const char* s, size_t n) {
+        out.emplace_back(s, n);
+    });
+    return out;
+}
+
+void SaveQuickTokens(const std::vector<std::string>& tokens) {
+    std::string csv;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (i) csv += ',';
+        csv += tokens[i];
+    }
+    if (tokens.empty()) csv = ui::kEmptyQuickBar;
+    g.quickBarItems = csv == ui::kDefaultQuickBarItems ? std::string() : csv;
+    if (g.quickBarItems.empty()) IniDelete(L"Layout", L"QuickBarItems");
+    else IniWrite(L"Layout", L"QuickBarItems", FromUtf8(g.quickBarItems));
+    InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
+bool QuickTokenActive(const std::string& token) {
+    if (token == "favorite") return g.playing != kNone && g_lib.Contains(g.playing) && g_lib.Favorite(g.playing);
+    if (token == "equalizer") return g.eq.enabled;
+    if (token == "replaygain") return g.rgOn;
+    if (token == "lyrics") return LyricsPanelShown();
+    if (token == "up_next") return g.layout.upNext;
+    if (token == "browser") return g.browserVisible;
+    if (token == "radio") return g.radio;
+    if (token == "shuffle") return g.shuffle != kShuffleOff;
+    if (token == "stop_after") return g.stopAfterCurrent;
+    if (token == "layout_bar") return g.layoutBar;
+    if (token == "mini") return MiniPlayerWindow() != nullptr;
+    return false;
+}
+
+std::wstring QuickTokenLabel(const std::string& token) {
+    if (const ui::QuickBarWidget* w = ui::FindQuickBarWidget(token.data(), token.size())) {
+        if (token == "theme") return g.dark ? L"Light mode" : L"Dark mode";
+        return FromUtf8(w->label);
+    }
+    if (token.size() > 4 && token.compare(0, 4, "cmd:") == 0) {
+        std::string path = token.substr(4);
+        size_t pos = path.rfind('>');
+        if (pos != std::string::npos) path = path.substr(pos + 1);
+        while (!path.empty() && path.front() == ' ') path.erase(0, 1);
+        while (!path.empty() && path.back() == '.') path.pop_back();
+        return FromUtf8(path);
+    }
+    return FromUtf8(token);
+}
+
+int QuickBarTop() { return g.layoutBar ? S(ui::kLayoutBarHeight) : 0; }
+
+std::vector<QuickItem> BuildQuickItems(int W, std::vector<QuickItem>* overflowOut = nullptr) {
+    std::vector<QuickItem> out;
+    if (overflowOut) overflowOut->clear();
+    if (!g.quickBar) return out;
+    const int top = QuickBarTop(), barH = S(ui::kQuickBarHeight), pad = S(8), bh = S(22), y = top + (barH - bh) / 2,
+              gap = S(4);
+    HDC dc = GetDC(g.hwnd);
+    HGDIOBJ old = SelectObject(dc, g.font);
+    auto measure = [&](const std::wstring& s) {
+        RECT r{};
+        DrawTextW(dc, s.c_str(), -1, &r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        return (int)r.right + S(14);
+    };
+
+    const int editW = measure(L"+");
+    const int moreW = measure(L"\x00BB");
+    int rx = W - pad - editW;
+    QuickItem editBtn{{rx, y, rx + editW, y + bh}, "", L"+", -1, false, false, false, true};
+    rx -= gap;
+
+    auto tokens = ParseQuickTokens();
+    std::vector<QuickItem> all;
+    for (int i = 0; i < (int)tokens.size(); ++i) {
+        if (tokens[i] == "|") {
+            all.push_back({{0, y + S(3), S(7), y + bh - S(3)}, "|", L"", i, true});
+            continue;
+        }
+        std::wstring lbl = QuickTokenLabel(tokens[i]);
+        int bw = measure(lbl);
+        all.push_back({{0, y, bw, y + bh}, tokens[i], std::move(lbl), i, false, QuickTokenActive(tokens[i])});
+    }
+
+    int totalW = 0;
+    for (size_t i = 0; i < all.size(); ++i) totalW += (int)all[i].rect.right + (i + 1 < all.size() ? gap : 0);
+    int x = pad;
+    const bool needMore = x + totalW > rx;
+    const int limit = needMore ? rx - moreW - gap : rx;
+    bool overflowing = false, anyOverflowBtn = false;
+    for (const QuickItem& it : all) {
+        int bw = (int)it.rect.right;
+        if (!overflowing && x + bw <= limit) {
+            QuickItem placed = it;
+            placed.rect = {x, it.rect.top, x + bw, it.rect.bottom};
+            out.push_back(std::move(placed));
+            x += bw + gap;
+        } else {
+            overflowing = true;
+            if (!it.separator) {
+                anyOverflowBtn = true;
+                if (overflowOut) overflowOut->push_back(it);
+            }
+        }
+    }
+    while (!out.empty() && out.back().separator && anyOverflowBtn) {
+        x = out.back().rect.left;
+        out.pop_back();
+    }
+    if (anyOverflowBtn && x + moreW <= rx)
+        out.push_back({{x, y, x + moreW, y + bh}, "", L"\x00BB", -1, false, false, true, false});
+    if (editBtn.rect.left >= pad) out.push_back(editBtn);
+
+    SelectObject(dc, old);
+    ReleaseDC(g.hwnd, dc);
+    return out;
+}
+
+void RunQuickToken(const std::string& token) {
+    if (token == "theme") {
+        OnCommand(IDM_THEME_BASE + (int)(g.dark ? ThemeMode::Light : ThemeMode::Dark), 0, nullptr);
+        return;
+    }
+    if (token == "favorite") {
+        if (g.playing != kNone && g_lib.Contains(g.playing)) {
+            const bool fav = !g_lib.Favorite(g.playing);
+            g_lib.SetFavorite(g.playing, fav);
+            g.dirty = true;
+            InvalidateRect(g.hwnd, nullptr, FALSE);
+            if (g.list) InvalidateRect(g.list, nullptr, FALSE);
+            if (g.libView) InvalidateRect(g.libView, nullptr, FALSE);
+            ShowMessage(fav ? L"Added playing track to Favorites." : L"Removed playing track from Favorites.");
+        } else {
+            OnCommand(IDM_FAVORITE, 0, nullptr);
+        }
+        return;
+    }
+    if (const ui::QuickBarWidget* w = ui::FindQuickBarWidget(token.data(), token.size())) {
+        if (w->menuPath && *w->menuPath) {
+            if (int cmd = MenuCommandByName(FromUtf8(w->menuPath)); cmd > 0) OnCommand(cmd, 0, nullptr);
+        }
+        return;
+    }
+    if (token.size() > 4 && token.compare(0, 4, "cmd:") == 0) {
+        if (int cmd = MenuCommandByName(FromUtf8(token.substr(4))); cmd > 0) OnCommand(cmd, 0, nullptr);
+    }
+}
+
+void ShowQuickCustomizeMenu(POINT pt, int clickedTokenIndex) {
+    auto tokens = ParseQuickTokens();
+    auto hasToken = [&](const std::string& tok) {
+        return std::find(tokens.begin(), tokens.end(), tok) != tokens.end();
+    };
+    HMENU m = CreatePopupMenu();
+    if (clickedTokenIndex >= 0 && clickedTokenIndex < (int)tokens.size()) {
+        std::wstring lbl = tokens[clickedTokenIndex] == "|" ? L"separator" : QuickTokenLabel(tokens[clickedTokenIndex]);
+        AppendMenuW(m, MF_STRING | (clickedTokenIndex == 0 ? MF_GRAYED : 0), 10, (L"Move \"" + lbl + L"\" left").c_str());
+        AppendMenuW(m, MF_STRING | (clickedTokenIndex + 1 >= (int)tokens.size() ? MF_GRAYED : 0), 11,
+                    (L"Move \"" + lbl + L"\" right").c_str());
+        AppendMenuW(m, MF_STRING, 12, (L"Remove \"" + lbl + L"\"").c_str());
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
+    for (int i = 0; i < (int)std::size(ui::kQuickBarWidgets); ++i) {
+        const auto& w = ui::kQuickBarWidgets[i];
+        AppendMenuW(m, MF_STRING | (hasToken(w.id) ? MF_CHECKED : MF_UNCHECKED), 100 + i, FromUtf8(w.label).c_str());
+    }
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    static const char* const kExtraCmds[] = {
+        "Edit > Edit tags...",
+        "Edit > Tag album from MusicBrainz...",
+        "Library > Convert...",
+        "Library > Find duplicates...",
+        "Library > Save music from the web...",
+        "Library > Organize files...",
+        "Playback > Headphones and device settings...",
+        "View > Artist info...",
+        "View > Games and stats > Year in review...",
+        "File > Preferences...",
+    };
+    HMENU pin = CreatePopupMenu();
+    for (int i = 0; i < (int)std::size(kExtraCmds); ++i) {
+        std::string tok = std::string("cmd:") + kExtraCmds[i];
+        AppendMenuW(pin, MF_STRING | (hasToken(tok) ? MF_CHECKED : MF_UNCHECKED), 200 + i, QuickTokenLabel(tok).c_str());
+    }
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)pin, L"Pin another &command");
+    AppendMenuW(m, MF_STRING, 20, L"Add &separator");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 21, L"&Reset quick top bar");
+    AppendMenuW(m, MF_STRING, 22, L"&Hide quick top bar");
+
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
+    DestroyMenu(m);
+    if (cmd == 10 && clickedTokenIndex > 0 && clickedTokenIndex < (int)tokens.size()) {
+        std::swap(tokens[clickedTokenIndex], tokens[clickedTokenIndex - 1]);
+        SaveQuickTokens(tokens);
+    } else if (cmd == 11 && clickedTokenIndex >= 0 && clickedTokenIndex + 1 < (int)tokens.size()) {
+        std::swap(tokens[clickedTokenIndex], tokens[clickedTokenIndex + 1]);
+        SaveQuickTokens(tokens);
+    } else if (cmd == 12 && clickedTokenIndex >= 0 && clickedTokenIndex < (int)tokens.size()) {
+        tokens.erase(tokens.begin() + clickedTokenIndex);
+        SaveQuickTokens(tokens);
+    } else if (cmd >= 100 && cmd < 100 + (int)std::size(ui::kQuickBarWidgets)) {
+        std::string id = ui::kQuickBarWidgets[cmd - 100].id;
+        auto it = std::find(tokens.begin(), tokens.end(), id);
+        if (it != tokens.end()) tokens.erase(it);
+        else tokens.push_back(id);
+        SaveQuickTokens(tokens);
+    } else if (cmd >= 200 && cmd < 200 + (int)std::size(kExtraCmds)) {
+        std::string tok = std::string("cmd:") + kExtraCmds[cmd - 200];
+        auto it = std::find(tokens.begin(), tokens.end(), tok);
+        if (it != tokens.end()) tokens.erase(it);
+        else tokens.push_back(tok);
+        SaveQuickTokens(tokens);
+    } else if (cmd == 20) {
+        tokens.push_back("|");
+        SaveQuickTokens(tokens);
+    } else if (cmd == 21) {
+        g.quickBarItems.clear();
+        IniDelete(L"Layout", L"QuickBarItems");
+        InvalidateRect(g.hwnd, nullptr, FALSE);
+    } else if (cmd == 22) {
+        OnCommand(IDM_QUICKBAR_TOGGLE, 0, nullptr);
+    }
+}
+void DrawChromePill(HDC dc, RECT rect, const std::wstring& label, int radius, bool active, bool hovered,
+                    bool disabled = false, bool hasDot = false, Rgb dot = 0) {
+    Rgb fill = disabled ? P().surface : (active ? P().accent : hovered ? P().hover : P().surface2);
+    Rgb border = disabled ? P().border : (active ? P().accent : P().border);
+    Rgb fg = disabled ? P().faint : (active ? TextOn(fill) : P().text);
+    SetDCPenColor(dc, Ref(border));
+    SetDCBrushColor(dc, Ref(fill));
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+    if (hasDot) {
+        int ds = S(8), dx = rect.left + S(7), dy = (rect.top + rect.bottom - ds) / 2;
+        SetDCPenColor(dc, Ref(P().border));
+        SetDCBrushColor(dc, Ref(dot));
+        Ellipse(dc, dx, dy, dx + ds, dy + ds);
+        rect.left += ds + S(4);
+    }
+    SetTextColor(dc, Ref(fg));
+    DrawTextW(dc, label.c_str(), -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+void DrawChromeStrip(HDC dc, RECT r) {
+    FillSolid(dc, r, Ref(P().surface));
+    FillSolid(dc, {r.left, r.bottom - 1, r.right, r.bottom}, Ref(P().border));
+}
 }  // namespace
+
+void SetQuickFilterRect(RECT r) { quickFilterRect = r; }
 
 // The window's own paint under the controls: the dividers, the Layout Top Bar and the player's handle.
 void PaintLayoutChrome(HDC dc) {
-    if (g.layoutBar) {
+    const bool anyStrip = g.size == ViewSize::Normal &&
+                          (g.layoutBar || g.quickBar || !IsRectEmpty(&quickFilterRect));
+    if (anyStrip) {
         RECT rc;
         GetClientRect(g.hwnd, &rc);
-        int barH = S(ui::kLayoutBarHeight);
-        RECT bar{0, 0, rc.right, barH};
-        FillSolid(dc, bar, Ref(P().surface));
-        FillSolid(dc, {0, barH - 1, rc.right, barH}, Ref(P().border));
         SetBkMode(dc, TRANSPARENT);
         HGDIOBJ oldFont = SelectObject(dc, g.font);
         HGDIOBJ oldPen = SelectObject(dc, GetStockObject(DC_PEN));
         HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
-        for (const BarItem& item : BuildBarItems(rc.right)) {
-            bool hovered = item.id == barHover;
-            Rgb fill = item.primary || item.active ? P().accent : hovered ? P().hover : P().surface2;
-            Rgb border = item.primary || item.active ? P().accent : P().border;
-            Rgb fg = item.primary || item.active ? TextOn(fill) : P().text;
-            SetDCPenColor(dc, Ref(border));
-            SetDCBrushColor(dc, Ref(fill));
-            RoundRect(dc, item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, S(5), S(5));
-            RECT tr = item.rect;
-            if (item.hasDot) {
-                int ds = S(8), dx = tr.left + S(7), dy = (tr.top + tr.bottom - ds) / 2;
-                SetDCPenColor(dc, Ref(P().border));
-                SetDCBrushColor(dc, Ref(item.dot));
-                Ellipse(dc, dx, dy, dx + ds, dy + ds);
-                tr.left += ds + S(4);
+        if (g.layoutBar) {
+            DrawChromeStrip(dc, {0, 0, rc.right, S(ui::kLayoutBarHeight)});
+            for (const BarItem& item : BuildBarItems(rc.right))
+                DrawChromePill(dc, item.rect, item.label, S(5), item.primary || item.active,
+                               !item.disabled && item.id == barHover, item.disabled, item.hasDot, item.dot);
+        }
+        if (g.quickBar) {
+            int top = QuickBarTop(), barH = S(ui::kQuickBarHeight);
+            DrawChromeStrip(dc, {0, top, rc.right, top + barH});
+            for (const QuickItem& item : BuildQuickItems(rc.right)) {
+                if (item.separator) {
+                    int mx = (item.rect.left + item.rect.right) / 2;
+                    FillSolid(dc, {mx, item.rect.top, mx + std::max(1, S(1)), item.rect.bottom}, Ref(P().border));
+                    continue;
+                }
+                const int hovKey = item.isMore ? -3 : item.isEdit ? -4 : item.tokenIndex;
+                DrawChromePill(dc, item.rect, item.label, S(4), item.active, hovKey == quickHover);
             }
-            SetTextColor(dc, Ref(fg));
-            DrawTextW(dc, item.label.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        if (!IsRectEmpty(&quickFilterRect)) {
+            DrawChromeStrip(dc, quickFilterRect);
+            for (const FilterPill& pill : BuildFilterPills())
+                DrawChromePill(dc, pill.rect, pill.label, S(10), pill.active, pill.index == quickFilterHover);
         }
         SelectObject(dc, oldBrush);
         SelectObject(dc, oldPen);
@@ -677,26 +1109,114 @@ void PaintLayoutChrome(HDC dc) {
 
 // The handle's and Layout Top Bar's mouse messages (window coordinates).
 bool LayoutMouse(UINT msg, LPARAM lp) {
+    if (msg == WM_MOUSELEAVE) {
+        barTracking = false;
+        if (barHover || quickHover != -2 || quickFilterHover >= 0) {
+            barHover = 0;
+            quickHover = -2;
+            quickFilterHover = -1;
+            InvalidateRect(g.hwnd, nullptr, FALSE);
+        }
+        return false;
+    }
     POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-    if (g.size == ViewSize::Normal && g.layoutBar && !drag.on) {
+    if (msg == WM_MOUSEMOVE && g.size == ViewSize::Normal && !drag.on) {
+        RECT rc;
+        GetClientRect(g.hwnd, &rc);
+        int nextF = -1, nextQuick = -2, nextBar = 0;
+        const bool inFilter = !IsRectEmpty(&quickFilterRect) && PtInRect(&quickFilterRect, pt);
+        const int qTop = QuickBarTop(), qBot = qTop + S(ui::kQuickBarHeight);
+        const bool inQuick = g.quickBar && pt.y >= qTop && pt.y < qBot;
+        const int barH = S(ui::kLayoutBarHeight);
+        const bool inBar = g.layoutBar && pt.y >= 0 && pt.y < barH;
+        if ((inFilter || inQuick || inBar) && !barTracking) {
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, g.hwnd, 0};
+            barTracking = TrackMouseEvent(&tme) != 0;
+        }
+        if (inFilter) {
+            for (const FilterPill& pill : BuildFilterPills())
+                if (PtInRect(&pill.rect, pt)) { nextF = pill.index; break; }
+        } else if (inQuick) {
+            for (const QuickItem& item : BuildQuickItems(rc.right)) {
+                if (!item.separator && PtInRect(&item.rect, pt)) {
+                    nextQuick = item.isMore ? -3 : item.isEdit ? -4 : item.tokenIndex;
+                    break;
+                }
+            }
+        } else if (inBar) {
+            for (const BarItem& item : BuildBarItems(rc.right))
+                if (!item.disabled && PtInRect(&item.rect, pt)) { nextBar = item.id; break; }
+        }
+        if (nextF != quickFilterHover) {
+            quickFilterHover = nextF;
+            if (!IsRectEmpty(&quickFilterRect)) InvalidateRect(g.hwnd, &quickFilterRect, FALSE);
+        }
+        if (nextQuick != quickHover) {
+            quickHover = nextQuick;
+            RECT bar{0, qTop, rc.right, qBot};
+            InvalidateRect(g.hwnd, &bar, FALSE);
+        }
+        if (nextBar != barHover) {
+            barHover = nextBar;
+            RECT bar{0, 0, rc.right, barH};
+            InvalidateRect(g.hwnd, &bar, FALSE);
+        }
+        if (inFilter || inQuick || inBar) return true;
+    }
+    if (g.size == ViewSize::Normal && !IsRectEmpty(&quickFilterRect) && !drag.on &&
+        msg == WM_LBUTTONDOWN && PtInRect(&quickFilterRect, pt)) {
+        for (const FilterPill& pill : BuildFilterPills()) {
+            if (PtInRect(&pill.rect, pt)) {
+                OnCommand(IDM_QUICK_FILTER_BASE + pill.index, 0, nullptr);
+                return true;
+            }
+        }
+        return true;
+    }
+    if (g.size == ViewSize::Normal && g.quickBar && !drag.on &&
+        (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN)) {
+        RECT rc;
+        GetClientRect(g.hwnd, &rc);
+        int qTop = QuickBarTop(), qBot = qTop + S(ui::kQuickBarHeight);
+        if (pt.y >= qTop && pt.y < qBot) {
+            POINT screenPt = pt;
+            ClientToScreen(g.hwnd, &screenPt);
+            std::vector<QuickItem> ov;
+            for (const QuickItem& item : BuildQuickItems(rc.right, &ov)) {
+                if (!PtInRect(&item.rect, pt)) continue;
+                if (msg == WM_RBUTTONDOWN || item.isEdit) {
+                    ShowQuickCustomizeMenu(screenPt, item.isEdit || item.isMore ? -1 : item.tokenIndex);
+                    return true;
+                }
+                if (item.isMore) {
+                    HMENU m = CreatePopupMenu();
+                    for (size_t i = 0; i < ov.size(); ++i)
+                        AppendMenuW(m, MF_STRING | (ov[i].active ? MF_CHECKED : 0), 600 + (UINT)i, ov[i].label.c_str());
+                    POINT pop{item.rect.left, item.rect.bottom};
+                    ClientToScreen(g.hwnd, &pop);
+                    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pop.x, pop.y, 0, g.hwnd, nullptr);
+                    DestroyMenu(m);
+                    if (cmd >= 600 && cmd < 600 + (int)ov.size()) RunQuickToken(ov[cmd - 600].token);
+                    return true;
+                }
+                if (!item.separator) {
+                    RunQuickToken(item.token);
+                    RECT bar{0, qTop, rc.right, qBot};
+                    InvalidateRect(g.hwnd, &bar, FALSE);
+                }
+                return true;
+            }
+            if (msg == WM_RBUTTONDOWN) ShowQuickCustomizeMenu(screenPt, -1);
+            return true;
+        }
+    }
+    if (g.size == ViewSize::Normal && g.layoutBar && !drag.on && msg == WM_LBUTTONDOWN) {
         RECT rc;
         GetClientRect(g.hwnd, &rc);
         int barH = S(ui::kLayoutBarHeight);
-        if (msg == WM_MOUSEMOVE) {
-            int nextHover = 0;
-            if (pt.y >= 0 && pt.y < barH) {
-                for (const BarItem& item : BuildBarItems(rc.right))
-                    if (PtInRect(&item.rect, pt)) { nextHover = item.id; break; }
-            }
-            if (nextHover != barHover) {
-                barHover = nextHover;
-                RECT bar{0, 0, rc.right, barH};
-                InvalidateRect(g.hwnd, &bar, FALSE);
-            }
-            if (pt.y >= 0 && pt.y < barH) return true;
-        } else if (msg == WM_LBUTTONDOWN && pt.y >= 0 && pt.y < barH) {
+        if (pt.y >= 0 && pt.y < barH) {
             for (const BarItem& item : BuildBarItems(rc.right)) {
-                if (PtInRect(&item.rect, pt)) {
+                if (!item.disabled && PtInRect(&item.rect, pt)) {
                     RunBarItem(item);
                     return true;
                 }
@@ -757,11 +1277,30 @@ bool LayoutMouse(UINT msg, LPARAM lp) {
 }
 
 bool LayoutSetCursor(POINT pt) {
+    if (g.size == ViewSize::Normal && !IsRectEmpty(&quickFilterRect) && !drag.on && PtInRect(&quickFilterRect, pt)) {
+        for (const FilterPill& pill : BuildFilterPills()) {
+            if (PtInRect(&pill.rect, pt)) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return true;
+            }
+        }
+    }
+    if (g.size == ViewSize::Normal && g.quickBar && !drag.on && pt.y >= QuickBarTop() &&
+        pt.y < QuickBarTop() + S(ui::kQuickBarHeight)) {
+        RECT rc;
+        GetClientRect(g.hwnd, &rc);
+        for (const QuickItem& item : BuildQuickItems(rc.right)) {
+            if (!item.separator && PtInRect(&item.rect, pt)) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return true;
+            }
+        }
+    }
     if (g.size == ViewSize::Normal && g.layoutBar && !drag.on && pt.y >= 0 && pt.y < S(ui::kLayoutBarHeight)) {
         RECT rc;
         GetClientRect(g.hwnd, &rc);
         for (const BarItem& item : BuildBarItems(rc.right)) {
-            if (PtInRect(&item.rect, pt)) {
+            if (!item.disabled && PtInRect(&item.rect, pt)) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 return true;
             }
@@ -790,7 +1329,7 @@ HMENU PresetsMenu() {
         if (!SavedLayout(i, saved)) continue;
         if (!any) AppendMenuW(presets, MF_SEPARATOR, 0, nullptr);
         any = true;
-        std::wstring name = L"My layout &" + std::to_wstring(i + 1);
+        std::wstring name = L"&" + std::to_wstring(i + 1) + L"  " + SavedName(i);
         AppendMenuW(presets, MF_STRING, IDM_LAYOUT_SAVED_BASE + i, name.c_str());
         AppendMenuW(forget, MF_STRING, IDM_LAYOUT_FORGET_BASE + i, name.c_str());
     }
@@ -825,6 +1364,8 @@ HMENU PartsMenu() {
 // size, Big mode's panels and the mini player. The checks come from UpdateLayoutMenu.
 void FillLayoutMenu(HMENU m) {
     AppendMenuW(m, MF_STRING, IDM_LAYOUT_BAR, L"&Customize layout bar");
+    AppendMenuW(m, MF_STRING, IDM_QUICKBAR_TOGGLE, L"&Quick top bar");
+    AppendMenuW(m, MF_STRING, IDM_QUICKBAR_EDIT, L"Customize quick &top bar...");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)PresetsMenu(), L"Start from a &preset");
     AppendMenuW(m, MF_STRING, IDM_LAYOUT_BLANK, L"Start from a &blank canvas");
@@ -889,6 +1430,7 @@ void UpdateLayoutMenu(HMENU m) {
     auto check = [&](UINT id, bool on) { CheckMenuItem(m, id, MF_BYCOMMAND | (on ? MF_CHECKED : MF_UNCHECKED)); };
     auto enable = [&](UINT id, bool on) { EnableMenuItem(m, id, MF_BYCOMMAND | (on ? MF_ENABLED : MF_GRAYED)); };
     check(IDM_LAYOUT_BAR, g.layoutBar);
+    check(IDM_QUICKBAR_TOGGLE, g.quickBar);
     check(IDM_LAYOUT_WAVE_ROW, l.waveOwnRow);
     UpdateWaveLookMenu(m);
     check(IDM_LAYOUT_PANELS_LEFT, l.panelsLeft);
@@ -917,7 +1459,10 @@ void UpdateLayoutMenu(HMENU m) {
     int mine = -1;
     MainLayout saved;
     for (int i = 0; i < ui::kSavedLayouts; ++i) {
-        bool same = mine < 0 && preset < 0 && !blank && SavedLayout(i, saved) && saved == l;
+        bool qb = false, hasQ = false;
+        std::string qi;
+        bool same = mine < 0 && preset < 0 && !blank && SavedLayout(i, saved, &qb, &qi, &hasQ) && saved == l &&
+                    (!hasQ || (qb == g.quickBar && qi == g.quickBarItems));
         if (same) mine = i;
         check(IDM_LAYOUT_SAVED_BASE + i, same);
     }
@@ -960,23 +1505,60 @@ bool LayoutCommand(int id) {
             ShowMessage(L"Eight layouts are saved. Forget one under Layout > Start from a preset first.");
             return true;
         }
-        std::wstring text = LayoutIniText(l);
+        std::wstring name = AutoWorkspaceName(l, slot);
+        std::wstring text = L"name = " + name + L"\n" + LayoutIniText(l);
         std::replace(text.begin(), text.end(), L'\n', L';');
         if (IniWrite(L"Layout", SavedKey(slot).c_str(), text))
-            ShowMessage(SavedName(slot) + L" saved. It is under Layout > Start from a preset.");
+            ShowMessage(L"\"" + name + L"\" saved. It is under Layout > Start from a preset.");
         return true;
     } else if (id >= IDM_LAYOUT_SAVED_BASE && id < IDM_LAYOUT_SAVED_BASE + ui::kSavedLayouts) {
         MainLayout saved;
-        if (!SavedLayout(id - IDM_LAYOUT_SAVED_BASE, saved)) return true;
+        bool qb = g.quickBar, hasQ = false;
+        std::string qi = g.quickBarItems;
+        if (!SavedLayout(id - IDM_LAYOUT_SAVED_BASE, saved, &qb, &qi, &hasQ)) return true;
         l = saved;
+        if (hasQ) {
+            g.quickBar = qb;
+            g.quickBarItems = qi;
+            IniWrite(L"Layout", L"QuickBar", g.quickBar ? L"1" : L"0");
+            if (g.quickBarItems.empty()) IniDelete(L"Layout", L"QuickBarItems");
+            else IniWrite(L"Layout", L"QuickBarItems", FromUtf8(g.quickBarItems));
+        }
     } else if (id >= IDM_LAYOUT_FORGET_BASE && id < IDM_LAYOUT_FORGET_BASE + ui::kSavedLayouts) {
+        std::wstring name = SavedName(id - IDM_LAYOUT_FORGET_BASE);
         IniDelete(L"Layout", SavedKey(id - IDM_LAYOUT_FORGET_BASE).c_str());
-        ShowMessage(SavedName(id - IDM_LAYOUT_FORGET_BASE) + L" forgotten. The window keeps the layout it has.");
+        ShowMessage(L"\"" + name + L"\" forgotten. The window keeps the layout it has.");
         return true;
     } else if (id == IDM_LAYOUT_BAR) {
         if (g.size != ViewSize::Normal) OnCommand(IDM_SIZE_BASE + (int)ViewSize::Normal, 0, nullptr);
         g.layoutBar = !g.layoutBar;
+        IniWrite(L"Layout", L"LayoutBar", g.layoutBar ? L"1" : L"0");
         Layout();
+        InvalidateRect(g.hwnd, nullptr, TRUE);
+        return true;
+    } else if (id == IDM_QUICKBAR_TOGGLE) {
+        if (g.size != ViewSize::Normal) OnCommand(IDM_SIZE_BASE + (int)ViewSize::Normal, 0, nullptr);
+        g.quickBar = !g.quickBar;
+        IniWrite(L"Layout", L"QuickBar", g.quickBar ? L"1" : L"0");
+        Layout();
+        InvalidateRect(g.hwnd, nullptr, TRUE);
+        return true;
+    } else if (id == IDM_QUICKBAR_EDIT) {
+        if (g.size != ViewSize::Normal) OnCommand(IDM_SIZE_BASE + (int)ViewSize::Normal, 0, nullptr);
+        if (!g.quickBar) {
+            g.quickBar = true;
+            IniWrite(L"Layout", L"QuickBar", L"1");
+            Layout();
+            InvalidateRect(g.hwnd, nullptr, TRUE);
+        }
+        POINT pt{S(16), QuickBarTop() + S(ui::kQuickBarHeight)};
+        ClientToScreen(g.hwnd, &pt);
+        ShowQuickCustomizeMenu(pt, -1);
+        return true;
+    } else if (id == IDM_LAYOUT_KEEP_DEFAULT) {
+        SaveStartupDefaults(CaptureStartupPreferences(), kDefaultLayout);
+        ShowMessage(L"Layout saved as your startup default.");
+        InvalidateRect(g.hwnd, nullptr, FALSE);
         return true;
     } else if (id == IDM_LAYOUT_MENUS) {
         POINT pt;

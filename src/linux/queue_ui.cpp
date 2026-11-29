@@ -9,16 +9,16 @@ namespace lx {
 
 namespace {
 
-enum Kind { kYours, kPick, kThen, kLabelPicks, kLabelThen };
+enum Kind { kYours, kPick, kThen, kAfter, kLabelPicks, kLabelThen, kLabelAfter };
 
 // The right-click menu's commands, the arg of its kQueueEdit items.
 enum { kQueuePlayNow = 1, kQueueTop, kQueueBottom, kQueueKeep, kQueueRemove, kQueueThenNext, kQueueThenAdd, kQueueRepick,
-       kQueueClear };
+       kQueueSavePl, kQueueClear, kQueueAfterPlay, kQueueUnpair };
 TrackId g_queueMenuTrack = kNone;  // the Now Playing track a menu's Play next / Add to queue is for
 
 struct QueueRow {
     TrackId id;
-    int index;  // queued rows: the queue position; kThen: -1
+    int index;  // queued rows: the queue position; kThen and kAfter: -1
     Kind kind;
 };
 
@@ -36,14 +36,21 @@ bool Queued(const QueueRow& row) { return row.kind == kYours || row.kind == kPic
 
 std::vector<QueueRow> Rows() {
     std::vector<QueueRow> rows;
+    // The playing track's always-play-after follow-up comes first, before the queue.
+    const TrackId follow = FollowUpNext();
+    if (follow != kNone) {
+        rows.push_back({kNone, -1, kLabelAfter});
+        rows.push_back({follow, -1, kAfter});
+    }
     size_t yours = QueuedByYou();
     for (size_t i = 0; i < g.queue.size(); ++i) {
         if (i == yours) rows.push_back({kNone, -1, kLabelPicks});
         rows.push_back({g.queue[i], (int)i, i < yours ? kYours : kPick});
     }
     if (g.queuePicks || g.playing == kNone) return rows;
-    bool labelled = false;
+    bool labelled = false, skipFollow = follow != kNone;
     for (TrackId id : UpcomingTracks()) {
+        if (std::exchange(skipFollow, false) && id == follow) continue;  // shown above
         if (!g_lib.Contains(id)) continue;
         if (!labelled) rows.push_back({kNone, -1, kLabelThen});
         labelled = true;
@@ -161,23 +168,32 @@ void RemoveSelection() {
     SelectQueued(g.queue.empty() ? -1 : std::min(picked.front(), (int)g.queue.size() - 1));
 }
 
-// The header's links, right-aligned: Clear with anything queued, New picks while taste picks.
+// The header's links, right-aligned: Clear and Save with anything queued, New picks while taste picks.
 Rect ClearLink() {
     if (g.queue.empty()) return {};
     float w = TextWidth(Font::Normal, "Clear");
     return {L.upNext.R() - S(12) - w, L.upNext.y, w, HeaderH()};
 }
 
+Rect SaveLink() {
+    if (g.queue.empty()) return {};
+    Rect clear = ClearLink();
+    float w = TextWidth(Font::Normal, "Save");
+    return {clear.x - S(12) - w, L.upNext.y, w, HeaderH()};
+}
+
 Rect RepickLink() {
     if (!g.queuePicks || !TastePicking()) return {};
-    Rect clear = ClearLink();
-    float w = TextWidth(Font::Normal, "New picks"), right = clear.w > 0 ? clear.x - S(14) : L.upNext.R() - S(12);
+    Rect save = SaveLink();
+    float w = TextWidth(Font::Normal, "New picks"), right = save.w > 0 ? save.x - S(12) : L.upNext.R() - S(12);
     return {right - w, L.upNext.y, w, HeaderH()};
 }
 
 void PlayRow(const QueueRow& row) {
     if (Queued(row)) {
         PlayQueuedAt(row.index);
+    } else if (row.kind == kAfter) {
+        Next();  // the follow-up is exactly what Next plays
     } else if (row.kind == kThen) {
         // Its first place in Now Playing after the playing one.
         for (const auto& pl : g.playlists) {
@@ -218,14 +234,15 @@ void DrawUpNext(const Palette& p) {
     float titleW = DrawText(Font::Bold, "Up next", x + pad, TextY(header, Font::Bold), p.text);
     std::string sub = g.queue.empty() ? "nothing queued"
                                       : std::to_string(g.queue.size()) + " queued, " + Utf8(FormatDuration(total));
-    Rect clear = ClearLink(), repick = RepickLink();
-    float linksLeft = repick.w > 0 ? repick.x : clear.w > 0 ? clear.x : L.upNext.R();
+    Rect clear = ClearLink(), save = SaveLink(), repick = RepickLink();
+    float linksLeft = repick.w > 0 ? repick.x : save.w > 0 ? save.x : clear.w > 0 ? clear.x : L.upNext.R();
     DrawText(Font::Normal, sub, x + pad + titleW + S(8), TextY(header), p.faint, linksLeft - S(8) - (x + pad + titleW + S(8)));
     auto link = [&](const Rect& r, const char* text) {
         if (r.w <= 0) return;
         DrawText(Font::Normal, text, r.x, TextY(r), r.In(g_mouseX, g_mouseY) ? p.text : p.accent);
     };
     link(clear, "Clear");
+    link(save, "Save");
     link(repick, "New picks");
     Fill({x, header.B() - S(1), L.upNext.w, S(1)}, p.border);
 
@@ -241,8 +258,10 @@ void DrawUpNext(const Palette& p) {
         y += h;
         if (r.B() <= header.B()) continue;
         if (r.y >= L.upNext.B()) break;
-        if (row.kind == kLabelPicks || row.kind == kLabelThen) {
-            std::string label = row.kind == kLabelPicks ? "Picked by taste" : "Then from Now Playing";
+        if (row.kind >= kLabelPicks) {
+            std::string label = row.kind == kLabelPicks ? "Picked by taste"
+                              : row.kind == kLabelAfter ? "Always plays after this"
+                                                        : "Then from Now Playing";
             DrawText(Font::Small, label, x + pad, TextY(r, Font::Small), p.faint, L.upNext.w - 2 * pad);
             continue;
         }
@@ -288,13 +307,15 @@ bool QueueMouseDown(float x, float y, int button, int clicks, SDL_Keymod mod) {
     int r = RowAt(rows, y);
     if (button == SDL_BUTTON_LEFT) {
         if (ClearLink().In(x, y)) { ClearQueue(); SelectQueued(-1); return true; }
+        if (SaveLink().In(x, y)) { RunAction(Item("", kQueueSavePlaylist)); return true; }
         if (RepickLink().In(x, y)) { RepickTaste(); SelectQueued(-1); return true; }
-        if (clicks >= 2 && r >= 0 && rows[r].kind <= kThen) { PlayRow(rows[r]); return true; }
+        if (clicks >= 2 && r >= 0 && rows[r].kind <= kAfter) { PlayRow(rows[r]); return true; }
     }
     bool queued = r >= 0 && Queued(rows[r]);
     if (button == SDL_BUTTON_RIGHT) {
         if (queued && !q.sel[rows[r].index]) SelectQueued(rows[r].index);
-        OpenQueueMenu(x, y, r >= 0 && rows[r].kind == kThen ? rows[r].id : kNone);
+        OpenQueueMenu(x, y, r >= 0 && rows[r].kind >= kThen && rows[r].kind <= kAfter ? rows[r].id : kNone,
+                      r >= 0 && rows[r].kind == kAfter);
         return true;
     }
     if (button != SDL_BUTTON_LEFT) return true;
@@ -429,7 +450,7 @@ bool QueueKey(const SDL_KeyboardEvent& e) {
 
 // The right-click menu: for queued tracks the moves, Keep for picks and Remove; for what Now Playing
 // plays then, Play next and Add to queue; and Clear and New picks for the whole queue.
-void OpenQueueMenu(float x, float y, TrackId then) {
+void OpenQueueMenu(float x, float y, TrackId then, bool after) {
     g_barOpen = -1;
     auto picked = Selected();
     std::vector<MenuItem> items;
@@ -447,6 +468,11 @@ void OpenQueueMenu(float x, float y, TrackId then) {
         if (anyPick) items.push_back(edit("Keep (play before the picks)", kQueueKeep));
         items.push_back(edit("Remove from the queue", kQueueRemove, "Del"));
         items.push_back(Separator());
+    } else if (after && then != kNone) {
+        items.push_back(edit("Play", kQueueAfterPlay));
+        items.push_back(edit("Don't always play this after the playing track", kQueueUnpair));
+        items.push_back(Separator());
+        g_queueMenuTrack = then;
     } else if (then != kNone) {
         items.push_back(edit("Play next", kQueueThenNext));
         items.push_back(edit("Add to queue", kQueueThenAdd));
@@ -454,6 +480,7 @@ void OpenQueueMenu(float x, float y, TrackId then) {
         g_queueMenuTrack = then;
     }
     if (g.queuePicks && TastePicking()) items.push_back(edit("New picks", kQueueRepick));
+    items.push_back(edit("Save queue as playlist", kQueueSavePl, "", !g.queue.empty()));
     items.push_back(edit("Clear the queue", kQueueClear, "", !g.queue.empty()));
     OpenPopup(x, y, std::move(items));
 }
@@ -472,7 +499,16 @@ void QueueEdit(int arg) {
         case kQueueThenNext: if (g_lib.Contains(g_queueMenuTrack)) QueueTracks({g_queueMenuTrack}, true); break;
         case kQueueThenAdd: if (g_lib.Contains(g_queueMenuTrack)) QueueTracks({g_queueMenuTrack}, false); break;
         case kQueueRepick: RepickTaste(); SelectQueued(-1); break;
+        case kQueueSavePl: RunAction(Item("", kQueueSavePlaylist)); break;
         case kQueueClear: ClearQueue(); SelectQueued(-1); break;
+        case kQueueAfterPlay: if (FollowUpNext() == g_queueMenuTrack) Next(); break;
+        case kQueueUnpair:
+            if (g.playing != kNone && g_lib.FollowUp(g.playing) == g_queueMenuTrack) {
+                g_lib.SetFollowUp(g.playing, kNone);
+                g.libraryDirty = true;
+                RefreshNext();
+            }
+            break;
     }
     g.redraw = true;
 }

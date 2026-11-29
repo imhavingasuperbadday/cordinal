@@ -729,6 +729,94 @@ void TestPortedUi(const std::wstring& directory) {
     Check(shuffle.Passed(), L"track, weighted and album shuffle preserve occurrences, order and playback controls%ls",
           shuffle.failed.c_str());
     g.shuffle = false;
+    batch.Next(L"always play after plays a track's follow-up first, once, and the playlist resumes after it");
+    {
+        testlog::Cases follow;
+        const auto items = Active().items;
+        const auto queued = g.queue;
+        const size_t picks = g.queuePicks;
+        const bool taste = g.taste, radio = g.radio;
+        const TrackId playing = g.playing;
+        const unsigned long long playingToken = g.playingToken;
+        g.taste = g.radio = false;
+        g.repeat = Repeat::Off;
+        g.queue.clear();
+        g.queuePicks = 0;
+        Active().items = {0, 1, 2};
+        RebuildView();
+        for (TrackId id : {0u, 1u, 2u}) g_lib.SetFollowUp(id, kNone);
+        auto from = NewToken(0, g.active, 0);
+        g.playing = 0;
+        g.playingToken = from;
+        follow.Add(FollowUpAfter(from, false) == kNone, L"no pair, nothing extra");
+        g_lib.SetFollowUp(0, 2);
+        g.queue = {1};
+        auto upcoming = UpcomingTracks();
+        follow.Add(FollowUpAfter(from, false) == 2 && !upcoming.empty() && upcoming.front() == 2, L"before the queue");
+        g.queue.clear();
+        g.followUps = false;
+        follow.Add(FollowUpAfter(from, false) == kNone, L"preference off keeps the pair but ignores it");
+        g.followUps = true;
+        g.repeat = Repeat::One;
+        follow.Add(FollowUpAfter(from, false) == kNone && FollowUpAfter(from, true) == 2, L"repeat track still repeats");
+        g.repeat = Repeat::Off;
+        auto chained = FollowUpToken(from, 2);
+        int fromPl = -1;
+        follow.Add(TokenIndex(chained, g.active) == 0 && ComputeNext(chained, false, fromPl) == 1,
+                   L"the playlist resumes after the track the follow-up came from");
+        g_lib.SetFollowUp(2, 0);
+        follow.Add(FollowUpAfter(chained, false) == kNone, L"a chain stops before it returns to its start");
+        g_lib.SetFollowUp(0, 1);
+        auto adjacent = FollowUpToken(from, 1);
+        follow.Add(g.tokens[adjacent].index == 1 && g.tokens[adjacent].chainStart == kNone,
+                   L"a follow-up the playlist plays next anyway is just its next track");
+        // The row menu: one track selected while another plays pairs it after the playing one.
+        ClearSelection();
+        ListView_SetItemState(g.list, 2, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        HMENU menu = BuildListContextMenu();
+        wchar_t label[128]{};
+        GetMenuStringW(menu, IDM_FOLLOW_UP, label, 128, MF_BYCOMMAND);
+        DestroyMenu(menu);
+        follow.Add(wcsncmp(label, L"Al&ways play after ", 19) == 0, L"row menu offers the pairing");
+        OnCommand(IDM_FOLLOW_UP, 0, nullptr);
+        follow.Add(g_lib.FollowUp(0) == 2, L"the command pairs the selection after the playing track");
+        OnCommand(IDM_FOLLOW_UP, 0, nullptr);
+        follow.Add(g_lib.FollowUp(0) == kNone, L"choosing it again unpairs them");
+        g.followUps = false;
+        menu = BuildListContextMenu();
+        follow.Add(GetMenuState(menu, IDM_FOLLOW_UP, MF_BYCOMMAND) == (UINT)-1, L"no menu item while off");
+        DestroyMenu(menu);
+        g.followUps = true;
+        ClearSelection();
+        for (TrackId id : {0u, 1u, 2u}) g_lib.SetFollowUp(id, kNone);
+        Active().items = items;
+        RebuildView();
+        g.queue = queued;
+        g.queuePicks = picks;
+        g.taste = taste;
+        g.radio = radio;
+        g.playing = playing;
+        g.playingToken = playingToken;
+        Check(follow.Passed(), L"always play after plays a track's follow-up first, once, and resumes the playlist%ls",
+              follow.failed.c_str());
+    }
+    batch.Next(L"Remove dead items drops every occurrence of a track whose file is gone and keeps the rest");
+    {
+        const auto items = Active().items;
+        const std::wstring here = directory + L"\\dead-here.flac", gone = directory + L"\\dead-gone.flac";
+        HANDLE file = CreateFileW(here.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        DeleteFileW(gone.c_str());
+        const TrackId kept = g_lib.Add(here), dead = g_lib.Add(gone);
+        Active().items = {kept, dead, kept, dead};
+        RebuildView();
+        RemoveDeadItems();
+        Check(Active().items == std::vector<TrackId>{kept, kept},
+              L"Remove dead items drops every occurrence of a track whose file is gone and keeps the rest");
+        DeleteFileW(here.c_str());
+        Active().items = items;
+        RebuildView();
+    }
     batch.Next(L"removing, closing and reopening playback sources follows the surviving tab");
     ListView_SetItemState(g.list, 1, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     RemoveTracks(false);

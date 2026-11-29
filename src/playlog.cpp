@@ -4,6 +4,7 @@
 #include "playlog.h"
 
 #include "sections.h"
+#include "track_set.h"
 
 #include <algorithm>
 #include <ctime>
@@ -14,7 +15,7 @@ namespace {
 std::vector<PlayEvent> g_log;
 bool modelDirty = true;
 struct ListeningCounts { double plays = 0, earlySkips = 0; };  // each weighed against its moment
-std::unordered_map<TrackId, ListeningCounts> listeningCounts;
+TrackIdMap<ListeningCounts> listeningCounts;
 std::unordered_map<uint64_t, uint32_t> nextCounts;
 
 // Civil date to days since 1970-01-01 (proleptic Gregorian calendar).
@@ -167,10 +168,8 @@ std::vector<double> ListeningWeights(const std::vector<TrackId>& candidates, Tra
     weights.reserve(candidates.size());
     for (TrackId id : candidates) {
         double weight = 1;
-        auto counts = listeningCounts.find(id);
-        if (counts != listeningCounts.end()) {
-            const auto& c = counts->second;
-            weight = std::max(0.05, (c.plays + 2.0) / (c.plays + 2.0 + 4.0 * c.earlySkips));
+        if (const ListeningCounts* c = listeningCounts.find(id)) {
+            weight = std::max(0.05, (c->plays + 2.0) / (c->plays + 2.0 + 4.0 * c->earlySkips));
         }
         if (from != UINT32_MAX) {
             auto next = nextCounts.find(((uint64_t)from << 32) | id);
@@ -188,20 +187,23 @@ PeriodStats ComputeStats(uint32_t from, uint32_t to, size_t topN) {
     struct Agg {
         uint32_t plays = 0, seconds = 0;
     };
-    std::unordered_map<TrackId, uint32_t> firstPlay;
-    std::unordered_map<TrackId, Agg> tracks;
-    std::unordered_map<int64_t, uint32_t> daySeconds;
+    TrackIdMap<uint32_t> firstPlay;
+    TrackIdMap<Agg> tracks;
+    std::unordered_map<uint64_t, uint32_t> daySeconds;
     for (const PlayEvent& e : g_log) {
         if (e.flags & PlayEvent::kCounted) {
-            auto [it, added] = firstPlay.emplace(e.id, e.time);
-            if (!added && e.time < it->second) it->second = e.time;
+            if (uint32_t* when = firstPlay.find(e.id)) {
+                if (e.time < *when) *when = e.time;
+            } else {
+                firstPlay[e.id] = e.time;
+            }
         }
         if (e.time < from || e.time >= to) continue;
         Agg& a = tracks[e.id];
         a.seconds += e.seconds;
         s.seconds += e.seconds;
         LocalFields f = LocalFieldsOf(e.time);
-        daySeconds[f.day] += e.seconds;
+        daySeconds[(uint64_t)f.day] += e.seconds;
         if (e.flags & PlayEvent::kCounted) {
             ++a.plays;
             ++s.plays;
@@ -211,21 +213,23 @@ PeriodStats ComputeStats(uint32_t from, uint32_t to, size_t topN) {
         if (e.flags & PlayEvent::kSkip) ++s.skips;
     }
     // Discoveries: tracks whose first counted play ever falls in the period.
-    for (const auto& [id, when] : firstPlay)
-        if (when >= from && when < to) ++s.discoveries;
+    for (const auto& entry : firstPlay)
+        if (entry.value >= from && entry.value < to) ++s.discoveries;
 
-    std::unordered_map<StringPool::Handle, Group> artists;
+    std::unordered_map<uint64_t, Group> artists;
     std::unordered_map<uint64_t, Group> albums;  // album handle << 32 | album artist handle
-    for (const auto& [id, a] : tracks) {
+    for (const auto& entry : tracks) {
+        const TrackId id = entry.id;
+        const Agg& a = entry.value;
         if (!a.plays) continue;
         ++s.distinctTracks;
         const Track& t = g_lib[id];
         s.topTracks.push_back({id, t.title, a.plays, a.seconds});
-        artists[t.artist].Add(id, a.plays, a.seconds);
+        artists[(uint64_t)t.artist].Add(id, a.plays, a.seconds);
         uint64_t albumKey = ((uint64_t)t.album << 32) | (t.albumArtist ? t.albumArtist : t.artist);
         albums[albumKey].Add(id, a.plays, a.seconds);
     }
-    for (const auto& [handle, g] : artists) s.topArtists.push_back({g.track, handle, g.plays, g.seconds});
+    for (const auto& [handle, g] : artists) s.topArtists.push_back({g.track, (StringPool::Handle)handle, g.plays, g.seconds});
     for (const auto& [key, g] : albums) s.topAlbums.push_back({g.track, (StringPool::Handle)(key >> 32), g.plays, g.seconds});
     KeepTop(s.topTracks, topN);
     KeepTop(s.topArtists, topN);
@@ -234,7 +238,8 @@ PeriodStats ComputeStats(uint32_t from, uint32_t to, size_t topN) {
     // Streaks and the busiest day, over the local days with any listening.
     std::vector<int64_t> days;
     days.reserve(daySeconds.size());
-    for (const auto& [day, secs] : daySeconds) {
+    for (const auto& [dayKey, secs] : daySeconds) {
+        const int64_t day = (int64_t)dayKey;
         days.push_back(day);
         if (secs > s.busiestDaySeconds || (secs == s.busiestDaySeconds && (uint32_t)day < s.busiestDay)) {
             s.busiestDaySeconds = secs;
@@ -252,14 +257,14 @@ PeriodStats ComputeStats(uint32_t from, uint32_t to, size_t topN) {
 
 std::vector<TrackId> PlayedOnThisDay(uint32_t now) {
     LocalFields today = LocalFieldsOf(now);
-    std::unordered_map<TrackId, uint32_t> counts;
+    TrackIdMap<uint32_t> counts;
     for (const PlayEvent& e : g_log) {
         if (!(e.flags & PlayEvent::kCounted) || e.time >= now) continue;
         LocalFields f = LocalFieldsOf(e.time);
         if (f.month == today.month && f.mday == today.mday && f.year < today.year) ++counts[e.id];
     }
     std::vector<std::pair<uint32_t, TrackId>> ranked;
-    for (const auto& [id, n] : counts) ranked.emplace_back(n, id);
+    for (const auto& entry : counts) ranked.emplace_back(entry.value, entry.id);
     SortObjects(ranked.begin(), ranked.end(), [](const auto& x, const auto& y) {
         return x.first != y.first ? x.first > y.first : x.second < y.second;
     });

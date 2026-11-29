@@ -3,6 +3,7 @@
 // TagEdit::cover edits the front end hands to its tag writer, so one batch is one undoable edit and
 // a failed write leaves the file as it was.
 #include "coverfetch.h"
+#include "sort.h"
 
 #include "customcover.h"
 #include "tags.h"
@@ -106,7 +107,7 @@ void RunBatch(const std::vector<Album>& albums, online::Cancel& cancel, const on
         if (!found && !cancel.Stopped()) ++out.notFound;
     }
     out.cancelled = cancel.Stopped();
-    std::stable_sort(out.proposals.begin(), out.proposals.end(), [](const Proposal& a, const Proposal& b) {
+    SortObjects(out.proposals.begin(), out.proposals.end(), [](const Proposal& a, const Proposal& b) {
         if (a.confident != b.confident) return a.confident;
         return a.cover.candidate.score > b.cover.candidate.score;
     });

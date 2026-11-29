@@ -7,20 +7,20 @@
 #ifndef GPOD_ITUNESDB_HPP
 #define GPOD_ITUNESDB_HPP
 
-#include <filesystem>
+#include "gpod/path.hpp"
 #include <memory>
 
 #include "gpod/model.hpp"
 
 namespace gpod {
 
-[[nodiscard]] std::unique_ptr<Itdb> parse_itunesdb(const std::filesystem::path& mountpoint);
-[[nodiscard]] std::unique_ptr<Itdb> parse_itunesdb_file(const std::filesystem::path& filename);
+[[nodiscard]] std::unique_ptr<Itdb> parse_itunesdb(const gpod::fs::path& mountpoint);
+[[nodiscard]] std::unique_ptr<Itdb> parse_itunesdb_file(const gpod::fs::path& filename);
 
 // Serialize to @filename.  A device that supports compressed databases gets an
 // iTunesCDB image there; no other file (SQLite, iTunesSD, iTunesDB) is touched.
 // Use Itdb::write() for a complete mount-point sync.
-void write_itunesdb(Itdb& itdb, const std::filesystem::path& filename);
+void write_itunesdb(Itdb& itdb, const gpod::fs::path& filename);
 
 // Write through the device mount point: pick iTunesCDB or iTunesDB, refresh the
 // Shuffle iTunesSD and empty a stale iTunesDB on compressed devices.  Album,

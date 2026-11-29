@@ -16,7 +16,9 @@
 #include <unistd.h>
 #include <malloc.h>
 
+#include <algorithm>
 #include <atomic>
+#include <utility>
 #include <thread>
 #include <vector>
 
@@ -222,6 +224,44 @@ inline void CheckMalloc() {
     const long after = Resident();
     Expect(grown - before > (40l << 20) && after - before < (8l << 20), "malloc_trim returns freed memory");
     if (failures) fprintf(stderr, "resident: %ld KiB before, %ld grown, %ld after trim\n", before >> 10, grown >> 10, after >> 10);
+
+    // malloc_trim gives back the 4 KiB pieces of small pages that hold only free blocks, and the
+    // blocks there come back as the page runs out of others: every block distinct and writable.
+    {
+        constexpr size_t kSize = 96, kCount = 40000;  // one class, many of its 64 KiB pages
+        std::vector<unsigned char*> blocks(kCount);
+        for (size_t i = 0; i < kCount; ++i) {
+            blocks[i] = (unsigned char*)malloc(kSize);
+            Fill(blocks[i], kSize, i);
+        }
+        // Keep one block in every 64, so each page keeps a few and loses whole pieces between them.
+        for (size_t i = 0; i < kCount; ++i)
+            if (i % 64) free(std::exchange(blocks[i], nullptr));
+        malloc_trim(0);
+        const long full = Resident();
+        bool kept = true;
+        for (size_t i = 0; i < kCount; i += 64) kept &= Intact(blocks[i], kSize, i);
+        std::vector<unsigned char*> again;
+        for (size_t i = 0; i < kCount; ++i) {
+            auto* p = (unsigned char*)malloc(kSize);
+            Fill(p, kSize, kCount + i);
+            again.push_back(p);
+        }
+        bool distinct = kept;
+        for (size_t i = 0; i < kCount; i += 64) distinct &= Intact(blocks[i], kSize, i);
+        for (size_t i = 0; i < again.size(); ++i) distinct &= Intact(again[i], kSize, kCount + i);
+        std::vector<unsigned char*> all(again);
+        for (size_t i = 0; i < kCount; i += 64) all.push_back(blocks[i]);
+        std::sort(all.begin(), all.end());
+        for (size_t i = 1; i < all.size(); ++i) distinct &= all[i] - all[i - 1] >= (ptrdiff_t)kSize;
+        const long refilled = Resident();
+        for (unsigned char* p : again) free(p);
+        for (size_t i = 0; i < kCount; i += 64) free(blocks[i]);
+        malloc_trim(0);
+        Expect(kept && distinct, "small blocks in given-back pieces come back distinct and writable");
+        Expect(refilled - full > (2l << 20), "malloc_trim gives back the free pieces of small pages");
+        if (failures) fprintf(stderr, "pieces: %ld KiB after trim, %ld refilled\n", full >> 10, refilled >> 10);
+    }
 
     // fork while other threads allocate: the child can allocate too (no lock left held).
     std::atomic<bool> stop{false};

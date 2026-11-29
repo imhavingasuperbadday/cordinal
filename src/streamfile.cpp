@@ -109,9 +109,15 @@ bool FileRewrite::Commit() {
     handle_ = INVALID_HANDLE_VALUE;
     source_.Close();  // ReplaceFile needs the original's read handle released.
     ok_ = ReplaceFileW(path_.c_str(), temp_.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) != FALSE;
+    // ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: the original was already unlinked while temp_ holds the
+    // only remaining copy of the user's audio file. Try to move it into place and never delete temp_
+    // unless path_ is confirmed present on disk.
+    if (!ok_ && GetFileAttributesW(path_.c_str()) == INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesW(temp_.c_str()) != INVALID_FILE_ATTRIBUTES)
+        ok_ = MoveFileExW(temp_.c_str(), path_.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
     if (!ok_) {
         error_ = LastErrorText(L"Couldn't replace the file (is it open in another program?)");
-        DeleteFileW(temp_.c_str());
+        if (GetFileAttributesW(path_.c_str()) != INVALID_FILE_ATTRIBUTES) DeleteFileW(temp_.c_str());
     }
     return ok_;
 }

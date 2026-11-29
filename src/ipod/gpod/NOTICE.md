@@ -21,5 +21,7 @@ What is included:
   partial write.
 
 Excluded intentionally: ArtworkDB, PhotoDB, image codecs, SQLite shadow databases, the optional
-libimobiledevice/iPhone backend, and the standalone test programs. The upstream text is unchanged
-apart from this notice, the stubs file and trailing blank-line cleanup in four vendored files.
+libimobiledevice/iPhone backend, and the standalone test programs. To keep cordinal small, this subset
+also delegates zlib inflate to `src/inflate.h`, uses compact city-offset and serial-to-model tables,
+omits unused artwork/photo format tables, replaces `<filesystem>`/`<fstream>`/`<sstream>` with
+lightweight native helpers (`gpod/path.hpp`, `FILE*`, `snprintf`), and shares cordinal's `sort.h` routines.

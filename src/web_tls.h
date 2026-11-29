@@ -79,6 +79,8 @@ public:
     // 1: fine; 0: the peer closed the session; -1: failed. Post-handshake replies go to `output`.
     int Decrypt(std::string& input, std::string& plain, std::string& output);
     bool Encrypt(std::string_view data, std::string& output);
+    // Appends a TLS close_notify alert to `output` so strict peers (AppleCoreMedia) don't see a truncated stream.
+    void Shutdown(std::string& output);
 private:
     std::shared_ptr<TlsIdentity> identity_;
     bool established_ = false;

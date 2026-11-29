@@ -88,6 +88,7 @@ bool SeekVertical();
 void AlignTimes(bool column);
 void LayoutNormal(HDWP& dwp, RECT r);
 void PaintLayoutChrome(HDC dc);
+void SetQuickFilterRect(RECT r);
 bool LayoutMouse(UINT msg, LPARAM lp);
 bool LayoutSetCursor(POINT pt);
 HMENU LayoutMenu();                    // the menu bar's Layout menu, also the player's right-click menu

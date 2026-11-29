@@ -2,6 +2,7 @@
 // generation plus Unicode M3U. Loads build into temporaries and swap into the globals only after
 // the whole file parsed, so a bad file leaves the current state untouched.
 #include "library.h"
+#include "sort.h"
 #include "cue.h"
 
 #include <shlwapi.h>
@@ -297,8 +298,11 @@ void AddPlaylistEntry(std::wstring line, const std::wstring& base, std::vector<s
         if (FAILED(PathCreateFromUrlW(line.c_str(), local.data(), &len, 0))) return;
         local.resize(wcslen(local.c_str()));
         line = std::move(local);
-    } else if (line.find(L"://") != std::wstring::npos ||
-               (line.find(L':') != std::wstring::npos && line.find(L':') != 1)) {
+    } else if (line.find(L"://") != std::wstring::npos
+#ifdef _WIN32
+               || (line.find(L':') != std::wstring::npos && line.find(L':') != 1)
+#endif
+    ) {
         return;  // Network streams are not local playlist entries.
     } else if (PathIsRelativeW(line.c_str())) {
         if (line.size() < 2 || line[1] != L':') line = base.empty() ? line : base + kPathSep + line;
@@ -353,7 +357,7 @@ bool ImportPLS(const std::wstring& file, std::vector<std::wstring>& paths) {
             entries.emplace_back(number, std::move(line));
     });
     if (!ok) return false;
-    std::stable_sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    SortObjects(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     std::vector<std::wstring> imported;
     for (auto& [number, line] : entries) AddPlaylistEntry(std::move(line), base, imported);
     paths.insert(paths.end(), std::make_move_iterator(imported.begin()), std::make_move_iterator(imported.end()));

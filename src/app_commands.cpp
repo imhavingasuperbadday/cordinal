@@ -63,6 +63,7 @@ void OnCommand(int id, int code, HWND ctl) {
         bool wasEmpty = g.filter.empty();
         g.filter = text;
         if (wasEmpty != g.filter.empty()) Layout();
+        else if (g.quickFilters) InvalidateRect(g.hwnd, nullptr, FALSE);
         if (!g.restoringView && !g.closing) {
             g.searchPending = true;
             g.dirty = true;
@@ -201,6 +202,75 @@ void OnCommand(int id, int code, HWND ctl) {
         ToggleFavorites(SelectedTracks());
         return;
     }
+    if (id >= IDM_ALBUM_SORT_BASE && id < IDM_ALBUM_SORT_BASE + (int)ui::AlbumSort::Count) {
+        const auto next = (ui::AlbumSort)(id - IDM_ALBUM_SORT_BASE);
+        if (next == ui::AlbumSort::Random) g.albumSortSeed = g.albumSortSeed * 1664525u + 1013904223u;
+        g.albumSort = next;
+        IniWrite(L"Library", L"AlbumSort", std::to_wstring((int)g.albumSort));
+        LibViewRebuild();
+        return;
+    }
+    if (id == IDM_QUICK_FILTER_TOGGLE) {
+        g.quickFilters = !g.quickFilters;
+        IniWrite(L"Library", L"QuickFilters", g.quickFilters ? L"1" : L"0");
+        Layout();
+        InvalidateRect(g.hwnd, nullptr, TRUE);
+        return;
+    }
+    if (id >= IDM_QUICK_FILTER_BASE && id < IDM_QUICK_FILTER_BASE + (int)std::size(ui::kQuickFilters)) {
+        int idx = id - IDM_QUICK_FILTER_BASE;
+        g.activeQuickFilter = idx;
+        if (!LibraryActive()) ActivatePlaylist(0);
+        std::wstring q = FromUtf8(ui::kQuickFilters[idx].query);
+        SetWindowTextW(g.search, q.c_str());
+        FlushSearch();
+        InvalidateRect(g.hwnd, nullptr, FALSE);
+        return;
+    }
+    if (id == IDM_QUEUE_SAVE_PLAYLIST) {
+        if (g.queue.empty()) return;
+        std::vector<TrackId> tracks(g.queue.begin(), g.queue.end());
+        NewPlaylist(L"Up next");
+        Active().items = std::move(tracks);
+        RebuildView();
+        g.dirty = true;
+        ShowMessage(L"Saved " + std::to_wstring(Active().items.size()) + L" queued tracks to \"" + Active().name + L"\".");
+        return;
+    }
+    if (id == IDM_PLAYING_SHOW_ARTIST || id == IDM_PLAYING_SHOW_ALBUM) {
+        if (g.playing == kNone || !g_lib.Contains(g.playing)) return;
+        const Track& tr = g_lib[g.playing];
+        if (id == IDM_PLAYING_SHOW_ARTIST) {
+            StringPool::Handle artist = tr.albumArtist ? tr.albumArtist : tr.artist;
+            if (!artist) { RevealPlayingTrack(); return; }
+            ActivatePlaylist(0);
+            for (BrowserPane& pane : g.panes) pane.selected.clear();
+            std::wstring name = g_lib.Str(artist);
+            std::erase(name, L'"');
+            std::wstring q = L"person:\"" + name + L"\"";
+            const bool unchanged = g.filter == q;
+            SetWindowTextW(g.search, q.c_str());
+            FlushSearch();
+            if (unchanged) RebuildView();
+            SetLibraryMode(LibraryMode::AlbumTracks);
+        } else {
+            ActivatePlaylist(0);
+            bool hadPane = false;
+            for (BrowserPane& pane : g.panes) {
+                hadPane = hadPane || !pane.selected.empty();
+                pane.selected.clear();
+            }
+            if (!g.filter.empty()) {
+                SetWindowTextW(g.search, L"");
+                FlushSearch();
+            } else if (hadPane) {
+                RebuildView();
+            }
+            if (g.libMode != LibraryMode::Albums) SetLibraryMode(LibraryMode::Albums);
+            LibViewShowTrack(g.playing);
+        }
+        return;
+    }
     if (id >= IDM_MIX_BASE && id < IDM_MIX_BASE + (int)MixPreset::Count) {
         OpenMix((MixPreset)(id - IDM_MIX_BASE));
         return;
@@ -316,6 +386,8 @@ void OnCommand(int id, int code, HWND ctl) {
         {IDM_QUEUE_NEXT, [] { QueueTracks(SelectedTracks(), true); }},
         {IDM_QUEUE_ADD, [] { QueueTracks(SelectedTracks(), false); }},
         {IDM_QUEUE_CLEAR, ClearQueue},
+        {IDM_FOLLOW_UP, [] { ApplyFollowUp(false); }},
+        {IDM_FOLLOW_UP_CLEAR, [] { ApplyFollowUp(true); }},
         {IDM_QUEUE_SHOW, ToggleQueue},
         {IDM_NEW_AUTO, [] { ShowAutoPlaylistEditor(-1); }},
         {IDM_SAVE_SEARCH_AUTO, SaveSearchAsAutoPlaylist},
@@ -424,8 +496,13 @@ void OnCommand(int id, int code, HWND ctl) {
         case IDM_REGION_CLEAR:
             if (CommandRegion(id, g.engine.Position())) return;
             break;
-        case IDC_NP_TITLE: case IDC_NP_SUB:
+        case IDC_NP_TITLE:
             if (code == STN_CLICKED && !Resume()) RevealPlayingTrack();
+            break;
+        case IDC_NP_SUB:
+            if (code == STN_CLICKED && !Resume()) {
+                OnCommand((GetKeyState(VK_SHIFT) < 0) ? IDM_PLAYING_SHOW_ARTIST : IDM_PLAYING_SHOW_ALBUM, 0, nullptr);
+            }
             break;
         case IDC_SPEAKER:
             if (code == STN_CLICKED) ToggleMute();

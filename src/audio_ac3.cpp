@@ -95,7 +95,7 @@ struct Allocation {
         slowGain=gain[b.Get(2)];knee=knees[b.Get(2)];floor=floors[b.Get(3)];
     }
     void Compute(Channel& ch,bool zero) const {
-        ch.bap.fill(0);if (zero) return;
+        ch.bap.fill(0);if (zero || ch.first>=ch.end || ch.end>256) return;
         std::array<int,50> energy{},excitation{};
         const uint8_t* exponent=ch.exponent.data();
         auto psd=[&](unsigned bin) { return 3072-128*int(exponent[bin]); };
@@ -727,11 +727,12 @@ struct CplState {
 // Spectral extension synthesis: copy the baseband upwards, blend with noise, then scale
 // each band to the transmitted coordinates.
 void ApplySpx(Channel& ch,SpxState& s,unsigned ci,uint32_t& random) {
-    if (!s.active[ci] || !s.hasCoord[ci]) return;
+    if (!s.active[ci] || !s.hasCoord[ci] || s.copyStart>=s.begin || s.begin>256) return;
     std::array<bool,18> wrap{};
     unsigned copy=s.copyStart,insert=s.begin;
     for (unsigned band=0;band<s.bands;++band) {
         const unsigned size=s.bandSize[band];
+        if (insert+size>ch.spectrum.size()) return;
         if (copy+size>s.begin) { copy=s.copyStart;wrap[band]=true; }
         for (unsigned i=0;i<size;++i) {
             if (copy==s.begin) copy=s.copyStart;
@@ -1084,6 +1085,7 @@ private:
                         if (acmod==2) cpl.phaseInUse=b.Get(1)!=0;
                         cpl.begCode=(unsigned)b.Get(4);
 
+                        if (spx.inUse && spx.begCode<2) return false;
                         const unsigned endCode=spx.inUse
                             ?(spx.begCode<6?spx.begCode-2:spx.begCode*2-7):(unsigned)b.Get(4);
 
@@ -1143,16 +1145,17 @@ private:
                         firstCpl[ch]=false;
                         const bool reserved=firstChannel>=0?b.Get(1)!=0:false;
                         if (parameter) {
+                            std::array<float,22> bandAmp{};
                             for (unsigned band=0;band<cpl.ecplBands;++band) {
                                 const unsigned code=(unsigned)b.Get(5);
                                 const unsigned exponent=code<31?code/5:0,mantissa=code<31?code%5:0;
                                 static constexpr uint8_t mantTab[5]={32,27,23,19,16};
                                 const float value=code==31?0.0f:(mantTab[mantissa]/32.0f)/(float)(1u<<exponent);
-                                cpl.amp[ch][band]=value;
+                                bandAmp[band]=value;
                             }
                             for (unsigned sub=cpl.ecplBegin,band=0;sub<cpl.ecplEnd;++sub) {
                                 if (sub>cpl.ecplBegin && !cpl.ecplStr[sub]) ++band;
-                                cpl.amp[ch][sub]=cpl.amp[ch][std::min(band,cpl.ecplBands-1)];
+                                cpl.amp[ch][sub]=bandAmp[std::min(band,cpl.ecplBands-1)];
                             }
                         }
                         if (reserved) b.Skip(9*(cpl.ecplBands-1));
@@ -1185,6 +1188,8 @@ private:
                         if (code>60) return false;
                         c.end=73+3*code;
                     }
+                } else if (blk==0) {
+                    return false;
                 }
 
                 endmant[ch]=c.end;
@@ -1221,7 +1226,8 @@ private:
                 params.slowDecay=slow[2];params.fastDecay=fast[1];
                 params.slowGain=gain[1];params.knee=knees[2];params.floor=floors[7];
             };
-            if (bamode && b.Get(1)) params.Parameters(b);
+            bool allocChanged=false;
+            if (bamode && b.Get(1)) { params.Parameters(b);allocChanged=true; }
             else defaults();
             params.rateCode=fscod;params.shift=0;
             if (snroffststr==0) {
@@ -1232,6 +1238,7 @@ private:
             } else {
                 const bool snroffste=blk==0?true:b.Get(1)!=0;
                 if (snroffste) {
+                    allocChanged=true;
                     params.coarse=(unsigned)b.Get(6);
                     if (snroffststr==1) {
                         const unsigned fine=(unsigned)b.Get(4);
@@ -1247,6 +1254,7 @@ private:
             }
             if (frmfgaincode) {
                 if (b.Get(1)) {
+                    allocChanged=true;
                     if (cpl.inUse) channel_[6].fastGain=(unsigned)b.Get(3);
                     for (unsigned ch=0;ch<nfchans_;++ch) channel_[ch].fastGain=(unsigned)b.Get(3);
                     if (lfe) channel_[5].fastGain=(unsigned)b.Get(3);
@@ -1264,10 +1272,11 @@ private:
             if (cpl.inUse) {
                 const bool leak=firstLeak?true:b.Get(1)!=0;
                 firstLeak=false;
-                if (leak) { params.fastLeak=(unsigned)b.Get(3);params.slowLeak=(unsigned)b.Get(3); }
+                if (leak) { params.fastLeak=(unsigned)b.Get(3);params.slowLeak=(unsigned)b.Get(3);allocChanged=true; }
             }
             if (dbaflde) {
                 if (b.Get(1)) {
+                    allocChanged=true;
                     if (cpl.inUse) channel_[6].deltaMode=(unsigned)b.Get(2);
                     for (unsigned ch=0;ch<nfchans_;++ch) channel_[ch].deltaMode=(unsigned)b.Get(2);
                     if (cpl.inUse && channel_[6].deltaMode==1 && !Delta(b,channel_[6])) return false;
@@ -1282,7 +1291,7 @@ private:
             if (zero) for (unsigned ch=0;ch<nfchans_;++ch) zero=zero && !channel_[ch].fine;
             if (zero && cpl.inUse) zero=zero && !channel_[6].fine;
             if (zero && lfe) zero=zero && !channel_[5].fine;
-            if (zero!=wasZero) { for (auto& ch:channel_) ch.stale=true;wasZero=zero; }
+            if (allocChanged || zero!=wasZero) { for (auto& ch:channel_) ch.stale=true;wasZero=zero; }
 
             // AHT channels are marked before allocation so the hebap table is used.
             for (unsigned ch=0;ch<nfchans_;++ch) channel_[ch].aht=blk==0?chahtinu[ch]:channel_[ch].aht;
@@ -1307,6 +1316,7 @@ private:
             for (unsigned ch=0;ch<nfchans_;++ch) {
                 if (chahtinu[ch] && blk==0) {
                     if (!ReadAht(channel_[ch],b,endmant[ch],random)) return false;
+                    at=b.Position();
                     chahtinu[ch]=false;channel_[ch].aht=true;
                 } else if (!channel_[ch].aht) {
                     if (!readOne(channel_[ch])) return false;
@@ -1314,6 +1324,7 @@ private:
                 if (cpl.inUse && cpl.inChannel[ch] && !gotCpl) {
                     if (cplahtinu && blk==0) {
                         if (!ReadAht(channel_[6],b,channel_[6].end,random)) return false;
+                        at=b.Position();
                         cplahtinu=false;channel_[6].aht=true;
                     } else if (!channel_[6].aht) {
                         if (!readOne(channel_[6])) return false;
@@ -1324,6 +1335,7 @@ private:
             if (lfe) {
                 if (lfeahtinu && blk==0) {
                     if (!ReadAht(channel_[5],b,7,random)) return false;
+                    at=b.Position();
                     lfeahtinu=false;channel_[5].aht=true;
                 } else if (!channel_[5].aht) {
                     if (!readOne(channel_[5])) return false;

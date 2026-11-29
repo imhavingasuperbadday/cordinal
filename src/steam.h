@@ -43,6 +43,21 @@ std::vector<std::wstring> FindSteamMusicFolders(const std::atomic<bool>* cancel 
 std::vector<std::wstring> FindSteamMusicFoldersIn(const std::wstring& libraryPath,
                                                    const std::atomic<bool>* cancel = nullptr, bool soundEffects = false);
 
+// True for a folder inside a Steam library's steamapps tree (a game install or steamapps\music).
+// Those folders are read for their soundtracks but never written to: Steam can wipe them when it
+// verifies or uninstalls a game, so downloads, rips and Organize never land there.
+bool IsSteamFolder(const std::wstring& path);
+
+// The install folder of the Steam game (or soundtrack) that `path` lies in or is:
+// <library>\steamapps\common\<Game> or <library>\steamapps\music\<Soundtrack>. Empty for any other path.
+std::wstring SteamGameFolder(const std::wstring& path);
+// True when `path` belongs to a Steam game that was uninstalled: its install folder is gone while
+// the Steam library's steamapps folder is still there. An unplugged drive takes both, so it isn't one.
+bool SteamGameUninstalled(const std::wstring& path);
+// The library folder new music is saved into: the first one that isn't a Steam folder, or empty
+// when there is none.
+std::wstring FirstSaveFolder(const std::vector<std::wstring>& folders);
+
 // The library paths in a libraryfolders.vdf document: the "path" values of the current
 // format, and the plain path values of the old one. Escapes such as \\ are decoded.
 std::vector<std::wstring> ParseSteamLibraryFolders(const std::string& vdf);

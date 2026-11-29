@@ -1,6 +1,8 @@
 // The Linux window's drawing: the shared shapes and glyphs, the menu bar and popups, and every window part.
 #include "alternate_ui.h"
+#include "battery.h"
 #include "big_ui.h"
+#include "headphones_ui.h"
 #include "cover_fade.h"
 #include "discart.h"
 #include "search_online_ui.h"
@@ -244,7 +246,23 @@ void DrawBandButton(const Rect& r, Icon icon, const Palette& p, bool active, boo
 
 // A flat slider (app_ui_trackbar.cpp, DrawTrackbar): a slim channel, the accent up to the position, and a
 // slim upright thumb in the text color (the accent while hovered or dragged).
-void DrawSlider(const Rect& r, double frac, bool enabled, bool hot, const Palette& p, bool vertical, double notch) {
+void DrawSlider(const Rect& r, double frac, bool enabled, bool hot, const Palette& p, bool vertical, double notch,
+                bool wedge) {
+    if (wedge) {
+        float inset = S(ui::kSliderInset);
+        float x0 = r.x + inset, x1 = std::max(x0 + 1.0f, r.R() - inset);
+        float cy = std::round(r.y + r.h / 2);
+        float wh = std::min((float)S(11), std::max(4.0f, r.h - S(6)));
+        float yBot = std::round(cy + wh / 2), yTop = yBot - wh;
+        Polygon({{x0, yBot}, {x1, yBot}, {x1, yTop}}, p.bg == p.surface ? p.surface2 : p.bg);
+        SDL_FPoint edge[] = {{x0, yBot}, {x1, yBot}, {x1, yTop}, {x0, yBot}};
+        SetColor(enabled && hot ? p.sub : p.border);
+        SDL_RenderLines(g.renderer, edge, 4);
+        float tw = std::max(4.0f, (float)S(ui::kFoobarThumb)), th = std::min((float)S(ui::kFoobarThumbHeight), r.h);
+        float cx = std::round(x0 + (x1 - x0) * (float)std::clamp(frac, 0.0, 1.0));
+        Fill({cx - std::floor(tw / 2), std::round(cy - th / 2), tw, th}, enabled ? p.accent : p.faint);
+        return;
+    }
     if (vertical) {
         float inset = S(ui::kSliderInset), width = S(ui::kSliderTrackHeight);
         Rect channel{std::round(r.x + r.w / 2 - width / 2), r.y + inset, width, std::max(0.f, r.h - 2 * inset)};
@@ -658,8 +676,8 @@ bool DrawCoverFade(TrackId want, const Palette& p) {
     CoverFadeState& f = s_coverFade;
     if (want != f.last) {
         if (g.settings.coverFade == coverfade::kOff) f.from.clear();  // Preferences: Cover change
-        else if (f.last != kNone && g_coverFor == f.last && !g_coverPixels.empty()) {
-            f.from = g_coverPixels;
+        else if (const uint32_t* old = CoverPixels(); f.last != kNone && g_coverFor == f.last && old) {
+            f.from.assign(old, old + (size_t)g_coverWidth * g_coverHeight);
             f.fromWidth = g_coverWidth;
             f.fromHeight = g_coverHeight;
             f.side = 0;
@@ -674,7 +692,8 @@ bool DrawCoverFade(TrackId want, const Palette& p) {
     if (f.from.empty()) return false;
     const bool arrived = want != kNone && g_coverFor == want;
     if (f.waiting && arrived) {
-        if (g_coverWidth == f.fromWidth && g_coverHeight == f.fromHeight && g_coverPixels == f.from) {
+        const uint32_t* now = CoverPixels();
+        if (now && g_coverWidth == f.fromWidth && g_coverHeight == f.fromHeight && std::equal(f.from.begin(), f.from.end(), now)) {
             EndCoverFade();
             return false;
         }
@@ -693,8 +712,8 @@ bool DrawCoverFade(TrackId want, const Palette& p) {
         f.toSquare.clear();
         f.side = side;
     }
-    if (f.toSquare.empty() && arrived && !g_coverPixels.empty())
-        f.toSquare = coverfade::Square(g_coverPixels.data(), g_coverWidth, g_coverHeight, side);
+    if (const uint32_t* now = CoverPixels(); f.toSquare.empty() && arrived && now)
+        f.toSquare = coverfade::Square(now, g_coverWidth, g_coverHeight, side);
     f.frame.resize((size_t)side * side);
     coverfade::Compose(f.fromSquare.data(), f.toSquare.empty() ? nullptr : f.toSquare.data(), p.surface2, side, ms,
                        f.frame.data(), g.settings.coverFade == coverfade::kColour);
@@ -713,6 +732,13 @@ bool DrawCoverFade(TrackId want, const Palette& p) {
 }  // namespace
 
 bool CoverFading() { return !s_coverFade.from.empty(); }
+
+void ReleaseIdleCoverFade() {
+    if (CoverFading() || !s_coverFade.texture) return;
+    SDL_DestroyTexture(s_coverFade.texture);  // the next change makes another
+    s_coverFade.texture = nullptr;
+    s_coverFade.textureSide = 0;
+}
 
 void ReleaseCoverFade() {
     if (s_coverFade.texture) SDL_DestroyTexture(s_coverFade.texture);
@@ -777,7 +803,8 @@ void DrawBand(const Palette& base) {
     if (L.volume.w > 0) {
         DrawIcon(std::lround(g.settings.volume * 100) == 0 ? Icon::Mute : Icon::Speaker, L.speaker, p.text);
         bool volumeHot = g_popups.empty() && (L.volume.In(g_mouseX, g_mouseY) || g_drag == Drag::Volume);
-        DrawSlider(L.volume, g.settings.volume, g.settings.softwareVolume, volumeHot && g.settings.softwareVolume, p);
+        DrawSlider(L.volume, g.settings.volume, g.settings.softwareVolume, volumeHot && g.settings.softwareVolume, p,
+                   false, 0, g.settings.volumeWedge);
     }
     if (L.cover.w <= 0) return;  // the now playing line is hidden
 
@@ -1270,7 +1297,11 @@ void DrawList(const Palette& p) {
             font = Font::Normal;
         } else if (isPlaying) {
             // The playing row underlines how far the track has got (app_playlists.cpp, DrawTrackRow).
-            Fill({r.x, r.B() - S(2), (float)ui::PlayedWidth((int)r.w, g.engine.Position(), TrackDuration()), S(2)}, p.playing);
+            const int played = ui::PlayedWidth((int)r.w, g.engine.Position(), TrackDuration());
+            Fill({r.x, r.B() - S(2), (float)played, S(2)}, p.playing);
+            g_playingStrip = {true, r, {}, played};
+            if (!SDL_GetRenderClipRect(g.renderer, &g_playingStrip.clip) || !SDL_RenderClipEnabled(g.renderer))
+                g_playingStrip.clip = {(int)L.rows.x, (int)L.rows.y, (int)L.rows.w, (int)L.rows.h};
         } else if (g.settings.resumeOn && g.settings.theme != ThemeMode::Foobar) {
             // A song left partway underlines, at half strength, how far it had got (DrawTrackRow).
             for (const auto& [spot, at] : g.spots)
@@ -1351,8 +1382,32 @@ void DrawList(const Palette& p) {
     }
 }
 
+// Battery levels after what's playing, as on Windows (app_playback.cpp, BatteryText): the HID headset
+// the headphones worker reads, then Bluetooth gear BlueZ reports. Waits until playback starts so
+// cold startup stays light, and runs only while the preference is on.
+static std::wstring BatteryText() {
+    static bool started = false;
+    if (g.playing != kNone || RadioPlaying()) started = true;
+    const bool watch = g.settings.batteryStatus && started;
+    battery::Watch(watch);
+    if (!watch) return L"";
+    std::vector<battery::Device> devices;
+    std::wstring name;
+    if (int level = HeadsetBattery(name); level >= 0) devices.push_back({name, level});
+    for (battery::Device& d : battery::Latest()) devices.push_back(std::move(d));
+    return battery::Format(devices);
+}
+
+static std::wstring PlayingStatus();
+
 std::wstring StatusMessage() {
     if (!g.message.empty() && SDL_GetTicks() < g.messageUntil) return ThemeInfo(g.settings.theme).messagePrefix + g.message;
+    std::wstring status = PlayingStatus();
+    if (std::wstring power = BatteryText(); !power.empty()) status += L"  \x2022  " + power;
+    return status;
+}
+
+static std::wstring PlayingStatus() {
     if (RadioPlaying()) return IsPaused() ? L"Radio paused." : L"Live radio: " + FromUtf8(InternetRadio().playing.name);
     if (g.playing == kNone) return L"Stopped.";
     std::wstring status = (IsPaused() ? L"Paused | " : L"") +
@@ -1460,8 +1515,14 @@ void TrimThumbs() {
     }
 }
 
+PlayingStrip g_playingStrip;
+bool g_noteTimeFields = false, g_timeFieldShown = false;
+
 void Draw() {
     ++g_frame;
+    g_playingStrip.valid = false;
+    g_timeFieldShown = false;
+    g_noteTimeFields = true;
     // The library changed (a scan, tags arriving): rebuild what's shown, at most twice a second.
     if (g.rowsRevision != g_lib.Revision() && SDL_GetTicks() - g_lastRebuild > 500) RebuildRows();
     if (g.chapterTrack != g.playing) QueueChapters(g.playing);
@@ -1499,13 +1560,36 @@ void Draw() {
         DrawBrowser(L.browser, p, g_popups.empty() ? g_mouseX : -1, g_popups.empty() ? g_mouseY : -1);
         Fill(L.splitter, p.surface);
     }
+    if (L.filterRow.h > 0) {
+        Fill(L.filterRow, p.surface);
+        Fill({L.filterRow.x, L.filterRow.B() - S(1), L.filterRow.w, S(1)}, p.border);
+        float px = L.filterRow.x + S(8), bh = S(20), by = L.filterRow.y + (L.filterRow.h - bh) / 2;
+        for (int i = 0; i < (int)std::size(ui::kQuickFilters); ++i) {
+            float bw = TextWidth(Font::Normal, ui::kQuickFilters[i].label) + S(14);
+            if (px + bw > L.filterRow.R() - S(8)) break;
+            Rect r{px, by, bw, bh};
+            std::wstring q = compat::Widen(ui::kQuickFilters[i].query);
+            bool active = (i == 0 && g.search.empty()) || (i > 0 && _wcsicmp(g.search.c_str(), q.c_str()) == 0);
+            bool hot = g_popups.empty() && r.In(g_mouseX, g_mouseY);
+            uint32_t fill = active ? p.accent : hot ? p.hover : p.surface2;
+            uint32_t border = active ? p.accent : p.border;
+            FillRound(r, S(10), fill);
+            FrameRound(r, S(10), border);
+            DrawText(Font::Normal, ui::kQuickFilters[i].label, r.x, TextY(r, Font::Normal),
+                     active ? TextOn(fill) : p.text, r.w, 1);
+            px += bw + S(5);
+        }
+    }
     if (L.lyrics.w > 0) DrawLyrics(L.lyrics, p);
     DrawTabs(p);
     DrawBigPanels(p);
     DrawUpNext(p);
     if (!DrawAlternate(p)) DrawBand(p);
     DrawVisuals(p);
+    g_noteTimeFields = false;  // the status bar is one of the clock's parts
     DrawStatus(p);
+    g_noteTimeFields = true;
+    DrawQuickBar(p);
     DrawLayoutBar(p);
     DrawMenuBar(p);
     if (g_folders.open) DrawFoldersDialog(p);
@@ -1554,6 +1638,7 @@ void Draw() {
     }
     DrawPopups(p);
     TrimThumbs();  // every cover the frame asked to keep is marked now, so only the rest may go
+    g_noteTimeFields = false;
 }
 
 // An album's cover filling `r` (cropped to square), or while it loads the surface color, or for an

@@ -39,6 +39,11 @@ struct TokenInfo {
     Repeat nextRepeat = Repeat::Off;
     bool queued = false;  // played from the playback queue; `index` is then the list position it broke into
     bool popped = false;  // ... and has left the queue
+    // An always-play-after follow-up: played like a queued track that already left the queue, so the
+    // list resumes after the track it followed. `chainStart` is the track its chain began with.
+    bool followUp = false;
+    uint8_t chain = 0;
+    TrackId chainStart = kNone;
 };
 std::unordered_map<unsigned long long, TokenInfo> g_tokens;
 unsigned long long g_nextToken = 1;
@@ -223,13 +228,50 @@ struct Step {
     TrackId id = kNone;
     int index = -1;       // the Now Playing position, or for a queued track the one it broke into
     bool queued = false;
+    bool followUp = false;
 };
+
+// Always play after (Preferences > Playback), as on Windows (app_playback.cpp FollowUpAfter): the track
+// chosen to follow the one `token` plays, before the queue. Repeat track still repeats, and a chain
+// stops before it returns to the track it began with (or after a few links).
+TrackId FollowUpOf(unsigned long long token, bool manual) {
+    if (!g.settings.followUps || RadioPlaying() || (!manual && (g.stopAfterCurrent || g.settings.repeat == Repeat::One)))
+        return kNone;
+    auto it = g_tokens.find(token);
+    if (it == g_tokens.end() || !g_lib.Contains(it->second.id) || it->second.chain >= 8) return kNone;
+    TrackId next = g_lib.FollowUp(it->second.id);
+    TrackId start = it->second.chainStart != kNone ? it->second.chainStart : it->second.id;
+    if (!g_lib.Contains(next) || next == start || g_lib[next].Failed()) return kNone;
+    return next;
+}
+
+// The follow-up's step. When the list plays it next anyway (an intro and its song, in album order) it
+// is simply the list's next track, so the song isn't heard twice.
+Step FollowUpStep(unsigned long long token, bool manual) {
+    TrackId follow = FollowUpOf(token, manual);
+    if (follow == kNone) return {};
+    const TokenInfo& info = g_tokens[token];
+    if (!g.settings.shuffle && !g.settings.radio && info.index >= 0) {
+        int next = After(info.index, true);
+        if (next >= 0 && next < (int)Queue().size() && Queue()[next] == follow) return {follow, next, false};
+    }
+    return {follow, info.index, true, true};
+}
+
+// Marks `token` as the follow-up played after `from` (its chain details copied before `from` can go).
+void MarkFollowUp(unsigned long long token, TrackId chainStart, uint8_t chain) {
+    TokenInfo& info = g_tokens[token];
+    info.followUp = info.popped = true;
+    info.chainStart = chainStart;
+    info.chain = (uint8_t)(chain + 1);
+}
 
 Step StepAfter(unsigned long long token, bool manual) {
     auto it = g_tokens.find(token);
     if (it == g_tokens.end()) return {};
     const TokenInfo& info = it->second;
     if (info.queued && g.settings.repeat == Repeat::One && !manual) return {info.id, info.index, true};
+    if (Step follow = FollowUpStep(token, manual); follow.id != kNone) return follow;
     // A queued track still at the head of the queue is the one playing.
     size_t from = info.queued && !info.popped && !g.queue.empty() && g.queue.front() == info.id ? 1 : 0;
     for (size_t i = from; i < g.queue.size(); ++i)
@@ -253,10 +295,15 @@ void AnswerNext(unsigned long long token, bool failed) {
         PrefetchWaveform(kNone);
         return;
     }
+    const TrackId chainStart = it->second.chainStart != kNone ? it->second.chainStart : it->second.id;
+    const uint8_t chain = it->second.chain;
     unsigned long long next = step.queued ? NewQueuedToken(step.index, step.id) : NewToken(step.index, step.id);
+    if (step.followUp) MarkFollowUp(next, chainStart, chain);
+    it = g_tokens.find(token);  // NewToken may have forgotten old tokens
     PlayItem item = MakeItem(next, step.id);
     // Crossfade (Preferences > Playback), as on Windows: an album's own tracks stay gapless unless asked.
-    if (g.settings.crossfade && it != g_tokens.end() && g_lib.Contains(it->second.id) && g_lib.Contains(step.id))
+    // A chosen follow-up is joined gaplessly: it's meant to run straight on.
+    if (g.settings.crossfade && !step.followUp && it != g_tokens.end() && g_lib.Contains(it->second.id) && g_lib.Contains(step.id))
         item.crossfade = g.settings.crossfadeAlbums || AlbumKeyOf(g_lib[it->second.id]) != AlbumKeyOf(g_lib[step.id]);
     g.engine.SetNext(token, &item);
     PrefetchWaveform(step.id);
@@ -407,7 +454,7 @@ void RefreshNext() {
     // Queue entries are removed when decoding reaches them, before they are audible. Replacing
     // that buffered audio here would silently lose an entry that the listener still expects.
     for (const auto& [token, info] : g_tokens)
-        if (token > g.token && info.queued && info.popped) return;
+        if (token > g.token && info.queued && info.popped && !info.followUp) return;
     AnswerNext(g.token, false);
 }
 
@@ -844,6 +891,7 @@ void ApplyEq() {
 std::vector<TrackId> UpcomingTracks() {
     // A walk of its own rather than After(), which reshuffles when it runs off the end.
     std::vector<TrackId> ids;
+    if (TrackId follow = FollowUpOf(g.token, false); follow != kNone) ids.push_back(follow);
     auto& q = Queue();
     int n = (int)q.size();
     if (!n) return ids;
@@ -865,11 +913,20 @@ std::vector<TrackId> UpcomingTracks() {
 }
 
 std::vector<TrackId> UpNextTracks() {
-    std::vector<TrackId> ids;
+    std::vector<TrackId> ids, upcoming = UpcomingTracks();
+    const TrackId follow = FollowUpOf(g.token, false);
+    size_t from = 0;
+    if (follow != kNone && !upcoming.empty() && upcoming[0] == follow) {  // it plays first, before the queue
+        ids.push_back(follow);
+        from = 1;
+    }
     for (TrackId id : g.queue) if (g_lib.Contains(id) && id != g.playing) ids.push_back(id);
-    for (TrackId id : UpcomingTracks()) if (g_lib.Contains(id) && ids.size() < 16) ids.push_back(id);
+    for (size_t i = from; i < upcoming.size(); ++i)
+        if (g_lib.Contains(upcoming[i]) && ids.size() < 16) ids.push_back(upcoming[i]);
     return ids;
 }
+
+TrackId FollowUpNext() { return FollowUpOf(g.token, false); }
 
 void PlayQueued(TrackId id, int anchor) {
     RadioCancelPlayback();
@@ -894,6 +951,17 @@ void Next() {
     if (RadioPlaying()) return;
     auto it = g_tokens.find(g.token);
     if (it != g_tokens.end()) LeaveQueue(it->second);  // skipping the queued track playing now takes it out
+    if (Step follow = FollowUpStep(g.token, true); follow.id != kNone) {
+        const TrackId chainStart = it->second.chainStart != kNone ? it->second.chainStart : it->second.id;
+        const uint8_t chain = it->second.chain;
+        if (!follow.followUp) {
+            PlayFromQueue(follow.index);
+        } else {
+            PlayQueued(follow.id, follow.index);
+            MarkFollowUp(g.token, chainStart, chain);
+        }
+        return;
+    }
     int anchor = it != g_tokens.end() ? it->second.index : g.queuePos;
     while (!g.queue.empty() && !g_lib.Contains(g.queue.front())) PopQueueFront();
     if (!g.queue.empty()) {

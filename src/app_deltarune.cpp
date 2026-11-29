@@ -23,6 +23,10 @@ namespace app {
 
 namespace {
 
+bool s_robotic = true;  // LoadTweaks sets the saved choice
+ULONGLONG ourClipUntil = 0;  // when the last of these clips ends (a little after)
+
+#ifdef CORDINAL_EXTRA_THEMES
 int SoundFor(Sfx sound) {
     switch (sound) {
         case Sfx::Rate:
@@ -55,9 +59,6 @@ std::vector<float> Bitcrush(const std::vector<float>& stereo) {
     return out;
 }
 
-bool s_robotic = true;  // LoadTweaks sets the saved choice
-ULONGLONG ourClipUntil = 0;  // when the last of these clips ends (a little after)
-
 // Plays the sound resource `id` as a clip, robotic when that's on; false when it can't.
 bool PlayResource(int id, float gain) {
     struct Clip {
@@ -79,6 +80,7 @@ bool PlayResource(int id, float gain) {
     bool crush = RoboticSounds() && id != IDR_SND_QUEEN_BITCRUSHLAUGH;
     return PlayThemeClip(crush ? it->crushed : it->stereo, it->rate, gain);
 }
+#endif
 
 }  // namespace
 
@@ -92,10 +94,9 @@ bool PlayThemeClip(const std::vector<float>& stereo, unsigned rate, float gain) 
     return true;
 }
 
-// The sounds are stored as FLAC, which holds the game's samples exactly in about two thirds of the
-// packed bytes that PCM WAV needs.
 std::vector<float> LoadGameSound(int id, unsigned& rate) {
     std::vector<float> out;
+#ifdef CORDINAL_EXTRA_THEMES
     HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
     HGLOBAL data = res ? LoadResource(nullptr, res) : nullptr;
     const uint8_t* p = data ? (const uint8_t*)LockResource(data) : nullptr;
@@ -104,6 +105,10 @@ std::vector<float> LoadGameSound(int id, unsigned& rate) {
     rate = decoder->Rate();
     out.resize(2 * (size_t)std::llround(decoder->Duration() * rate));
     out.resize(2 * decoder->Read(out.data(), out.size() / 2));
+#else
+    (void)id;
+    rate = 0;
+#endif
     return out;
 }
 
@@ -117,9 +122,8 @@ void ToggleRoboticSounds() {
     if (s_robotic) MessageBlip();
 }
 
-// A status message in the DELTARUNE theme with robotic sounds, spoken in Queen's blip; at most one
-// every second and a half, so a burst of messages doesn't chatter.
 void MessageBlip() {
+#ifdef CORDINAL_EXTRA_THEMES
     static ULONGLONG last = 0;
     ULONGLONG now = GetTickCount64();
     // A sound effect still playing (the one that came with the message) isn't cut off by it.
@@ -130,8 +134,17 @@ void MessageBlip() {
     bool ducked = g.playing != kNone && !g.engine.Paused();
     double v = g.volumePercent / 100.0;
     PlayResource(IDR_SND_TXTQ, (float)(0.3 * v * v * (ducked ? 0.6 : 1)));
+#endif
 }
 
-bool PlayGameSound(Sfx sound, float gain) { return PlayResource(SoundFor(sound), gain); }
+bool PlayGameSound(Sfx sound, float gain) {
+#ifdef CORDINAL_EXTRA_THEMES
+    return PlayResource(SoundFor(sound), gain);
+#else
+    (void)sound;
+    (void)gain;
+    return false;
+#endif
+}
 
 }  // namespace app

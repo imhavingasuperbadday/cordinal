@@ -436,6 +436,7 @@ struct Mode { unsigned mapping = 0; bool large = false; };
 class VorbisDecoder final : public Decoder {
 public:
     bool Open(const std::wstring& path);
+    bool OpenMatroska(PacketFile&& media);
     size_t Read(float* out, size_t frames) override;
     bool Seek(double seconds) override;
     bool CanPreview() const override { return !media_.matroska && total_ && file_.Size() > dataOffset_; }
@@ -444,6 +445,8 @@ public:
     unsigned Rate() const override { return rate_; }
     bool Failed() const override { return failed_; }
 private:
+    bool OpenMatroskaBody();
+    bool OpenBody();
     bool Packet();
     bool Setup();
     bool Audio();
@@ -643,15 +646,27 @@ bool VorbisDecoder::Open(const std::wstring& path) {
     const uint8_t* signature=file_.View(0,4);
     if (signature && U32(signature,true)==0x1a45dfa3) {
         media_.file=std::move(file_);
-        if (!media_.OpenMatroska(path) || media_.codec!=AudioVorbis || media_.config.empty() || media_.config[0]!=2) return false;
-        const auto& config=media_.config;size_t at=1,length[3]{};
-        for (unsigned i=0;i<2;++i) {
-            unsigned part;do { if (at==config.size()) return false;part=config[at++];length[i]+=part; } while (part==255);
-        }
-        if (length[0]>config.size()-at || length[1]>config.size()-at-length[0]) return false;
-        length[2]=config.size()-at-length[0]-length[1];
-        for (unsigned i=0;i<3;++i) { headers_[i].assign(config.begin()+at,config.begin()+at+length[i]);at+=length[i]; }
+        if (!media_.OpenMatroska(path)) return false;
+        return OpenMatroskaBody();
     }
+    return OpenBody();
+}
+bool VorbisDecoder::OpenMatroska(PacketFile&& media) {
+    media_=std::move(media);
+    return OpenMatroskaBody();
+}
+bool VorbisDecoder::OpenMatroskaBody() {
+    if (media_.codec!=AudioVorbis || media_.config.empty() || media_.config[0]!=2) return false;
+    const auto& config=media_.config;size_t at=1,length[3]{};
+    for (unsigned i=0;i<2;++i) {
+        unsigned part;do { if (at==config.size()) return false;part=config[at++];length[i]+=part; } while (part==255);
+    }
+    if (length[0]>config.size()-at || length[1]>config.size()-at-length[0]) return false;
+    length[2]=config.size()-at-length[0]-length[1];
+    for (unsigned i=0;i<3;++i) { headers_[i].assign(config.begin()+at,config.begin()+at+length[i]);at+=length[i]; }
+    return OpenBody();
+}
+bool VorbisDecoder::OpenBody() {
     if (!Packet() || packet_.size() < 30 || packet_[0] != 1 || memcmp(packet_.data()+1,"vorbis",6)) return false;
     const uint8_t* p = packet_.data();
     if (U32(p+7)) return false;
@@ -677,20 +692,24 @@ bool VorbisDecoder::Open(const std::wstring& path) {
         }
         if (!media_.Trim(rate_)) return false;media_.Pack();total_=media_.skip+media_.valid;
     } else {
-    // The last page is at most 65,307 bytes, regardless of packet size.
+    // The length is the granule of the stream's last complete page, normally its end-of-stream
+    // page. That page need not end the file: taggers append ID3v1 or APE tags and some tools pad
+    // with zeros, and a cut-off download ends mid-page, so it plays up to its last whole page (the
+    // way other players do) instead of refusing the file. The CRC keeps "OggS" inside junk or audio
+    // from passing for a page. A page is at most 65,307 bytes, regardless of packet size.
     uint64_t from = file_.Size() > 65307 ? file_.Size()-65307 : 0;
     size_t n = (size_t)(file_.Size()-from);
     p = file_.View(from,n);
     if (!p) return false;
     bool found = false;
     for (size_t i = n; i-- > 0;) {
-        if (n-i < 27 || !Is(p+i,"OggS") || p[i+4] || !(p[i+5] & 4) || U32(p+i+14) != serial_) continue;
+        if (n-i < 27 || from+i < dataOffset_ || !Is(p+i,"OggS") || p[i+4] || U32(p+i+14) != serial_) continue;
         unsigned count = p[i+26];
         if (n-i < 27u+count) continue;
         size_t bytes = 27+count;
         for (unsigned j = 0; j < count; ++j) bytes += p[i+27+j];
-        if (bytes != n-i) continue;
-        total_ = U64(p+i+6); found = total_ != UINT64_MAX; break;
+        if (bytes > n-i || U64(p+i+6) == UINT64_MAX || OggCrc(p+i,bytes) != U32(p+i+22)) continue;
+        total_ = U64(p+i+6); found = true; break;
     }
     if (!found) return false;
     }
@@ -947,4 +966,10 @@ bool VorbisDecoder::Seek(double seconds) {
 std::unique_ptr<Decoder> OpenVorbisDecoder(const std::wstring& path) {
     auto d = std::make_unique<VorbisDecoder>();
     return d->Open(path) ? std::move(d) : nullptr;
+}
+namespace nativeaudio {
+std::unique_ptr<Decoder> OpenVorbisFromPackets(PacketFile&& media) {
+    auto d = std::make_unique<VorbisDecoder>();
+    return d->OpenMatroska(std::move(media)) ? std::move(d) : nullptr;
+}
 }

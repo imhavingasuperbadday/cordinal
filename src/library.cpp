@@ -451,7 +451,7 @@ TrackId Library::Find(const std::wstring& path) const {
 // Joins a split path back together and defers to the string overload.
 TrackId Library::Add(StringPool::Handle dir, StringPool::Handle file) {
     std::wstring path = Str(dir);
-    if (!path.empty()) path += L'\\';
+    if (!path.empty() && path.back() != L'\\' && path.back() != L'/') path += kPathSep;
     path += Str(file);
     return Add(path);
 }
@@ -553,21 +553,97 @@ uint16_t EncodeReplayPeak(float peak) {
         (uint16_t)std::clamp(std::lround(std::min(peak, 3.27675f) * 20000), 1L, 65535L) : 0;
 }
 
-// Replaces a track's decoded tags. Text is truncated on a UTF-8 boundary and stripped of NULs;
-// ReplayGain measured by cordinal survives re-tagging (kRgScanned), so a tag edit cannot undo it.
+// Returns true when `text` is valid UTF-8 and (if `stripNul`) contains no NUL bytes.
+static bool IsCleanUtf8(std::string_view text, bool stripNul) {
+    for (size_t i = 0; i < text.size();) {
+        const uint8_t b0 = (uint8_t)text[i];
+        if (b0 < 0x80) {
+            if (stripNul && b0 == 0) return false;
+            ++i;
+        } else if ((b0 & 0xE0) == 0xC0) {
+            if (i + 1 >= text.size()) return false;
+            const uint8_t b1 = (uint8_t)text[i + 1];
+            if ((b1 & 0xC0) != 0x80) return false;
+            const uint32_t cp = ((uint32_t)(b0 & 0x1F) << 6) | (b1 & 0x3F);
+            if (cp < 0x80) return false;
+            i += 2;
+        } else if ((b0 & 0xF0) == 0xE0) {
+            if (i + 2 >= text.size()) return false;
+            const uint8_t b1 = (uint8_t)text[i + 1], b2 = (uint8_t)text[i + 2];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+            const uint32_t cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(b1 & 0x3F) << 6) | (b2 & 0x3F);
+            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+            i += 3;
+        } else if ((b0 & 0xF8) == 0xF0) {
+            if (i + 3 >= text.size()) return false;
+            const uint8_t b1 = (uint8_t)text[i + 1], b2 = (uint8_t)text[i + 2], b3 = (uint8_t)text[i + 3];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+            const uint32_t cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(b1 & 0x3F) << 12) |
+                                ((uint32_t)(b2 & 0x3F) << 6) | (b3 & 0x3F);
+            if (cp < 0x10000 || cp > 0x10FFFF) return false;
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Replaces invalid UTF-8 sequences with U+FFFD (and NUL with space when `stripNul`), capping at
+// `maxBytes` on a codepoint boundary so saved library strings always pass ValidateLibrary.
+static std::string SanitizeUtf8(std::string_view text, size_t maxBytes, bool stripNul) {
+    std::string out;
+    out.reserve(std::min(text.size(), maxBytes));
+    for (size_t i = 0; i < text.size() && out.size() < maxBytes;) {
+        const uint8_t b0 = (uint8_t)text[i];
+        if (b0 < 0x80) {
+            out += (stripNul && b0 == 0) ? ' ' : (char)b0;
+            ++i;
+            continue;
+        }
+        size_t len = 0;
+        if ((b0 & 0xE0) == 0xC0 && i + 1 < text.size()) {
+            const uint8_t b1 = (uint8_t)text[i + 1];
+            const uint32_t cp = ((uint32_t)(b0 & 0x1F) << 6) | (b1 & 0x3F);
+            if ((b1 & 0xC0) == 0x80 && cp >= 0x80) len = 2;
+        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < text.size()) {
+            const uint8_t b1 = (uint8_t)text[i + 1], b2 = (uint8_t)text[i + 2];
+            const uint32_t cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(b1 & 0x3F) << 6) | (b2 & 0x3F);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) len = 3;
+        } else if ((b0 & 0xF8) == 0xF0 && i + 3 < text.size()) {
+            const uint8_t b1 = (uint8_t)text[i + 1], b2 = (uint8_t)text[i + 2], b3 = (uint8_t)text[i + 3];
+            const uint32_t cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(b1 & 0x3F) << 12) |
+                                ((uint32_t)(b2 & 0x3F) << 6) | (b3 & 0x3F);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 && cp >= 0x10000 && cp <= 0x10FFFF)
+                len = 4;
+        }
+        if (len) {
+            if (out.size() + len > maxBytes) break;
+            out.append(text.data() + i, len);
+            i += len;
+        } else {
+            if (out.size() + 3 > maxBytes) break;
+            out.append("\xEF\xBF\xBD", 3);
+            ++i;
+        }
+    }
+    return out;
+}
+
+static StringPool::Handle InternSanitized(Library& lib, std::string_view text, size_t maxBytes, bool stripNul) {
+    if (text.empty()) return 0;
+    if (text.size() <= maxBytes && IsCleanUtf8(text, stripNul)) return lib.Intern(text);
+    return lib.Intern(SanitizeUtf8(text, maxBytes, stripNul));
+}
+
+// Replaces a track's decoded tags. Text is validated as UTF-8, truncated on a codepoint boundary and
+// stripped of NULs; ReplayGain measured by cordinal survives re-tagging (kRgScanned), so a tag edit
+// cannot undo it.
 void Library::ApplyTags(TrackId id, const TagData& d) {
     if (!Contains(id)) return;
     Track& t = tracks_[id];
     Track previous = t;
-    auto tag = [&](std::string_view text) {
-        size_t length = std::min<size_t>(text.size(), 65536);
-        if (length < text.size()) while (length && ((unsigned char)text[length] & 0xC0) == 0x80) --length;
-        text = text.substr(0, length);
-        if (text.find('\0') == std::string_view::npos) return Intern(text);
-        std::string clean(text);
-        std::replace(clean.begin(), clean.end(), '\0', ' ');
-        return Intern(clean);
-    };
+    auto tag = [&](std::string_view text) { return InternSanitized(*this, text, 65536, true); };
     // A hash measured from the audio (any format without a stored MD5) survives re-reading the
     // tags of the same audio: a tag edit rewrites the file but not its sound. A different codec or
     // length means the file was replaced, so the old hash no longer describes it.
@@ -583,10 +659,7 @@ void Library::ApplyTags(TrackId id, const TagData& d) {
     t.date = tag(d.date);
     t.composer = tag(d.composer);
     // Comments can hold long notes and lyrics; retain Cordinal's existing large-field support.
-    size_t commentLength = std::min<size_t>(d.comment.size(), 1u << 20);
-    if (commentLength < d.comment.size())
-        while (commentLength && ((unsigned char)d.comment[commentLength] & 0xC0) == 0x80) --commentLength;
-    t.comment = Intern(std::string_view(d.comment).substr(0, commentLength));
+    t.comment = InternSanitized(*this, d.comment, 1u << 20, false);
     t.grouping = tag(d.grouping);
     t.label = tag(d.label);
     t.trackNo = (uint16_t)std::min<uint32_t>(d.track, 65535);
@@ -640,6 +713,9 @@ std::vector<TrackId> Library::Compact(const std::vector<TrackId>& live) {
         std::vector<bool> retain(Count());
         for (TrackId id : live) if (Contains(id)) retain[id] = true;
         MarkAlbumTracks(retain);
+        // A kept track keeps the one that always plays after it.
+        for (const auto& f : followUps_)
+            if (f.id < retain.size() && retain[f.id] && f.value < retain.size()) retain[f.value] = true;
         for (TrackId id = 0; id < (TrackId)retain.size(); ++id) if (retain[id]) kept.push_back(id);
     } else {
         kept = live;
@@ -649,24 +725,37 @@ std::vector<TrackId> Library::Compact(const std::vector<TrackId>& live) {
     compact.Reserve(0, kept.size());
     for (TrackId id : kept)
         if (Contains(id) && mapping[id] == UINT32_MAX) mapping[id] = compact.ImportTrack(*this, id);
+    for (const auto& f : followUps_)
+        if (f.id < mapping.size() && f.value < mapping.size() && mapping[f.id] != UINT32_MAX && mapping[f.value] != UINT32_MAX)
+            compact.SetFollowUp(mapping[f.id], mapping[f.value]);
     compact.revision_ = revision_ + 1;
+    const bool wasGlobal = this == &g_lib;
     std::map<AlbumId, AlbumMeasurement> measurements;
-    for (const auto& [key, saved] : g_albumMeasurements) {
-        AlbumMeasurement remapped{saved.gain, saved.peak, saved.dynamics, {}};
-        bool complete = !saved.members.empty();
-        for (TrackId id : saved.members) {
-            if (id >= mapping.size() || mapping[id] == kInvalidTrack) { complete = false; break; }
-            remapped.members.push_back(mapping[id]);
+    if (wasGlobal) {
+        for (const auto& [key, saved] : g_albumMeasurements) {
+            AlbumMeasurement remapped{saved.gain, saved.peak, saved.dynamics, {}};
+            bool complete = !saved.members.empty();
+            for (TrackId id : saved.members) {
+                if (id >= mapping.size() || mapping[id] == kInvalidTrack) { complete = false; break; }
+                remapped.members.push_back(mapping[id]);
+            }
+            if (!complete) continue;
+            SortRecords(remapped.members.begin(), remapped.members.end());
+            measurements[AlbumKeyOf(compact[remapped.members.front()])] = std::move(remapped);
         }
-        if (!complete) continue;
-        SortRecords(remapped.members.begin(), remapped.members.end());
-        measurements[AlbumKeyOf(compact[remapped.members.front()])] = std::move(remapped);
     }
-    bool wasGlobal = this == &g_lib;
     *this = std::move(compact);
-    g_albumMeasurements = std::move(measurements);
-    if (wasGlobal) RemapAlbumGroups(mapping);
+    if (wasGlobal) {
+        g_albumMeasurements = std::move(measurements);
+        RemapAlbumGroups(mapping);
+    }
     return mapping;
+}
+
+void Library::SetFollowUp(TrackId id, TrackId next) {
+    if (!Contains(id)) return;
+    if (next == id || !Contains(next)) followUps_.erase(id);
+    else followUps_[id] = next;
 }
 
 void Library::SetWork(TrackId id, const WorkInfo& info) {
@@ -675,7 +764,10 @@ void Library::SetWork(TrackId id, const WorkInfo& info) {
         works_.erase(id);
         return;
     }
-    works_[id] = info;
+    WorkInfo clean = info;
+    if (clean.work) clean.work = InternSanitized(*this, View(clean.work), 65536, true);
+    if (clean.movement) clean.movement = InternSanitized(*this, View(clean.movement), 65536, true);
+    works_[id] = clean;
 }
 
 const CreditHandle* Library::CreditsBegin(TrackId id) const {
@@ -696,11 +788,16 @@ void Library::SetCredits(TrackId id, const std::vector<TagCredit>& credits) {
         creditSpans_.erase(id);
         return;
     }
+    if (creditEntries_.size() >= UINT32_MAX - 4096) return;
     uint32_t start = (uint32_t)creditEntries_.size();
     uint32_t count = 0;
     for (const auto& c : credits) {
         if (c.name.empty()) continue;
-        creditEntries_.push_back({Intern(c.role), Intern(c.name)});
+        if (count >= 4096) break;
+        StringPool::Handle role = InternSanitized(*this, c.role, 4096, true);
+        StringPool::Handle name = InternSanitized(*this, c.name, 65536, true);
+        if (!name) continue;
+        creditEntries_.push_back({role, name});
         ++count;
     }
     if (count == 0) {
@@ -716,13 +813,14 @@ void Library::SetLyrics(TrackId id, std::string_view text) {
         lyrics_.erase(id);
         return;
     }
-    lyrics_[id] = Intern(text);
+    lyrics_[id] = InternSanitized(*this, text, 131072, true);
 }
 
 size_t Library::MemoryBytes() const {
     return tracks_.Bytes() + byPath_.capacity() * sizeof(TrackId) + strings_.Bytes() +
            favorites_.capacity() * sizeof(uint64_t) +
            works_.size() * sizeof(TrackIdMap<WorkInfo>::Entry) +
+           followUps_.size() * sizeof(TrackIdMap<TrackId>::Entry) +
            creditSpans_.size() * sizeof(TrackIdMap<std::pair<uint32_t, uint32_t>>::Entry) +
            creditEntries_.capacity() * sizeof(CreditHandle) +
            lyrics_.size() * sizeof(TrackIdMap<StringPool::Handle>::Entry);
@@ -740,7 +838,7 @@ std::vector<TrackId> TracksAddedSince(uint32_t since) {
         const Track& t = g_lib[id];
         if ((t.flags & (Track::kInLibrary | Track::kInbox)) && t.added >= since) out.push_back(id);
     }
-    std::stable_sort(out.begin(), out.end(), [](TrackId a, TrackId b) { return g_lib[a].added < g_lib[b].added; });
+    SortObjects(out.begin(), out.end(), [](TrackId a, TrackId b) { return g_lib[a].added < g_lib[b].added; });
     return out;
 }
 
@@ -802,7 +900,7 @@ size_t CompleteAlbumInList(std::vector<TrackId>& items, TrackId playing, int aft
         if (SameAlbum(t, album) && !present.count(id)) missing.push_back(id);
     }
     if (missing.empty()) return 0;
-    std::stable_sort(missing.begin(), missing.end(), [](TrackId a, TrackId b) {
+    SortObjects(missing.begin(), missing.end(), [](TrackId a, TrackId b) {
         const Track &x = g_lib[a], &y = g_lib[b];
         if (x.disc != y.disc) return x.disc < y.disc;
         return x.trackNo < y.trackNo;
@@ -998,7 +1096,7 @@ bool LookupField(TrackId id, const std::wstring& name, std::wstring& out) {
 namespace {
 const wchar_t* const kAudioExt[] = {L"mp3", L"mp2", L"mp1", L"m4a", L"m4b", L"mp4", L"aac", L"adts", L"flac", L"fla", L"wav", L"wave",
                                     L"wma", L"asf", L"ogg", L"oga", L"opus", L"aif", L"aiff", L"aifc", L"ac3", L"eac3", L"ec3", L"ape", L"wv", L"mpc", L"mp+", L"mpp",
-                                    L"mka", L"alac", L"spc", L"nsf", L"nsfe", L"gbs", L"vgm", L"vgz", L"gym", L"sid", L"cord",
+                                    L"mka", L"webm", L"alac", L"spc", L"nsf", L"nsfe", L"gbs", L"vgm", L"vgz", L"gym", L"sid", L"cord",
                                     L"dsf", L"dff", L"mod", L"s3m", L"xm", L"it", L"mid", L"midi", L"kar", L"rmi", L"tta",
                                     L"au", L"snd", L"caf", L"voc", L"8svx", L"svx", L"16sv", L"adx", L"g722", L"gsm", L"dfpwm"};
 

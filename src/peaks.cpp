@@ -163,7 +163,7 @@ bool PreviewPeaks(Decoder& dec, double start, double seconds, Peaks& out, const 
         for (double& band : sample.bands) band /= n;
     }
     if (sampled < 2 || (cancel && cancel->load(std::memory_order_relaxed))) return false;
-    std::sort(samples.begin(), samples.begin() + sampled, [](const Sample& a, const Sample& b) { return a.at < b.at; });
+    SortObjects(samples.begin(), samples.begin() + sampled, [](const Sample& a, const Sample& b) { return a.at < b.at; });
     int right = 0;
     std::vector<double> energy(kPeakBuckets * kMoodBands);
     for (int i = 0; i < kPeakBuckets; ++i) {
@@ -1072,35 +1072,45 @@ private:
     bool pruned_ = false;                  // that listing happens once, on the worker itself
 };
 
-PeakService g_peaks;
+PeakService* g_peaks = nullptr;
+PeakService& PeaksSvc() {
+    if (!g_peaks) g_peaks = new PeakService();
+    return *g_peaks;
+}
 
 }  // namespace
 
-void StartPeaks(HWND notify, UINT msg, const std::wstring& cacheDir) { g_peaks.Start(notify, msg, cacheDir); }
+void StartPeaks(HWND notify, UINT msg, const std::wstring& cacheDir) { PeaksSvc().Start(notify, msg, cacheDir); }
 
-void StopPeaks() { g_peaks.Stop(); }
-
-void CancelPeaks() { g_peaks.Cancel(); }
-
-void PrefetchPeaks(const std::wstring& path, uint64_t fileSize, uint64_t fileTime, double start, double end) {
-    g_peaks.Prefetch(path, fileSize, fileTime, start, end);
+void StopPeaks() {
+    if (g_peaks) g_peaks->Stop();
 }
 
-void CancelPeakPrefetch() { g_peaks.CancelPrefetch(); }
+void CancelPeaks() {
+    if (g_peaks) g_peaks->Cancel();
+}
+
+void PrefetchPeaks(const std::wstring& path, uint64_t fileSize, uint64_t fileTime, double start, double end) {
+    PeaksSvc().Prefetch(path, fileSize, fileTime, start, end);
+}
+
+void CancelPeakPrefetch() {
+    if (g_peaks) g_peaks->CancelPrefetch();
+}
 
 bool GetPeaks(const std::wstring& path, uint64_t fileSize, uint64_t fileTime, double start, double end, Peaks& out,
               uint32_t& requestId) {
-    return g_peaks.Get(path, fileSize, fileTime, start, end, out, requestId);
+    return PeaksSvc().Get(path, fileSize, fileTime, start, end, out, requestId);
 }
 
-bool GetPeakProgress(uint32_t requestId, Peaks& out) { return g_peaks.Progress(requestId, out); }
+bool GetPeakProgress(uint32_t requestId, Peaks& out) { return g_peaks && g_peaks->Progress(requestId, out); }
 
 bool ListPeaks(const std::wstring& path, uint64_t fileSize, uint64_t fileTime, double start, double end, Peaks& out) {
-    return g_peaks.List(path, fileSize, fileTime, start, end, out);
+    return PeaksSvc().List(path, fileSize, fileTime, start, end, out);
 }
 
 void StorePeaks(const std::wstring& path, uint64_t fileSize, uint64_t fileTime, double start, double end, const Peaks& p) {
-    g_peaks.Store(path, fileSize, fileTime, start, end, p);
+    PeaksSvc().Store(path, fileSize, fileTime, start, end, p);
 }
 
 std::wstring PeaksKeyName(const std::wstring& path, uint64_t fileSize, uint64_t fileTime) {

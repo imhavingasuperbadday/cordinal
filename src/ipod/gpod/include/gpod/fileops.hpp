@@ -5,7 +5,7 @@
 #ifndef GPOD_FILEOPS_HPP
 #define GPOD_FILEOPS_HPP
 
-#include <filesystem>
+#include "gpod/path.hpp"
 #include <memory>
 
 #include "gpod/model.hpp"
@@ -14,34 +14,34 @@ namespace gpod {
 
 // Copies bytes from one file to another.  The destination is removed if the
 // copy fails, so a partial file is not left behind.
-void copy_file(const std::filesystem::path& from, const std::filesystem::path& to);
+void copy_file(const gpod::fs::path& from, const gpod::fs::path& to);
 
 // Counts the F00..Fnn directories under iPod_Control/Music and caches the
 // result in device.musicdirs.  Returns 0 when the Music directory is absent.
 int musicdir_count(Device& device);
-int musicdir_count(const std::filesystem::path& mountpoint);
+int musicdir_count(const gpod::fs::path& mountpoint);
 
 // Chooses a free "libgpodNNNNNN.ext" path for source.  If track already has
 // an ipod_path, that path is returned instead.
-[[nodiscard]] std::filesystem::path destination_filename(Track& track,
-                                                         const std::filesystem::path& source);
-[[nodiscard]] std::filesystem::path destination_filename(
-    const std::filesystem::path& mountpoint, const std::filesystem::path& source);
+[[nodiscard]] gpod::fs::path destination_filename(Track& track,
+                                                         const gpod::fs::path& source);
+[[nodiscard]] gpod::fs::path destination_filename(
+    const gpod::fs::path& mountpoint, const gpod::fs::path& source);
 
 // Fills ipod_path, filetype_marker, size and transferred after a successful
 // copy.  Throws ErrorCode::Corrupt when destination is outside the mountpoint.
-Track& finalize_track(Track& track, const std::filesystem::path& destination,
-                      const std::filesystem::path& mountpoint);
+Track& finalize_track(Track& track, const gpod::fs::path& destination,
+                      const gpod::fs::path& mountpoint);
 [[nodiscard]] std::unique_ptr<Track> track_from_file(
-    const std::filesystem::path& destination, const std::filesystem::path& mountpoint);
+    const gpod::fs::path& destination, const gpod::fs::path& mountpoint);
 
 // Copies a track's media file to the iPod and finalizes it.  Returns true
 // immediately when track.transferred is already set.
-bool copy_track_to_ipod(Track& track, const std::filesystem::path& source);
+bool copy_track_to_ipod(Track& track, const gpod::fs::path& source);
 
 // Renames Play Counts to Play Counts.bak and removes the transient OTG and
 // Shuffle files, matching itdb_rename_files().
-void rename_files(const std::filesystem::path& mountpoint);
+void rename_files(const gpod::fs::path& mountpoint);
 
 }  // namespace gpod
 

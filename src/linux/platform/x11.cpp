@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <utility>
 #include <bitset>
 #include <cerrno>
 #include <cmath>
@@ -156,6 +157,8 @@ public:
     void Sync() override;
     uint32_t* Framebuffer(int& w, int& h, int& stride) override;
     void Present(const SDL_Rect* rects, int count) override;
+    bool BeginPart(int slot, const SDL_Rect& want, SDL_Rect& part) override;
+    bool PartBounds(SDL_Rect& r) override { return inPart_ && (r = part_, true); }
     void SetCursor(Cursor c) override;
     void SetTextInput(bool on, const SDL_Rect* area) override;
     std::string PortalHandle() override {
@@ -191,6 +194,11 @@ private:
     // pixels"). A part-window frame only sends the part it drew, so the pixels around it don't matter.
     uint64_t presentedAt_ = 0;
     bool emptied_ = true;
+    // A part drawn on its own (BeginPart) goes into the same pixels and is sent alone, as above, but
+    // doesn't count as a frame: the rest of the pixels still go back once whole frames stop, and
+    // only the part's rows come back for each part frame.
+    bool inPart_ = false, wholeShown_ = false;  // a whole frame at the current size reached the server
+    SDL_Rect part_{};
 };
 
 class X11 : public Backend {
@@ -1139,6 +1147,7 @@ uint32_t* X11Window::Framebuffer(int& w, int& h, int& stride) {
     if (w == bw_ && h == bh_ && (shm_ || !plain_.empty())) return shm_ ? shm_ : plain_.data();
     FreeBuffer();
     bw_ = w, bh_ = h;
+    wholeShown_ = false;
     const size_t bytes = (size_t)w * h * 4;
     if (x_.ShmMajor() >= 0) {
         shmId_ = shmget(IPC_PRIVATE, bytes, IPC_CREAT | 0600);
@@ -1162,8 +1171,18 @@ uint32_t* X11Window::Framebuffer(int& w, int& h, int& stride) {
     return shm_ ? shm_ : plain_.data();
 }
 
+bool X11Window::BeginPart(int, const SDL_Rect& want, SDL_Rect& part) {
+    if (!mapped || !wholeShown_ || bw_ != owner_->pw || bh_ != owner_->ph) return false;
+    const SDL_Rect window{0, 0, bw_, bh_};
+    if (!SDL_GetRectIntersection(&want, &window, &part)) return false;
+    part_ = part;
+    inPart_ = true;
+    return true;
+}
+
 void X11Window::Present(const SDL_Rect* rects, int count) {
     if (!bw_ || !bh_) return;
+    const bool part = std::exchange(inPart_, false);
     SDL_Rect full{0, 0, bw_, bh_};
     if (!rects) rects = &full, count = 1;
     for (int i = 0; i < count; ++i) {
@@ -1189,7 +1208,9 @@ void X11Window::Present(const SDL_Rect* rects, int count) {
     // With shared memory the next frame draws into the same pixels: wait until the server has them.
     if (shm_) x_.Round();
     else x_.FlushOut();
+    if (part) return;
     presentedAt_ = NowMs();
+    if (rects == &full) wholeShown_ = true;
 }
 
 void X11Window::SetCursor(Cursor c) {

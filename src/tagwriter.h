@@ -35,7 +35,7 @@ struct TagEdit {
     bool Empty() const;
 };
 
-// Formats WriteTags supports, by extension: mp3, flac, ogg/oga, opus, m4a/m4b/mp4, cord. A CUE
+// Formats WriteTags supports, by extension: mp3, flac, ogg/oga, opus, m4a/m4b/mp4, webm/mka, cord. A CUE
 // subtrack or a song inside a ZIP archive has no file of its own to rewrite, so it is false too.
 bool CanWriteTags(const std::wstring& path);
 bool WriteTags(const std::wstring& path, const TagEdit& edit, std::wstring& error);
@@ -45,15 +45,12 @@ bool WriteTags(const std::wstring& path, const TagEdit& edit, std::wstring& erro
 
 bool ReadFileBytes(const std::wstring& path, std::string& out);
 
-// Replaces the file's whole content: writes a temp file in the same folder, then ReplaceFile
-// (keeps the original's attributes, ACLs and creation time). The original is untouched on failure.
-bool ReplaceFileBytes(const std::wstring& path, const std::string& data, std::wstring& error);
-
 // Per-format writers. Each returns false with `error` set and the file untouched on failure.
 bool WriteTagsMp3(const std::wstring& path, const TagEdit& edit, std::wstring& error);
 bool WriteTagsMp4(const std::wstring& path, const TagEdit& edit, std::wstring& error);
 bool WriteTagsFlac(const std::wstring& path, const TagEdit& edit, std::wstring& error);
 bool WriteTagsOgg(const std::wstring& path, const TagEdit& edit, std::wstring& error);
+bool WriteTagsMatroska(const std::wstring& path, const TagEdit& edit, std::wstring& error);
 bool WriteTagsCord(const std::wstring& path, const TagEdit& edit, std::wstring& error);
 
 // Self-tests for the writers (selftest.cpp calls these). They write "PASS ..."/"FAIL ..." lines

@@ -1329,25 +1329,26 @@ int CheckIpod(const char* root) {
         file << "ID3fake audio";
     }
     ipod::SourceTrack source;
-    source.path = audio;
+    source.path = FromUtf8(audio.string());
     source.title = "Track";
     source.artist = "Artist";
     source.album = "Album";
     source.size = std::filesystem::file_size(audio);
     source.durationMs = 1000;
-    const auto empty = ipod::Inspect(base);
+    const std::wstring baseW = FromUtf8(base.string());
+    const auto empty = ipod::Inspect(baseW);
     if (!empty || !empty->classic || empty->initialized) return 2;
     ipod::SyncOptions options;
     try {
-        auto refused = ipod::Sync({source}, base, options, {});
+        auto refused = ipod::Sync({source}, baseW, options, {});
         if (refused.added || refused.errors.empty()) return 3;
         options.initializeIfNeeded = true;
-        auto first = ipod::Sync({source}, base, options, {});
+        auto first = ipod::Sync({source}, baseW, options, {});
         if (!first.initialized || !first.databaseWritten || first.added != 1 ||
             !std::filesystem::exists(base / "iPod_Control" / "iTunes" / "iTunesDB")) return 4;
-        auto database = gpod::Itdb::parse(base);
+        auto database = gpod::Itdb::parse(base.string());
         if (!database || database->tracks.size() != 1 || database->tracks[0]->title != "Track") return 5;
-        auto again = ipod::Sync({source}, base, options, {});
+        auto again = ipod::Sync({source}, baseW, options, {});
         if (again.added || again.skippedExisting != 1) return 6;
     } catch (const std::exception& exception) {
         fprintf(stderr, "iPod check failed: %s\n", exception.what());

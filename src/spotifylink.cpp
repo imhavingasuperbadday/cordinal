@@ -1,7 +1,9 @@
 // Spotify's public pages say what an item is - title, artists, cover, durations, disc and
 // track numbers - and YouTube supplies the audio. Nothing here touches Spotify's stream.
 #include "spotifylink.h"
+#include "sort.h"
 
+#include "metadata_fetch.h"
 #include "web_remote.h"
 
 #include <algorithm>
@@ -273,27 +275,7 @@ const JsonValue* EmbedEntity(const JsonValue& root) {
 // The album page's initialState is plain base64 in a text/plain script; it is not the
 // URL-safe spelling, but '+' and '/' are accepted alongside '-' and '_' as Puto's decoder
 // effectively does, and line breaks and padding are skipped.
-std::string DecodeBase64(std::string_view in) {
-    std::string out;
-    uint32_t acc = 0;
-    int bits = 0;
-    for (char c : in) {
-        int v = c >= 'A' && c <= 'Z' ? c - 'A'
-              : c >= 'a' && c <= 'z' ? c - 'a' + 26
-              : c >= '0' && c <= '9' ? c - '0' + 52
-              : c == '+' || c == '-' ? 62
-              : c == '/' || c == '_' ? 63
-              : -1;
-        if (v < 0) continue;
-        acc = acc << 6 | (uint32_t)v;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out += (char)(acc >> bits & 0xFF);
-        }
-    }
-    return out;
-}
+std::string DecodeBase64(std::string_view in) { return online::DecodeBase64(in); }
 
 // Case, punctuation and whitespace, with anything outside ASCII dropped the way Puto's
 // NFKD pass leaves it. Two spellings of the same accented title still meet each other:
@@ -739,7 +721,7 @@ bool ParseAlbumState(std::string_view html, std::vector<WebTrack>& list, std::st
     if (entries.empty()) return false;
     const unsigned total = std::min(kMaxTracks, std::max(statedTotal, (unsigned)entries.size()));
 
-    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+    SortObjects(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
         if (a.disc != b.disc) return a.disc < b.disc;
         if (a.track.trackNo != b.track.trackNo) return a.track.trackNo < b.track.trackNo;
         return NormText(a.track.title) < NormText(b.track.title);
@@ -839,7 +821,7 @@ std::vector<int> RankMatches(const WebTrack& want, const std::vector<yt::Candida
                   : "No YouTube upload of that recording could be used.";
         return {};
     }
-    std::sort(scored.begin(), scored.end(), [](const Scored& a, const Scored& b) {
+    SortObjects(scored.begin(), scored.end(), [](const Scored& a, const Scored& b) {
         // A row without a duration is kept, but the queue has to check it against the
         // player's own clock, so it waits behind every row that could be checked now.
         if (a.clock != b.clock) return a.clock;

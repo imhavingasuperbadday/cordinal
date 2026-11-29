@@ -108,7 +108,9 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
                                 CW_USEDEFAULT, MulDiv(1120, sysDpi, 96), MulDiv(720, sysDpi, 96), nullptr, menu,
                                 inst, nullptr);
     if (!hwnd) return 1;
-    g.accel = BuildAccelerators();
+    // The bar above was built before WM_CREATE loaded the preferences; RebuildMenuBar builds the keys too.
+    if (g.essentialMenus) RebuildMenuBar();
+    else g.accel = BuildAccelerators();
     RestoreWindowPlacement(showCmd);
     UpdateWindow(hwnd);
     if (!args.empty()) {

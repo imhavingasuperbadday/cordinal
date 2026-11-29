@@ -15,6 +15,7 @@
 #include <bitset>
 #include <cmath>
 #include <cwctype>
+#include <random>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -31,6 +32,8 @@ struct Album {
     int editions = 0;
     TrackId artTrack = kNone;
     std::wstring canonicalTitle;
+    uint32_t maxAdded = 0, totalPlays = 0, ratingSum = 0, ratedCount = 0;
+    Codec codec = Codec::Unknown;
 };
 struct Artist {
     StringPool::Handle name = 0;
@@ -103,6 +106,10 @@ std::wstring AlbumSubtitle(const Album& a, bool year = true) {
     s += L"  \x2022  " + std::to_wstring(a.tracks.size()) + (a.tracks.size() == 1 ? L" track, " : L" tracks, ") +
          FormatTotalDuration(a.seconds);
     if (a.editions > 1) s += L"  \x2022  " + std::to_wstring(a.editions) + L" editions";
+    if (a.codec != Codec::Unknown)
+        if (const wchar_t* cn = CodecName(a.codec); cn && *cn) s += L"  \x2022  " + std::wstring(cn);
+    if (a.totalPlays > 0)
+        s += L"  \x2022  " + std::to_wstring(a.totalPlays) + (a.totalPlays == 1 ? L" play" : L" plays");
     return s;
 }
 
@@ -142,7 +149,7 @@ uint32_t PanelSurface(const Album& a, float width, const Palette& p) {
 float PanelHeight(const Album& a, float width) {
     int cols = PanelColumns(a, width);
     int rows = (int)(a.tracks.size() + cols - 1) / cols;
-    return std::max(PanelCover(width) + F(40), F(84) + rows * RowH() + F(28));
+    return std::max(PanelCover(width) + F(40), F(114) + rows * RowH() + F(28));
 }
 
 void BuildGroups() {
@@ -245,6 +252,58 @@ void BuildGroups() {
         a.canonicalTitle = FromUtf8(title);
     }
     for (auto it = drop.rbegin(); it != drop.rend(); ++it) v.albums.erase(v.albums.begin() + (ptrdiff_t)*it);
+    for (Album& a : v.albums) {
+        a.maxAdded = a.totalPlays = a.ratingSum = a.ratedCount = 0;
+        a.codec = Codec::Unknown;
+        for (TrackId id : a.tracks) {
+            const Track& tr = g_lib[id];
+            if (tr.added > a.maxAdded) a.maxAdded = tr.added;
+            a.totalPlays += tr.playCount;
+            if (tr.rating > 0) { a.ratingSum += tr.rating; ++a.ratedCount; }
+            if (a.codec == Codec::Unknown && tr.codec != Codec::Unknown) a.codec = tr.codec;
+        }
+    }
+    if (g.settings.albumSort != ui::AlbumSort::Artist && v.albums.size() > 1) {
+        std::vector<size_t> order(v.albums.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::vector<std::wstring> titles;
+        if (g.settings.albumSort == ui::AlbumSort::Album)
+            for (const Album& a : v.albums) titles.push_back(AlbumTitle(a));
+        auto yearOf = [&](const Album& a) -> int {
+            if (!a.date) return 0;
+            std::string_view sv = g_lib.View(a.date);
+            int y = 0;
+            for (size_t k = 0; k < 4 && k < sv.size() && sv[k] >= '0' && sv[k] <= '9'; ++k) y = y * 10 + (sv[k] - '0');
+            return y;
+        };
+        auto hashOf = [&](size_t idx) -> uint64_t {
+            uint64_t h = (uint64_t)v.albums[idx].album * 0x9E3779B97F4A7C15ULL ^
+                         ((uint64_t)v.albums[idx].artist << 17) ^ ((uint64_t)g.settings.albumSortSeed * 0xBF58476D1CE4E5B9ULL) ^ idx;
+            h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+            return h ^ (h >> 31);
+        };
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            switch (g.settings.albumSort) {
+                case ui::AlbumSort::Album: return StrCmpLogicalW(titles[a].c_str(), titles[b].c_str()) < 0;
+                case ui::AlbumSort::YearDesc: return yearOf(v.albums[a]) > yearOf(v.albums[b]);
+                case ui::AlbumSort::AddedDesc: return v.albums[a].maxAdded > v.albums[b].maxAdded;
+                case ui::AlbumSort::PlaysDesc: return v.albums[a].totalPlays > v.albums[b].totalPlays;
+                case ui::AlbumSort::RatingDesc: {
+                    uint64_t ra = v.albums[a].ratedCount ? (uint64_t)v.albums[a].ratingSum * 100 / v.albums[a].ratedCount : 0;
+                    uint64_t rb = v.albums[b].ratedCount ? (uint64_t)v.albums[b].ratingSum * 100 / v.albums[b].ratedCount : 0;
+                    if (ra != rb) return ra > rb;
+                    return v.albums[a].ratedCount > v.albums[b].ratedCount;
+                }
+                case ui::AlbumSort::Random: return hashOf(a) < hashOf(b);
+                default: return a < b;
+            }
+        });
+        std::vector<Album> sorted;
+        sorted.reserve(order.size());
+        for (size_t i : order) sorted.push_back(std::move(v.albums[i]));
+        v.albums.swap(sorted);
+    }
     if (g.settings.libraryMode == LibraryMode::Artists) {
         // "Toby Fox; Geoffrey Day" is two artists: the album shows under each of them.
         // Track artists, composers, and credits also appear so clicking an artist finds both
@@ -319,7 +378,7 @@ void LayoutItems(float W) {
         float gap;
         GridMetrics(W, TileArt(), cols, gap);
         // Letter sections, once there are enough albums per letter to be worth a heading.
-        bool sections = g.playlists[g.active].sortColumn <= 0 && v.albums.size() >= 40;
+        bool sections = g.settings.albumSort == ui::AlbumSort::Artist && g.playlists[g.active].sortColumn <= 0 && v.albums.size() >= 40;
         if (sections) {
             std::bitset<65536> letters;
             for (const auto& a : v.albums) letters.set((uint16_t)a.letter);
@@ -388,9 +447,16 @@ void Relayout(const Rect& area) {
     v.scroll = std::clamp(v.scroll, 0.0f, std::max(0.0f, v.contentHeight - area.h));
 }
 
+constexpr int kPanelActions = 4;
 Rect PanelArea(const Item& it) {
     float x = Margin() + F(28), right = PanelRight(it.rc);
-    return {x, it.rc.y + F(84), std::max(0.0f, right - x), it.rc.h - F(104)};
+    return {x, it.rc.y + F(114), std::max(0.0f, right - x), std::max(0.0f, it.rc.h - F(134))};
+}
+Rect PanelActionRect(const Item& it, int action) {
+    static constexpr float kWidths[kPanelActions] = {60, 78, 64, 68};
+    float x = Margin() + F(28);
+    for (int i = 0; i < action; ++i) x += F(kWidths[i] + 6);
+    return {x, it.rc.y + F(78), F(kWidths[action]), F(24)};
 }
 
 Rect PanelRow(const Album& a, const Rect& area, int t) {
@@ -473,7 +539,7 @@ void ShowArtist(int artist) {
 }
 
 struct Hit {
-    int item = -1, row = -1;
+    int item = -1, row = -1, action = -1;
     bool play = false, close = false, stars = false, editions = false;
     float starsX = 0;
 };
@@ -502,6 +568,11 @@ Hit HitTest(const Rect& area, float x, float y) {
             h.close = PanelClose(it).In(cx, cy);
             const Album& a = v.albums[it.index];
             if (HasEditionSwitch(a)) h.editions = PanelEditionRect(it).In(cx, cy);
+            for (int act = 0; act < kPanelActions && h.action < 0; ++act) {
+                Rect ar = PanelActionRect(it, act);
+                if (ar.R() > PanelRight(it.rc)) break;
+                if (ar.In(cx, cy)) h.action = act;
+            }
             Rect area2 = PanelArea(it);
             for (int t = 0; t < (int)a.tracks.size() && h.row < 0; ++t) rowAt(PanelRow(a, area2, t), t);
         } else if (it.kind == ItemKind::AlbumGroup) {
@@ -710,6 +781,19 @@ void DrawItem(const Item& item, int index, float ox, float oy, const Palette& p)
                 DrawText(Font::Small, Utf8(label), chip.x + F(8), TextY(chip, Font::Small), p.text, chip.w - F(14));
             }
             DrawText(Font::Normal, Utf8(AlbumSubtitle(a)), x, rc.y + F(52), p.sub, subtitleRight - x);
+            static const char* const kActionLabels[kPanelActions] = {"\xE2\x96\xB6 Play", "Play next", "Queue", "Shuffle"};
+            for (int act = 0; act < kPanelActions; ++act) {
+                Rect ar = PanelActionRect(it, act);
+                if (ar.R() > PanelRight(it.rc)) break;
+                Rect dar{ar.x + ox, ar.y + oy, ar.w, ar.h};
+                bool actHot = hover && g_hover.action == act;
+                bool primary = act == 0;
+                uint32_t fill = primary ? p.accent : actHot ? p.hover : p.surface2;
+                Fill(dar, fill);
+                Frame(dar, primary ? p.accent : p.border);
+                DrawText(Font::Small, kActionLabels[act], dar.x, TextY(dar, Font::Small),
+                         primary ? TextOn(fill) : p.text, dar.w, 1);
+            }
             Rect area = PanelArea(it);
             for (int t = 0; t < (int)a.tracks.size(); ++t) DrawTrackRow(a, t, PanelRow(a, area, t), hover && g_hover.row == t, p);
             float side = std::min(PanelCover(rc.w), rc.h - F(40));
@@ -893,7 +977,7 @@ void CanvasMouseDown(const Rect& area, float x, float y, int button, int clicks,
     bool ctrl = mod & SDL_KMOD_CTRL, shift = mod & SDL_KMOD_SHIFT;
     if (button == SDL_BUTTON_RIGHT) {
         // Right-clicking outside the selection selects what's under the mouse first.
-        if (h.item >= 0) {
+        if (h.item >= 0 && !h.play && !h.close && !h.editions && h.action < 0) {
             const Item& it = v.items[h.item];
             bool selected = (it.kind == ItemKind::Tile && v.selAlbum[it.index]) || (it.kind == ItemKind::ArtistTile && v.selArtist[it.index]) ||
                             (h.row >= 0 && v.selTrack.count(v.albums[it.index].tracks[h.row]));
@@ -951,6 +1035,24 @@ void CanvasMouseDown(const Rect& area, float x, float y, int button, int clicks,
             }
             if (h.editions) {
                 OpenEditionChoice(it.index, x, y);
+                break;
+            }
+            if (h.action >= 0) {
+                if (dbl) break;
+                if (h.action == 0) {
+                    PlayAlbum(it.index, 0);
+                } else if (h.action == 1) {
+                    QueueTracks(a.tracks, true);
+                    ShowMessage(L"Queued album to play next.");
+                } else if (h.action == 2) {
+                    QueueTracks(a.tracks, false);
+                    ShowMessage(L"Added album to queue.");
+                } else if (h.action == 3 && !a.tracks.empty()) {
+                    std::vector<TrackId> list = a.tracks;
+                    std::mt19937 rng((unsigned)SDL_GetTicks());
+                    std::shuffle(list.begin(), list.end(), rng);
+                    PlayTracks(list, 0);
+                }
                 break;
             }
             if (h.row < 0) {
@@ -1186,7 +1288,7 @@ bool CanvasShowTrack(TrackId id) {
 bool CanvasWantsHand(const Rect& area, float x, float y) {
     if (!area.In(x, y)) return false;
     Hit h = HitTest(area, x, y);
-    return h.play || h.close || h.stars || h.editions;
+    return h.play || h.close || h.stars || h.editions || h.action >= 0;
 }
 
 }  // namespace lx

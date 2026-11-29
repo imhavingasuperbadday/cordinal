@@ -1,6 +1,7 @@
 // Library sync through a shared folder: the log format, the merge, and the worker that reads the folder.
 // syncfolder.h has the rules; docs/sync.md has the format.
 #include "syncfolder.h"
+#include "sort.h"
 #include "backup.h"
 
 #include <algorithm>
@@ -64,7 +65,7 @@ public:
         if (Shadow* s = Find(key)) return *s;
         return added_[key];
     }
-    void Sort() { std::sort(sorted.begin(), sorted.end(), KeyLess()); }
+    void Sort() { SortObjects(sorted.begin(), sorted.end(), KeyLess()); }
     void Settle() {  // the keys in added_ are never in sorted, so nothing repeats
         sorted.insert(sorted.end(), added_.begin(), added_.end());
         added_.clear();
@@ -820,8 +821,8 @@ private:
             if (t.audioHash) byHash_.emplace_back(t.audioHash, id);
             if (t.title) byTags_.emplace_back(TagFnv(lib_.View(t.artist), lib_.View(t.album), lib_.View(t.title)), id);
         }
-        std::sort(byHash_.begin(), byHash_.end());
-        std::sort(byTags_.begin(), byTags_.end());
+        SortObjects(byHash_.begin(), byHash_.end());
+        SortObjects(byTags_.begin(), byTags_.end());
     }
 };
 
@@ -889,7 +890,7 @@ bool Sync::Merge(Live live, Scan& scan, Changes& changes) {
     if (listenMark_ > log.size()) listenMark_ = log.size();
     std::vector<std::pair<uint64_t, TrackId>> listens;  // (track, log index): new listens per track, oldest first
     for (size_t i = listenMark_; i < log.size(); ++i) listens.emplace_back(log[i].id, (TrackId)i);
-    std::sort(listens.begin(), listens.end());
+    SortObjects(listens.begin(), listens.end());
     auto keyText = [&](TrackId id) { return KeyText(KeyOf(lib, id, folders), '\t'); };
     auto counts = [&](TrackId id, int64_t plays, int64_t skips) {
         const Track& t = lib[id];
@@ -1166,7 +1167,7 @@ bool Sync::Merge(Live live, Scan& scan, Changes& changes) {
                 std::swap(live.spots[j - 1], live.spots[j]);
         if (live.spots.size() > kMaxSpots) live.spots.resize(kMaxSpots);
     }
-    std::sort(touched.begin(), touched.end());
+    SortObjects(touched.begin(), touched.end());
     changes.tracks = (size_t)(std::unique(touched.begin(), touched.end()) - touched.begin());
     if (changes.tracks) lib.Touch();
     listenMark_ = log.size() + changes.listens.size();  // the player logs them right after

@@ -1,6 +1,7 @@
 // Album editions edited by hand (album_editions_internal.h): grouping chosen albums, removing and splitting
 // editions, the preferred edition and cover, labels, and the track-by-track comparison of two editions with
-// its matches and preferred versions. Lookups for search, the edition label and MusicBrainz end the file.
+// its matches and preferred versions. The edition label and MusicBrainz lookups end the file; search's
+// text is in album_editions.cpp.
 #include "album_editions_internal.h"
 
 #include "sort.h"
@@ -135,13 +136,13 @@ bool GroupAlbumsAsEditions(const std::vector<AlbumSelection>& albums, std::wstri
     }
     // Deduplicate preferred track keys and matches (merges can bring the same pair twice).
     for (auto& group : work) {
-        std::sort(group.matches.begin(), group.matches.end(), [](const TrackMatch& a, const TrackMatch& b) {
+        SortObjects(group.matches.begin(), group.matches.end(), [](const TrackMatch& a, const TrackMatch& b) {
             return PairKey(a.a, a.b) < PairKey(b.a, b.b);
         });
         group.matches.erase(std::unique(group.matches.begin(), group.matches.end(), [](const TrackMatch& a, const TrackMatch& b) {
             return PairKey(a.a, a.b) == PairKey(b.a, b.b);
         }), group.matches.end());
-        std::sort(group.preferredTracks.begin(), group.preferredTracks.end(),
+        SortObjects(group.preferredTracks.begin(), group.preferredTracks.end(),
                   [](const PreferredTrackVersion& a, const PreferredTrackVersion& b) { return a.key < b.key; });
         group.preferredTracks.erase(
             std::unique(group.preferredTracks.begin(), group.preferredTracks.end(),
@@ -386,7 +387,7 @@ std::vector<EditionComparisonRow> CompareEditions(uint32_t groupId, uint32_t edi
         auto it = std::find(a->tracks.begin(), a->tracks.end(), id);
         return it == a->tracks.end() ? (size_t)a->tracks.size() + 1 : (size_t)(it - a->tracks.begin());
     };
-    std::stable_sort(out.begin(), out.end(), [&](const EditionComparisonRow& x, const EditionComparisonRow& y) {
+    SortObjects(out.begin(), out.end(), [&](const EditionComparisonRow& x, const EditionComparisonRow& y) {
         if (x.a != kInvalidTrack && y.a != kInvalidTrack) return rank(x.a) < rank(y.a);
         if (x.a != kInvalidTrack) return true;
         if (y.a != kInvalidTrack) return false;
@@ -419,7 +420,7 @@ std::vector<TrackVersion> OtherVersions(uint32_t groupId, TrackId track) {
             for (TrackId id : edition.tracks)
                 if (NormalizedTitle(id) == title) add(id, edition.id);
         }
-    std::sort(versions.begin(), versions.end(), [&](const TrackVersion& a, const TrackVersion& b) {
+    SortObjects(versions.begin(), versions.end(), [&](const TrackVersion& a, const TrackVersion& b) {
         if (a.edition != b.edition) return a.edition < b.edition;
         return TrackOrderLess(a.track, b.track);
     });
@@ -473,20 +474,6 @@ bool ClearPreferredTrackVersion(uint32_t groupId, TrackId track) {
     group->updated = UnixNow();
     AlbumGroupsChanged();
     return true;
-}
-
-std::wstring AlbumEditionSearchText(TrackId id) {
-    const AlbumEdition* edition = AlbumEditionForTrack(id);
-    if (!edition) return {};
-    const AlbumGroup* group = AlbumGroupForTrack(id);
-    std::wstring text;
-    if (group) {
-        text += FromUtf8(group->title) + L" " + FromUtf8(group->artist);
-        if (!group->musicBrainzReleaseGroup.empty()) text += L" " + FromUtf8(group->musicBrainzReleaseGroup);
-    }
-    text += L" " + FromUtf8(edition->album) + L" " + EditionLabel(*edition) + L" " + EditionKindName(edition->kind);
-    if (!edition->musicBrainzRelease.empty()) text += L" " + FromUtf8(edition->musicBrainzRelease);
-    return text;
 }
 
 std::wstring TrackEditionLabel(TrackId id) {

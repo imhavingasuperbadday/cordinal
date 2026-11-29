@@ -45,7 +45,7 @@ bool ReadAny(const std::wstring& path, TagData& t, ArtSink& art) {
     else if (m.substr(0, 4) == "DSD ") ok = ReadDsf(f, t, art);
     else if (m.substr(0, 4) == "FRM8") ok = ReadDff(f, t, art);
     else if (IsAsf(m)) ok = ReadAsf(f, t, art);
-    else if (m.substr(0, 4) == "\x1A\x45\xDF\xA3") ok = ReadMatroska(f, t);
+    else if (m.substr(0, 4) == "\x1A\x45\xDF\xA3") ok = ReadMatroska(f, t, art);
     else if (m.size() >= 10 && m.substr(0, 3) == "ID3" &&
              f.Read(10 + Syncsafe(m, 6) + ((U8(m, 5) & 0x10) ? 10 : 0), 4) == "fLaC") {
         // FLAC with a (non-standard) leading ID3 tag
@@ -180,10 +180,45 @@ std::string CleanSearchableLyrics(std::string_view raw) {
         }
         std::string_view rest = line.substr(pos);
         if (metaOnly && rest.empty()) continue;
-        for (char c : rest) {
-            if (out.size() >= 65536) break;
-            if ((unsigned char)c <= ' ') appendSpace();
-            else out += c;
+        for (size_t i = 0; i < rest.size() && out.size() < 65536;) {
+            const uint8_t b0 = (uint8_t)rest[i];
+            if (b0 <= ' ') {
+                appendSpace();
+                ++i;
+                continue;
+            }
+            if (b0 < 0x80) {
+                out += (char)b0;
+                ++i;
+                continue;
+            }
+            size_t len = 0;
+            uint32_t cp = 0;
+            if ((b0 & 0xE0) == 0xC0 && i + 1 < rest.size()) {
+                uint8_t b1 = (uint8_t)rest[i + 1];
+                if ((b1 & 0xC0) == 0x80) { cp = ((uint32_t)(b0 & 0x1F) << 6) | (b1 & 0x3F); if (cp >= 0x80) len = 2; }
+            } else if ((b0 & 0xF0) == 0xE0 && i + 2 < rest.size()) {
+                uint8_t b1 = (uint8_t)rest[i + 1], b2 = (uint8_t)rest[i + 2];
+                if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+                    cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(b1 & 0x3F) << 6) | (b2 & 0x3F);
+                    if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) len = 3;
+                }
+            } else if ((b0 & 0xF8) == 0xF0 && i + 3 < rest.size()) {
+                uint8_t b1 = (uint8_t)rest[i + 1], b2 = (uint8_t)rest[i + 2], b3 = (uint8_t)rest[i + 3];
+                if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+                    cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(b1 & 0x3F) << 12) | ((uint32_t)(b2 & 0x3F) << 6) | (b3 & 0x3F);
+                    if (cp >= 0x10000 && cp <= 0x10FFFF) len = 4;
+                }
+            }
+            if (len) {
+                if (out.size() + len > 65536) break;
+                out.append(rest.data() + i, len);
+                i += len;
+            } else {
+                if (out.size() + 3 > 65536) break;
+                out.append("\xEF\xBF\xBD", 3);
+                ++i;
+            }
         }
         appendSpace();
     }
@@ -213,6 +248,15 @@ bool ReadSearchableLyrics(const std::wstring& path, std::string& out) {
                 raw = ToUtf8(w);
             } else if (raw.size() >= 3 && raw.compare(0, 3, "\xEF\xBB\xBF") == 0) {
                 raw.erase(0, 3);
+            } else if (!raw.empty() &&
+                       !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), (int)raw.size(), nullptr, 0)) {
+                // Legacy .lrc files are often in the system code page rather than UTF-8.
+                int n = MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), nullptr, 0);
+                if (n > 0) {
+                    std::wstring w((size_t)n, L'\0');
+                    MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), w.data(), n);
+                    raw = ToUtf8(w);
+                }
             }
         }
     }
@@ -261,6 +305,7 @@ bool ReadLoopPoints(const std::wstring& path, int64_t& loopStart, int64_t& loopE
     else if (magic == "cord") ReadCord(f, t, art);
     else if (magic == "OggS") ReadOgg(f, t, art);
     else if (magic == "RIFF" || magic == "RF64" || magic == "BW64") ReadRiff(f, t, art);
+    else if (magic == "\x1A\x45\xDF\xA3") ReadMatroska(f, t, art);
     else return false;
     int64_t start = 0, end = 0;
     if (tags.wav) {

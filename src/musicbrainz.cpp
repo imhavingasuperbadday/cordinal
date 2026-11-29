@@ -2,6 +2,7 @@
 // on-disk cache and a short failure backoff keep the service usable without making the library
 // depend on it. The worker only produces ids; the UI thread applies them to tracks and groups.
 #include "musicbrainz.h"
+#include "sort.h"
 
 #include "album_editions.h"
 #include "backup.h"
@@ -123,6 +124,7 @@ struct State {
     bool cacheLoaded = false;
     Clock::time_point nextRequest{};
     Clock::time_point lastQueueCheck{};
+    uint32_t lastRevision = 0;
 };
 
 // Kept well under LoadCache's 4 MiB read limit, so a load can never come back empty and make the
@@ -134,8 +136,10 @@ State s;
 void SaveCache() {
     if (!s.cacheLoaded) return;
     std::string bytes = "1\n";
+    std::wstring cachePath;
     {
         std::lock_guard lock(s.mutex);
+        cachePath = s.cachePath;
         auto cutoff = Wall::now() - std::chrono::hours(24 * 180);
         for (const auto& [key, entry] : s.cache) {
             if (entry.checked < cutoff) continue;
@@ -145,11 +149,11 @@ void SaveCache() {
                          entry.checked.time_since_epoch()).count()) + '\t' + (entry.found ? "1" : "0") + '\n';
         }
     }
-    if (s.cachePath.empty()) return;
-    std::wstring temp = s.cachePath + L".tmp";
+    if (cachePath.empty()) return;
+    std::wstring temp = cachePath + L".tmp";
     DeleteFileW(temp.c_str());
     if (!backup::WriteBytes(temp, bytes)) return;
-    if (!MoveFileExW(temp.c_str(), s.cachePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    if (!MoveFileExW(temp.c_str(), cachePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         DeleteFileW(temp.c_str());
 }
 
@@ -201,9 +205,14 @@ void PushResult(const Candidate& candidate, const std::string& releaseGroup) {
 // One lookup. Returns the release-group id, or empty when MusicBrainz has no confident match.
 std::string Fetch(const Candidate& candidate, bool& offline) {
     offline = false;
-    std::string query = "releasegroup:\"" + candidate.title + "\" AND artist:\"" + candidate.artist + "\"";
+    auto cleanLucene = [](std::string text) {
+        std::erase_if(text, [](char c) { return c == '"' || c == '\\'; });
+        return text;
+    };
+    std::string query = "releasegroup:\"" + cleanLucene(candidate.title) + "\" AND artist:\"" +
+                        cleanLucene(candidate.artist) + "\"";
     std::string url = "https://musicbrainz.org/ws/2/release-group?query=" + Encode(query) + "&fmt=json&limit=25";
-    std::string headers = "User-Agent: cordinal/0.1.19 (https://github.com/imhavingasuperbadday/cordinal)\r\n"
+    std::string headers = "User-Agent: cordinal/0.1.20 (https://github.com/imhavingasuperbadday/cordinal)\r\n"
                           "Accept: application/json\r\n";
 #ifdef _WIN32
     void* session = nullptr;
@@ -265,31 +274,34 @@ void Worker() {
         bool drained = false;
         {
             std::lock_guard lock(s.mutex);
-            Entry entry;
-            entry.releaseGroup = group;
-            entry.checked = Wall::now();
-            entry.found = !group.empty();
-            std::string key = Key(candidate);
-            if (auto old = s.cache.find(key); old != s.cache.end())
-                s.cacheBytes -= key.size() + old->second.releaseGroup.size() + 40;
-            s.cacheBytes += key.size() + entry.releaseGroup.size() + 40;
-            s.cache[key] = std::move(entry);
-            if (s.cacheBytes > kCacheBudget) {
-                // The oldest-checked entries go first: they are what SaveCache's own 180-day
-                // filter would drop soonest anyway.
-                std::vector<std::pair<Wall::time_point, std::string>> order;
-                order.reserve(s.cache.size());
-                for (const auto& [k, e] : s.cache) order.emplace_back(e.checked, k);
-                std::sort(order.begin(), order.end());
-                for (auto& [checked, k] : order) {
-                    if (s.cacheBytes <= kCacheBudget) break;
-                    auto it = s.cache.find(k);
-                    s.cacheBytes -= k.size() + it->second.releaseGroup.size() + 40;
-                    s.cache.erase(it);
+            if (offline) {
+                s.nextRequest = Clock::now() + std::chrono::seconds(60);
+            } else if (!s.stop) {
+                Entry entry;
+                entry.releaseGroup = group;
+                entry.checked = Wall::now();
+                entry.found = !group.empty();
+                std::string key = Key(candidate);
+                if (auto old = s.cache.find(key); old != s.cache.end())
+                    s.cacheBytes -= key.size() + old->second.releaseGroup.size() + 40;
+                s.cacheBytes += key.size() + entry.releaseGroup.size() + 40;
+                s.cache[key] = std::move(entry);
+                if (s.cacheBytes > kCacheBudget) {
+                    // The oldest-checked entries go first: they are what SaveCache's own 180-day
+                    // filter would drop soonest anyway.
+                    std::vector<std::pair<Wall::time_point, std::string>> order;
+                    order.reserve(s.cache.size());
+                    for (const auto& [k, e] : s.cache) order.emplace_back(e.checked, k);
+                    SortObjects(order.begin(), order.end());
+                    for (auto& [checked, k] : order) {
+                        if (s.cacheBytes <= kCacheBudget) break;
+                        auto it = s.cache.find(k);
+                        s.cacheBytes -= k.size() + it->second.releaseGroup.size() + 40;
+                        s.cache.erase(it);
+                    }
                 }
+                PushResult(candidate, group);
             }
-            if (offline) s.nextRequest = Clock::now() + std::chrono::seconds(60);
-            PushResult(candidate, group);
             drained = s.queue.empty();
             s.wake.notify_all();
         }
@@ -325,6 +337,7 @@ void Start(const std::wstring& dataDir, bool enabled) {
     s.results.clear();
     s.nextRequest = Clock::time_point{};
     s.lastQueueCheck = Clock::time_point{};
+    s.lastRevision = 0;
     // The worker starts with the first album to look up (Tick): with lookups off or no albums, the
     // thread never runs.
 }
@@ -357,12 +370,11 @@ bool Busy() {
 bool Tick() {
     if (!s.enabled) return false;
     auto now = Clock::now();
-    static uint32_t lastRevision = 0;
     if (s.lastQueueCheck == Clock::time_point{} || now - s.lastQueueCheck > std::chrono::seconds(5)) {
         s.lastQueueCheck = now;
         // Album candidates only change with track metadata; do not rescan a large library every tick.
-        if (g_lib.Revision() != lastRevision) {
-            lastRevision = g_lib.Revision();
+        if (g_lib.Revision() != s.lastRevision) {
+            s.lastRevision = g_lib.Revision();
             auto candidates = AlbumLookupCandidates();
             std::lock_guard lock(s.mutex);
             for (const auto& candidate : candidates) {

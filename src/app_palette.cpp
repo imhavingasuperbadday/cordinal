@@ -98,8 +98,19 @@ void CollectMenu(HMENU menu, const std::wstring& path) {
 void Collect() {
     p.entries.clear();
     if (HMENU bar = MainMenuBar()) {
-        UpdateMainMenu(bar);  // checkmarks and enabled state as the menus would show them now
-        CollectMenu(bar, L"");
+        // Essentials menus hide commands from the bar, never from here: read a full copy instead.
+        // Your keys' labels go on it too, but ApplyShortcutLabels names commands through Collect again;
+        // that inner pass only needs the names, so it skips the labels instead of recursing.
+        static bool labelling = false;
+        HMENU full = g.essentialMenus ? BuildMenu(true) : nullptr;
+        if (full && !labelling) {
+            labelling = true;
+            ApplyShortcutLabels(full);
+            labelling = false;
+        }
+        UpdateMainMenu(full ? full : bar);  // checkmarks and enabled state as the menus would show them now
+        CollectMenu(full ? full : bar, L"");
+        if (full) DestroyMenu(full);
     }
     auto inMenus = [](int command) {
         return std::any_of(p.entries.begin(), p.entries.end(), [&](const Entry& e) { return e.command == command; });

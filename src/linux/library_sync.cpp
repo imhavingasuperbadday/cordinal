@@ -10,6 +10,7 @@
 #include "game_music.h"
 #include "points.h"
 #include "sort.h"
+#include "steam.h"
 #include "ui.h"
 
 #include <unordered_map>
@@ -36,6 +37,27 @@ std::unordered_map<std::wstring, ScopeScan> g_scans;
 bool PathIsUnder(const std::wstring& path, const std::wstring& dir) {
     return path.size() > dir.size() && path.compare(0, dir.size(), dir) == 0 &&
            (path[dir.size()] == L'/' || dir.back() == L'/');
+}
+
+// Library folders of uninstalled Steam games waiting for the remove question, and the ones answered
+// Keep, which aren't asked about again until the next launch.
+std::vector<std::wstring> g_goneGames, g_keptGames;
+
+bool Listed(const std::vector<std::wstring>& folders, const std::wstring& folder) {
+    return std::find(folders.begin(), folders.end(), folder) != folders.end();
+}
+
+// A library folder whose Steam game was uninstalled: say so in the status bar, and ask (once the
+// scan has settled, never inside it) whether to take it out of the library. With the question
+// turned off in Preferences the message says where to remove it instead.
+void NoteUninstalledGame(const std::wstring& folder) {
+    const std::wstring game = FileNameOf(SteamGameFolder(folder));
+    const bool ask = g.settings.askRemoveUninstalledGames && !Listed(g_keptGames, folder);
+    ShowMessage(game + L" was uninstalled from Steam, so its music isn't there anymore" +
+                (ask ? L"." : L"; its tracks were kept. Remove it in Library \u25B8 Library folders."));
+    if (!ask || Listed(g_goneGames, folder)) return;
+    if (g_goneGames.empty()) PostMessageW(nullptr, WM_APP_UNINSTALLED_GAMES, 0, 0);
+    g_goneGames.push_back(folder);
 }
 
 bool Under(const std::wstring& scope, ScopeScan& st, const Track& t) {
@@ -153,8 +175,9 @@ void FinishScope(const std::wstring& scope, ScopeScan& st) {
         const bool gone = std::any_of(st.unreachable.begin(), st.unreachable.end(), [&](const std::wstring& root) {
             return CompareStringOrdinal(root.c_str(), -1, scope.c_str(), -1, TRUE) == CSTR_EQUAL;
         });
-        ShowMessage(gone ? scope + L" isn't there anymore; its tracks were kept. If it's gone for good, remove it in "
-                                  L"Library %B8 Library folders."
+        if (gone && SteamGameUninstalled(scope)) NoteUninstalledGame(scope);
+        else ShowMessage(gone ? scope + L" isn't there anymore; its tracks were kept. If it's gone for good, remove it in "
+                                  L"Library \x25B8 Library folders."
                            : L"Couldn't read all of " + scope + L"; its tracks were left as they were.");
     } else if ((!st.initial && (st.added || st.moved)) || st.missing) {
         std::wstring msg = L"Library: ";
@@ -384,6 +407,51 @@ void AddFolder(const std::wstring& folder) {
     SaveSettings();
     StartScanner();
     ShowMessage(L"Adding " + f + L" to the library...");
+}
+
+void AskRemoveUninstalledGames() {
+    std::vector<std::wstring> folders;
+    folders.swap(g_goneGames);
+    // Reinstalled, or removed by hand, while the question waited: nothing left to ask.
+    std::erase_if(folders, [](const std::wstring& f) { return !Listed(g.settings.folders, f) || !SteamGameUninstalled(f); });
+    if (folders.empty() || !g.settings.askRemoveUninstalledGames) return;
+    std::wstring games;
+    for (const std::wstring& f : folders) {
+        const std::wstring game = FileNameOf(SteamGameFolder(f));
+        if (games.find(game) == std::wstring::npos) games += (games.empty() ? L"" : L", ") + game;
+    }
+    size_t tracks = 0;
+    for (TrackId id = 0; id < (TrackId)g_lib.Count(); ++id) {
+        const Track& t = g_lib[id];
+        if (!(t.flags & (Track::kInLibrary | Track::kInbox))) continue;
+        const std::wstring dir = g_lib.Str(t.dir);
+        for (const std::wstring& f : folders)
+            if (dir == f || PathIsUnder(dir, f)) {
+                ++tracks;
+                break;
+            }
+    }
+    const std::string text =
+        ToUtf8(games) + " was uninstalled from Steam, so " + std::to_string(tracks) +
+        " of your tracks can't play.\n\nRemove its folder from the library? Playlists keep their entries, and play "
+        "counts and ratings stay in your listening history.\n\nThis question can be turned off in Preferences.";
+    const SDL_MessageBoxButtonData buttons[] = {{SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Remove from library"},
+                                                {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Keep"}};
+    SDL_MessageBoxData dialog{SDL_MESSAGEBOX_INFORMATION, g.window, "cordinal", text.c_str(), 2, buttons, nullptr};
+    int answer = 0;
+    if (!SDL_ShowMessageBox(&dialog, &answer) || answer != 1) {
+        g_keptGames.insert(g_keptGames.end(), folders.begin(), folders.end());
+        return;
+    }
+    for (const std::wstring& f : folders)
+        for (size_t i = 0; i < g.settings.folders.size(); ++i)
+            if (g.settings.folders[i] == f) {
+                RemoveFolder(i);
+                break;
+            }
+    RebuildRows();
+    ShowMessage(L"Removed " + games + L" from the library (" + std::to_wstring(tracks) +
+                (tracks == 1 ? L" track)." : L" tracks)."));
 }
 
 void RemoveFolder(size_t index) {

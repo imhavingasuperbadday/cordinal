@@ -17,9 +17,9 @@ namespace {
 const wchar_t kNowClass[] = L"CordinalNowPlaying";
 const wchar_t kNextClass[] = L"CordinalUpNext";
 
-// Up next's rows: your queued tracks, the taste picks after them, what the playlist plays then, and
-// the labels in between.
-enum RowKind : uint8_t { kYours, kPick, kThen, kLabelPicks, kLabelThen };
+// Up next's rows: the playing track's always-play-after follow-up, your queued tracks, the taste
+// picks after them, what the playlist plays then, and the labels in between.
+enum RowKind : uint8_t { kYours, kPick, kThen, kAfter, kLabelPicks, kLabelThen, kLabelAfter };
 
 struct Row {
     TrackId id;
@@ -46,7 +46,7 @@ struct Panels {
     std::deque<TrackId> seen;  // the queue the rows and selection were built for
     std::vector<char> sel;     // per queue position
     int scroll = 0, hot = -1, hotLink = 0, focus = -1, anchor = -1;
-    RECT clearLink{}, repickLink{};
+    RECT clearLink{}, saveLink{}, repickLink{};
     // A press on a queued row: a drag past the system's threshold moves the selection to dropSlot.
     bool press = false, dragging = false;
     POINT pressAt{};
@@ -77,6 +77,10 @@ std::vector<Row> Upcoming(size_t limit, bool labels) {
         rows.push_back(row);
         return true;
     };
+    if (TrackId follow = FollowUpAfter(g.playingToken, false); follow != kNone) {
+        if (labels) add({kNone, -1, -1, kLabelAfter});
+        add({follow, -1, -1, kAfter});
+    }
     size_t yours = g.queue.size() - std::min(g.queuePicks, g.queue.size());
     for (size_t i = 0; i < g.queue.size(); ++i) {
         if (labels && i == yours) add({kNone, -1, -1, kLabelPicks});
@@ -254,6 +258,10 @@ LRESULT CALLBACK NowProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 return TRUE;
             }
             break;
+        case WM_DESTROY:
+            if (p.fontBig) { DeleteObject(p.fontBig); p.fontBig = nullptr; }
+            if (p.fontMid) { DeleteObject(p.fontMid); p.fontMid = nullptr; }
+            return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
@@ -380,9 +388,9 @@ void ScrollNearEdge(int y) {
     ClampScroll();
 }
 
-// The header's links: Clear (with anything queued) and New picks (while taste is picking).
+// The header's links: Clear and Save (with anything queued) and New picks (while taste is picking).
 void LayoutLinks(HDC dc, RECT rc) {
-    p.clearLink = p.repickLink = {};
+    p.clearLink = p.saveLink = p.repickLink = {};
     HGDIOBJ old = SelectObject(dc, g.font);
     auto width = [&](const wchar_t* s) {
         SIZE size{};
@@ -393,7 +401,10 @@ void LayoutLinks(HDC dc, RECT rc) {
     if (!g.queue.empty()) {
         int w = width(L"Clear");
         p.clearLink = {x - w, 0, x, h};
-        x -= w + S(14);
+        x -= w + S(12);
+        int sw = width(L"Save");
+        p.saveLink = {x - sw, 0, x, h};
+        x -= sw + S(12);
     }
     if (g.queuePicks && TastePicking()) {
         int w = width(L"New picks");
@@ -405,12 +416,14 @@ void LayoutLinks(HDC dc, RECT rc) {
 int LinkAt(POINT pt) {
     if (PtInRect(&p.clearLink, pt)) return 1;
     if (PtInRect(&p.repickLink, pt)) return 2;
+    if (PtInRect(&p.saveLink, pt)) return 3;
     return 0;
 }
 
 void FollowLink(int link) {
     if (link == 1) ClearQueue();
     else if (link == 2) RepickTaste();
+    else if (link == 3) { OnCommand(IDM_QUEUE_SAVE_PLAYLIST, 0, nullptr); return; }
     else return;
     p.sel.clear();
     p.focus = p.anchor = -1;
@@ -434,12 +447,13 @@ void PaintNext(HDC dc, RECT rc) {
     Line(dc, L"Up next", {pad, 0, pad + titleSize.cx, hh}, g.fontBold, TextColor(), DT_LEFT);
     std::wstring sub = g.queue.empty() ? L"nothing queued"
                                        : std::to_wstring(g.queue.size()) + L" queued, " + FormatDuration(total);
-    int linksLeft = p.repickLink.left ? p.repickLink.left : p.clearLink.left ? p.clearLink.left : rc.right;
+    int linksLeft = p.repickLink.left ? p.repickLink.left : p.saveLink.left ? p.saveLink.left : p.clearLink.left ? p.clearLink.left : rc.right;
     Line(dc, sub, {pad + titleSize.cx + S(8), 0, linksLeft - S(8), hh}, g.font, Ref(P().faint), DT_LEFT);
-    for (int link : {1, 2}) {
-        const RECT& r = link == 1 ? p.clearLink : p.repickLink;
+    for (int link : {1, 2, 3}) {
+        const RECT& r = link == 1 ? p.clearLink : link == 2 ? p.repickLink : p.saveLink;
         if (r.right <= r.left) continue;
-        Line(dc, link == 1 ? L"Clear" : L"New picks", r, g.font, p.hotLink == link ? TextColor() : Ref(P().accent), DT_LEFT);
+        const wchar_t* lbl = link == 1 ? L"Clear" : link == 2 ? L"New picks" : L"Save";
+        Line(dc, lbl, r, g.font, p.hotLink == link ? TextColor() : Ref(P().accent), DT_LEFT);
     }
     FillSolid(dc, {0, hh - 1, rc.right, hh}, Ref(P().border));
 
@@ -461,8 +475,11 @@ void PaintNext(HDC dc, RECT rc) {
         if (y >= rc.bottom) break;
         const Row& row = p.rows[i];
         RECT r{0, y, rc.right, y + rh};
-        if (row.kind == kLabelPicks || row.kind == kLabelThen) {
-            std::wstring label = row.kind == kLabelPicks ? L"Picked by taste" : L"Then from " + g.playlists[row.pl].name;
+        if (row.kind >= kLabelPicks) {
+            std::wstring plName = row.pl >= 0 && row.pl < (int)g.playlists.size() ? g.playlists[row.pl].name : L"playlist";
+            std::wstring label = row.kind == kLabelPicks ? L"Picked by taste"
+                               : row.kind == kLabelAfter ? L"Always plays after this"
+                                                         : L"Then from " + plName;
             Line(dc, label, {pad, y, rc.right - pad, y + rh}, g.font, Ref(P().faint), DT_LEFT);
             continue;
         }
@@ -531,6 +548,7 @@ void RemoveSelection() {
 void PlayRow(const Row& row) {
     if (QueueRow(row)) PlayQueued(row.index);
     else if (row.kind == kThen) PlayTrack(row.pl, row.index, true);
+    else if (row.kind == kAfter) Next();  // the follow-up is exactly what Next plays
     p.sel.clear();
     p.focus = p.anchor = -1;
     Refresh();
@@ -543,12 +561,12 @@ void PlayRowAt(int i) {
 // The right-click menu: for queued tracks the moves, Keep for picks, Remove; for the playlist's
 // tracks Play, Play next and Add to queue; and the whole queue's Clear and New picks.
 void ShowNextMenu(POINT screen, int row) {
-    enum { kPlay = 1, kTop, kBottom, kKeep, kRemove, kPlayNext, kAddToQueue, kRepick, kClear };
+    enum { kPlay = 1, kTop, kBottom, kKeep, kRemove, kPlayNext, kAddToQueue, kRepick, kSavePl, kClear, kUnpair };
     HMENU m = CreatePopupMenu();
     // The menu pumps messages, and a tick may rebuild the rows meanwhile: work from a copy. Queued
     // tracks are acted on through the selection, which follows the queue.
     Row target = row >= 0 && row < (int)p.rows.size() ? p.rows[row] : Row{kNone, -1, -1, kLabelThen};
-    bool queued = QueueRow(target), then = target.kind == kThen;
+    bool queued = QueueRow(target), then = target.kind == kThen, after = target.kind == kAfter;
     if (queued) {
         if (!p.sel[target.index]) SelectOnly(target.index);
         p.focus = target.index;
@@ -568,14 +586,19 @@ void ShowNextMenu(POINT screen, int row) {
         AppendMenuW(m, MF_STRING, kPlayNext, L"Play ne&xt");
         AppendMenuW(m, MF_STRING, kAddToQueue, L"Add to &queue");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    } else if (after) {
+        AppendMenuW(m, MF_STRING, kPlay, L"&Play");
+        AppendMenuW(m, MF_STRING, kUnpair, L"Do&n't always play this after the playing track");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     }
     if (g.queuePicks && TastePicking()) AppendMenuW(m, MF_STRING, kRepick, L"&New picks");
+    AppendMenuW(m, MF_STRING | (g.queue.empty() ? MF_GRAYED : 0), kSavePl, L"&Save queue as playlist");
     AppendMenuW(m, MF_STRING | (g.queue.empty() ? MF_GRAYED : 0), kClear, L"&Clear the queue");
     int cmd = (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen.x, screen.y, 0, p.next, nullptr);
     DestroyMenu(m);
     switch (cmd) {
         case kPlay:
-            if (then) PlayRow(target);
+            if (then || after) PlayRow(target);
             else if (auto picked = SelectedQueued(); picked.size() == 1) PlayRowAt(RowOfQueued(picked.front()));
             break;
         case kTop: MoveSelection(0); break;
@@ -585,7 +608,16 @@ void ShowNextMenu(POINT screen, int row) {
         case kPlayNext: QueueTracks({target.id}, true); Refresh(); break;
         case kAddToQueue: QueueTracks({target.id}, false); Refresh(); break;
         case kRepick: FollowLink(2); break;
+        case kSavePl: FollowLink(3); break;
         case kClear: FollowLink(1); break;
+        case kUnpair:
+            if (g.playing != kNone && g_lib.FollowUp(g.playing) == target.id) {
+                g_lib.SetFollowUp(g.playing, kNone);
+                g.dirty = true;
+                RefreshNext();
+                Refresh();
+            }
+            break;
     }
 }
 

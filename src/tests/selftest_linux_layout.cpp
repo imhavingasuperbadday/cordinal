@@ -85,6 +85,39 @@ int CheckWindowLayouts() {
               find(layout, "Customize layout...") && !find(view, "Window size") && !find(view, "Mini player") &&
               !find(view, "Customize layout...") && !find(view, "Lyrics panel") && find(view, "Theme"),
           "the Layout menu sits between View and Help and holds the layout items View had");
+
+    // Preferences > View > Menus > Essentials, as on Windows: each menu keeps exactly the full menu's
+    // items that ui::kEssentialMenuItems names (Undo and Redo by action), without stray separators;
+    // Layout stays whole, and the command palette still lists what the bar hides.
+    {
+        g.settings.essentialMenus = true;
+        bool exact = true, tidy = true;
+        size_t fullCount = 0, keptCount = 0;
+        for (int m : BarMenus()) {
+            std::vector<std::string> expected, got;
+            for (const MenuItem& item : FullBarMenu(m))
+                if (!item.separator) {
+                    ++fullCount;
+                    if (m == ui::kLayoutMenu || item.action == kUndo || item.action == kRedo ||
+                        item.label.rfind("Cancel ", 0) == 0 || ui::EssentialMenuItem(item.label.c_str()))
+                        expected.push_back(item.label);
+                }
+            const auto trimmed = BarMenu(m);
+            for (size_t i = 0; i < trimmed.size(); ++i) {
+                if (!trimmed[i].separator) got.push_back(trimmed[i].label);
+                else if (m != ui::kLayoutMenu && (i == 0 || i + 1 == trimmed.size() || trimmed[i - 1].separator)) tidy = false;
+            }
+            keptCount += got.size();
+            exact = exact && got == expected;
+        }
+        const bool hidden = !find(BarMenu(4), "Convert...");
+        const auto commands = MenuCommands();
+        const bool paletteKeeps = std::any_of(commands.begin(), commands.end(),
+                                              [](const PaletteCommand& c) { return c.label == "Convert..."; });
+        g.settings.essentialMenus = false;
+        check(exact && tidy && keptCount * 2 < fullCount && hidden && paletteKeeps,
+              "Essentials menus keep only the listed commands, tidily, and the palette keeps the rest");
+    }
     RunLayoutAction(kLayoutPreset, 1);
     WindowLayout bottom;
     bottom.dock = 1;
@@ -110,11 +143,14 @@ int CheckWindowLayouts() {
     RunLayoutAction(kLayoutSaved, 0);
     const auto start = BarMenu(ui::kLayoutMenu);
     const MenuItem* presets = find(start, "Start from a preset");
-    const MenuItem* mine = presets ? find(presets->sub, "My layout 1") : nullptr;
+    const MenuItem* mine = nullptr;
+    if (presets)
+        for (const MenuItem& it : presets->sub)
+            if (it.action == kLayoutSaved && it.arg == 0) { mine = &it; break; }
     const MenuItem* save = find(start, "Save this layout");
     check(!savedText.empty() && savedText.find('\n') == std::string::npos && reset && g.settings.layout == built && mine &&
               mine->checked && save && !save->enabled && presets && find(presets->sub, "Forget a saved layout"),
-          "Save this layout keeps My layout 1, which the presets list and check while the window is it");
+          "Save this layout keeps a named workspace, which the presets list and check while the window is it");
     RunLayoutAction(kLayoutForget, 0);
     check(g.settings.savedLayouts[0].empty() && g.settings.layout == built, "forgetting a saved layout keeps the window's layout");
     g.settings = saved;

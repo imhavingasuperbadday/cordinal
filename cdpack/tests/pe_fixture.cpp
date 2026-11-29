@@ -199,9 +199,9 @@ unsigned eviction_checks() {
     ColdStatus status;
     if (fixture_hook.decodes(blocker) != 1 || fixture_hook.evict(blocker, 0) != 1 || page_state(blocker) != MEM_RESERVE)
         return 48;
-    // The eviction suspended the blocked thread (and the loader's own, if any are left).
+    // Eviction decommits the blocked thread's page without suspending it; waking it faults it back.
     fixture_hook.status(&status);
-    if (status.suspended < 1 || status.evictions != 2)
+    if (status.evictions != 2)
         return 49;
     SetEvent(events[1]);
     DWORD exit = 0;

@@ -16,6 +16,7 @@ struct Request {
 };
 // Only one bounded HTTP/1.x request per connection; ambiguous framing is refused.
 bool ParseRequest(std::string_view bytes, Request& request, size_t& required);
+bool ParseQuery(std::string_view text, std::map<std::string, std::string>& query);
 std::string Json(std::string_view value);
 std::string RandomHex(size_t bytes);
 std::string Lower(std::string value);

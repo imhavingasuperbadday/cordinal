@@ -92,7 +92,11 @@ void Replan() {
                                   L"the originals go to the Recycle Bin or stay, as set in Preferences. Library > Undo last conversion "
                                   L"brings them back."
                                 : L"Copies get the originals' tags and covers, and the originals and the library stay as they are.";
-    help += info.kbps ? L" MP3 and AAC copies are 48 kHz stereo, and play without gaps."
+    const CordExport fmt = Format();
+    const bool fixedFrame = fmt == CordExport::Ac3_192 || fmt == CordExport::Eac3_192 ||
+                            fmt == CordExport::Wma128 || fmt == CordExport::Wma192;
+    help += info.kbps ? (fixedFrame ? L" Lossy copies are 48 kHz stereo."
+                                    : L" Lossy copies are 48 kHz stereo, and play without gaps.")
                       : L" Lossless files start from FLAC, WAV, AIFF, ALAC, WavPack, Monkey's Audio, TTA or .cord.";
     SetWindowTextW(w.help, help.c_str());
     SetWindowTextW(w.summary, (into && folder.empty() ? L"Choose a folder for the copies." : ConvertSummary(w.plan)).c_str());

@@ -1,5 +1,5 @@
 // Cover art on Linux: the embedded picture, else cover/folder/front.jpg|png beside the file,
-// decoded with stb_image on a worker thread and scaled down to at most 512 pixels.
+// decoded with stb_image on a worker thread and scaled down to the size it is drawn at.
 #include "cover.h"
 
 #include "app.h"
@@ -10,6 +10,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -94,23 +96,39 @@ std::string SaveForWidgets(const std::string& bytes) {
     return last;
 }
 
-// Box filter to fit within `max` pixels: covers are shown small, and big ones would waste memory.
-void Shrink(CoverImage& img, int max) {
-    int scale = 1;
-    while (img.width / (scale * 2) >= max || img.height / (scale * 2) >= max) scale *= 2;
-    if (scale == 1) return;
-    int w = img.width / scale, h = img.height / scale;
-    std::vector<uint8_t> out((size_t)w * h * 4);
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-            unsigned sum[4] = {};
-            for (int dy = 0; dy < scale; ++dy) {
-                const uint8_t* p = &img.rgba[(((size_t)(y * scale + dy) * img.width) + (size_t)x * scale) * 4];
-                for (int dx = 0; dx < scale; ++dx, p += 4)
-                    for (int c = 0; c < 4; ++c) sum[c] += p[c];
+// One axis of an area-average resize: each output pixel is the mean of the source span it covers,
+// partial pixels at either end weighted by how much of them it covers. `stride` steps along the
+// axis, `count` lines run across it.
+void ResampleAxis(const uint8_t* src, int from, size_t srcStep, size_t srcLine, uint8_t* dst, int to, size_t dstStep,
+                  size_t dstLine, int count) {
+    const double ratio = (double)from / to;
+    for (int o = 0; o < to; ++o) {
+        const double a = o * ratio, b = (o + 1) * ratio;
+        const int first = (int)a, last = std::min(from - 1, (int)std::ceil(b) - 1);
+        for (int line = 0; line < count; ++line) {
+            double sum[4] = {};
+            for (int i = first; i <= last; ++i) {
+                const double w = std::min<double>(b, i + 1) - std::max<double>(a, i);
+                const uint8_t* p = src + (size_t)line * srcLine + (size_t)i * srcStep;
+                for (int c = 0; c < 4; ++c) sum[c] += p[c] * w;
             }
-            for (int c = 0; c < 4; ++c) out[((size_t)y * w + x) * 4 + c] = (uint8_t)(sum[c] / (scale * scale));
+            uint8_t* d = dst + (size_t)line * dstLine + (size_t)o * dstStep;
+            for (int c = 0; c < 4; ++c) d[c] = (uint8_t)std::min(255.0, sum[c] / ratio + 0.5);
         }
+    }
+}
+
+// Shrinks a cover so its shorter side is `max` pixels: covers are drawn cropped to a square of at
+// most that size, so anything bigger is memory no frame shows. A 1400 px cover for a 176 px tile
+// used to stop at the power of two above (350 px, four times the pixels).
+void Shrink(CoverImage& img, int max) {
+    const int shorter = std::min(img.width, img.height);
+    if (max <= 0 || shorter <= max) return;
+    const int w = std::max(1, (int)std::lround((double)img.width * max / shorter));
+    const int h = std::max(1, (int)std::lround((double)img.height * max / shorter));
+    std::vector<uint8_t> across((size_t)w * img.height * 4), out((size_t)w * h * 4);
+    ResampleAxis(img.rgba.data(), img.width, 4, (size_t)img.width * 4, across.data(), w, 4, (size_t)w * 4, img.height);
+    ResampleAxis(across.data(), img.height, (size_t)w * 4, 4, out.data(), h, (size_t)w * 4, 4, w);
     img.rgba.swap(out);
     img.width = w;
     img.height = h;

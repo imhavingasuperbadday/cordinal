@@ -44,9 +44,10 @@ StringPool::Handle ValueOf(const Track& track, TagSuggestField field) {
 
 TagSuggestionSet BuildTagSuggestions(const Library& library) {
     TagSuggestionSet set;
-    // The first pass hashes the pool's existing bytes, so repeated artists and albums cost no
-    // allocation until the much smaller set of distinct values is turned into wide text.
-    std::array<std::unordered_set<std::string_view>, kFieldCount> seen;
+    // The first pass keeps each pooled value once (the pool interns, so equal text is one handle):
+    // repeated artists and albums cost no allocation until the much smaller set of distinct values
+    // is turned into wide text. Values that differ only by spaces around them meet again in byFold.
+    std::array<std::unordered_set<StringPool::Handle>, kFieldCount> seen;
     std::array<std::vector<std::string_view>, kFieldCount> firstSeen;
     for (TrackId id = 0; id < library.Count(); ++id) {
         const Track& track = library[id];
@@ -56,7 +57,7 @@ TagSuggestionSet BuildTagSuggestions(const Library& library) {
             if (!handle) continue;
             std::string_view value = TrimAscii(library.View(handle));
             if (value.empty()) continue;
-            if (seen[i].insert(value).second) firstSeen[i].push_back(value);
+            if (seen[i].insert(handle).second) firstSeen[i].push_back(value);
         }
     }
     for (size_t i = 0; i < kFieldCount; ++i) {

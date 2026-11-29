@@ -133,7 +133,7 @@ LRESULT CALLBACK OrganizeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
                 return c;
             };
-            std::wstring root = IniRead(L"Organize", L"Folder", g.libraryFolders.empty() ? L"" : g.libraryFolders[0].c_str());
+            std::wstring root = IniRead(L"Organize", L"Folder", SaveFolder().c_str());
             std::wstring pattern = IniRead(L"Organize", L"Pattern", kDefaultOrganizePattern);
             o.rootLabel = make(0, WC_STATICW, L"Folder", SS_LEFT, 0);
             o.root = make(WS_EX_CLIENTEDGE, WC_EDITW, root.c_str(), ES_AUTOHSCROLL | WS_TABSTOP, kIdRoot);

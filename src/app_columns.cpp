@@ -5,6 +5,7 @@
 // header's native resizing and drag-reordering are not used: column_layout.h decides the widths,
 // divider drags, moves and sorts, the same way the Linux port does.
 #include "app.h"
+#include "sort.h"
 #include "column_layout.h"
 
 namespace app {
@@ -178,7 +179,7 @@ void LoadColumns() {
     // Before November 16, 2026 Visible and Widths were in the order the columns were created, and Order
     // put them left to right (the list's own drag reordering). Read such a profile left to right.
     std::vector<int> sorted = order;
-    std::sort(sorted.begin(), sorted.end());
+    SortObjects(sorted.begin(), sorted.end());
     bool permutation = sorted.size() == visible.size();
     for (int i = 0; permutation && i < (int)sorted.size(); ++i) permutation = sorted[i] == i;
     if (permutation) {

@@ -108,7 +108,10 @@ struct Bytes {
 // Sample data into 16-bit mono. `bits` 8 or 16; signed or unsigned; delta-coded (XM) or plain;
 // stereo halves (left then right) are averaged.
 void LoadPcm(const Bytes& b, size_t at, Sample& s, int bits, bool isSigned, bool delta, bool stereo) {
-    const size_t width = bits / 8, n = s.length;
+    const size_t width = bits / 8, frameBytes = width * (stereo ? 2 : 1);
+    const size_t avail = at < b.size() ? (b.size() - at) / frameBytes : 0;
+    const size_t n = std::min<size_t>(s.length, std::min<size_t>(avail, 1u << 25));
+    s.length = (uint32_t)n;
     s.data.assign(n + 1, 0);
     for (int half = 0; half < (stereo ? 2 : 1); ++half) {
         int acc = 0;
@@ -127,10 +130,12 @@ void LoadPcm(const Bytes& b, size_t at, Sample& s, int bits, bool isSigned, bool
 // IT 2.14/2.15 compressed samples: blocks of 0x8000 samples, each a bit stream whose code width
 // changes in-band; values are deltas (2.15: deltas of deltas).
 void LoadItCompressed(const Bytes& b, size_t at, Sample& s, bool sixteen, bool it215, bool stereo) {
-    const size_t n = s.length;
+    const size_t n = std::min<size_t>(s.length, 1u << 25);
+    s.length = (uint32_t)n;
     s.data.assign(n + 1, 0);
     for (int half = 0; half < (stereo ? 2 : 1); ++half) {
         for (size_t done = 0; done < n;) {
+            if (at + 2 > b.size()) break;
             const size_t blockBytes = b.u16(at);
             at += 2;
             const size_t blockEnd = std::min(at + blockBytes, b.size());
@@ -145,12 +150,13 @@ void LoadItCompressed(const Bytes& b, size_t at, Sample& s, bool sixteen, bool i
             const int top = sixteen ? 17 : 9;
             int width = top, d1 = 0, d2 = 0;
             for (size_t i = 0; i < count;) {
-                if (bitPos / 8 >= blockEnd) break;
+                if (bitPos / 8 >= blockEnd || width < 1 || width > top) break;
                 uint32_t v = bits(width);
                 if (width < 7) {
                     if (v == 1u << (width - 1)) {
                         const int w = (int)bits(sixteen ? 4 : 3) + 1;
                         width = w < width ? w : w + 1;
+                        if (width < 1 || width > top) break;
                         continue;
                     }
                 } else if (width < top) {
@@ -158,11 +164,13 @@ void LoadItCompressed(const Bytes& b, size_t at, Sample& s, bool sixteen, bool i
                     if (v > border && v <= border + (sixteen ? 16 : 8)) {
                         const int w = (int)(v - border);
                         width = w < width ? w : w + 1;
+                        if (width < 1 || width > top) break;
                         continue;
                     }
                 } else if (width == top) {
                     if (v & (1u << (top - 1))) {
                         width = (int)((v + 1) & 0xFF);
+                        if (width < 1 || width > top) break;
                         continue;
                     }
                 } else {
@@ -187,9 +195,9 @@ void LoadItCompressed(const Bytes& b, size_t at, Sample& s, bool sixteen, bool i
 void FixLoops(Sample& s) {
     s.loopEnd = std::min(s.loopEnd, s.length);
     s.susEnd = std::min(s.susEnd, s.length);
-    if (s.loopStart + 1 >= s.loopEnd) s.loop = 0;
-    if (s.susStart + 1 >= s.susEnd) s.susLoop = 0;
-    if (s.data.size() < s.length + 1) s.data.resize(s.length + 1, 0);
+    if (s.loopStart >= s.loopEnd || s.loopEnd - s.loopStart < 2) s.loop = 0;
+    if (s.susStart >= s.susEnd || s.susEnd - s.susStart < 2) s.susLoop = 0;
+    if (s.data.size() < (size_t)s.length + 1) s.data.resize((size_t)s.length + 1, 0);
 }
 
 int Clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -548,7 +556,7 @@ bool LoadXm(const Bytes& b, Song& song) {
                 const bool sixteen = (type & 16) != 0;
                 s.length = b.u32(h) >> (sixteen ? 1 : 0);
                 s.loopStart = b.u32(h + 4) >> (sixteen ? 1 : 0);
-                s.loopEnd = s.loopStart + (b.u32(h + 8) >> (sixteen ? 1 : 0));
+                s.loopEnd = (uint32_t)std::min<uint64_t>(s.length, (uint64_t)s.loopStart + (b.u32(h + 8) >> (sixteen ? 1 : 0)));
                 s.loop = (type & 3) == 1 ? 1 : (type & 3) == 2 ? 2 : 0;
                 s.volume = std::min(64, (int)b.u8(h + 12));
                 s.pan = b.u8(h + 15);

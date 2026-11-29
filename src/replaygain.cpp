@@ -37,6 +37,7 @@
 //  - The same decode detects tempo, so showing the BPM column fills it without a second pass, and
 //    hashes the audio (AudioHasher), so Find duplicates recognizes identical copies in any format.
 #include "replaygain.h"
+#include "sort.h"
 
 #include "background_cpu.h"
 #include "cue.h"
@@ -52,7 +53,7 @@
 #include <map>
 #include <set>
 #include <tuple>
-#include <unordered_set>
+#include "track_set.h"
 
 void AudioHasher::Add(const float* stereo, size_t frames) {
     for (size_t i = 0; i < frames; ++i) {
@@ -319,7 +320,7 @@ bool UpdateAlbumGains(const std::vector<TrackId>& ids) {
         const int16_t gain = EncodeReplayGain((float)(kReplayGainReference - loudness));
         double dynamics = 0;
         if (a.highs) {
-            std::sort(a.loudParts.begin(), a.loudParts.end(), std::greater<>());
+            SortObjects(a.loudParts.begin(), a.loudParts.end(), std::greater<>());
             double counted = 0, top = a.loudParts.front().first;
             for (const auto& [lufs, seconds] : a.loudParts) {
                 top = lufs;
@@ -389,9 +390,9 @@ std::vector<TrackId> AutoMeasureTracks(const std::vector<TrackId>& upcoming, siz
     auto needed = [includeTempo](TrackId id) { return NeedsMeasuring(id) || (includeTempo && NeedsTempo(id)); };
     ids.reserve(std::min(limit, g_lib.Count()));
     std::set<AlbumId> soon;
-    std::unordered_set<TrackId> selected;
+    TrackIdSet selected;
     for (TrackId id : upcoming) {
-        if (id >= g_lib.Count() || !needed(id) || !selected.insert(id).second) continue;
+        if (id >= g_lib.Count() || !needed(id) || !selected.insert(id)) continue;
         ids.push_back(id);
         soon.insert(AlbumKeyOf(g_lib[id]));
         if (ids.size() == limit) return ids;

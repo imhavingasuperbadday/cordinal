@@ -41,6 +41,12 @@ double BesselI0(double x) {
 // -100 dB to about -120 dB. The longer kernel costs a little arithmetic, no memory.
 void Resampler::Init(unsigned inRate, unsigned outRate) {
     fast_=nativeaudio::FastAudioKernels();
+    if (!inRate || !outRate) {
+        inRate_ = in_ = out_ = 0;
+        table_.reset();
+        Reset();
+        return;
+    }
     inRate_ = inRate;
     unsigned a = inRate, b = outRate;
     while (b) {

@@ -441,8 +441,9 @@ void PlayMissingAlbum(int startRow) {
     if (list.tracks.empty()) return;
 
     StopPlayWorker();
-    const bool permanent = online::Config().searchSave == 1 && !g.libraryFolders.empty();
-    const std::wstring libRoot = permanent ? g.libraryFolders.front() : std::wstring();
+    const std::wstring saveRoot = SaveFolder();
+    const bool permanent = online::Config().searchSave == 1 && !saveRoot.empty();
+    const std::wstring libRoot = permanent ? saveRoot : std::wstring();
     const std::wstring dataDir = g.dataDir;
     const uint64_t gen = p.gen.Next();
     const unsigned seq = ++p.seq;

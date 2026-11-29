@@ -48,8 +48,8 @@ const std::array<Codebook,6>& Codebooks() {
         Codebook(w::coefficients4,w::levels4),Codebook(w::coefficients5,w::levels5)}).release();
     return *books;
 }
-const PrefixBook& ExponentBook() { static const PrefixBook b(aacdata::codes0); return b; }
-const PrefixBook& GainBook() { static const PrefixBook b(w::highGain); return b; }
+const PrefixBook& ExponentBook() { static const auto* const b = new PrefixBook(aacdata::codes0); return *b; }
+const PrefixBook& GainBook() { static const auto* const b = new PrefixBook(w::highGain); return *b; }
 // VLC exponents are bounded integers; reuse the same rounded powers across all blocks.
 const std::array<float,156>& ExponentPowers() {
     static const auto powers=[] {

@@ -10,18 +10,20 @@
 #include "app.h"
 #include "thumbs.h"
 
-#include <list>
-
 namespace app {
 
 namespace {
 
 // Small covers for the headers, drawn with GDI; decoded and cached on disk by ThumbLoader.
 struct CoverCache {
+    struct Entry {
+        ArtImage image;
+        uint64_t used = 0;
+    };
     ThumbLoader loader;
     bool started = false;
-    std::unordered_map<uint64_t, std::pair<ArtImage, std::list<uint64_t>::iterator>> images;  // key ^ size
-    std::list<uint64_t> lru;  // most recently drawn first
+    std::unordered_map<uint64_t, Entry> images;  // key ^ size
+    uint64_t useTick = 0;
     size_t bytes = 0;
 };
 CoverCache& Covers() {
@@ -34,10 +36,11 @@ constexpr size_t kMaxCoverBytes = 8u << 20;
 void TrimCovers(size_t budget) {
     auto& c = Covers();
     while (!c.images.empty() && (c.images.size() > ViewMemoryBudget(kMaxCovers) || c.bytes > budget)) {
-        auto it = c.images.find(c.lru.back());
-        c.bytes -= it->second.first.pixels.capacity() * sizeof(uint32_t);
-        c.images.erase(it);
-        c.lru.pop_back();
+        auto victim = c.images.begin();
+        for (auto it = std::next(victim); it != c.images.end(); ++it)
+            if (it->second.used < victim->second.used) victim = it;
+        c.bytes -= victim->second.image.pixels.capacity() * sizeof(uint32_t);
+        c.images.erase(victim);
     }
 }
 
@@ -70,8 +73,8 @@ const ArtImage* Cover(const TrackGroup& gr, int size) {
     uint64_t base = ThumbLoader::Key(g_lib.Path(id), g_lib[id].fileTime);
     auto it = c.images.find(base ^ (uint64_t)size);
     if (it != c.images.end()) {
-        c.lru.splice(c.lru.begin(), c.lru, it->second.second);
-        return &it->second.first;
+        it->second.used = ++c.useTick;
+        return &it->second.image;
     }
     c.loader.Request(base, g_lib.Path(id), size);
     return nullptr;
@@ -365,9 +368,8 @@ void OnGroupArt() {
         uint64_t key = r->key ^ (uint64_t)r->size;
         if (c.images.count(key)) continue;
         if (r->image.pixels.capacity() * sizeof(uint32_t) > ViewMemoryBudget(kMaxCoverBytes)) continue;
-        c.lru.push_front(key);
         c.bytes += r->image.pixels.capacity() * sizeof(uint32_t);
-        c.images.emplace(key, std::make_pair(std::move(r->image), c.lru.begin()));
+        c.images.emplace(key, CoverCache::Entry{std::move(r->image), ++c.useTick});
         TrimCovers(ViewMemoryBudget(kMaxCoverBytes));
         any = true;
     }
@@ -380,7 +382,6 @@ void ReleaseGroupArt() {
     auto& c = Covers();
     c.loader.DropPending();
     decltype(c.images)().swap(c.images);
-    c.lru.clear();
     c.bytes = 0;
 }
 

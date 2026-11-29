@@ -103,7 +103,7 @@ int PanelColumns(const Album& a, float width) {
 float PanelHeight(const Album& a, float width) {
     int cols = PanelColumns(a, width);
     int rows = (int)(a.trackCount + cols - 1) / cols;
-    return std::max(PanelCover(width) + F(40), F(84) + rows * RowH() + F(28));
+    return std::max(PanelCover(width) + F(40), F(114) + rows * RowH() + F(28));
 }
 
 // ---------------------------------------------------------------------------
@@ -223,6 +223,85 @@ void BuildGroups() {
         v.albums.erase(v.albums.begin() + (ptrdiff_t)*it);
         lists.erase(lists.begin() + (ptrdiff_t)*it);
     }
+    // Compute aggregate album stats (added, plays, average rating, codec) for sorting and richer headers.
+    for (size_t i = 0; i < v.albums.size(); ++i) {
+        Album& a = v.albums[i];
+        a.maxAdded = a.totalPlays = a.ratingSum = a.ratedCount = 0;
+        a.codec = Codec::Unknown;
+        for (TrackId id : lists[i]) {
+            const Track& tr = g_lib[id];
+            if (tr.added > a.maxAdded) a.maxAdded = tr.added;
+            a.totalPlays += tr.playCount;
+            if (tr.rating > 0) {
+                a.ratingSum += tr.rating;
+                ++a.ratedCount;
+            }
+            if (a.codec == Codec::Unknown && tr.codec != Codec::Unknown) a.codec = tr.codec;
+        }
+    }
+    if (g.albumSort != ui::AlbumSort::Artist && v.albums.size() > 1) {
+        std::vector<size_t> order(v.albums.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::vector<std::wstring> titles;
+        if (g.albumSort == ui::AlbumSort::Album) {
+            titles.reserve(v.albums.size());
+            for (const Album& a : v.albums) titles.push_back(AlbumTitle(a));
+        }
+        auto yearOf = [&](const Album& a) -> int {
+            if (!a.date) return 0;
+            std::string_view sv = g_lib.View(a.date);
+            int y = 0;
+            for (size_t k = 0; k < 4 && k < sv.size() && sv[k] >= '0' && sv[k] <= '9'; ++k) y = y * 10 + (sv[k] - '0');
+            return y;
+        };
+        auto hashOf = [&](size_t idx) -> uint64_t {
+            uint64_t h = (uint64_t)v.albums[idx].album * 0x9E3779B97F4A7C15ULL ^
+                         ((uint64_t)v.albums[idx].artist << 17) ^ ((uint64_t)g.albumSortSeed * 0xBF58476D1CE4E5B9ULL) ^ idx;
+            h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+            return h ^ (h >> 31);
+        };
+        SortRecords(order.begin(), order.end(), [&](size_t a, size_t b) {
+            switch (g.albumSort) {
+                case ui::AlbumSort::Album: {
+                    int c = StrCmpLogicalW(titles[a].c_str(), titles[b].c_str());
+                    return c ? c < 0 : a < b;
+                }
+                case ui::AlbumSort::YearDesc: {
+                    int ya = yearOf(v.albums[a]), yb = yearOf(v.albums[b]);
+                    if (ya != yb) return ya > yb;
+                    return a < b;
+                }
+                case ui::AlbumSort::AddedDesc:
+                    if (v.albums[a].maxAdded != v.albums[b].maxAdded) return v.albums[a].maxAdded > v.albums[b].maxAdded;
+                    return a < b;
+                case ui::AlbumSort::PlaysDesc:
+                    if (v.albums[a].totalPlays != v.albums[b].totalPlays) return v.albums[a].totalPlays > v.albums[b].totalPlays;
+                    return a < b;
+                case ui::AlbumSort::RatingDesc: {
+                    uint64_t ra = v.albums[a].ratedCount ? (uint64_t)v.albums[a].ratingSum * 100 / v.albums[a].ratedCount : 0;
+                    uint64_t rb = v.albums[b].ratedCount ? (uint64_t)v.albums[b].ratingSum * 100 / v.albums[b].ratedCount : 0;
+                    if (ra != rb) return ra > rb;
+                    if (v.albums[a].ratedCount != v.albums[b].ratedCount) return v.albums[a].ratedCount > v.albums[b].ratedCount;
+                    return a < b;
+                }
+                case ui::AlbumSort::Random:
+                    return hashOf(a) < hashOf(b);
+                default:
+                    return a < b;
+            }
+        });
+        std::vector<Album> sortedAlbums;
+        std::vector<std::vector<TrackId>> sortedLists;
+        sortedAlbums.reserve(order.size());
+        sortedLists.reserve(order.size());
+        for (size_t i : order) {
+            sortedAlbums.push_back(std::move(v.albums[i]));
+            sortedLists.push_back(std::move(lists[i]));
+        }
+        v.albums.swap(sortedAlbums);
+        lists.swap(sortedLists);
+    }
     // Albums can interleave, so the per-album lists are packed only once the edition pass is done.
     // The temporary lists then go away; scrolling does not allocate one heap block per album.
     std::vector<TrackId> packed;
@@ -323,7 +402,7 @@ void LayoutItems() {
         GridMetrics(TileArt(), cols, gap);
         // Letter sections in library order, once there are enough albums per letter to be worth a
         // heading (a small library reads better as one continuous grid).
-        bool sections = Active().sortColumn <= 0 && v.albums.size() >= 40;
+        bool sections = g.albumSort == ui::AlbumSort::Artist && Active().sortColumn <= 0 && v.albums.size() >= 40;
         if (sections) {
             std::bitset<65536> letters;  // Every UTF-16 code unit, without one heap node per letter.
             for (const auto& a : v.albums) letters.set(a.letter);

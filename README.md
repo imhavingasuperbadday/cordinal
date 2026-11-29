@@ -9,7 +9,7 @@ No installer, no runtime, no codec packs, no telemetry. Just drop it anywhere an
 
 <div align="center">
 
-Current release: **0.1.19** · `cordinal.exe`, 2,252,288 bytes<br>
+Current release: **0.1.20** · `cordinal.exe`, 2,252,288 bytes<br>
 **[Download](https://github.com/imhavingasuperbadday/cordinal/releases/latest)** ·
 [Quick start](#quick-start) · [Guide](#guide) · [Linux](#linux-preview) · [Building](#building) ·
 [Issues](https://github.com/imhavingasuperbadday/cordinal/issues)
@@ -55,10 +55,11 @@ leaves your music right where you keep it.
   inline filters with autocomplete (`year:1990..1999 format:flac rating:>=4 played:never lyrics:...`),
   and **Playlist ▸ Save search as auto-playlist** keeps one.
 - **Tags, ripping & conversion:** Edit tags, covers, and lyrics for one song or hundreds with undo.
-  Rename and organize files from tags. Convert to FLAC, WAV, MP3, AAC, or `.cord` (as copies or undoable
-  replacements). Rip audio CDs to FLAC or `.cord` with two-pass sector verification. Find exact-audio or
-  same-song duplicates and missing tags. Optional online covers, lyrics, artist info, web saving, and
-  Release Radar.
+  Rename and organize files from tags. Convert to 18 built-in formats — lossless (`.cord`, FLAC, WAV,
+  AIFF, ALAC, TTA, WavPack, APE) and lossy (MP3, AAC, HE-AAC v1/v2, Ogg Opus, WebM/Opus, Ogg Vorbis,
+  AC-3, E-AC-3, WMA, Musepack) — as copies or undoable replacements. Rip audio CDs to FLAC or `.cord`
+  with two-pass sector verification. Find exact-audio or same-song duplicates and missing tags. Optional
+  online covers, lyrics, artist info, web saving, and Release Radar.
 - **History & taste:** Half-star ratings, favorites (hearts), play/skip counts, play log, and a year in
   review. Ready-made local Mixes and a shuffle mode that learns your taste. Last.fm, ListenBrainz, and
   Libre.fm scrobbling, plus Discord status. Sync all of it between your PCs through any folder you
@@ -66,7 +67,8 @@ leaves your music right where you keep it.
 - **Make it yours:** Light and Dark themes with optional album-cover colour tinting. Layouts from Big
   mode down to a mini player or tray-only Lightweight mode. Waveform and moodbar seek bars. Shareable
   `.cordpack` customization packs, external visualizer helpers, and a command palette (`Ctrl+Shift+P`)
-  for every command and setting.
+  for every command and setting. Want shorter menus? **Preferences ▸ View ▸ Menus ▸ Essentials** keeps
+  the everyday commands in the menu bar and leaves the rest to the palette and their shortcuts.
 
 ## Quick start
 
@@ -136,6 +138,10 @@ background (cancel anytime from the Library menu). When a soundtrack ships in mu
 one copy per song or keep all of them. Existing tracks are skipped, and game SFX folders (`sfx`,
 `sound`) are ignored unless you enable **Include game sound effects**.
 
+Uninstall a game and the status bar says so the next time cordinal starts, then asks whether to take its
+folder out of the library. Playlists and play counts stay either way. Turn the question off with **Ask to
+remove uninstalled Steam games** in Preferences.
+
 ### Save music from the web &amp; playlist imports
 **Library ▸ Save music from the web...** downloads pasted links into your first library folder as real
 local files (`Artist\Album\[track] Title`). Supports SoundCloud (tracks, sets, likes, artist pages),
@@ -204,6 +210,11 @@ Playlists always point at exact files, and `%edition%` works in title formats.
   (asc / desc / original), right-click headings to toggle columns.
 - **Up next (`Ctrl+Shift+Q`):** Shows your queue followed by what's coming from the playlist. Drag to
   reorder, `Alt+Up`/`Alt+Down` to move, `Delete` to remove, `Enter` to play now.
+- **Always play after:** Pair two songs so one always runs straight into the other, like an intro and
+  its song, or two tracks you just like back to back. Right-click a track while another plays and pick
+  **Always play after "…"**, or select two and pick **Always play the second after the first**. The
+  pair plays gaplessly before your queue and **Keep playing like this**, shows at the top of Up next,
+  and the playlist picks up where it left off. Turn it off in **Preferences ▸ Playback**.
 - **Choose by taste (`Playback ▸ Choose by taste`, off by default):** Biases shuffle and **Keep playing
   like this** toward songs you finish, rate, heart, and replay — ignoring quick skips while flipping
   through tracks, and keeping ~1 in 7 picks random so forgotten songs still surface. The next five picks
@@ -232,7 +243,9 @@ Playlists always point at exact files, and `%edition%` works in title formats.
 - **Volume &amp; Surround:** Configurable volume curve (or disable internal volume control completely).
   **Upmix to surround** (Shared mode) spreads stereo across 5.1/7.1 while keeping vocals centered.
 - **Headphones:** Per-output EQ, crossfeed, and ReplayGain profiles, plus battery/sidetone/auto-off/EQ
-  controls for supported headsets (needs hidraw read/write access on Linux).
+  controls for supported headsets (needs hidraw read/write access on Linux). Supported
+  headsets and connected Bluetooth headphones and speakers show their battery level in the status bar
+  (Bluetooth levels come from Windows' Bluetooth stack or BlueZ on Linux) (**Preferences ▸ View ▸ Battery levels in the status bar** turns it off).
 - **Effects &amp; ReplayGain:** Built-in bitcrusher (**Playback ▸ Bitcrush**), reverb, night mode, and
   ReplayGain scanning (**Preferences ▸ ReplayGain**; write tags to files via **Playback ▸ ReplayGain ▸
   Write ReplayGain tags**).
@@ -255,8 +268,10 @@ Playlists always point at exact files, and `%edition%` works in title formats.
   of tags/filenames) and **Same song** (same artist/title/length across formats like FLAC + MP3). Moving
   checked copies to the Recycle Bin migrates their ratings, plays, and playlist spots to the kept copy,
   with **Undo clean-up** while cordinal stays open.
-- **Converting (`Library ▸ Convert...`):** Built-in encoders for `.cord`, FLAC, WAV, MP3, and AAC
-  (`.m4a`) with tags and covers — no external tools needed. Save as **Copies** or **Replacements**
+- **Converting (`Library ▸ Convert...`):** Built-in encoders for `.cord`, FLAC, WAV, AIFF, ALAC (`.m4a`),
+  TTA, WavPack (`.wv`), Monkey's Audio (`.ape`), MP3, AAC / HE-AAC v1 &amp; v2 (`.m4a`), Ogg Opus
+  (`.opus`), WebM/Opus (`.webm`), Ogg Vorbis (`.ogg`), AC-3 / E-AC-3, WMA (`.wma`), and Musepack SV8
+  (`.mpc`) with tags and covers — no external tools needed. Save as **Copies** or **Replacements**
   (swapping in-place in your library while keeping stats/playlists, undoable via **Library ▸ Undo last
   conversion**). Every output is read back and verified (sample-for-sample for lossless); lossless
   targets require lossless inputs.

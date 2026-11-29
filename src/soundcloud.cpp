@@ -1,6 +1,7 @@
 // SoundCloud links (soundcloud.h): the site's own api-v2 read the way its player reads it, with
 // the key its own pages publish. Parsing stays pure; only Resolve goes to the network.
 #include "soundcloud.h"
+#include "metadata_fetch.h"
 
 #include "web_remote.h"
 
@@ -749,22 +750,7 @@ bool ResolveCollection(const Link& link, bool likes, const std::atomic<bool>& ca
 
 namespace detail {
 
-std::string UrlEncode(std::string_view text) {
-    static const char kHex[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(text.size() + 8);
-    for (unsigned char c : text) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
-            c == '.' || c == '~') {
-            out += (char)c;
-        } else {
-            out += '%';
-            out += kHex[c >> 4];
-            out += kHex[c & 15];
-        }
-    }
-    return out;
-}
+std::string UrlEncode(std::string_view text) { return online::UrlEncode(text); }
 
 std::string WithClientId(std::string url, std::string_view clientId) {
     std::string fragment;

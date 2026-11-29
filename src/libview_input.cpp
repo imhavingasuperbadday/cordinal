@@ -8,7 +8,7 @@ namespace app::lv {
 // Hit testing and selection
 
 struct Hit {
-    int item = -1, row = -1;
+    int item = -1, row = -1, action = -1;
     bool play = false, close = false, stars = false, editions = false;
     float starsX = 0;
 };
@@ -46,6 +46,12 @@ Hit HitTest(int x, int y) {
             if (HasEditionSwitch(a)) {
                 D2D1_RECT_F chip = PanelEditionRect(it);
                 h.editions = cx >= chip.left && cx < chip.right && cy >= chip.top && cy < chip.bottom;
+            }
+            const float panelRight = PanelRight(it.rc.right);
+            for (int act = 0; act < kPanelActions && h.action < 0; ++act) {
+                D2D1_RECT_F ar = PanelActionRect(it, act);
+                if (ar.right > panelRight) break;
+                if (cx >= ar.left && cx < ar.right && cy >= ar.top && cy < ar.bottom) h.action = act;
             }
             D2D1_RECT_F area = PanelArea(it);
             for (int t = 0; t < (int)a.trackCount && h.row < 0; ++t) rowAt(PanelRow(a, area, t), t);
@@ -264,6 +270,25 @@ void OnClick(int x, int y, bool dbl, WPARAM keys) {
                 ShowEditionPicker(it.index, pt);
                 break;
             }
+            if (h.action >= 0) {
+                if (dbl) break;
+                auto trSpan = Tracks(a);
+                std::vector<TrackId> list(trSpan.begin(), trSpan.end());
+                if (h.action == 0) {
+                    PlayAlbum(it.index, 0);
+                } else if (h.action == 1) {
+                    QueueTracks(list, true);
+                    ShowMessage(L"Queued album to play next.");
+                } else if (h.action == 2) {
+                    QueueTracks(list, false);
+                    ShowMessage(L"Added album to queue.");
+                } else if (h.action == 3 && !list.empty()) {
+                    std::mt19937 rng((unsigned)GetTickCount64());
+                    std::shuffle(list.begin(), list.end(), rng);
+                    PlayList(list, 0);
+                }
+                break;
+            }
             if (h.row < 0) {
                 if (it.kind == ItemKind::AlbumGroup && !dbl) {  // the header/cover selects the album
                     if (!ctrl) ClearCanvasSelection();
@@ -405,14 +430,15 @@ void OnKey(WPARAM key) {
 void UpdateHover(int x, int y) {
     Hit h = HitTest(x, y);
     if (h.editions) h.row = -100;  // the edition chip's own hover state
-    if (h.item != v.hoverItem || h.row != v.hoverRow || h.play != v.hoverPlay || h.close != v.hoverClose) {
+    if (h.item != v.hoverItem || h.row != v.hoverRow || h.action != v.hoverAction || h.play != v.hoverPlay || h.close != v.hoverClose) {
         v.hoverItem = h.item;
         v.hoverRow = h.row;
+        v.hoverAction = h.action;
         v.hoverPlay = h.play;
         v.hoverClose = h.close;
         InvalidateRect(v.hwnd, nullptr, FALSE);
     }
-    SetCursor(LoadCursorW(nullptr, h.play || h.close || h.stars ? IDC_HAND : IDC_ARROW));
+    SetCursor(LoadCursorW(nullptr, h.play || h.close || h.stars || h.editions || h.action >= 0 ? IDC_HAND : IDC_ARROW));
 }
 
 LRESULT CALLBACK LibViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -507,7 +533,7 @@ LRESULT CALLBACK LibViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_RBUTTONDOWN: {
             // Right-clicking outside the selection selects what's under the mouse first.
             Hit hit = HitTest(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-            if (hit.item >= 0) {
+            if (hit.item >= 0 && !hit.play && !hit.close && !hit.editions && hit.action < 0) {
                 const Item& it = v.items[hit.item];
                 bool selected = (it.kind == ItemKind::Tile && v.selAlbum[it.index]) ||
                                 (it.kind == ItemKind::ArtistTile && v.selArtist[it.index]) ||

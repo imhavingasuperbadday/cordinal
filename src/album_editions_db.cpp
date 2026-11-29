@@ -209,7 +209,7 @@ std::string EncodeAlbumDatabase(const std::vector<AlbumGroup>& groups,
     musicBrainz.ForEach([&](TrackId id, TrackMusicBrainzTable::Ids ids) {
         if (id < newId.size() && newId[id] != UINT32_MAX) mb.emplace_back(newId[id], ids);
     });
-    std::sort(mb.begin(), mb.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    SortObjects(mb.begin(), mb.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     w.U(mb.size());
     uint32_t previous = 0;
     for (const auto& [index, ids] : mb) {
@@ -309,7 +309,7 @@ bool DecodeAlbumDatabase(std::string_view data, uint64_t trackCount, const std::
         loadedMb.Set(id, releaseGroup, release);
     }
     if (!r.ok || !r.Done()) return false;
-    std::sort(loaded.begin(), loaded.end(), [](const AlbumGroup& a, const AlbumGroup& b) { return a.id < b.id; });
+    SortObjects(loaded.begin(), loaded.end(), [](const AlbumGroup& a, const AlbumGroup& b) { return a.id < b.id; });
     if (groups) *groups = std::move(loaded);
     if (musicBrainz) *musicBrainz = std::move(loadedMb);
     return true;

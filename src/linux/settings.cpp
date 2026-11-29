@@ -217,9 +217,39 @@ void LoadSettings() {
     s.defaultLayout.statusDetails = ToInt(v, "layout_revision", 0) < 2 || ToInt(v, "layout_status_details", 1) != 0;
     s.defaultLayout.hints = ToInt(v, "layout_hints", 0) != 0;
     s.defaultLayout.points = ToInt(v, "points_chip", 0) != 0;
+    s.defaultLayout.sideWidth = std::clamp(ToInt(v, "layout_side_width", 300), 180, 480);
+    s.defaultLayout.pad = std::clamp(ToInt(v, "layout_pad", ui::kPad), 0, 16);
     s.defaultSize = s.size = (ViewSize)std::clamp(ToInt(v, "view_size", 1), 0, 3);
     s.defaultLayout.hiddenParts = (unsigned)std::clamp(ToInt(v, "layout_hidden", 0), 0, 1023);
     s.layout = s.defaultLayout;
+    s.layoutBar = ToInt(v, "layout_bar", 0) != 0;
+    s.quickBar = ToInt(v, "quick_bar", 0) != 0;
+    if (auto it = v.find("quick_bar_items"); it != v.end()) s.quickBarItems = it->second;
+    s.albumSort = (ui::AlbumSort)std::clamp(ToInt(v, "album_sort", 0), 0, (int)ui::AlbumSort::Count - 1);
+    s.quickFilters = ToInt(v, "quick_filters", 0) != 0;
+    auto readHex = [&](const std::string& key) -> Rgb {
+        auto it = v.find(key);
+        if (it == v.end() || it->second.empty()) return kNoRgb;
+        const char* p = it->second[0] == '#' ? it->second.c_str() + 1 : it->second.c_str();
+        if (strlen(p) != 6) return kNoRgb;
+        char* end = nullptr;
+        unsigned long val = strtoul(p, &end, 16);
+        return end && !*end ? (Rgb)(val & 0xFFFFFFu) : kNoRgb;
+    };
+    auto readCustom = [&](bool dark, const char* pfx) {
+        ThemeCustomColors& c = CustomThemeColors(dark);
+        c.accent = readHex(std::string(pfx) + "accent");
+        c.bg = readHex(std::string(pfx) + "bg");
+        c.surface = readHex(std::string(pfx) + "surface");
+        c.surface2 = readHex(std::string(pfx) + "surface2");
+        c.border = readHex(std::string(pfx) + "border");
+        c.text = readHex(std::string(pfx) + "text");
+        c.sub = readHex(std::string(pfx) + "sub");
+        c.select = readHex(std::string(pfx) + "select");
+        c.playing = readHex(std::string(pfx) + "playing");
+    };
+    readCustom(false, "theme_light_");
+    readCustom(true, "theme_dark_");
     for (int i = 0; i < ui::kSavedLayouts; ++i) {
         auto it = v.find("layout_saved" + std::to_string(i + 1));
         s.savedLayouts[i] = it == v.end() ? std::string() : it->second;
@@ -285,8 +315,11 @@ void LoadSettings() {
     s.tempo = ToFloat(v, "tempo", 1, 0.25f, 4);
     s.volumeCurve = std::clamp(ToInt(v, "volume_curve", 0), 0, kVolumeCurves - 1);
     s.softwareVolume = ToInt(v, "software_volume", 1) != 0;
+    s.volumeWedge = ToInt(v, "volume_wedge", 0) != 0;
+    s.batteryStatus = ToInt(v, "battery_status", 1) != 0;
     s.crossfade = std::clamp(ToInt(v, "crossfade", 0), 0, (int)std::size(kCrossfadeSeconds) - 1);
     s.crossfadeAlbums = ToInt(v, "crossfade_albums", 0) != 0;
+    s.followUps = ToInt(v, "follow_ups", 1) != 0;
     s.coverGap = std::clamp(ToInt(v, "cover_gap", 16), 4, 48);
     s.shuffle = std::clamp(ToInt(v, "shuffle", 0), 0, kShuffleCount - 1);
     s.skipAwareShuffle = ToInt(v, "skip_aware_shuffle", 0) != 0;
@@ -336,8 +369,10 @@ void LoadSettings() {
     s.groupAlbums = ToInt(v, "group_albums", 1) != 0;
     s.npAlbumOnly = ToInt(v, "now_playing_album", 1) != 0;
     s.groupAutoTabs = ToInt(v, "group_auto_tabs", 1) != 0;
+    s.essentialMenus = ToInt(v, "essential_menus", 0) != 0;
     s.musicBrainzLookup = ToInt(v, "musicbrainz_lookup", 0) != 0;
     s.steamSoundEffects = ToInt(v, "steam_sound_effects", 0) != 0;
+    s.askRemoveUninstalledGames = ToInt(v, "ask_uninstalled_games", 1) != 0;
     // Online sources keep the Windows names (Preferences > Online); every one is off by default.
     online::Settings& net = online::Config();
     net.covers[0] = ToInt(v, "online_covers_deezer", 0) != 0;
@@ -496,8 +531,10 @@ void SaveSettings() {
     text += "group_albums=" + std::to_string(s.groupAlbums) + "\n";
     text += "now_playing_album=" + std::to_string(s.npAlbumOnly) + "\n";
     text += "group_auto_tabs=" + std::to_string(s.groupAutoTabs) + "\n";
+    text += "essential_menus=" + std::to_string(s.essentialMenus) + "\n";
     text += "musicbrainz_lookup=" + std::to_string(s.musicBrainzLookup) + "\n";
     text += "steam_sound_effects=" + std::to_string(s.steamSoundEffects) + "\n";
+    text += "ask_uninstalled_games=" + std::to_string(s.askRemoveUninstalledGames) + "\n";
     const online::Settings& net = online::Config();
     text += "online_covers_deezer=" + std::to_string(net.covers[0]) + "\nonline_covers_itunes=" +
             std::to_string(net.covers[1]) + "\nonline_covers_musicbrainz=" + std::to_string(net.covers[2]) +
@@ -528,6 +565,27 @@ void SaveSettings() {
     text += "layout_revision=2\n";
     text += "layout_hints=" + std::to_string(s.defaultLayout.hints) + "\n";
     text += "layout_hidden=" + std::to_string(s.defaultLayout.hiddenParts) + "\n";
+    text += "layout_side_width=" + std::to_string(s.defaultLayout.sideWidth) + "\n";
+    text += "layout_pad=" + std::to_string(s.defaultLayout.pad) + "\n";
+    text += "layout_bar=" + std::to_string(s.layoutBar) + "\n";
+    text += "quick_bar=" + std::to_string(s.quickBar) + "\n";
+    if (!s.quickBarItems.empty()) text += "quick_bar_items=" + s.quickBarItems + "\n";
+    text += "album_sort=" + std::to_string((int)s.albumSort) + "\n";
+    text += "quick_filters=" + std::to_string(s.quickFilters) + "\n";
+    auto writeCustom = [&](bool dark, const char* pfx) {
+        const ThemeCustomColors& c = CustomThemeColors(dark);
+        auto emit = [&](const char* name, Rgb rgb) {
+            if (rgb == kNoRgb) return;
+            char hex[16];
+            snprintf(hex, sizeof(hex), "#%06X", (unsigned)(rgb & 0xFFFFFFu));
+            text += std::string(pfx) + name + "=" + hex + "\n";
+        };
+        emit("accent", c.accent); emit("bg", c.bg); emit("surface", c.surface); emit("surface2", c.surface2);
+        emit("border", c.border); emit("text", c.text); emit("sub", c.sub); emit("select", c.select);
+        emit("playing", c.playing);
+    };
+    writeCustom(false, "theme_light_");
+    writeCustom(true, "theme_dark_");
     for (int i = 0; i < ui::kSavedLayouts; ++i)
         if (!s.savedLayouts[i].empty()) text += "layout_saved" + std::to_string(i + 1) + "=" + s.savedLayouts[i] + "\n";
     text += "points_chip=" + std::to_string(s.defaultLayout.points) + "\n";
@@ -596,7 +654,9 @@ void SaveSettings() {
             "\nloudness_compensation=" + std::to_string(s.loudnessComp) + "\nnight_mode=" + std::to_string(s.nightMode) +
             "\nloops=" + std::to_string(s.loops) + "\n";
     text += "volume_curve=" + std::to_string(s.volumeCurve) + "\nsoftware_volume=" + std::to_string(s.softwareVolume) +
+            "\nvolume_wedge=" + std::to_string(s.volumeWedge) + "\nbattery_status=" + std::to_string(s.batteryStatus) +
             "\ncrossfade=" + std::to_string(s.crossfade) + "\ncrossfade_albums=" + std::to_string(s.crossfadeAlbums) +
+            "\nfollow_ups=" + std::to_string(s.followUps) +
             "\ncover_gap=" + std::to_string(s.coverGap) + "\n";
     text += "bitcrush=" + std::to_string(s.bitcrush.enabled) + "\nbitcrush_bits=" + std::to_string(s.bitcrush.bits) +
             "\nbitcrush_rate=" + std::to_string(BitcrushRateIndex(s.bitcrush.rate)) +

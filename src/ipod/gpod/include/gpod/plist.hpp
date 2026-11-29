@@ -17,7 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
+#include "gpod/path.hpp"
 #include <map>
 #include <memory>
 #include <span>
@@ -110,11 +110,11 @@ private:
 // Parse either dialect, choosing from the "bplist00" signature.
 [[nodiscard]] Value parse(std::span<const std::uint8_t> data);
 
-[[nodiscard]] Value parse_file(const std::filesystem::path& path);
+[[nodiscard]] Value parse_file(const gpod::fs::path& path);
 
 // Non-throwing parse used when reading device files that may be absent or
 // damaged.  Returns false when the file cannot be read or does not parse.
-[[nodiscard]] bool try_parse_file(const std::filesystem::path& path, Value& out) noexcept;
+[[nodiscard]] bool try_parse_file(const gpod::fs::path& path, Value& out) noexcept;
 
 }  // namespace gpod::plist
 

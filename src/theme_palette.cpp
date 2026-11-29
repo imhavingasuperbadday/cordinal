@@ -141,7 +141,7 @@ const Palette& CustomPalette(bool dark) {
     if (c.sub != kNoRgb) out.sub = c.sub;
     if (c.accent != kNoRgb) {
         out.accent = c.accent;
-        out.accent2 = BlendRgb(c.accent, dark ? 0xFFFFFF : 0xFFFFFF, dark ? 0.25 : 0.18);
+        out.accent2 = BlendRgb(c.accent, dark ? 0xFFFFFF : 0x000000, dark ? 0.25 : 0.18);
         if (c.playing == kNoRgb) out.playing = c.accent;
         if (c.select == kNoRgb) out.select = BlendRgb(out.bg, c.accent, dark ? 0.28 : 0.16);
     }

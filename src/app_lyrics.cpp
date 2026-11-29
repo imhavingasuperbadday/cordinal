@@ -258,6 +258,7 @@ void PaintContent(HDC mem, RECT rc) {
     FillSolid(mem, {pad, HeaderHeight() - 1, rc.right - pad, HeaderHeight()}, Ref(P().border));
 
     RECT body{0, HeaderHeight(), rc.right, rc.bottom};
+    const int savedClip = SaveDC(mem);
     IntersectClipRect(mem, body.left, body.top, body.right, body.bottom);
     if (p.lines.empty()) {
         const wchar_t* hint = g.playing == kNone ? L"Lyrics of the playing song show here."
@@ -289,6 +290,7 @@ void PaintContent(HDC mem, RECT rc) {
             DrawTextW(mem, text.c_str(), -1, &from, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | (p.synced ? DT_CENTER : DT_LEFT));
         }
     }
+    if (savedClip) RestoreDC(mem, savedClip);
     SelectObject(mem, old);
 }
 
@@ -383,7 +385,7 @@ void CreateLyricsPanel(HWND parent) {
 }
 
 bool LyricsPanelShown() { return p.hwnd && p.shown; }
-int LyricsPanelWidth() { return LyricsPanelShown() ? S(300) : 0; }
+int LyricsPanelWidth() { return LyricsPanelShown() ? S(std::clamp(g.layout.sideWidth, 180, 480)) : 0; }
 
 void ToggleLyricsPanel() {
     p.shown = !p.shown;

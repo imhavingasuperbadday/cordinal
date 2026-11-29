@@ -4,6 +4,7 @@
 // re-CRCing the audio pages after it. Both commit atomically through FileRewrite (tagwriter.h).
 #include "tagwriter.h"
 
+#include "audio_packets.h"
 #include "library.h"
 #include "tags.h"
 
@@ -82,7 +83,10 @@ bool EditComments(sv old, const TagEdit& e, bool inlineCover, bool opus, std::st
     auto valueOf = [&](std::initializer_list<const char*> keys) -> std::string {
         for (auto& entry : entries)
             for (const char* k : keys)
-                if (key(entry) == k) return entry.substr(entry.find('=') + 1);
+                if (key(entry) == k) {
+                    size_t eq = entry.find('=');
+                    return eq == std::string::npos ? std::string() : entry.substr(eq + 1);
+                }
         return {};
     };
     auto drop = [&](std::initializer_list<const char*> keys) {
@@ -246,19 +250,7 @@ bool WriteFlac(const std::wstring& path, const TagEdit& e, std::wstring& error) 
 // Ogg's CRC-32 variant (poly 0x04C11DB7, no input/output reflection, init 0). Every page stores
 // one over its entire body, header and all, so any page whose bytes change must be re-CRCed.
 uint32_t OggCrc(sv data) {
-    static uint32_t table[256];
-    static bool init = [] {
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t r = i << 24;
-            for (int k = 0; k < 8; ++k) r = r & 0x80000000u ? (r << 1) ^ 0x04C11DB7u : r << 1;
-            table[i] = r;
-        }
-        return true;
-    }();
-    (void)init;
-    uint32_t crc = 0;
-    for (unsigned char c : data) crc = (crc << 8) ^ table[((crc >> 24) ^ c) & 0xFF];
-    return crc;
+    return nativeaudio::OggCrc(reinterpret_cast<const uint8_t*>(data.data()), data.size());
 }
 
 struct OggPage {

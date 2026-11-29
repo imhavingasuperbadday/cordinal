@@ -44,11 +44,12 @@ size_t CoverBudget() {
 
 // Evicts least-recently-used covers until both the byte budget and the hard entry count are met.
 void TrimCovers() {
-    while (!v.lru.empty() && (v.bitmapBytes > CoverBudget() || v.bitmaps.size() > ViewMemoryBudget(512))) {
-        auto it = v.bitmaps.find(v.lru.back());
-        v.bitmapBytes -= it->second.bytes;
-        v.bitmaps.erase(it);
-        v.lru.pop_back();
+    while (!v.bitmaps.empty() && (v.bitmapBytes > CoverBudget() || v.bitmaps.size() > ViewMemoryBudget(512))) {
+        auto victim = v.bitmaps.begin();
+        for (auto it = std::next(victim); it != v.bitmaps.end(); ++it)
+            if (it->second.used < victim->second.used) victim = it;
+        v.bitmapBytes -= victim->second.bytes;
+        v.bitmaps.erase(victim);
     }
 }
 
@@ -67,10 +68,9 @@ ID2D1Bitmap* Cover(const Album& a, int size) {
         // A null entry means "no art" for now, not forever: the album may gain a cover while
         // cordinal runs, and its audio file's time doesn't change when that happens.
         if (it->second.bmp || GetTickCount64() - it->second.missAt < 15000) {
-            v.lru.splice(v.lru.begin(), v.lru, it->second.lru);
+            it->second.used = ++v.useTick;
             return it->second.bmp.Get();
         }
-        v.lru.erase(it->second.lru);
         v.bitmaps.erase(it);
     }
     v.loader.Request(a.coverKey, g_lib.Path(id), size);
@@ -95,11 +95,9 @@ void OnThumb(ThumbResult* r) {
     auto old = v.bitmaps.find(key);
     if (old != v.bitmaps.end()) {
         v.bitmapBytes -= old->second.bytes;
-        v.lru.erase(old->second.lru);
     }
-    v.lru.push_front(key);
     double hue = bmp ? CoverHue((const uint8_t*)r->image.pixels.data(), r->image.pixels.size(), true) : -1;
-    v.bitmaps[key] = {bmp, v.lru.begin(), bytes, bmp ? 0 : GetTickCount64(), hue};  // null caches "no art" briefly
+    v.bitmaps[key] = {bmp, ++v.useTick, bytes, bmp ? 0 : GetTickCount64(), hue};  // null caches "no art" briefly
     v.bitmapBytes += bytes;
     TrimCovers();
     if (bmp) InvalidateRect(v.hwnd, nullptr, FALSE);
@@ -124,7 +122,6 @@ Rgb PanelSurface(const Album& a, float width) {
 // size or DPI changes, or the view is hidden.
 void DropBitmaps() {
     v.bitmaps.clear();
-    v.lru.clear();
     v.bitmapBytes = 0;
     v.loader.DropPending();
 }
@@ -284,6 +281,17 @@ const std::wstring& AlbumSubtitle(const Album& a, bool year) {
         s += std::to_wstring(a.editions);
         s += L" editions";
     }
+    if (a.codec != Codec::Unknown) {
+        if (const wchar_t* cn = CodecName(a.codec); cn && *cn) {
+            s += L"  \x2022  ";
+            s += cn;
+        }
+    }
+    if (a.totalPlays > 0) {
+        s += L"  \x2022  ";
+        s += std::to_wstring(a.totalPlays);
+        s += a.totalPlays == 1 ? L" play" : L" plays";
+    }
     return s;
 }
 
@@ -298,7 +306,13 @@ D2D1_RECT_F PanelRow(const Album& a, D2D1_RECT_F area, int t) {
 }
 
 D2D1_RECT_F PanelArea(const Item& it) {
-    return {Margin() + F(28), it.rc.top + F(84), PanelRight(it.rc.right), it.rc.bottom - F(20)};
+    return {Margin() + F(28), it.rc.top + F(114), PanelRight(it.rc.right), it.rc.bottom - F(20)};
+}
+D2D1_RECT_F PanelActionRect(const Item& it, int action) {
+    static constexpr int kWidths[kPanelActions] = {60, 78, 64, 68};
+    float x = Margin() + F(28);
+    for (int i = 0; i < action; ++i) x += F(kWidths[i] + 6);
+    return {x, it.rc.top + F(78), x + F(kWidths[action]), it.rc.top + F(102)};
 }
 // The square play button in the corner of a tile's cover.
 D2D1_RECT_F PlayButton(const Item& it) {
@@ -417,6 +431,19 @@ void DrawItem(const Item& it, int index) {
                 Text(label, v.fSmall.Get(), {chip.left + F(8), chip.top, chip.right - F(6), chip.bottom}, Col(P().text));
             }
             Text(AlbumSubtitle(a), v.fText.Get(), subtitle, Col(P().sub));
+            static const wchar_t* const kActionLabels[kPanelActions] = {L"\x25B6 Play", L"Play next", L"Queue", L"Shuffle"};
+            for (int act = 0; act < kPanelActions; ++act) {
+                D2D1_RECT_F ar = PanelActionRect(it, act);
+                if (ar.right > right) break;
+                const bool actHot = hover && v.hoverAction == act;
+                const bool primary = act == 0;
+                Rgb fill = primary ? P().accent : actHot ? P().hover : P().surface2;
+                Rgb fg = primary ? TextOn(fill) : P().text;
+                Fill(ar, Col(fill));
+                v.brush->SetColor(Col(primary ? P().accent : P().border));
+                v.rt->DrawRectangle(ar, v.brush.Get(), 1.0f);
+                Text(kActionLabels[act], v.fSmall.Get(), {ar.left + F(8), ar.top, ar.right - F(4), ar.bottom}, Col(fg));
+            }
             D2D1_RECT_F area = PanelArea(it);
             for (int t = 0; t < (int)a.trackCount; ++t) {
                 D2D1_RECT_F row = PanelRow(a, area, t);

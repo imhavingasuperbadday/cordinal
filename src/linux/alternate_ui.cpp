@@ -694,7 +694,8 @@ bool DrawAlternate(const Palette& p) {
         }
     }
     double duration = TrackDuration(), position = g.playing == kNone ? 0 : g.engine.Position();
-    DrawSlider(L.volume, g.settings.volume, g.settings.softwareVolume, L.volume.In(g_mouseX, g_mouseY), p);
+    DrawSlider(L.volume, g.settings.volume, g.settings.softwareVolume, L.volume.In(g_mouseX, g_mouseY), p, false, 0,
+               g.settings.volumeWedge);
     DrawSlider(L.seek, duration > 0 ? position / duration : 0, duration > 0, L.seek.In(g_mouseX, g_mouseY), p);
     return true;
 }

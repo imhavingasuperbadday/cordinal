@@ -119,12 +119,7 @@ void ApplyHelpers() {
             s.visualizers.push_back({i, v});
     }
     SetActiveHelpers(std::move(active));
-    if (!g.hwnd) return;
-    HMENU old = MainMenuBar();
-    ReplaceMenuBar(BuildMenu());
-    if (old) DestroyMenu(old);
-    if (g.accel) DestroyAcceleratorTable(g.accel);
-    g.accel = BuildAccelerators();  // a pack's key may name a helper's tool
+    RebuildMenuBar();  // with the accelerators: a pack's key may name a helper's tool
 }
 
 // Reads the helpers folder; returns how many helpers it holds that earlier runs had not seen. A

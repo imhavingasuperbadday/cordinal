@@ -11,15 +11,22 @@
 #include "coverupload.h"
 #include "discord.h"
 #include "listenbrainz.h"
+#include "memory_report.h"
 #include "peaks.h"
 #include "smtc.h"
 #include "steam.h"
+
+#include <utility>
 
 namespace app {
 
 namespace {
 
 bool g_smtc = false;       // the system media controls work; otherwise media keys are hotkeys
+bool g_smtcTried = false;  // the controls are started with the first track (EnsureMediaControls)
+// The media-key hotkeys and the ids the window's WM_HOTKEY handler switches on (app_window.cpp).
+constexpr std::pair<int, UINT> kMediaKeys[] = {{1, VK_MEDIA_PLAY_PAUSE}, {2, VK_MEDIA_NEXT_TRACK},
+                                               {3, VK_MEDIA_PREV_TRACK}, {4, VK_MEDIA_STOP}};
 TrackId g_smtcTrack = kNone;
 unsigned long long g_scrobbleToken = 0;
 uint32_t g_scrobbleStarted = 0;
@@ -582,20 +589,30 @@ void EnsureExplorerMenu() {
 // Crash dumps go in the local cache: they are machine-specific, not part of the user's data.
 void InstallCrashReports() { InstallCrashHandler(LocalCacheDir(L"crashes")); }
 
-// Startup: system media controls (falling back to media-key hotkeys), scrobbling, peaks and the
-// repeat count, then the one-time crash notice and Steam soundtrack offer.
+// The system media controls (the flyout, the lock screen and the media keys routed through them)
+// activate Windows' WinRT media stack, which holds about 0.4 MB of private pages and heap in every
+// session whether or not anything plays (docs/memory.md, "Media controls started with the first
+// track"). They start with the first track that has something to report. Until then the media-key
+// hotkeys registered at startup handle the same keys, and WM_APPCOMMAND still does when the window
+// has the focus, so nothing is lost: before the first track the flyout had nothing to show.
+void EnsureMediaControls() {
+    if (g_smtcTried) return;
+    g_smtcTried = true;
+    g_smtc = smtc::Init(g.hwnd, WM_APP_SMTC);
+    ReportMediaControls(g_smtc);
+    if (!g_smtc) return;  // older systems keep the hotkeys, as before
+    for (const auto& key : kMediaKeys) UnregisterHotKey(g.hwnd, key.first);
+}
+
+// Startup: media keys (the controls themselves start with the first track), scrobbling, peaks and
+// the repeat count, then the one-time crash notice and Steam soundtrack offer.
 void InitPlatform(HWND hwnd) {
-    g_smtc = smtc::Init(hwnd, WM_APP_SMTC);
+    for (const auto& key : kMediaKeys) RegisterHotKey(hwnd, key.first, MOD_NOREPEAT, key.second);
+    ReportMediaControls(false);
     EnsureExplorerMenu();  // the folder verbs follow the preference and this build's path
     wchar_t nowPlaying[MAX_PATH * 4];
     DWORD n = GetEnvironmentVariableW(L"CORDINAL_NOWPLAYING", nowPlaying, (DWORD)std::size(nowPlaying));
     if (n && n < std::size(nowPlaying)) g_nowPlayingFile = nowPlaying;
-    if (!g_smtc) {  // older systems: media keys as global hotkeys, as before
-        RegisterHotKey(hwnd, 1, MOD_NOREPEAT, VK_MEDIA_PLAY_PAUSE);
-        RegisterHotKey(hwnd, 2, MOD_NOREPEAT, VK_MEDIA_NEXT_TRACK);
-        RegisterHotKey(hwnd, 3, MOD_NOREPEAT, VK_MEDIA_PREV_TRACK);
-        RegisterHotKey(hwnd, 4, MOD_NOREPEAT, VK_MEDIA_STOP);
-    }
     listenbrainz::Start(g.dataDir, hwnd, WM_APP_LISTENBRAINZ);
     StartPeaks(hwnd, WM_APP_PEAKS, LocalCacheDir(L"peaks"));
     std::wstring dump;
@@ -611,7 +628,7 @@ void InitPlatform(HWND hwnd) {
 void ShutdownPlatform() {
     if (g_smtc) smtc::Shutdown();
     g_smtc = false;
-    for (int i = 1; i <= 4; ++i) UnregisterHotKey(g.hwnd, i);
+    for (const auto& key : kMediaKeys) UnregisterHotKey(g.hwnd, key.first);
     if (!g_nowPlayingFile.empty()) {  // tells the bridge cordinal has closed
         DeleteFileW(g_nowPlayingFile.c_str());
         DeleteFileW((g_nowPlayingFile + L".cover").c_str());
@@ -715,6 +732,7 @@ void PlatformTrackChanged() {
         std::wstring currentStation = RadioStationName(), currentTitle = RadioSongTitle();
         if (g_smtcTrack != kNone - 1 || station != currentStation || title != currentTitle) {
             station = std::move(currentStation); title = std::move(currentTitle);
+            EnsureMediaControls();
             if (g_smtc) smtc::SetMetadata(title.empty() ? station : title, title.empty() ? L"" : station, L"", {});
         }
         g_smtcTrack = kNone - 1;
@@ -728,6 +746,7 @@ void PlatformTrackChanged() {
     const Track& t = g_lib[g.playing];
     // The cover is the now-playing pane's decoded copy, re-encoded small by the art worker. Until it
     // arrives the flyout shows none, and PlatformArtChanged adds it.
+    EnsureMediaControls();
     if (g_smtc)
         smtc::SetMetadata(t.title ? g_lib.Str(t.title) : StemOf(g_lib.Str(t.file)), g_lib.Str(t.artist ? t.artist : t.albumArtist),
                           g_lib.Str(t.album), g.artFor == g.playing ? g.artJpeg : std::string());

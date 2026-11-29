@@ -30,11 +30,14 @@ chunk table, the extent table and the chunks' raw packed streams. A relocated `.
 refer to initially empty native-image memory. Non-RCDATA payloads remain file-backed and unchanged.
 `CDPW` provides a 4096-byte state page and one 32768-byte probability workspace per chunk. A small
 `.reloc` describes the packed TLS directory's VA fields. The packed overlay is copied verbatim.
-The packed import directory names one existing function from each native dependency, so Windows
-loads those modules before TLS dispatch. The IAT directory covers exactly those thunks: without it,
-Windows makes the whole section holding them writable while it binds them, and every page of
-`CDP1` becomes private memory instead of staying shared with the file. The stub itself references no imports. With an importless
-input, an ntdll dependency keeps DLL TLS initialization active; ntdll is already in every process.
+The packed import directory starts with the loader's own documented `kernel32.dll` imports and adds
+one existing function from each remaining native dependency, so Windows loads those modules and binds
+the loader's IAT before TLS dispatch. The IAT directory covers exactly the bound `FirstThunk` arrays
+(with read-only `OriginalFirstThunk` arrays preceding them): without it, Windows makes the whole
+section holding them writable while it binds them, and every page of `CDP1` becomes private memory
+instead of staying shared with the file. The loader image itself has no imports, CRT, heap, base
+relocations, writable globals or executable stack; the packer writes the bound stub IAT's RVA into
+`cdp_anchor`.
 
 The stream framing fixes lc=3, lp=0, pb=2, a dictionary at least as large as the expanded memory image,
 and a mandatory end marker. The raw stream must consume its entire declared input, produce its
@@ -51,8 +54,8 @@ embedded data; subtraction with the identical scan is an exact inverse. Non-exec
 is untouched. File-backed visible resource payloads are zeroed in the compressed memory image
 and restored from `.rsrc` after decoding. An Adler-32 covers the transformed memory image.
 
-The loader finds its configuration by RIP-relative addressing. It obtains ntdll routines from
-the already-loaded module list; the stub has no import table, CRT, heap or executable stack.
+The loader finds its configuration and bound `kernel32.dll` IAT through `cdp_anchor` by RIP-relative
+addressing; it does not walk the PEB, hash export tables or patch `ntdll`.
 It expands into writable non-executable pages, checks framing/checksum, reverses the filter,
 copies resources, applies native relocations, resolves native imports and restores the OS TLS
 index. It applies each native section's recorded permissions, leaving gaps read-only, and flushes
@@ -89,15 +92,15 @@ reverses one extent at a time and the full-file hash proves every boundary.
 The loader checks every chunk's input checksum at start-up, so damage anywhere in the stream
 terminates the process before native code runs, and checks the output checksum when it decodes the
 chunk. Images of 1 MiB or more get four chunks decoded at start-up, balanced by each region's
-compressed size. The entry point starts one thread per chunk, up to `PEB::NumberOfProcessors`, with
-`RtlCreateUserThread`; every thread, the entry thread included, takes chunks through an atomic
-counter, each with its own workspace slot, and the entry thread waits for the others before
+compressed size. The entry point starts one thread per chunk, up to the processor count from
+`GetSystemInfo`, with `CreateThread`; every thread, the entry thread included, takes chunks through
+an atomic counter, each with its own workspace slot, and the entry thread waits for the others before
 restoring linkage. A thread that cannot be created leaves its chunks to the rest. Worker threads run
-only loader code and end with `RtlExitUserThread`; their attach and detach reach the TLS callback
-while initialization is still in progress, so no native callback sees them. The entry point then
-runs the native process-attach TLS callbacks with the recorded argument, before the native entry
-point. A DLL decodes its chunks in turn in its process-attach TLS callback, as in version 1, and
-never carries cold chunks (below).
+only loader code and return normally; their attach and detach reach the TLS callback while
+initialization is still in progress, so no native callback sees them. The entry point then runs the
+native process-attach TLS callbacks with the recorded argument, before the native entry point. A DLL
+decodes its chunks in turn in its process-attach TLS callback, as in version 1, and never carries
+cold chunks (below).
 
 ## Zero pages
 
@@ -132,13 +135,10 @@ before any native code runs. The handler decodes the chunk on its first page tou
 or an instruction fetch, before any other handler in the process sees the fault, and returns
 continue-execution. One cold chunk decodes or is evicted at a time behind a lock; a thread that
 faults on a chunk another is decoding waits and runs again. A write to a decoded chunk is a real
-fault, since code is never writable, and is passed on. Decoding copies whole pages, so the process's
-other threads are suspended across the copy: none can execute a half-written page or read one as
-data. A thread suspended inside a system call finishes that call first, so no lock it holds can
-block the copy. The thread handles carry `THREAD_SUSPEND_RESUME` and `THREAD_GET_CONTEXT`; until
-version 4 they carried only the query right, every suspension failed and no thread was stopped.
-The chunk's pages are committed read-write for the copy and then made execute-read, so W^X holds
-throughout, and the instruction cache is flushed before the threads resume.
+fault, since code is never writable, and is passed on. The chunk's pages are committed read-write
+for the copy (so DEP/NX still faults any concurrent execution attempt onto the cold lock), then made
+execute-read and flushed before the chunk is marked decoded, so W^X holds throughout and no threads
+are suspended.
 
 The loader allocates a scratch buffer for a chunk's output, scatters its extents from that buffer
 and releases it; the decode API itself still allocates nothing. A lazy chunk applies the DIR64
@@ -154,45 +154,39 @@ otherwise the same image.
 An image is detached when it has cold code, or when the packer is asked to (`--detach`, which
 cordinal's test companion uses so its self-test runs on this layout); `Header::flags & detached`
 says so, and a DLL never is. A detached packed image has no `CDP0`: `CDPX` starts at RVA 4096, and
-the packed sections keep none of the native RVAs. Its exception directory is empty. When the packed
-image is smaller than the native one, a read-only uninitialized `CDPZ` section pads it to the native
-size, which costs no commit, and RCDATA entries point there, so they read as zeros from the file as
-they read from `CDP0` before. Windows writes the TLS index into the state page (`State::tls_slot`).
+the packed sections keep none of the native RVAs. Its exception directory is empty. If the image has
+RCDATA resources, a read-only uninitialized `CDPZ` section spans the largest RCDATA payload so those
+entries stay inside the packed image bounds and read as zeros from the file, costing no commit.
+Windows writes the TLS index into the state page (`State::tls_slot`).
 
 Written image pages cannot be given back: `VirtualFree` refuses image memory, and `MEM_RESET`,
 `DiscardVirtualMemory` and `OfferVirtualMemory` return `ERROR_USER_MAPPED_FILE`. So the loader
-restores a detached image into private memory instead. It reserves an address range as large as
-the packed image or the native one, whichever is larger, wherever Windows places it (the image is
-relocated there with its DIR64 fixups), commits the native headers, every eager extent and the zero
-pages, and leaves cold extents reserved. The packed image stays mapped and untouched: `CDP1` and
-`.rsrc` remain shared with the file.
+restores a detached image into private memory instead. It reserves the native image size wherever
+Windows places it (the image is relocated there with its DIR64 fixups), commits the native headers,
+every eager extent and the zero pages, and leaves cold extents reserved. The packed image stays
+mapped and untouched: `CDP1` and `.rsrc` remain shared with the file.
 
-Native code then has to find itself as the program. `PEB::ImageBaseAddress` (what
-`GetModuleHandle(nullptr)` and `FindResource(nullptr, ...)` read) is set to the native image. The
-program's loader entry (`LDR_DATA_TABLE_ENTRY`, first in load order) gets the native base and entry
-point, and is moved in ntdll's base-address tree with `RtlRbRemoveNode` and `RtlRbInsertNodeEx`, so
-`GetModuleFileName` of the module handle works; its size stays the packed image's, which the
-reservation covers. The native image is added to ntdll's inverted function table: that table, not
-the loader entry and not `RtlAddFunctionTable`, is what `RtlPcToFileHeader` searches, and C++
-`throw` and `GetModuleHandleEx(FROM_ADDRESS)` depend on it. Without that entry every C++ exception
-from private memory ends in a fast fail. These are undocumented structures. The loader finds each
-by its contents (the tree by its root and minimum in ntdll's `.data`, the table by the packed
-image's own entry in `.mrdata`, which it makes writable only for the insertion and bumps the
-table's epoch around), checks their shape before writing, holds the loader lock with every other
-thread suspended while it writes, and afterwards checks that `RtlPcToFileHeader` names the native
-image. Anything unexpected terminates the process before native code runs.
+Rather than mutating `PEB::ImageBaseAddress`, `LDR_DATA_TABLE_ENTRY`, `ntdll`'s module tree or
+write-protected `.mrdata` (which depends on undocumented internals and triggers Windows Defender's
+behavioral defense-evasion heuristics), the loader keeps Windows' process and `ntdll` structures
+completely untouched. Unwind metadata is registered through documented `RtlAddFunctionTable`, and
+when binding the native image's own IAT, the loader wraps `RtlPcToFileHeader`, `GetModuleHandle*`,
+`GetModuleHandleEx*`, `GetModuleFileName*`, `FindResource*`, `LoadResource` and `SizeofResource`
+so the native image's own module-identity, C++ exception (`_CxxThrowException` / `__CxxFrameHandler*`
+in static `libvcruntime`) and RCDATA resource lookups resolve to the native base while `GetModuleFileName`
+of the native handle forwards to the real packed module in `LDR`.
 
-Windows built the static TLS template, and every thread's block so far, from the packed TLS
-directory, with pointers relocated for the packed image. Each DIR64 fixup inside the native template
-is moved by the distance between the two images, first in the packed template (so new threads copy
-the right values) and then in every existing thread's block that still holds the old value.
+Windows built the static TLS template, and the main thread's block, from the packed TLS directory,
+with pointers relocated for the packed image. Before any native code or thread runs, each DIR64
+fixup inside the native template is moved by the distance between the two images, in the packed
+template (so every thread created later copies the right values) and in the main thread's block.
 
 A decoded cold chunk can be decommitted again, and then faults back and decodes again, the same
 bytes with the same fixups. Its pages leave the working set and the commit charge at once, with no
-pagefile write. The loader evicts under the cold lock with the other threads suspended and their
-contexts read: it keeps a chunk any thread is executing in, or that its caller returns into. A
-thread whose return address lies in an evicted chunk needs nothing: returning faults the chunk back.
-Two things evict:
+pagefile write. The loader clears the chunk's decoded flag before calling `VirtualFree(MEM_DECOMMIT)`
+under the cold lock without suspending other threads: a thread whose instruction or return address
+lies in an evicted chunk faults it straight back in and continues cleanly. Eviction never drops the
+chunk its own caller returns into. Two things evict:
 
 - **The program**, through the hook. A native image may hold one `Hook` (`src/format.h`) in
   writable data, which the packer finds by its 16-byte magic (`Header::hook_rva`) and the loader
@@ -210,7 +204,7 @@ and its static TLS on a new thread. With one cold chunk per page it checks a nev
 `MEM_RESERVE` and not resident; that a call decodes it execute-read; that an eviction makes it
 `MEM_RESERVE` again and lowers both the private working set and the commit charge by at least its
 size; that the next call decodes it a second time; that a thread blocked inside a cold function
-returns through its evicted page; that the eviction suspended that thread; and the cap's order.
+returns through its evicted page; and the cap's order.
 
 Metadata layouts are declared in `src/format.h`; the packer writes every field explicitly and
 the loader checks the version, extents and checksum before using them. `CDP1` is deliberately

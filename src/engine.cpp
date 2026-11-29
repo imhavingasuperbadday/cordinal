@@ -60,6 +60,7 @@ struct Command {
     bool paused = false;  // Play: open the track without starting the output
     unsigned long long after = 0;
     double seconds = 0;
+    unsigned newRate = 0;
 };
 
 // What a PlayItem plays: its file, limited to its range or else looped by the file's loop points
@@ -377,7 +378,12 @@ struct Engine::Impl {
         // A re-open the output did on its own (a new default device, or a DSD stream the device
         // dropped) comes back through Reopen, which re-opens the track at the heard position.
         if (!out.Start([this](float* samples, size_t n, unsigned long long& pos) { return Render(samples, n, pos); },
-                       [this](unsigned newRate) { rate = newRate; Enqueue({Command::Reopen}); }, error)) {
+                       [this](unsigned newRate) {
+                           Command c{Command::Reopen};
+                           c.newRate = newRate;
+                           Enqueue(std::move(c));
+                       },
+                       error)) {
             out.Stop();
             return false;
         }
@@ -476,6 +482,7 @@ struct Engine::Impl {
         const bool paused = pauseReq.load();
         size_t n = 0;
         bool bits = false;  // this block carried DSD payload: no processing may touch it
+        bool quiet = false;
         {
             std::lock_guard<std::mutex> lock(ringMx);
             unsigned long long segEnd = 0;
@@ -562,9 +569,24 @@ struct Engine::Impl {
                 ++n;
             }
             sourcePos = readPos;
+            quiet = ramp <= 0.0f;  // faded out (paused, seeking, idle) before this block
         }
         if (bits) return n;  // a DSD stream: no EQ, effects, limiter, clipping or scope may touch it
-        const bool quiet = ramp <= 0.0f;  // faded out (paused, seeking, idle) before this block
+        // Replace any non-finite sample from a damaged decoder with 0.0f before recursive DSP state
+        // sees it; every finite sample stays bit-identical.
+        {
+            const __m128 absMask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+            const __m128 inf = _mm_set1_ps(std::numeric_limits<float>::infinity());
+            size_t i = 0;
+            const size_t total = frames * 2;
+            for (; i + 4 <= total; i += 4) {
+                __m128 v = _mm_loadu_ps(dst + i);
+                __m128 finite = _mm_cmplt_ps(_mm_and_ps(v, absMask), inf);
+                _mm_storeu_ps(dst + i, _mm_and_ps(v, finite));
+            }
+            for (; i < total; ++i)
+                if (!std::isfinite(dst[i])) dst[i] = 0.0f;
+        }
         eq.Process(dst, frames);
         eqActive = eq.Active();
         if (fxRate != rate.load()) {
@@ -618,18 +640,20 @@ struct Engine::Impl {
             lastOut[0] = dst[frames * 2 - 2];
             lastOut[1] = dst[frames * 2 - 1];
         }
-        if (scopeOn.load(std::memory_order_relaxed) && !scope.empty() && scopeMx.try_lock()) {
-            const size_t capacity = scope.size() / 2;
-            if (scopeRate != rate.load()) {
-                std::fill(scope.begin(), scope.end(), 0.0f);
-                scopeAt = 0;
-                scopeRate = rate.load();
-            }
-            const float unit = vol > 0.01f ? 1.0f / vol : 1.0f;
-            for (size_t i = frames > capacity ? frames - capacity : 0; i < frames; ++i) {
-                scope[scopeAt * 2] = dst[i * 2] * unit;
-                scope[scopeAt * 2 + 1] = dst[i * 2 + 1] * unit;
-                if (++scopeAt == capacity) scopeAt = 0;
+        if (scopeOn.load(std::memory_order_acquire) && scopeMx.try_lock()) {
+            if (!scope.empty()) {
+                const size_t capacity = scope.size() / 2;
+                if (scopeRate != rate.load()) {
+                    std::fill(scope.begin(), scope.end(), 0.0f);
+                    scopeAt = 0;
+                    scopeRate = rate.load();
+                }
+                const float unit = vol > 0.01f ? 1.0f / vol : 1.0f;
+                for (size_t i = frames > capacity ? frames - capacity : 0; i < frames; ++i) {
+                    scope[scopeAt * 2] = dst[i * 2] * unit;
+                    scope[scopeAt * 2 + 1] = dst[i * 2 + 1] * unit;
+                    if (++scopeAt == capacity) scopeAt = 0;
+                }
             }
             scopeMx.unlock();
         }
@@ -758,7 +782,9 @@ struct Engine::Impl {
 
     size_t RingSpace() const {
         std::lock_guard<std::mutex> lock(ringMx);
-        return cap - cap / 3 - (size_t)(writePos - readPos);
+        const size_t limit = cap - cap / 3;
+        const size_t used = (size_t)(writePos - readPos);
+        return used >= limit ? 0 : limit - used;
     }
 
     // Drops the buffered audio. The device isn't flushed: what it has queued was rendered before
@@ -965,11 +991,6 @@ struct Engine::Impl {
         decodedTo = std::max(0.0, start);
         curDsd = dsd;
         unsigned inRate = dec->Rate();
-        // The mix starts before the old resampler's last samples come out, so they fade with the tail.
-        if (crossfade) {
-            xf.state = CrossfadeTail::Mixing;
-            xf.at = 0;
-        }
         if (flush) {
             if (dsd != DsdTransport::None) {
                 // The DSD request already put the device at the payload's frame rate. Leaving a
@@ -986,7 +1007,9 @@ struct Engine::Impl {
             }
         }
         if (flush || Effective(inRate) != rs.InRate() || tempoReq.load() != stretch.Tempo()) {
-            if (!flush) WriteTail();  // finish the previous track's tail at its own rate
+            // Finish the previous track's resampler tail into the held crossfade tail (if any)
+            // before switching to Mixing with the incoming track's gain ratio.
+            if (!flush) WriteTail();
             InitRates(inRate);
         }
         estimator.reset();
@@ -1008,6 +1031,8 @@ struct Engine::Impl {
             unsigned long long pos = crossfade ? writePos : writePos + (unsigned long long)std::llround(PendingOutput());
             if (crossfade) {
                 const float before = markers.empty() ? gain : markers.back().gain;
+                xf.state = CrossfadeTail::Mixing;
+                xf.at = 0;
                 xf.ratio = gain > 1e-6f ? before / gain : 1.0f;
                 xf.markerPos = pos;
             }
@@ -1040,7 +1065,7 @@ struct Engine::Impl {
         else if (m.duration > 0) seconds = std::min(seconds, std::max(0.0, m.duration - 0.05));
         seconds = std::max(0.0, seconds);
         Hold hold(*this);
-        if (!dec || m.token != curItem.token || changed) {
+        if (!dec || m.token != curItem.token || changed || (m.dsd != DsdTransport::None) != DsdItem(m.item)) {
             OpenTrack(m.item, seconds, true);
             return;
         }
@@ -1179,13 +1204,18 @@ struct Engine::Impl {
                 break;
             case Command::Reopen: {  // the output's rate changed, or it lost DSD
                 havePendingNext = false;
+                // Compute the heard position at the old rate before adopting the new device rate.
                 double pos = Position();
                 Marker m;
                 bool any = false;
                 {
                     std::lock_guard<std::mutex> lock(ringMx);
-                    if (const Marker* a = MarkerAt(out.PlayedPosition())) { m = *a; any = true; }
+                    const Marker* a = MarkerAt(out.PlayedPosition());
+                    if (!a && !markers.empty()) a = &markers.front();
+                    if (a) { m = *a; any = true; }
                 }
+                if (c.newRate) rate = c.newRate;
+                Hold hold(*this);
                 AllocateRing();
                 rs = Resampler{};
                 eqDirty = true;
@@ -1219,7 +1249,12 @@ struct Engine::Impl {
         } else if (!out.Paused()) {
             ULONGLONG t = GetTickCount64();
             if (!silentSince) silentSince = t;
-            else if (t - silentSince >= 250) out.SetPaused(true);
+            else if (t - silentSince >= 250) {
+                // Match SetPaused's lock order so a concurrent resume cannot be overwritten.
+                std::lock_guard<std::mutex> outputLock(outputMx);
+                std::lock_guard<std::mutex> cmdLock(cmdMx);
+                if (idle || pauseReq.load()) out.SetPaused(true);
+            }
         }
         unsigned long long played = out.PlayedPosition(), write, now = 0;
         {
@@ -1561,8 +1596,16 @@ void Engine::Shutdown() {
     d.curItem = d.nextItem = d.waitingItem = PlayItem{};
     d.curDsd = d.waitDsd = DsdTransport::None;
     d.waitDsdRate = 0;
+    d.idle = true;
+    d.drained = false;
+    d.endedPosted = false;
+    d.audible = 0;
+    d.decodingToken = 0;
+    d.stretch.Reset();
+    d.xf.Reset();
     std::vector<float>().swap(d.readBuf);
     std::vector<float>().swap(d.rsOut);
+    std::vector<float>().swap(d.tsOut);
     d.rs = Resampler{};
     {
         std::lock_guard<std::mutex> lock(d.ringMx);
@@ -1570,6 +1613,7 @@ void Engine::Shutdown() {
         d.cap = 0;
         d.markers.clear();
         d.gains.clear();
+        d.estimates.clear();
         d.readPos = d.writePos;
     }
     { std::lock_guard<std::mutex> lock(d.cmdMx); d.cmds.clear(); }
@@ -1860,29 +1904,42 @@ bool Engine::WaveformBands(float* energy, size_t buckets) const {
     std::fill_n(energy, buckets * kMoodBands, 0.0f);
     Impl& d = *impl_;
     if (d.out.Dsd() != DsdTransport::None) return false;  // DSD payload would read as noise
-    std::lock_guard<std::mutex> lock(d.ringMx);
-    unsigned rate = d.rate.load();
-    if (!rate || !d.cap || !d.writePos) return false;
-    uint64_t end = std::min(d.out.PlayedPosition(), d.writePos);
-    uint64_t frames = std::max(1u, rate / 4), first = end > frames ? end - frames : 0;
-    uint64_t oldest = std::max<uint64_t>(d.waveStart, d.writePos > d.cap ? d.writePos - d.cap : 0);
-    first = std::max(first, oldest);
-    if (end <= first) return false;
-    // One bucket's frames at a time, contiguous in the ring, through one split that runs on across
-    // the window so the filters stay settled.
+    // Copy the analysis window out under ringMx so the IIR filter pass never holds the audio lock.
+    unsigned rate = 0;
+    uint64_t end = 0, frames = 0, first = 0;
+    std::vector<float> window;
+    {
+        std::lock_guard<std::mutex> lock(d.ringMx);
+        rate = d.rate.load();
+        if (!rate || !d.cap || !d.writePos) return false;
+        end = std::min(d.out.PlayedPosition(), d.writePos);
+        frames = std::max(1u, rate / 4);
+        first = end > frames ? end - frames : 0;
+        const uint64_t oldest = std::max<uint64_t>(d.waveStart, d.writePos > d.cap ? d.writePos - d.cap : 0);
+        first = std::max(first, oldest);
+        if (end <= first) return false;
+        const size_t total = (size_t)(end - first);
+        window.resize(total * 2);
+        size_t dstAt = 0;
+        for (uint64_t at = first; at < end;) {
+            const size_t slot = (size_t)(at % d.cap);
+            const size_t count = (size_t)std::min<uint64_t>(end - at, d.cap - slot);
+            memcpy(window.data() + dstAt * 2, d.ring.data() + slot * 2, count * 2 * sizeof(float));
+            dstAt += count;
+            at += count;
+        }
+    }
+    // One bucket's frames at a time, through one split that runs on across the window so the filters
+    // stay settled.
     MoodSplit split;
     split.Begin(rate);
+    const int64_t base = (int64_t)end - (int64_t)frames;  // before the track's start early on
     for (size_t b = 0; b < buckets; ++b) {
-        const int64_t base = (int64_t)end - (int64_t)frames;  // before the track's start early on
         uint64_t from = (uint64_t)std::max<int64_t>((int64_t)first, base + (int64_t)(frames * b / buckets));
         uint64_t to = (uint64_t)std::max<int64_t>((int64_t)from, base + (int64_t)(frames * (b + 1) / buckets));
         if (to <= from) continue;
         double sums[kMoodBands] = {};
-        for (uint64_t at = from; at < to;) {
-            size_t slot = (size_t)(at % d.cap), count = (size_t)std::min<uint64_t>(to - at, d.cap - slot);
-            split.Add(d.ring.data() + slot * 2, count, sums);
-            at += count;
-        }
+        split.Add(window.data() + (size_t)(from - first) * 2, (size_t)(to - from), sums);
         for (int band = 0; band < kMoodBands; ++band) energy[b * kMoodBands + band] = (float)(sums[band] / (to - from));
     }
     return true;

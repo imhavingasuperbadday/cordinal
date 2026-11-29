@@ -462,6 +462,28 @@ void TestWebAway(const std::wstring& scratch) {
               web::UnmapPort(nullptr, gateway, 443) &&
               router.actions == std::vector<std::string>{"GetExternalIPAddress", "AddPortMapping", "AddPortMapping", "DeletePortMapping"},
               L"a router that keeps only permanent mappings gets one, and it is removed again");
+
+        // Regression checks: UPnP SUBSCRIBE/UNSUBSCRIBE method lengths, >4 KB form bodies, XML
+        // control-char/surrogate safety, and strict JSON number/surrogate parsing.
+        {
+            web::Request subReq, unsubReq;
+            size_t need = 0;
+            bool subOk = web::ParseRequest("SUBSCRIBE /upnp/cd/events HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n", subReq, need) &&
+                         subReq.method == "SUBSCRIBE";
+            bool unsubOk = web::ParseRequest("UNSUBSCRIBE /upnp/cd/events HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n", unsubReq, need) &&
+                           unsubReq.method == "UNSUBSCRIBE";
+            std::map<std::string, std::string> bigForm;
+            std::string bigVal(5000, 'a');
+            bool bigOk = web::ParseQuery("k=" + bigVal, bigForm) && bigForm["k"].size() == 5000;
+            std::string xmlEsc = web::XmlEscape(std::string("a") + '\x01' + '\x08' + "b<c>");
+            std::string xmlUn = web::XmlUnescape("&#xD800;&#65;");
+            web::JsonValue jv;
+            bool badNum = !web::ParseJson("{\"x\":1true}", jv) && !web::ParseJson("{\"x\":0null}", jv);
+            bool badSurr = !web::ParseJson("\"\\uD800\"", jv) && !web::ParseJson("\"\\uDC00\"", jv);
+            Check(subOk && unsubOk && bigOk && xmlEsc == "ab&lt;c&gt;" && xmlUn == "&#xD800;A" && badNum && badSurr,
+                  L"HTTP/XML/JSON parser regressions (sub=%d unsub=%d big=%d xml=%hs un=%hs num=%d surr=%d)",
+                  subOk, unsubOk, bigOk, xmlEsc.c_str(), xmlUn.c_str(), badNum, badSurr);
+        }
     }
     {
         testlog::Group group(L"certificates from an ACME authority");
@@ -657,8 +679,10 @@ void TestWeb(const std::wstring& scratch) {
         web::Request r; size_t needed = 0;
         batch.Next(L"query text is decoded as UTF-8, ambiguous framing, encoded paths and embedded NULs are "
                    L"refused, and JSON escapes tag control characters");
-        Check(ParseRequest("GET /api/v1/catalog?q=%E9%9B%AA HTTP/1.1\r\nHost: localhost\r\n\r\n", r, needed) &&
-              r.query["q"] == "雪", L"query text is decoded as UTF-8");
+        Check(ParseRequest("GET /api/v1/catalog?q=%E9%9B%AA HTTP/1.1\r\nHost: localhost\r\n"
+                           "Accept: */*\r\nAccept: audio/*\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n", r, needed) &&
+              r.query["q"] == "雪" && r.headers["accept"] == "*/*, audio/*" && r.headers["cookie"] == "a=1; b=2",
+              L"query text is decoded as UTF-8 and repeated non-framing headers join cleanly");
         Check(!ParseRequest("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\na", r, needed) &&
               !ParseRequest("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n", r, needed) &&
               !ParseRequest("GET /%2e%2e/x HTTP/1.1\r\nHost: a\r\n\r\n", r, needed) &&
@@ -840,6 +864,22 @@ void TestWeb(const std::wstring& scratch) {
         Check(longTrack.error.empty() && longTrack.size == 44 + 3600ull * 48000 * 4 &&
               !ReadMedia(std::move(longTrack), 44, 512).empty(),
               L"long decoded tracks use bounded WAV windows and seek without decoding preceding hours");
+        // A decoder whose Read() ends slightly earlier than Duration() still fulfills WAV and AAC lengths.
+        class ShortTrack : public Decoder {
+            uint64_t at_ = 0;
+        public:
+            size_t Read(float* out, size_t frames) override {
+                frames = (size_t)std::min<uint64_t>(frames, 48000 - 12 - at_);
+                for (size_t i = 0; i < frames * 2; ++i) out[i] = .1f;
+                at_ += frames; return frames;
+            }
+            bool Seek(double seconds) override { at_ = (uint64_t)std::llround(seconds * 48000); return true; }
+            double Duration() const override { return 1.0; }
+            unsigned Rate() const override { return 48000; }
+        };
+        auto shortTrack = WaveMedia(std::make_shared<ShortTrack>(), 0, cancel);
+        Check(shortTrack.error.empty() && ReadMedia(std::move(shortTrack), 0, SIZE_MAX).size() == 44 + 48000 * 4,
+              L"WAV streams zero-pad the tail when a decoder finishes slightly before its reported duration");
         DeleteFileW((scratch + L"\\web-audio.cue").c_str());
     }
     {
@@ -1080,8 +1120,18 @@ void TestWeb(const std::wstring& scratch) {
               Request(port, L"/api/v1/audio?id=fixture-track&format=aac&bitrate=0", nullptr, cookie).status == 400 &&
               Request(port, L"/api/v1/audio?id=fixture-track&format=aac&bitrate=128oops", nullptr, cookie).status == 400,
               L"HTTP offers both compressed modes and refuses malformed or unsupported bitrate requests");
-        Check(Request(port, L"/api/v1/state", nullptr, cookie).body.find("\"dataSaver\":true") != std::string::npos,
-              L"the browser can discover the host's compressed streaming option");
+        auto stateReply = Request(port, L"/api/v1/state", nullptr, cookie);
+        size_t mediaAt = stateReply.body.find("\"media\":\"");
+        std::string mediaToken = mediaAt == std::string::npos ? "" :
+            stateReply.body.substr(mediaAt + 9, stateReply.body.find('"', mediaAt + 9) - (mediaAt + 9));
+        auto tokenAudio = Request(port, L"/api/v1/audio?id=fixture-track&token=" + FromUtf8(mediaToken),
+                                  nullptr, {}, L"Range: bytes=0-1\r\n");
+        Check(stateReply.body.find("\"dataSaver\":true") != std::string::npos &&
+              stateReply.headers.find("SameSite=Lax") != std::string::npos &&
+              mediaToken.size() == 32 && tokenAudio.status == 206 && tokenAudio.body == original.substr(0, 2) &&
+              tokenAudio.headers.find("Cache-Control: private, no-cache") != std::string::npos &&
+              Request(port, L"/api/v1/catalog?token=" + FromUtf8(mediaToken)).status == 401,
+              L"the browser discovers data saver and a per-device audio token for cookie-less media clients");
         Check(Request(port, L"/api/v1/audio?id=fixture-track&format=aac", nullptr, cookie,
                       L"Range: bytes=9999999-\r\n").status == 416 &&
               Request(port, L"/api/v1/audio?id=fixture-track", nullptr, cookie,

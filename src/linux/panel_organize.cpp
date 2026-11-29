@@ -2,6 +2,7 @@
 // app_organize.cpp and app_copy.cpp: a destination and a naming pattern with a preview of every file, the
 // work itself done by organize_run.cpp and copy_run.cpp.
 #include "panels_internal.h"
+#include "steam.h"
 
 #include <optional>
 #include <sys/statvfs.h>
@@ -530,8 +531,7 @@ void OpenOrganize(std::vector<TrackId> ids) {
     g_org = OrganizePanel{};
     g_org.ids = std::move(ids);
     g_org.root.text = !g.settings.organizeFolder.empty() ? g.settings.organizeFolder
-                      : g.settings.folders.empty()       ? std::wstring()
-                                                         : g.settings.folders[0];
+                                                         : FirstSaveFolder(g.settings.folders);
     g_org.pattern.text = g.settings.organizePattern.empty() ? std::wstring(kDefaultOrganizePattern) : g.settings.organizePattern;
     Replan();
     g_kind = Kind::Organize;

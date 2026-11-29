@@ -389,6 +389,29 @@ void TestId3ReadPaths(const std::wstring& scratch) {
     }
     Check(paths.Passed(), L"ID3v2 reads the same tags and cover whether the tag is read whole or streamed%ls",
           paths.failed.c_str());
+    // Crafted RF64 ds64 chunk with data size near UINT64_MAX must break out instead of looping forever.
+    {
+        std::string rf64("RF64\xFF\xFF\xFF\xFFWAVE", 12);
+        rf64 += std::string("ds64\x1C\0\0\0", 8);
+        rf64.append(8, '\xFF');  // riffSize
+        rf64 += std::string("\xF8\xFF\xFF\xFF\xFF\xFF\xFF\xFF", 8);  // dataSize near UINT64_MAX
+        rf64.append(12, '\0');
+        rf64 += std::string("data\xFF\xFF\xFF\xFF", 8);
+        const std::wstring rf64Path = scratch + L"\\crafted-rf64.wav";
+        WriteTestBytes(rf64Path, rf64);
+        TagData t;
+        const bool ok = !ReadTags(rf64Path, t);
+        // Non-finite / out-of-range TBPM must not produce UB or garbage BPM.
+        std::string badBpmFrames = frame("TBPM", std::string("\0" "1e20", 5));
+        const uint32_t bn = (uint32_t)badBpmFrames.size();
+        std::string badBpmTag = std::string("ID3\x03\0\0", 6);
+        for (int shift : {21, 14, 7, 0}) badBpmTag += (char)(bn >> shift & 127);
+        const std::wstring bpmPath = scratch + L"\\bad-bpm.mp3";
+        WriteTestBytes(bpmPath, badBpmTag + badBpmFrames + audio);
+        TagData bt;
+        ReadTags(bpmPath, bt);
+        Check(ok && bt.bpm == 0, L"crafted RF64 ds64 terminates cleanly and out-of-range TBPM is ignored");
+    }
 }
 
 // ReplayGain tags across FLAC/MP3/Ogg (+ Opus's native R128), then an export round trip on copies:
@@ -503,6 +526,42 @@ void TestSteam(const std::wstring& scratch) {
     Check(ParseSteamLibraryFolders("\"libraryfolders\" { }").empty() && ParseSteamLibraryFolders("").empty() &&
               ParseSteamLibraryFolders("\"libraryfolders\" { \"0\" { \"path\" \"C:\\\\Dangling").size() == 1,
           L"STEAM vdf empty and truncated input do not crash");
+
+    // Downloads once landed inside a game install because it was the first library folder; Steam
+    // folders are read for music but never saved into.
+    const std::wstring gameAudio = L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Costume Quest\\Win\\Audio";
+    Check(IsSteamFolder(gameAudio) && IsSteamFolder(L"D:\\SteamLibrary\\SteamApps\\music") &&
+              IsSteamFolder(L"/home/me/.local/share/Steam/steamapps/common/Game") &&
+              !IsSteamFolder(L"C:\\Users\\me\\Music") && !IsSteamFolder(L"D:\\steamapps-backup\\Music") &&
+              !IsSteamFolder(L"D:\\My steamapps"),
+          L"STEAM folders inside steamapps are recognised, look-alike names are not");
+    Check(FirstSaveFolder({gameAudio, L"D:\\SteamLibrary\\steamapps\\music", L"C:\\Users\\me\\Music"}) ==
+                  L"C:\\Users\\me\\Music" &&
+              FirstSaveFolder({L"E:\\Rips", L"C:\\Users\\me\\Music"}) == L"E:\\Rips" &&
+              FirstSaveFolder({gameAudio}).empty() && FirstSaveFolder({}).empty(),
+          L"STEAM saved music goes to the first library folder outside Steam, or nowhere");
+
+    // An uninstalled game's library folder was reported like an unplugged drive, with no offer to
+    // remove it. Only a game whose install folder is gone while steamapps remains counts.
+    Check(SteamGameFolder(gameAudio) == L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Costume Quest" &&
+              SteamGameFolder(L"D:\\SteamLibrary\\SteamApps\\music\\Some OST\\FLAC") ==
+                  L"D:\\SteamLibrary\\SteamApps\\music\\Some OST" &&
+              SteamGameFolder(L"/home/me/.steam/steamapps/common/Game/mus") == L"/home/me/.steam/steamapps/common/Game" &&
+              SteamGameFolder(L"D:\\SteamLibrary\\steamapps\\common").empty() &&
+              SteamGameFolder(L"C:\\Users\\me\\Music\\common\\x").empty(),
+          L"STEAM a folder's game install is the folder under steamapps\\common or steamapps\\music");
+    const std::wstring steamLib = scratch + L"\\steam-uninstall", common = steamLib + L"\\steamapps\\common";
+    CreateDirectoryW(steamLib.c_str(), nullptr);
+    CreateDirectoryW((steamLib + L"\\steamapps").c_str(), nullptr);
+    CreateDirectoryW(common.c_str(), nullptr);
+    CreateDirectoryW((common + L"\\Installed").c_str(), nullptr);
+    Check(Ready(GetFileAttributesW((common + L"\\Installed").c_str()) != INVALID_FILE_ATTRIBUTES,
+                L"a synthetic Steam library is prepared") &&
+              SteamGameUninstalled(common + L"\\Removed\\mus") && SteamGameUninstalled(common + L"\\Removed") &&
+              !SteamGameUninstalled(common + L"\\Installed\\mus") &&
+              !SteamGameUninstalled(scratch + L"\\unplugged-drive\\steamapps\\common\\Game\\mus") &&
+              !SteamGameUninstalled(scratch + L"\\not-steam\\Game\\mus"),
+          L"STEAM a game counts as uninstalled only when its folder is gone and its Steam library is not");
 
     auto music = FindSteamMusicFolders();
     if (g_log) fwprintf(g_log, L"STEAM music folders on this machine: %zu%ls\n", music.size(),
@@ -669,7 +728,7 @@ void TestCrashDump(const std::wstring& scratch) {
 void TestListenBrainz(const std::wstring& scratch) {
     using namespace listenbrainz;
     const std::string info = "\"media_player\":\"cordinal\",\"submission_client\":\"cordinal\","
-                             "\"submission_client_version\":\"0.1.19\"";
+                             "\"submission_client_version\":\"0.1.20\"";
 
     Listen a;
     a.listenedAt = 1700000000;

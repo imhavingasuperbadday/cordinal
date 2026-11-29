@@ -17,8 +17,8 @@ public:
     AacLcEncoder(const AacLcEncoder&) = delete;
     AacLcEncoder& operator=(const AacLcEncoder&) = delete;
 
-    // sample_rate: 32000, 44100 or 48000. channels: 1 or 2.
-    // bitrate is the target ADTS payload rate in kbit/s.
+    // sample_rate: 24000, 32000, 44100 or 48000. channels: 1 or 2.
+    // bitrate is the target payload rate in kbit/s.
     bool Open(int sample_rate, int channels, int bitrate);
     bool Ready() const { return ready_; }
     int SamplesPerFrame() const { return 1024; }
@@ -30,8 +30,18 @@ public:
     // call; the first two calls emit the codec's priming frames.
     bool Encode(const float* const* channel_data, std::vector<uint8_t>& frame);
 
+    // Encodes one 1024-sample block as a raw AAC access unit (no ADTS header),
+    // optionally embedding an ID_FIL extension payload (e.g. SBR/PS) before ID_END.
+    bool EncodeRaw(const float* const* channel_data, const uint8_t* ext_payload, size_t ext_bytes,
+                   std::vector<uint8_t>& raw_frame);
+
     // Emits the final three frames after the last input block. Call exactly once.
     void Flush(std::vector<std::vector<uint8_t>>& frames);
+
+    // Emits one of the three tail frames (tail_index = 0, 1, 2) as a raw access unit
+    // with an optional ID_FIL extension payload.
+    bool FlushRawFrame(int tail_index, const uint8_t* ext_payload, size_t ext_bytes,
+                       std::vector<uint8_t>& raw_frame);
 
 private:
     struct Impl;

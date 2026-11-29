@@ -3,6 +3,7 @@
 // and for the mapping to the reference C implementation in itdb_playlist.c.
 
 #include "gpod/smartplaylist.hpp"
+#include "sort.h"
 
 #include <algorithm>
 #include <random>
@@ -226,10 +227,10 @@ void randomize(std::vector<Track*>& list, const RandomIndexFn& random_index) {
 void sort_selection(std::vector<Track*>& list, SmartPlaylistLimitSort sort,
                     const RandomIndexFn& random_index) {
     const auto less_by = [&list](auto compare) {
-        std::stable_sort(list.begin(), list.end(),
-                         [&compare](const Track* lhs, const Track* rhs) {
-                             return compare(*lhs, *rhs);
-                         });
+        SortObjects(list.begin(), list.end(),
+                    [&compare](const Track* lhs, const Track* rhs) {
+                        return compare(*lhs, *rhs);
+                    });
     };
     switch (sort) {
     case SmartPlaylistLimitSort::Random:

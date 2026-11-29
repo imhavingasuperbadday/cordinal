@@ -1,6 +1,7 @@
 // Finds songs and albums played a lot that have not been heard for longer than their play history
 // suggests (rediscover.h). One pass over the library groups tracks into albums; nothing is stored.
 #include "rediscover.h"
+#include "sort.h"
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -49,13 +50,14 @@ std::vector<Rediscovery> FindRediscoveries(const Library& lib, uint32_t now, siz
         double perTrack = (double)a.plays / a.ids.size();
         if (double score = Overdue(now, a.last, perTrack); score > 0) ranked.push_back({score, &a});
     }
-    std::ranges::sort(ranked, std::greater<>{}, &std::pair<double, const Group*>::first);
-    std::ranges::sort(songs, std::greater<>{});
+    SortObjects(ranked.begin(), ranked.end(),
+                [](const auto& a, const auto& b) { return a.first > b.first; });
+    SortObjects(songs.begin(), songs.end(), std::greater<>{});
     std::vector<Rediscovery> out;
     for (size_t i = 0; i < ranked.size() && i < albums; ++i) {
         Rediscovery r{ranked[i].second->ids, true, ranked[i].second->last,
                       (double)ranked[i].second->plays / ranked[i].second->ids.size()};
-        std::ranges::sort(r.tracks, [&](TrackId x, TrackId y) {
+        SortRecords(r.tracks.begin(), r.tracks.end(), [&](TrackId x, TrackId y) {
             const Track &a = lib[x], &b = lib[y];
             if (a.disc != b.disc) return a.disc < b.disc;
             if (a.trackNo != b.trackNo) return a.trackNo < b.trackNo;

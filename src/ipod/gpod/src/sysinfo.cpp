@@ -2,8 +2,6 @@
 
 #include <cstdio>
 #include <ctime>
-#include <fstream>
-#include <iterator>
 #include <optional>
 #include <span>
 #include <string>
@@ -31,13 +29,26 @@ namespace {
     return std::string(value.substr(begin, end - begin));
 }
 
-[[nodiscard]] bool read_whole_file(const std::filesystem::path& path, std::string& content) {
-    std::ifstream input(path, std::ios::binary);
+[[nodiscard]] bool read_whole_file(const gpod::fs::path& path, std::string& content) {
+#ifdef _WIN32
+    std::FILE* input = nullptr;
+    _wfopen_s(&input, path.c_str(), L"rb");
+#else
+    std::FILE* input = std::fopen(path.c_str(), "rb");
+#endif
     if (!input) {
         return false;
     }
-    content.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
-    return !input.bad();
+    content.clear();
+    char buf[4096];
+    for (;;) {
+        const std::size_t n = std::fread(buf, 1, sizeof(buf), input);
+        if (n > 0) content.append(buf, n);
+        if (n < sizeof(buf)) break;
+    }
+    const bool ok = !std::ferror(input);
+    std::fclose(input);
+    return ok;
 }
 
 // ---- SysInfoExtended field readers --------------------------------------
@@ -49,131 +60,12 @@ namespace {
 
 [[nodiscard]] std::int32_t int_field(const plist::Value& dict, std::string_view key) {
     const plist::Value* entry = dict.find(key);
-    // Upstream widened the 64-bit plist value into a gint; values outside that
-    // range only appear in corrupted files, so truncation is intentional.
     return entry == nullptr ? 0 : static_cast<std::int32_t>(entry->integer());
 }
 
 [[nodiscard]] bool bool_field(const plist::Value& dict, std::string_view key) {
     const plist::Value* entry = dict.find(key);
     return entry != nullptr && entry->boolean();
-}
-
-[[nodiscard]] double real_field(const plist::Value& dict, std::string_view key) {
-    const plist::Value* entry = dict.find(key);
-    return entry == nullptr ? 0.0 : entry->real();
-}
-
-// PixelFormat is a string holding the four-character format code as hex.
-// Returns false for formats the artwork writer cannot produce.
-[[nodiscard]] bool set_pixel_format(ArtworkFormat& format, const plist::Value& dict) {
-    const std::string_view code = dict.text_of("PixelFormat");
-    if (code == "32767579") {  // 2vuy
-        format.format = ThumbFormat::UyvyBE;
-    } else if (code == "42353635") {  // B565
-        format.format = ThumbFormat::Rgb565BE;
-    } else if (code == "4C353635") {  // L565
-        format.format = ThumbFormat::Rgb565LE;
-    } else if (code == "79343230") {  // y420
-        format.format = ThumbFormat::I420LE;
-    } else if (code == "4C353535") {  // L555
-        // iPods with a palette-based alpha channel ("PixelOrder") stored the
-        // same format id with a different byte order.
-        format.format = dict.contains("PixelOrder") ? ThumbFormat::RecRgb555LE
-                                                    : ThumbFormat::Rgb555LE;
-    } else {
-        return false;
-    }
-    return true;
-}
-
-void set_back_color(ArtworkFormat& format, const plist::Value& dict) {
-    const std::string_view text = dict.text_of("BackColor");
-    if (text.empty()) {
-        return;
-    }
-    std::uint32_t value = 0;
-    for (const char c : text) {
-        unsigned digit = 0;
-        if (c >= '0' && c <= '9') {
-            digit = static_cast<unsigned>(c - '0');
-        } else if (c >= 'a' && c <= 'f') {
-            digit = static_cast<unsigned>(10 + (c - 'a'));
-        } else if (c >= 'A' && c <= 'F') {
-            digit = static_cast<unsigned>(10 + (c - 'A'));
-        } else {
-            continue;  // ignore separators such as "0x"
-        }
-        value = (value << 4) | digit;
-    }
-    for (std::size_t index = format.back_color.size(); index > 0; --index) {
-        format.back_color[index - 1] = static_cast<std::uint8_t>(value & 0xFF);
-        value >>= 8;
-    }
-}
-
-[[nodiscard]] std::optional<ArtworkFormat> image_format(const plist::Value& dict) {
-    const plist::Value* pixel_format = dict.find("PixelFormat");
-    if (pixel_format == nullptr || !pixel_format->is_string()) {
-        // Formats without a pixel format are unusable for the artwork writer;
-        // libgpod dropped them as well.
-        return std::nullopt;
-    }
-    ArtworkFormat format;
-    if (!set_pixel_format(format, dict)) {
-        return std::nullopt;
-    }
-    set_back_color(format, dict);
-
-    format.format_id = int_field(dict, "FormatId");
-    format.display_width = int_field(dict, "DisplayWidth");
-    format.width = int_field(dict, "RenderWidth");
-    format.height = int_field(dict, "RenderHeight");
-    format.interlaced = bool_field(dict, "Interlaced");
-    format.crop = bool_field(dict, "Crop");
-    format.rotation = int_field(dict, "Rotation");
-    format.color_adjustment = int_field(dict, "ColorAdjustment");
-    format.gamma = real_field(dict, "GammaAdjustment");
-    format.associated_format = int_field(dict, "AssociatedFormat");
-    format.row_bytes_alignment = int_field(dict, "RowBytesAlignment");
-    if (format.row_bytes_alignment == 0 && bool_field(dict, "AlignRowBytes")) {
-        // The nano 3g only has AlignRowBytes, which means the same as a
-        // RowBytesAlignment of 4.
-        format.row_bytes_alignment = 4;
-    }
-    return format;
-}
-
-[[nodiscard]] std::vector<ArtworkFormat> formats_field(const plist::Value& dict,
-                                                       std::string_view key) {
-    std::vector<ArtworkFormat> formats;
-    const plist::Value* list = dict.find(key);
-    if (list == nullptr || !list->is_array()) {
-        return formats;
-    }
-    for (const plist::Value& entry : list->array()) {
-        if (!entry.is_dictionary()) {
-            // SysInfoExtended on the iPhone mixes <string> entries into the
-            // format lists.
-            continue;
-        }
-        std::optional<ArtworkFormat> format = image_format(entry);
-        if (format.has_value()) {
-            formats.push_back(*format);
-        }
-    }
-    return formats;
-}
-
-// "AlbumArt" replaced "AlbumArt2" on newer devices; the same applies to the
-// photo and chapter image lists.
-[[nodiscard]] std::vector<ArtworkFormat> formats_field_with_fallback(
-    const plist::Value& dict, std::string_view primary, std::string_view fallback) {
-    std::vector<ArtworkFormat> formats = formats_field(dict, primary);
-    if (formats.empty()) {
-        formats = formats_field(dict, fallback);
-    }
-    return formats;
 }
 
 }  // namespace
@@ -217,7 +109,7 @@ std::string format_sysinfo(const SysInfoMap& values) {
     return text;
 }
 
-SysInfoMap read_sysinfo(const std::filesystem::path& mountpoint) {
+SysInfoMap read_sysinfo(const gpod::fs::path& mountpoint) {
     if (mountpoint.empty()) {
         return {};
     }
@@ -228,13 +120,13 @@ SysInfoMap read_sysinfo(const std::filesystem::path& mountpoint) {
     return parse_sysinfo(content);
 }
 
-bool write_sysinfo(const std::filesystem::path& mountpoint, const SysInfoMap& values) {
+bool write_sysinfo(const gpod::fs::path& mountpoint, const SysInfoMap& values) {
     if (mountpoint.empty()) {
         return false;
     }
-    const std::filesystem::path directory = device_dir(mountpoint);
+    const gpod::fs::path directory = device_dir(mountpoint);
     std::error_code error;
-    if (!std::filesystem::is_directory(directory, error)) {
+    if (!gpod::fs::is_directory(directory, error)) {
         // libgpod deliberately does not create the device directory.
         return false;
     }
@@ -259,12 +151,6 @@ std::shared_ptr<SysInfoExtended> sysinfo_extended_from_plist(const plist::Value&
         fail(ErrorCode::Corrupt, "SysInfoExtended: root value is not a dictionary");
     }
     auto properties = std::make_shared<SysInfoExtended>();
-    properties->artwork_formats =
-        formats_field_with_fallback(root, "AlbumArt", "AlbumArt2");
-    properties->photo_formats =
-        formats_field_with_fallback(root, "ImageSpecifications", "ImageSpecifications2");
-    properties->chapter_image_formats =
-        formats_field_with_fallback(root, "ChapterImageSpecs", "ChapterImageSpecs2");
 
     properties->build_id = string_field(root, "BuildID");
     properties->connected_bus = string_field(root, "ConnectedBus");
@@ -322,13 +208,13 @@ std::shared_ptr<SysInfoExtended> parse_sysinfo_extended(std::string_view xml) {
 }
 
 std::shared_ptr<SysInfoExtended> read_sysinfo_extended(
-    const std::filesystem::path& mountpoint) {
+    const gpod::fs::path& mountpoint) {
     if (mountpoint.empty()) {
         return nullptr;
     }
-    const std::filesystem::path file = device_dir(mountpoint) / "SysInfoExtended";
+    const gpod::fs::path file = device_dir(mountpoint) / "SysInfoExtended";
     std::error_code error;
-    if (!std::filesystem::is_regular_file(file, error)) {
+    if (!gpod::fs::is_regular_file(file, error)) {
         return nullptr;
     }
     plist::Value value;
@@ -346,13 +232,13 @@ std::shared_ptr<SysInfoExtended> read_sysinfo_extended(
 // Device helpers
 // ---------------------------------------------------------------------------
 
-std::int32_t count_musicdirs(const std::filesystem::path& mountpoint) {
+std::int32_t count_musicdirs(const gpod::fs::path& mountpoint) {
     if (mountpoint.empty()) {
         return 0;
     }
-    const std::filesystem::path directory = music_dir(mountpoint);
+    const gpod::fs::path directory = music_dir(mountpoint);
     std::error_code error;
-    if (!std::filesystem::is_directory(directory, error)) {
+    if (!gpod::fs::is_directory(directory, error)) {
         return 0;
     }
     // libgpod counts the contiguous F00.. run and stops at the first gap, so a
@@ -361,7 +247,7 @@ std::int32_t count_musicdirs(const std::filesystem::path& mountpoint) {
     while (count < 100) {
         char name[8] = {};
         std::snprintf(name, sizeof name, "F%02d", count);
-        if (!std::filesystem::is_directory(directory / name, error)) {
+        if (!gpod::fs::is_directory(directory / name, error)) {
             break;
         }
         ++count;

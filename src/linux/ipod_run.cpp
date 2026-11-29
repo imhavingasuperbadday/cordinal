@@ -34,10 +34,6 @@ std::wstring Size(uint64_t bytes) {
     return text;
 }
 
-std::filesystem::path NativePath(const std::wstring& path) {
-    return std::filesystem::path(ToUtf8(path));
-}
-
 std::vector<ipod::SourceTrack> CaptureTracks() {
     std::vector<TrackId> ids = SelectedTracks();
     if (ids.empty()) ids = Active().items;
@@ -47,7 +43,7 @@ std::vector<ipod::SourceTrack> CaptureTracks() {
         if (!g_lib.Contains(id)) continue;
         const Track& track = g_lib[id];
         ipod::SourceTrack item;
-        item.path = NativePath(g_lib.Path(id));
+        item.path = g_lib.Path(id);
         item.title = ToUtf8(track.title ? g_lib.Str(track.title) : StemOf(g_lib.Str(track.file)));
         item.artist = ToUtf8(track.artist ? g_lib.Str(track.artist) : L"");
         item.album = ToUtf8(track.album ? g_lib.Str(track.album) : L"");
@@ -68,10 +64,7 @@ std::vector<ipod::SourceTrack> CaptureTracks() {
         item.rating = track.rating;
         item.missing = (track.flags & Track::kMissing) != 0;
         item.protectedFile = ipod::IsProtectedAudio(item.path);
-        std::string extension = item.path.extension().string();
-        std::transform(extension.begin(), extension.end(), extension.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        item.audiobook = extension == ".m4b";
+        item.audiobook = ExtOf(item.path) == L"m4b";
         tracks.push_back(std::move(item));
     }
     return tracks;
@@ -87,7 +80,7 @@ void BeginSync(ipod::Device device, bool initialize) {
     syncing = true;
     cancel = false;
     if (worker.joinable()) worker.join();
-    const std::wstring name = device.name.empty() ? FromUtf8(device.mountpoint.string()) : device.name;
+    const std::wstring name = device.name.empty() ? device.mountpoint : device.name;
     ShowMessage(L"Syncing " + std::to_wstring(tracks.size()) + L" songs to " + name + L"...");
     worker = std::thread([mount = device.mountpoint, options = ipod::SyncOptions{initialize}, tracks = std::move(tracks)]() mutable {
         auto* result = new ipod::SyncResult;
@@ -145,7 +138,7 @@ void StartIpodSync() {
     }
     std::vector<std::string> labels;
     for (const auto& device : detected) {
-        std::string label = ToUtf8(device.name) + "  " + device.mountpoint.string();
+        std::string label = ToUtf8(device.name) + "  " + ToUtf8(device.mountpoint);
         labels.push_back(std::move(label));
     }
     OpenChoice(100, 100, labels, 0, [](int index) {

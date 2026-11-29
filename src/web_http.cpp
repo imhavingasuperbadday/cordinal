@@ -104,13 +104,27 @@ bool ParseRange(std::string_view header, uint64_t size, ByteRange& range) {
     range.partial = true;
     return true;
 }
+bool ParseQuery(std::string_view text, std::map<std::string, std::string>& query) {
+    for (size_t at = 0; at < text.size();) {
+        size_t next = text.find('&', at);
+        if (next == text.npos) next = text.size();
+        std::string_view part(text.data() + at, next - at);
+        size_t eq = part.find('=');
+        std::string key, value;
+        if (!Decode(part.substr(0, eq), key) || !Decode(eq == part.npos ? "" : part.substr(eq + 1), value) ||
+            key.empty() || !query.emplace(key, value).second)
+            return false;
+        at = next + 1;
+    }
+    return true;
+}
 bool ParseRequest(std::string_view bytes, Request& r, size_t& required) {
     required = 0;
     size_t end = bytes.find("\r\n\r\n");
     if (end == bytes.npos) { required = bytes.size() + 1; return bytes.size() <= 16384; }
     if (end > 16384 || bytes.find('\0') != bytes.npos) return false;
     size_t line = bytes.find("\r\n"), a = bytes.find(' '), b = bytes.find(' ', a + 1);
-    if (a == bytes.npos || b == bytes.npos || b >= line || a > 8) return false;
+    if (a == bytes.npos || b == bytes.npos || b >= line || a == 0 || a > 16) return false;
     auto version = bytes.substr(b + 1, line - b - 1);
     if (version != "HTTP/1.1" && version != "HTTP/1.0") return false;
     r = {};
@@ -120,16 +134,7 @@ bool ParseRequest(std::string_view bytes, Request& r, size_t& required) {
     size_t query = r.target.find('?');
     r.path = r.target.substr(0, query);
     if (r.path.find('%') != r.path.npos || r.path.find("..") != r.path.npos) return false;
-    if (query != r.target.npos) {
-        for (size_t at = query + 1; at < r.target.size();) {
-            size_t next = r.target.find('&', at); if (next == r.target.npos) next = r.target.size();
-            std::string_view part(r.target.data() + at, next - at);
-            size_t eq = part.find('='); std::string key, value;
-            if (!Decode(part.substr(0, eq), key) || !Decode(eq == part.npos ? "" : part.substr(eq + 1), value) ||
-                key.empty() || !r.query.emplace(key, value).second) return false;
-            at = next + 1;
-        }
-    }
+    if (query != r.target.npos && !ParseQuery(std::string_view(r.target).substr(query + 1), r.query)) return false;
     for (size_t at = line + 2; at < end;) {
         size_t next = bytes.find("\r\n", at), colon = bytes.find(':', at);
         if (colon == bytes.npos || colon >= next || bytes[at] == ' ' || bytes[at] == '\t') return false;
@@ -139,7 +144,16 @@ bool ParseRequest(std::string_view bytes, Request& r, size_t& required) {
         while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
         while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.remove_suffix(1);
         for (unsigned char c : value) if (c < 32 && c != '\t') return false;
-        if (!r.headers.emplace(name, value).second) return false;
+        auto [it, inserted] = r.headers.emplace(name, value);
+        if (!inserted) {
+            if (name == "content-length" || name == "host" || name == "transfer-encoding" ||
+                name == "range" || name == "origin" || name == "sec-fetch-site")
+                return false;
+            if (!value.empty()) {
+                if (!it->second.empty()) it->second += (name == "cookie" ? "; " : ", ");
+                it->second.append(value.data(), value.size());
+            }
+        }
         at = next + 2;
     }
     if (!r.headers.count("host") || r.headers.count("transfer-encoding")) return false;
@@ -161,6 +175,7 @@ std::string Mime(const std::wstring& path, const std::string& codec) {
     if (ext == L"m4a" || ext == L"m4b" || ext == L"mp4")
         return codec == "ALAC" ? "audio/mp4; codecs=alac" : "audio/mp4; codecs=mp4a.40.2";
     if (ext == L"aac" || ext == L"adts") return "audio/aac";
+    if (ext == L"webm") return codec == "Vorbis" ? "audio/webm; codecs=vorbis" : "audio/webm; codecs=opus";
     return {};
 }
 std::string Themes(ThemeMode current, bool systemDark) {

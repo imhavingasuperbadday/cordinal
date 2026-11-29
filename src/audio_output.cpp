@@ -323,8 +323,15 @@ public:
         return r;
     }
     STDMETHODIMP OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
-        if (flow == eRender && role == eConsole) out_->DefaultDeviceChanged();
+        if (flow == eRender && role == eConsole) {
+            std::lock_guard<std::mutex> lock(mx_);
+            if (out_) out_->DefaultDeviceChanged();
+        }
         return S_OK;
+    }
+    void Detach() {
+        std::lock_guard<std::mutex> lock(mx_);
+        out_ = nullptr;
     }
     STDMETHODIMP OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
     STDMETHODIMP OnDeviceAdded(LPCWSTR) override { return S_OK; }
@@ -332,6 +339,7 @@ public:
     STDMETHODIMP OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
 
 private:
+    std::mutex mx_;
     AudioOutput* out_;
     LONG ref_ = 1;
 };
@@ -722,12 +730,22 @@ HRESULT OpenDevice(IMMDeviceEnumerator* enumerator, HANDLE event, OutputMode mod
 bool AudioOutput::Start(RenderFn render, ResetFn reset, std::wstring& error) {
     render_ = std::move(render);
     reset_ = std::move(reset);
+    {
+        std::lock_guard<std::mutex> lock(problemMx_);
+        ok_ = false;
+        error_.clear();
+    }
     event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     ready_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     rateDone_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     quit_ = false;
     thread_ = std::thread([this] { Run(); });
-    WaitForSingleObject(ready_, 5000);
+    if (WaitForSingleObject(ready_, 5000) != WAIT_OBJECT_0) {
+        Stop();
+        error = L"Audio output device timed out while starting.";
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(problemMx_);
     error = error_;
     return ok_;
 }
@@ -1034,7 +1052,11 @@ void AudioOutput::Run() {
     if (FAILED(hr)) {
         wchar_t buf[96];
         swprintf_s(buf, L"No audio output device (0x%08lX).", (unsigned long)hr);
-        error_ = buf;
+        {
+            std::lock_guard<std::mutex> lock(problemMx_);
+            ok_ = false;
+            error_ = buf;
+        }
         SetEvent(ready_);
         CoUninitialize();
         return;
@@ -1051,7 +1073,7 @@ void AudioOutput::Run() {
         dopMarker_ = kDopMarkerA;  // a new DoP stream starts its alternation afresh
         holding_ = true;
         waiting_ = false;
-        if (dev.dsd != DsdTransport::None && dev.client)
+        if (dev.client && (dev.upmix.count || dev.dsd != DsdTransport::None || dev.format != SampleFormat::Float32))
             convert.assign((size_t)dev.bufferFrames * 2, 0.0f);  // nothing to allocate on the render path
         if (dev.upmix.count) {
             if (!upmixer) upmixer = std::make_unique<Upmixer>();
@@ -1067,7 +1089,10 @@ void AudioOutput::Run() {
     auto* notifier = new DeviceNotifier(this);
     enumerator->RegisterEndpointNotificationCallback(notifier);
     rate_ = dev.FrameRate();
-    ok_ = true;
+    {
+        std::lock_guard<std::mutex> lock(problemMx_);
+        ok_ = true;
+    }
     SetEvent(ready_);
 
     // Map device frames back to source positions: one entry per write.
@@ -1203,22 +1228,28 @@ void AudioOutput::Run() {
             // The same ASIO driver is set up again in place (a new rate, a reset from its panel): loading
             // a driver can take far longer than restarting it.
             const std::wstring wantedDriver = AsioDriver();  // empty: whichever is installed first, as loaded
-            if (dev.asio && wantedMode_ == OutputMode::Asio &&
+            const unsigned dsdRate = wantedDsdRate_.load();
+            const bool wantDsd = dsdRate != 0;
+            const bool sameTransportClass = wantDsd == (wasDsd != DsdTransport::None);
+            if (dev.asio && wantedMode_ == OutputMode::Asio && sameTransportClass &&
                 (wantedDriver.empty() || !_wcsicmp(dev.asioName.c_str(), wantedDriver.c_str()))) {
                 std::wstring why;
                 asioClockReset = true;
                 // In DSD the driver's rate is the bit rate, or the DoP frame rate, not the PCM rate.
-                const AsioDsd asioDsd = wasDsd == DsdTransport::AsioNative ? AsioDsd::Native
-                                        : wasDsd == DsdTransport::Dop      ? AsioDsd::Dop
-                                                                           : AsioDsd::None;
+                const AsioDsd asioDsd = !wantDsd ? AsioDsd::None
+                                        : (wasDsd == DsdTransport::AsioNative || wantedDsdNative_.load()) ? AsioDsd::Native
+                                                                                                           : AsioDsd::Dop;
                 unsigned restartRate = wantedRate_.load();
-                const unsigned dsdRate = wantedDsdRate_.load();
                 if (asioDsd == AsioDsd::Native) restartRate = dsdRate;
                 else if (asioDsd == AsioDsd::Dop) restartRate = dsdRate / 16;
                 if (dev.asio->Restart(restartRate, asioDsd, why)) {
                     fresh = dev;
                     fresh.rate = dev.asio->Rate();
                     fresh.format = FormatForAsio(dev.asio->Type());
+                    fresh.dsdRate = wantDsd ? dsdRate : 0;
+                    fresh.dsd = asioDsd == AsioDsd::Native ? DsdTransport::AsioNative
+                                : asioDsd == AsioDsd::Dop  ? DsdTransport::Dop
+                                                           : DsdTransport::None;
                     problem = dev.asio->Problem();
                     opened = S_OK;
                 }
@@ -1256,6 +1287,7 @@ void AudioOutput::Run() {
     }
     if (running && dev.client) dev.client->Stop();
     enumerator->UnregisterEndpointNotificationCallback(notifier);
+    notifier->Detach();
     notifier->Release();
     dev = Device{};
     holding_ = false;

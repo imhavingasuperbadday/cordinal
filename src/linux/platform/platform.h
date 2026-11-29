@@ -41,6 +41,13 @@ public:
     virtual void Present(const SDL_Rect* rects, int count) = 0;  // null: everything
     // The next frame's pixels start as the last frame's, so it may redraw only part of the window.
     virtual bool FrameKept() { return true; }
+    // A part of the window drawn on its own, so the window's own pixels can be given back while
+    // only that part changes (SDL_BeginWindowPart). `slot` names the part (a few at most); `part`
+    // is the rectangle to draw, inside `want`. Until the next Present, Framebuffer gives the part's
+    // pixels and PartBounds its rectangle; Framebuffer may return null to skip the frame.
+    // False: draw the whole window instead.
+    virtual bool BeginPart(int, const SDL_Rect&, SDL_Rect&) { return false; }
+    virtual bool PartBounds(SDL_Rect&) { return false; }
     virtual void SetCursor(Cursor c) = 0;
     // `area` null: keep the last given caret rectangle. Only the focused text field's window
     // gets a real rectangle, so an input method places its candidate window at the caret.

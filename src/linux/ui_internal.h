@@ -47,8 +47,8 @@ inline constexpr double kTempos[] = {0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0};
 // --- geometry ------------------------------------------------------------------------------------
 // The window's parts, from DoLayout. The names follow ui::kLayout.
 struct Layout {
-    Rect player, upNext, menuBar, layoutBar, grip, buttons[6], elapsed, seek, remaining, speaker, volume, cover, title, subtitle, chip, lyrics;
-    Rect tabs, radioTab, search, viewRow, browser, splitter, list, header, rows, scrollbar, online, status, visuals[2];
+    Rect player, upNext, menuBar, layoutBar, quickBar, grip, buttons[6], elapsed, seek, remaining, speaker, volume, cover, title, subtitle, chip, lyrics;
+    Rect tabs, radioTab, search, viewRow, filterRow, browser, splitter, sideSplit, list, header, rows, scrollbar, online, status, visuals[2];
     Rect radioSaved, radioDiscover, radioGenre, radioCountry, radioState, radioSearch, radioGrid;
     std::vector<Rect> tabRects, barItems;
     std::vector<int> tabSlots;  // the playlist each of tabRects shows (TabSlots): auto-playlists can share one
@@ -59,7 +59,7 @@ extern Layout L;
 enum Button { kBtnPrev, kBtnPlay, kBtnNext, kBtnShuffle, kBtnRepeat, kBtnResume };
 
 // What the mouse is doing.
-enum class Drag { None, Seek, Volume, Dock, Scroll, ColumnEdge, ColumnPress, ColumnMove, Tracks, Splitter };
+enum class Drag { None, Seek, Volume, Dock, Scroll, ColumnEdge, ColumnPress, ColumnMove, Tracks, Splitter, SideSplit };
 extern uint64_t g_lastInput;
 extern Drag g_drag;
 extern int g_dragColumn;
@@ -120,6 +120,16 @@ struct Thumb {
 };
 inline constexpr size_t kThumbsKept = 600;
 extern uint64_t g_frame;
+// What the last whole frame drew that the clock moves (RenderClock): the playing row's underline,
+// and whether anything outside the status bar showed the playing time (a title-format field).
+struct PlayingStrip {
+    bool valid = false;
+    Rect row{};            // the playing row
+    SDL_Rect clip{};       // the list's clip while it was drawn
+    int drawn = 0;         // the underline's width in pixels
+};
+extern PlayingStrip g_playingStrip;
+extern bool g_noteTimeFields, g_timeFieldShown;
 extern std::unordered_map<uint64_t, Thumb> g_thumbs;
 extern size_t g_thumbBytes;  // the sum of every Thumb::bytes
 extern std::unordered_map<TrackId, uint64_t> g_thumbFor;  // requests in flight
@@ -149,7 +159,10 @@ enum Action {
     kCoverFile, kCoverPaste, kEditAlbumTags, kMissingInfo, kQueuePanel, kQueueEdit, kMakeAlbum, kTagAlbum, kTopBar,
     // The Layout menu (panel_setup.cpp RunLayoutAction): arg is the preset, saved slot, dock, size or row.
     kLayoutPreset, kLayoutBlank, kLayoutSave, kLayoutSaved, kLayoutForget, kLayoutDock, kLayoutWave, kLayoutWaveRow,
-    kLayoutPart, kLayoutBar, kColumnBrowser, kRipCd, kCancelRip, kOnlineAction, kSyncFolder,
+    kLayoutPart, kLayoutBar, kQuickBarToggle, kQuickBarEdit, kQuickBarWidget, kQuickBarTokenOp, kLayoutKeepDefault,
+    kAccentPreset, kResetCustomTheme, kAlbumSort, kQuickFilterToggle, kQuickFilterPick, kQueueSavePlaylist,
+    kPlayingShowArtist, kPlayingShowAlbum, kColumnBrowser, kRipCd, kCancelRip, kOnlineAction, kSyncFolder,
+    kFollowUp, kFollowUpClear,
 };
 extern std::function<void(int)> g_choicePick;  // the choice a panel's OpenChoice menu is for
 struct MenuItem {
@@ -259,12 +272,14 @@ extern SDL_Texture* g_cover;
 extern SDL_Texture* g_disc;
 extern TrackId g_coverFor, g_coverWanted;
 extern double g_coverHue;
-// g_cover's pixels as 0x00RRGGBB (empty without a cover), kept for the change to the next cover
-// (cover_fade.h), which DrawCoverFade in ui_draw.cpp runs as Windows' app_art.cpp does.
-extern std::vector<uint32_t> g_coverPixels;
+// g_cover's pixels as 0xAARRGGBB words, g_coverWidth by g_coverHeight (nullptr without a cover),
+// read by the change to the next cover (cover_fade.h), which DrawCoverFade in ui_draw.cpp runs as
+// Windows' app_art.cpp does. The texture is their only copy.
+const uint32_t* CoverPixels();
 extern int g_coverWidth, g_coverHeight;
 bool CoverFading();       // a change is waiting for the next cover or running: frames keep coming
 void ReleaseCoverFade();  // drops the change and its texture, as the renderer goes
+void ReleaseIdleCoverFade();  // a trim: the texture kept for the next change, unless one runs
 extern uint32_t g_lastRebuild;
 extern size_t g_sourceCount;  // active tab's tracks before the search
 extern std::vector<SearchSuggestion> g_searchSuggest;
@@ -349,20 +364,26 @@ void AcceptInbox(const std::vector<TrackId>& ids);
 void SetRating(const std::vector<TrackId>& ids, uint8_t rating);
 // The heart beside a track: all of `ids` become favorites, or stop being them when every one is.
 void ToggleFavorites(const std::vector<TrackId>& ids);
+// Always play after, as on Windows (app_playlists.cpp): the row menu's items, and their command (clear:
+// drop the one selected track's follow-up, else pair or unpair the selection).
+void AppendFollowUpItems(std::vector<MenuItem>& items, const std::vector<TrackId>& selected);
+void ApplyFollowUp(bool clear);
 void ExcludeFromLibrary(const std::vector<TrackId>& ids);
 void ConfirmExclude(bool confirm);
 std::vector<MenuItem> ReplayGainMenu();
 std::vector<MenuItem> PlaylistDestinations();
 bool CanvasHasFocusedEdition();
-std::vector<MenuItem> BarMenu(int m);
+std::vector<MenuItem> BarMenu(int m);      // what the bar shows: trimmed when Essentials menus are on
+std::vector<MenuItem> FullBarMenu(int m);  // every command, for the command palette
 // The Layout menu's own parts (panel_setup.cpp), which BarMenu puts together with the window's sizes:
 // Start from a preset, Start from a blank canvas and Save this layout; then Show, every part's check.
 std::vector<MenuItem> LayoutStartItems();
 std::vector<MenuItem> LayoutShowItems();
 void RunLayoutAction(int action, int arg);  // the kLayout* actions and kColumnBrowser
-extern bool g_layoutBar;
 void DrawLayoutBar(const Palette& p);
 bool LayoutBarMouseDown(float x, float y);
+void DrawQuickBar(const Palette& p);
+bool QuickBarMouseDown(float x, float y, uint8_t button);
 std::vector<int> BarMenus();
 float PopupItemHeight(const MenuItem& it);
 void OpenPopup(float x, float y, std::vector<MenuItem> items, bool submenu = false);
@@ -380,7 +401,7 @@ bool QueueWheel(float x, float y, float dy);
 int QueueDropSlot(float x, float y);
 void QueueDropEnd();
 bool QueueKey(const SDL_KeyboardEvent& e);
-void OpenQueueMenu(float x, float y, TrackId then);
+void OpenQueueMenu(float x, float y, TrackId then, bool after = false);
 void QueueEdit(int arg);
 bool QueueShown();
 void ToggleQueue();
@@ -440,7 +461,7 @@ void DrawMenuBar(const Palette& p);
 void DrawPopups(const Palette& p);
 void DrawBandButton(const Rect& r, Icon icon, const Palette& p, bool active = false, bool enabled = true);
 void DrawSlider(const Rect& r, double frac, bool enabled, bool hot, const Palette& p, bool vertical = false,
-                double notch = 0);
+                double notch = 0, bool wedge = false);
 bool PeakSource(TrackId id, std::wstring& path, double& start, double& end);
 bool RequestPeaks(TrackId id, Peaks& peaks, uint32_t& request);
 bool LiveWaveformShown();

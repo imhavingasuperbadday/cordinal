@@ -24,11 +24,13 @@ struct Budget {
     double memory;
 };
 constexpr Budget kBudgets[] = {
-    {L"empty", L"first start: no library, album view", 6.0},
-    {L"tracks", L"2,000-track library, track list", 5.5},
+    // Start-up states, measured after the media controls stopped starting with the window (November 24,
+    // 2026, docs/memory.md): 4.99, 4.66 and 7.50 to 7.72 MB, against 5.35, 5.05 and 8.14 before.
+    {L"empty", L"first start: no library, album view", 5.4},
+    {L"tracks", L"2,000-track library, track list", 5.1},
     // The album view idle and playing: 7.91 to 7.98 and 10.20 to 10.23 MB on November 16, 2026, once the
     // idle canvas trims WARP's working memory (soft_canvas.cpp); about 9.4 and 11.6 MB before.
-    {L"albums", L"2,000-track library, album view with covers", 8.75},
+    {L"albums", L"2,000-track library, album view with covers", 8.3},
     {L"playing", L"2,000-track library, album view, playing", 11.25},
     // Lightweight mode (app_lightweight.cpp): the same, playing on with the window put away and the
     // memory it no longer needs given back, measured with the playing scenario's player: 3.94 MB on
@@ -59,8 +61,19 @@ constexpr Budget kBudgets[] = {
 // (docs/memory.md, "Idle work taken out of scans, startup and the caches"). Lowered to 5.95 on
 // November 23, 2026: library sync added 62 KB of code, and the Opus and MP3 decoders' 246 KB of
 // lookup tables moved from .bss to the heap at first use, leaving the image at 5.90 MB
-// (docs/memory.md, "Sync between PCs, and decoder tables off the image").
-constexpr double kProgramBudget = 5.95;
+// (docs/memory.md, "Sync between PCs, and decoder tables off the image"). Lowered to 5.91 on November
+// 24, 2026: check-unwind.py now reads the real instructions, which cleared five more files to build
+// without unwinding, and the image measured 5.86 MB (docs/size.md, "Essentials menus"). Lowered to 5.905
+// on November 26, 2026: seven more no-unwind files paid for the uninstalled-game question and left the
+// image a page smaller, at 5.902 MB (docs/size.md, "Uninstalled Steam games"). Lowered to 5.35 on
+// November 26, 2026: removing std::filesystem/iostream/list/vector_algorithms, trimming iPod tables
+// and duplicate zlib/CRC/Base64/UrlEncode, moving cold .bss tables to lazy heap, switching std::sort
+// to SortObjects, and taking non-bottleneck codecs off /O2 /Ob3 brought the image to 5.305 MiB.
+// Raised from 5.35 to 5.55 on November 28, 2026, with the maintainer's agreement: 13 new native
+// encoders (WebM/Opus, AIFF, Ogg Opus, ALAC, TTA, WavPack, APE, Ogg Vorbis, HE-AAC v1/v2, AC-3,
+// E-AC-3, WMA, Musepack) plus Always play after and status-bar battery brought the image to 5.50 MiB.
+// All encoder code sits in cold chunks in cdpack and stays compressed until Convert runs (docs/memory.md).
+constexpr double kProgramBudget = 5.55;
 
 // Where the budgets are heading: what the packed release player should show in Task Manager while
 // playing. docs/memory.md has the plan; the log reports the distance on every run.
@@ -417,6 +430,16 @@ void TestMemoryBudget(const std::wstring& root, const std::wstring& scratch) {
                       L"%ls: %ls is not mapped until a feature uses it (/DELAYLOAD in tools/build.ps1)",
                       budget.scenario, dll);
         }
+        // The system media controls' WinRT activation costs about 0.4 MB; they start with the first
+        // track that has something to report, not at startup (app_platform.cpp, EnsureMediaControls).
+        const bool unplayed = !wcscmp(budget.scenario, L"empty") || !wcscmp(budget.scenario, L"tracks") ||
+                              !wcscmp(budget.scenario, L"albums");
+        if (unplayed)
+            Check(measured.report.find(L"media controls: not started") != std::wstring::npos,
+                  L"%ls: the system media controls have not started before the first track", budget.scenario);
+        if (!wcscmp(budget.scenario, L"playing"))
+            Check(measured.report.find(L"media controls: started") != std::wstring::npos,
+                  L"playing: the first track started the system media controls");
         if (mb < budget.memory * 0.85)
             fwprintf(g_log, L"memory-budget %ls: %.2f MB is well under %.2f MB; lower the budget to keep the saving\n",
                      budget.scenario, mb, budget.memory);

@@ -46,11 +46,13 @@ using Socket = SOCKET;
 constexpr Socket kBad = INVALID_SOCKET;
 void Close(Socket s) { closesocket(s); }
 void Shutdown(Socket s) { shutdown(s, SD_BOTH); }
+void ShutdownWrite(Socket s) { shutdown(s, SD_SEND); }
 #else
 using Socket = int;
 constexpr Socket kBad = -1;
 void Close(Socket s) { close(s); }
 void Shutdown(Socket s) { shutdown(s, SHUT_RDWR); }
+void ShutdownWrite(Socket s) { shutdown(s, SHUT_WR); }
 #endif
 bool WouldBlock() {
 #ifdef _WIN32
@@ -117,12 +119,12 @@ bool Ready(Socket socket, bool write, unsigned ms) {
     return select((int)(socket + 1), write ? nullptr : &fds, write ? &fds : nullptr, nullptr, &time) > 0;
 }
 bool SendRaw(Connection& c, const char* bytes, size_t size) {
-    uint64_t until = ClockMs() + 5000;
+    uint64_t until = ClockMs() + (c.streaming ? 120000 : 15000);
     while (size && !c.cancel) {
         if (!Ready(c.socket, true, 250)) {
-            // Browsers stop reading when their media buffer is full, especially while paused.
-            // Keep those streams resumable; cancellation still wakes within a short poll.
-            if (!c.streaming && ClockMs() >= until) return false;
+            // Browsers pause reading when their media buffer is full, especially on cellular; keep
+            // streams alive up to 2 minutes idle while still reclaiming abandoned sockets.
+            if (ClockMs() >= until) return false;
             continue;
         }
         int n = send(c.socket, bytes, (int)std::min<size_t>(size, 65536),
@@ -135,6 +137,7 @@ bool SendRaw(Connection& c, const char* bytes, size_t size) {
         if (n < 0 && WouldBlock()) continue;
         if (n <= 0) return false;
         bytes += n; size -= (size_t)n;
+        until = ClockMs() + (c.streaming ? 120000 : 15000);
     }
     return size == 0;
 }
@@ -151,22 +154,27 @@ bool Send(Connection& c, const char* bytes, size_t size) {
     }
     return SendRaw(c, bytes, size);
 }
-// Waits up to `ms` for more of the request. False when the peer closed, failed or stayed silent.
-bool Receive(Connection& c, unsigned ms) {
-    if (c.cancel || !Ready(c.socket, false, ms)) return false;
-    char buffer[16384];
-    int n = recv(c.socket, buffer, sizeof(buffer), 0);
-    if (n < 0 && WouldBlock()) return true;
-    if (n <= 0) return false;
-    if (c.tls) {
-        c.encrypted.append(buffer, (size_t)n);
-        std::string reply;
-        int result = c.tls->Decrypt(c.encrypted, c.input, reply);
-        if (!reply.empty() && !SendRaw(c, reply.data(), reply.size())) return false;
-        return result > 0;
+// Waits until `deadline` for more of the request. False when the peer closed, failed or timed out.
+bool Receive(Connection& c, uint64_t deadline) {
+    while (!c.cancel && ClockMs() < deadline) {
+        uint64_t left = deadline - ClockMs();
+        if (!Ready(c.socket, false, (unsigned)std::min<uint64_t>(left, 250))) continue;
+        char buffer[16384];
+        int n = recv(c.socket, buffer, sizeof(buffer), 0);
+        if (n < 0 && WouldBlock()) continue;
+        if (n <= 0) return false;
+        if (c.tls) {
+            if (c.encrypted.size() + (size_t)n > 65536) return false;
+            c.encrypted.append(buffer, (size_t)n);
+            std::string reply;
+            int result = c.tls->Decrypt(c.encrypted, c.input, reply);
+            if (!reply.empty() && !SendRaw(c, reply.data(), reply.size())) return false;
+            return result > 0;
+        }
+        c.input.append(buffer, (size_t)n);
+        return true;
     }
-    c.input.append(buffer, (size_t)n);
-    return true;
+    return false;
 }
 // The bytes received so far begin a TLS handshake; finish it within ten seconds (phone networks).
 bool StartTls(Connection& c, std::shared_ptr<TlsIdentity> identity) {
@@ -183,7 +191,7 @@ bool StartTls(Connection& c, std::shared_ptr<TlsIdentity> identity) {
         char buffer[16384];
         int n = recv(c.socket, buffer, sizeof(buffer), 0);
         if (n < 0 && WouldBlock()) continue;
-        if (n <= 0) return false;
+        if (n <= 0 || c.encrypted.size() + (size_t)n > 65536) return false;
         c.encrypted.append(buffer, (size_t)n);
     }
     std::string reply;
@@ -206,7 +214,7 @@ bool Response(Connection& c, int status, const std::string& mime, uint64_t lengt
         "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
         "Cross-Origin-Resource-Policy: same-origin\r\n"
         "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data: blob:; media-src 'self'; font-src 'self'; connect-src 'self'; "
+        "img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; "
         "frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n" + extra + "\r\n";
     return Send(c, header.data(), header.size());
 }
@@ -261,8 +269,8 @@ std::string Cookie(const Request& r, const std::string& name) {
     return {};
 }
 bool Fields(const Request& r, Request& form) {
-    std::string data = "GET /?" + r.body + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    size_t size = 0; return ParseRequest(data, form, size);
+    form = {};
+    return ParseQuery(r.body, form.query);
 }
 uint64_t Integer(std::string_view text) {
     uint64_t value = 0;
@@ -405,7 +413,7 @@ Network LocalNetwork(const std::vector<uint16_t>& ports, bool loopbackOnly) {
 
 struct Server::Impl {
     struct Paired {
-        std::string id, name, token;
+        std::string id, name, token, mediaToken;
         uint64_t seen = 0;  // ClockMs of its last request this session
         bool away = false;
     };
@@ -493,7 +501,7 @@ struct Server::Impl {
             }
             if (!IsHex(fields[0], 16) || !IsHex(fields[1], 64) || fields[2].size() > 120 || paired.size() >= 64)
                 return false;
-            paired.push_back({fields[0], fields[2], fields[1]});
+            paired.push_back({fields[0], fields[2], fields[1], RandomHex(16)});
         }
         return true;
     }
@@ -526,8 +534,8 @@ struct Server::Impl {
     // Stores a new browser and returns 200, or the status and message that refuse it. Mutex held.
     int AddDevice(const std::string& name, std::string& token, std::string& message) {
         if (paired.size() >= 64) { message = "Remove a paired device in cordinal first."; return 409; }
-        Paired p{RandomHex(8), name, RandomHex(32)};
-        if (p.id.empty() || p.token.empty()) { message = "Couldn't create a device key."; return 503; }
+        Paired p{RandomHex(8), name, RandomHex(32), RandomHex(16)};
+        if (p.id.empty() || p.token.empty() || p.mediaToken.empty()) { message = "Couldn't create a device key."; return 503; }
         paired.push_back(p);
         if (!Save()) { paired.pop_back(); message = "Couldn't save this device. Pairing records were preserved."; return 503; }
         token = p.token;
@@ -548,7 +556,7 @@ struct Server::Impl {
     }
     std::string SetCookie(bool https, const std::string& token, int maxAge) const {
         return "Set-Cookie: " + (https ? std::string("__Host-cordinal") : cookieName) + '=' + token +
-            (https ? "; Secure" : "") + "; HttpOnly; SameSite=Strict; Path=/; Max-Age=" + std::to_string(maxAge) + "\r\n";
+            (https ? "; Secure" : "") + "; HttpOnly; SameSite=Lax; Path=/; Max-Age=" + std::to_string(maxAge) + "\r\n";
     }
     std::string Manifest() const {
         const auto& t = ThemeInfo(theme);
@@ -686,11 +694,18 @@ struct Server::Impl {
             }
             if (!c->cancel) {
                 try { Handle(*c); } catch (...) { c->cancel = true; }
+                if (!c->cancel && c->tls) {
+                    std::string bye;
+                    c->tls->Shutdown(bye);
+                    if (!bye.empty()) { c->streaming = false; SendRaw(*c, bye.data(), bye.size()); }
+                }
             }
             {
                 std::lock_guard lock(mutex);
                 std::erase(connections, c);
-                Shutdown(c->socket); Close(c->socket); c->socket = kBad;
+                if (c->cancel) Shutdown(c->socket);
+                else ShutdownWrite(c->socket);
+                Close(c->socket); c->socket = kBad;
             }
         }
     }
@@ -744,9 +759,6 @@ struct Server::Impl {
                             Shutdown(c->socket); Close(c->socket); it = connections.erase(it); continue;
                         }
                         if (Ready(c->socket, false, 0)) { c->dispatched = true; pending.push_back(c); cv.notify_one(); }
-                    } else if (!c->cancel && Ready(c->socket, false, 0)) {
-                        char byte;
-                        if (recv(c->socket, &byte, 1, MSG_PEEK) == 0) { c->cancel = true; Shutdown(c->socket); }
                     }
                     ++it;
                 }
@@ -759,20 +771,20 @@ struct Server::Impl {
         }
     }
     void Handle(Connection& c) {
-        uint64_t deadline = ClockMs() + 5000;
-        while (c.input.empty()) if (ClockMs() >= deadline || !Receive(c, 1000)) return;
+        uint64_t deadline = ClockMs() + 10000;
+        while (c.input.empty()) if (ClockMs() >= deadline || !Receive(c, deadline)) return;
         if ((uint8_t)c.input[0] == 0x16) {  // a TLS handshake record: the browser asked for HTTPS
             std::shared_ptr<TlsIdentity> identity;
             { std::lock_guard lock(mutex); identity = away.identity; }
             if (!identity || !StartTls(c, std::move(identity))) return;
             c.secure = true;
-            deadline = ClockMs() + 5000;
+            deadline = ClockMs() + 10000;
         }
         Request r; size_t required = 0;
         for (;;) {
             if (!ParseRequest(c.input, r, required)) { Error(c, r, 400, "Malformed request."); return; }
             if (required <= c.input.size()) break;
-            if (c.cancel || ClockMs() >= deadline || !Receive(c, 1000)) return;
+            if (c.cancel || ClockMs() >= deadline || !Receive(c, deadline)) return;
         }
         // UPnP players subscribe to events; that is the only other method the server answers.
         if (r.method != "GET" && r.method != "HEAD" && r.method != "POST" &&
@@ -794,13 +806,29 @@ struct Server::Impl {
         if (!c.away && Loopback(c.peer)) {
             if (Lower(r.headers["x-forwarded-proto"]) == "https") https = true;
             if (auto forwarded = r.headers.find("x-forwarded-for"); forwarded != r.headers.end()) {
-                std::string client = forwarded->second.substr(0, forwarded->second.find(','));
-                client.erase(0, client.find_first_not_of(' '));
-                client.erase(client.find_last_not_of(' ') + 1);
-                Address a{};
-                bool parsed = ParseAddress(client, a);
+                // Every hop in the chain must be a valid home address: taking only the leftmost
+                // would trust a client-spoofed header, while taking only the rightmost would miss
+                // an internet client behind a LAN reverse proxy.
                 std::lock_guard lock(mutex);
-                c.away = !parsed || (loopbackAway && Loopback(a)) || !Home(a, links);
+                bool any = false, awayClient = false;
+                const std::string& hdr = forwarded->second;
+                for (size_t pos = 0; pos <= hdr.size();) {
+                    const size_t comma = hdr.find(',', pos);
+                    std::string client = comma == std::string::npos ? hdr.substr(pos) : hdr.substr(pos, comma - pos);
+                    const size_t first = client.find_first_not_of(" \t");
+                    if (first == std::string::npos) client.clear();
+                    else client = client.substr(first, client.find_last_not_of(" \t") - first + 1);
+                    Address a{};
+                    const bool parsed = ParseAddress(client, a);
+                    any = true;
+                    if (!parsed || (loopbackAway && Loopback(a)) || !Home(a, links)) {
+                        awayClient = true;
+                        break;
+                    }
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
+                }
+                c.away = !any || awayClient;
             }
         }
         const uint16_t defaultPort = https ? 443 : 80;
@@ -809,8 +837,9 @@ struct Server::Impl {
         bool allowed;
         { std::lock_guard lock(mutex); allowed = hosts.count(host) != 0; }
         auto origin = r.headers.find("origin");
-        if (!allowed || (origin != r.headers.end() && origin->second != scheme + sent &&
-                         origin->second != scheme + WithoutPort(host, defaultPort)) ||
+        const std::string originLower = origin == r.headers.end() ? std::string{} : Lower(origin->second);
+        if (!allowed || (origin != r.headers.end() && originLower != scheme + sent &&
+                         originLower != scheme + WithoutPort(host, defaultPort)) ||
             (r.headers.count("sec-fetch-site") && r.headers["sec-fetch-site"] != "same-origin" &&
              r.headers["sec-fetch-site"] != "none")) {
             Error(c, r, 403, "Open the server address directly."); return;
@@ -899,30 +928,44 @@ struct Server::Impl {
             Notify(); return;
         }
         std::shared_ptr<const Snapshot> data;
+        std::string deviceToken, mediaToken;
         {
             std::lock_guard lock(mutex);
             std::string token = Cookie(r, https ? "__Host-cordinal" : cookieName);
-            for (auto& p : paired) if (!token.empty() && p.token == token) {
-                c.device = p.id; p.seen = ClockMs(); p.away = c.away; break;
+            const bool audioRead = r.path == "/api/v1/audio" && (r.method == "GET" || r.method == "HEAD");
+            const std::string queryToken = audioRead ? Value(r, "token") : std::string{};
+            for (auto& p : paired) {
+                if ((!token.empty() && p.token == token) ||
+                    (audioRead && !queryToken.empty() && !p.mediaToken.empty() && p.mediaToken == queryToken)) {
+                    c.device = p.id; p.seen = ClockMs(); p.away = c.away;
+                    deviceToken = p.token; mediaToken = p.mediaToken;
+                    break;
+                }
             }
             data = snapshot;
         }
         if (c.device.empty()) { Error(c, r, 401, "Pair this browser with cordinal."); return; }
         if (r.path == "/api/v1/logout" && r.method == "POST") {
+            bool saved = true;
             {
                 std::lock_guard lock(mutex);
                 auto original = paired;
                 std::erase_if(paired, [&](const auto& d) { return d.id == c.device; });
-                if (!Save()) { paired = std::move(original); Error(c, r, 503, "Couldn't remove the paired device."); return; }
-                Forget(c.device);
-                for (const auto& connection : connections)
-                    if (connection.get() != &c && connection->device == c.device) {
-                        connection->cancel = true; Shutdown(connection->socket);
+                saved = Save();
+                if (!saved) {
+                    paired = std::move(original);
+                } else {
+                    Forget(c.device);
+                    for (const auto& connection : connections)
+                        if (connection.get() != &c && connection->device == c.device) {
+                            connection->cancel = true; Shutdown(connection->socket);
+                        }
+                    for (auto it = listening.begin(); it != listening.end();) {
+                        if (it->second.device == c.device) { auto old = it++; Finish(old, false); } else ++it;
                     }
-                for (auto it = listening.begin(); it != listening.end();) {
-                    if (it->second.device == c.device) { auto old = it++; Finish(old, false); } else ++it;
                 }
             }
+            if (!saved) { Error(c, r, 503, "Couldn't remove the paired device."); return; }
             Body(c, r, 200, "{}", "application/json", SetCookie(https, "", 0)); Notify(); return;
         }
         if (r.path == "/api/v1/away" && r.method == "POST") {
@@ -953,7 +996,8 @@ struct Server::Impl {
             { std::lock_guard lock(mutex); if (away.identity) url = away.url; }
             Body(c, r, 200, "{\"revision\":" + std::to_string(data->revision) + ",\"ready\":" +
                 (data->serial ? "true" : "false") + ",\"away\":" + (url.empty() ? "null" : Json(url)) +
-                ",\"secure\":" + (https ? "true" : "false") + ",\"dataSaver\":true}");
+                ",\"secure\":" + (https ? "true" : "false") + ",\"dataSaver\":true,\"media\":" + Json(mediaToken) + '}',
+                "application/json; charset=utf-8", SetCookie(https, deviceToken, 31536000));
             return;
         }
         if (r.path == "/api/v1/download" && r.method != "POST") { Download(c, r, *data); return; }
@@ -1055,10 +1099,11 @@ struct Server::Impl {
         if (!ParseRange(r.headers["range"], media.size, range)) {
             Body(c, r, 416, "", media.mime, "Content-Range: bytes */" + std::to_string(media.size) + "\r\n"); return;
         }
-        std::string extra = "Accept-Ranges: bytes\r\n";
+        std::string extra = "Accept-Ranges: bytes\r\nCache-Control: private, no-cache\r\n";
         if (range.partial) extra += "Content-Range: bytes " + std::to_string(range.first) + '-' +
             std::to_string(range.first + range.size - 1) + '/' + std::to_string(media.size) + "\r\n";
-        if (Response(c, range.partial ? 206 : 200, media.mime, range.size, extra) && r.method != "HEAD")
+        const std::string mime = media.mime.substr(0, media.mime.find(';'));
+        if (Response(c, range.partial ? 206 : 200, mime, range.size, extra) && r.method != "HEAD")
             media.send(range.first, (size_t)range.size, [&](const char* bytes, size_t n) { return Send(c, bytes, n); });
     }
     // Saves music on the device as its own files: one song's file exactly as stored (`id`, any format,
@@ -1232,11 +1277,11 @@ struct Server::Impl {
             auto it = listening.find(key);
             uint64_t now = ClockMs();
             if (event == "start") {
-                auto t = std::find_if(data.tracks.begin(), data.tracks.end(), [&](const Track& t) { return t.key == id; });
+                auto found = data.byKey.find(id);
                 if (finished.count(key)) code = 409;
-                else if (t == data.tracks.end()) code = 404;
+                else if (found == data.byKey.end()) code = 404;
                 else if (it == listening.end() && listening.size() < 128)
-                    listening[key] = {c.device, t->path, sequence, now, now, 0, 0, 0.25, true};
+                    listening[key] = {c.device, data.tracks[found->second].path, sequence, now, now, 0, 0, 0.25, true};
                 else if (it == listening.end()) code = 503;
             } else if (it != listening.end() && sequence > it->second.sequence) {
                 auto& s = it->second;
@@ -1332,7 +1377,7 @@ void Server::Stop() {
         p.status.running = false; p.status.pairingCode.clear(); p.pairingUntil = 0; p.pairingLinks.clear();
         p.status.sharing = false;
         p.status.ports.clear(); p.status.portError.clear();
-        p.waveforms.clear(); p.preparing.reset(); p.snapshot = std::make_shared<Snapshot>();
+        p.waveforms.clear(); p.artwork.clear(); p.artworkBytes = 0; p.preparing.reset(); p.snapshot = std::make_shared<Snapshot>();
     }
 }
 Status Server::GetStatus() const {

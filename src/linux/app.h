@@ -70,6 +70,7 @@ constexpr UINT WM_APP_WEBFETCH_UPDATED = WM_APP + 46;  // its state or percent c
 constexpr UINT WM_APP_WEBFETCH_NOTICE = WM_APP + 47;   // a line of progress for the status line
 constexpr UINT WM_APP_WEBFETCH_DONE = WM_APP + 48;     // the run finished, carrying its summary
 constexpr UINT WM_APP_WEBFETCH_LISTS = WM_APP + 49;    // the run's list spans, before the summary
+constexpr UINT WM_APP_UNINSTALLED_GAMES = WM_APP + 56;  // ask about uninstalled Steam games' folders
 constexpr UINT WM_APP_RADAR = WM_APP + 50;             // Release Radar: wParam 0 rows, 1 notice, 2 albums, 3 done
 constexpr UINT WM_APP_DISCOVER = WM_APP + 51;          // a preview found for Keep playing like this (lParam owns it)
 constexpr UINT WM_APP_ONLINE_SEARCH = WM_APP + 52;     // online search results (lParam owns them, search_online_ui.cpp)
@@ -158,6 +159,13 @@ struct Settings {
     std::string packThemeKey;    // "pack/theme" of the default theme when a pack provides it (resolved once the packs load)
     std::string packsOn;         // ids of the packs that are on, joined by |
     WindowLayout layout, defaultLayout;
+    bool layoutBar = false;      // the live Layout Top Bar (panel_setup.cpp)
+    bool quickBar = false;       // optional customizable Quick Top Bar (panel_setup.cpp)
+    std::string quickBarItems;   // comma-separated widget/command tokens; empty uses default
+    ui::AlbumSort albumSort = ui::AlbumSort::Artist;
+    uint32_t albumSortSeed = 1;
+    bool quickFilters = false;   // optional one-click quick filter pills row in Library
+    int activeQuickFilter = 0;   // index into ui::kQuickFilters
     std::string savedLayouts[ui::kSavedLayouts];  // Layout > Save this layout, in LayoutText's words on one line
     ViewSize size = ViewSize::Normal, defaultSize = ViewSize::Normal;
     bool lyricsPanel = false;    // the lyrics panel beside the track list (lyrics.cpp)
@@ -238,8 +246,10 @@ struct Settings {
     bool groupAlbums = true;  // album headers over each album's tracks, as View > Group tracks by album
     bool npAlbumOnly = true;    // Now Playing lists only the playing song's album, as on Windows
     bool groupAutoTabs = true;  // the auto-playlists share one tab (TabSlots), as on Windows
+    bool essentialMenus = false;  // Preferences > View > Menus: the menu bar keeps only ui::kEssentialMenuItems
     bool musicBrainzLookup = false;  // optional online album-edition lookup, cached and rate-limited
     bool steamSoundEffects = false;  // Add Steam soundtracks also takes games' sound-effect folders
+    bool askRemoveUninstalledGames = true;  // offer to remove an uninstalled Steam game's library folder
     // Replacements made by Library > Convert...: originals go to the trash or stay (shown in the library
     // or not), and a conversion can be undone for kConvertMemoryDays[convertMemory].
     bool convertRecycle = true, convertShowOriginals = false;
@@ -290,7 +300,9 @@ struct Settings {
     // the crossfade between tracks that follow on their own (kCrossfadeSeconds index), and whether an
     // album's own tracks crossfade too. Cover spacing is the album grid's least gap, at scale 1.
     int volumeCurve = 0, crossfade = 0, coverGap = 16;
-    bool softwareVolume = true, crossfadeAlbums = false;
+    bool softwareVolume = true, crossfadeAlbums = false, volumeWedge = false;
+    bool batteryStatus = true;  // wireless headphones' and speakers' battery levels in the status bar (battery.h)
+    bool followUps = true;  // Always play after: a track's chosen follow-up plays before the queue
 };
 
 // A ReplayGain worker's message: some tracks' results; the run's last one is marked final.
@@ -417,6 +429,8 @@ void QueueChapters(TrackId id);
 void AcceptChapters(ChapterResult* result);
 void AddFolder(const std::wstring& folder);
 void RemoveFolder(size_t index);
+// The question queued when a startup scan finds a Steam game uninstalled (WM_APP_UNINSTALLED_GAMES).
+void AskRemoveUninstalledGames();
 
 // playback.cpp
 void PlayRow(int row);
@@ -626,12 +640,14 @@ void ApplyWindowMinimum();
 void MemoryTick();          // from the main loop's quarter-second tick
 void GiveMemoryBackSoon();  // a trim in two seconds: the window was put away
 void MemoryTrackStarted();  // a trim once the song's one-off work (opening it, its cover) is done
-void GiveMemoryBack();      // now: the allocator's free pages and DropCleanFilePages
+void MemoryWorkDone();      // a trim soon: background work for the song (its waveform) finished
+void GiveMemoryBack();      // now: the UI's caches, the allocator's free pages and DropCleanFilePages
+void ReleaseUiCaches();     // formatted cells and laid-out text, rebuilt as the next frame draws them (ui_model.cpp)
 // Unmaps the resident pages of read-only file mappings no one wrote to (the program's code, fonts):
 // clean copies of files still in the page cache. Returns the bytes dropped.
 size_t DropCleanFilePages();
 size_t ResidentBytes();     // anonymous and file pages, without shared memory (the window's pixels)
-void PrepareCodeProfile();  // at start, for linux/code-profile.sh (CORDINAL_CODE_PROFILE)
+void SplitCodeMappings();  // at start: the code in 16 KiB mappings (a page each for linux/code-profile.sh)
 
 // Lightweight mode (lightweight.cpp, View > Lightweight mode, Ctrl+Shift+L), as the Windows build's
 // app_lightweight.cpp: playing in the background with the window put away.
@@ -771,6 +787,7 @@ void ShutdownSounds();
 void QueueTracks(const std::vector<TrackId>& ids, bool next);
 void ClearQueue();
 std::vector<TrackId> UpNextTracks();
+TrackId FollowUpNext();  // Always play after: the playing track's follow-up when it plays next, else kNone
 void RefreshNext();
 bool EngineHoldsTrack(TrackId id);  // playing or decoded ahead by an engine token
 int QueuePosition(TrackId id);  // 1-based place in the queue, 0 when not queued

@@ -30,6 +30,11 @@ struct MemoryReport {
     std::vector<std::pair<size_t, size_t>> topBlocks;  // heap block size and count, largest totals first
 };
 
+// Whether the player has started the system media controls (smtc.cpp). Their WinRT activation holds
+// about 0.4 MB of private pages and heap (docs/memory.md), so they start with the first track that
+// has something to report; the memory-budget suite asks the report to keep it that way before then.
+void ReportMediaControls(bool started);
+
 // WM_COPYDATA tag: the payload is a path, and the running player writes its report there. The
 // memory-budget suite and `cordinal-test --memory-report` ask the real player this way.
 constexpr unsigned long kCopyDataMemoryReport = 0x43444D52;  // 'CDMR'

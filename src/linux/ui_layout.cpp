@@ -142,9 +142,10 @@ void DoLayout() {
         mx += w;
     }
     bool normal = g.settings.size == ViewSize::Normal;
-    L.layoutBar = {0, L.menuBar.B(), W, g_layoutBar && normal ? S(ui::kLayoutBarHeight) : 0};
+    L.layoutBar = {0, L.menuBar.B(), W, g.settings.layoutBar && normal ? S(ui::kLayoutBarHeight) : 0};
+    L.quickBar = {0, L.layoutBar.B(), W, g.settings.quickBar && normal ? S(ui::kQuickBarHeight) : 0};
     L.status = !(hide & kPartStatus) && normal ? Rect{0, H - S(ui::kStatus), W, S(ui::kStatus)} : Rect{0, H, W, 0};
-    Rect bounds{0, L.layoutBar.B(), W, std::max(0.f, L.status.y - L.layoutBar.B())};
+    Rect bounds{0, L.quickBar.B(), W, std::max(0.f, L.status.y - L.quickBar.B())};
     Rect content;
     const bool presentation = LayoutPresentation(bounds, content);
     if (!presentation) content = PlayerLayout(bounds);
@@ -157,7 +158,7 @@ void DoLayout() {
         content.h -= S(ui::kFoobarButton) + S(ui::kBandGap);
     }
     if (presentation && (content.w <= 0 || content.h <= 0)) {
-        L.tabs = L.radioTab = L.search = L.viewRow = L.browser = L.splitter = L.list = {};
+        L.tabs = L.radioTab = L.search = L.viewRow = L.filterRow = L.sideSplit = L.browser = L.splitter = L.list = {};
         L.header = L.rows = L.scrollbar = L.online = L.radioGrid = L.radioSaved = L.radioDiscover = {};
         L.radioGenre = L.radioCountry = L.radioState = L.radioSearch = {};
         L.tabRects.clear();
@@ -196,10 +197,14 @@ void DoLayout() {
     y += L.tabs.h;
     float sideW = !presentation && (LyricsShown() || l.upNext) ? std::min(S(std::clamp(l.sideWidth, 180, 480)), content.w / 2) : 0;
     float sideX = l.panelsLeft ? content.x : content.R() - sideW;
-    if (!presentation) L.lyrics = L.upNext = {};
+    if (!presentation) L.lyrics = L.upNext = L.sideSplit = {};
     float sideH = std::max(0.f, content.B() - y);
     if (!presentation && LyricsShown()) L.lyrics = {sideX, y, sideW, l.upNext ? sideH / 2 : sideH};
     if (!presentation && l.upNext) L.upNext = {sideX, y + L.lyrics.h, sideW, sideH - L.lyrics.h};
+    if (!presentation && sideW > 0 && normal) {
+        float dx = l.panelsLeft ? content.x + sideW : sideX;
+        L.sideSplit = {dx - S(3), y, S(6), sideH};
+    }
     if (l.panelsLeft) content.x += sideW;
     content.w -= sideW;
     const bool libraryControls = normal || g.settings.size == ViewSize::Big;
@@ -215,6 +220,11 @@ void DoLayout() {
         vx = (int)std::lround(vx + bw + S(4));
     }
     y += L.viewRow.h;
+    L.filterRow = {content.x, y, content.w,
+                   library && g.settings.quickFilters && content.B() - y >= S(ui::kQuickFilterRowHeight + 24)
+                       ? S(ui::kQuickFilterRowHeight)
+                       : 0};
+    y += L.filterRow.h;
     L.browser = L.splitter = {};
     if (!InternetRadio().active && BrowserShown() && libraryControls && content.B() - y >= S(180)) {
         float h = std::clamp(BrowserHeight(), S(60), std::max(S(60), content.B() - y - S(120)));

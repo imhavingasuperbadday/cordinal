@@ -296,7 +296,7 @@ void DrawAbout(const Palette& p) {
              "Watched library folders with an Inbox, a column browser, album and artist views, auto-playlists, ratings and "
              "play counts, a tag editor and file organizer.",
              "Cordinal decoders for FLAC, WAV, AIFF, MPEG audio, Vorbis, AAC-LC, ALAC, WMA Standard, Opus, APE, WavPack and "
-             "AC3, with Matroska audio support.",
+             "AC3, with Matroska and WebM audio support.",
              "Gapless playback, ReplayGain with an EBU R128 scanner, 10-band equalizer, exclusive (bit-perfect) output, a "
              "waveform seek bar.",
              "A play log with cordinal points and a year in review; two games played with your own music.", ""}) {
@@ -332,7 +332,7 @@ void DrawAbout(const Palette& p) {
         SDL_RenderTexture(g.renderer, g_about.texture, nullptr, &dst);
     }
     float x = g_about.icon.R() + S(18), y = panel.y + S(18);
-    DrawText(Font::Title, "cordinal 0.1.19", x, y, p.text);
+    DrawText(Font::Title, "cordinal 0.1.20", x, y, p.text);
     y += S(34);
     for (const std::string& line : lines) {
         if (y + lineH > panel.B() - S(30)) break;

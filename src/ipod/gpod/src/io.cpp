@@ -2,8 +2,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <system_error>
 
@@ -478,57 +478,72 @@ std::u16string utf8_to_utf16(std::string_view value) {
     return out;
 }
 
-Bytes read_file(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary | std::ios::ate);
+Bytes read_file(const gpod::fs::path& path) {
+#ifdef _WIN32
+    std::FILE* input = nullptr;
+    _wfopen_s(&input, path.c_str(), L"rb");
+#else
+    std::FILE* input = std::fopen(path.c_str(), "rb");
+#endif
     if (!input) {
         fail(ErrorCode::NotFound, "cannot open '" + path.string() + "'");
     }
-    const std::streamoff end = input.tellg();
+#ifdef _WIN32
+    const bool seek_ok = _fseeki64(input, 0, SEEK_END) == 0;
+    const std::int64_t end = seek_ok ? _ftelli64(input) : -1;
+    if (end >= 0) _fseeki64(input, 0, SEEK_SET);
+#else
+    const bool seek_ok = fseeko(input, 0, SEEK_END) == 0;
+    const std::int64_t end = seek_ok ? static_cast<std::int64_t>(ftello(input)) : -1;
+    if (end >= 0) fseeko(input, 0, SEEK_SET);
+#endif
     if (end < 0) {
+        std::fclose(input);
         fail(ErrorCode::Io, "cannot determine size of '" + path.string() + "'");
     }
     Bytes data(static_cast<std::size_t>(end));
-    input.seekg(0);
-    if (!data.empty()) {
-        input.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
-        if (!input) {
-            fail(ErrorCode::Io, "cannot read '" + path.string() + "'");
-        }
+    const bool read_ok = data.empty() || std::fread(data.data(), 1, data.size(), input) == data.size();
+    std::fclose(input);
+    if (!read_ok) {
+        fail(ErrorCode::Io, "cannot read '" + path.string() + "'");
     }
     return data;
 }
 
-void write_file(const std::filesystem::path& path, std::span<const std::uint8_t> data) {
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+void write_file(const gpod::fs::path& path, std::span<const std::uint8_t> data) {
+#ifdef _WIN32
+    std::FILE* output = nullptr;
+    _wfopen_s(&output, path.c_str(), L"wb");
+#else
+    std::FILE* output = std::fopen(path.c_str(), "wb");
+#endif
     if (!output) {
         fail(ErrorCode::Io, "cannot open '" + path.string() + "' for writing");
     }
-    if (!data.empty()) {
-        output.write(reinterpret_cast<const char*>(data.data()),
-                     static_cast<std::streamsize>(data.size()));
-    }
-    output.flush();
-    if (!output) {
+    bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), output) == data.size();
+    if (ok && std::fflush(output) != 0) ok = false;
+    if (std::fclose(output) != 0) ok = false;
+    if (!ok) {
         fail(ErrorCode::Io, "cannot write '" + path.string() + "'");
     }
 }
 
-void write_file_atomic(const std::filesystem::path& path, std::span<const std::uint8_t> data) {
-    std::filesystem::path temporary = path;
+void write_file_atomic(const gpod::fs::path& path, std::span<const std::uint8_t> data) {
+    gpod::fs::path temporary = path;
     temporary += ".gpod-tmp";
     write_file(temporary, data);
 #ifdef _WIN32
     if (MoveFileExW(temporary.c_str(), path.c_str(),
                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
         std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
+        gpod::fs::remove(temporary, ignored);
         fail(ErrorCode::Rename, "cannot replace '" + path.string() + "'");
     }
 #else
     std::error_code error;
-    std::filesystem::rename(temporary, path, error);
+    gpod::fs::rename(temporary, path, error);
     if (error) {
-        std::filesystem::remove(temporary, error);
+        gpod::fs::remove(temporary, error);
         fail(ErrorCode::Rename, "cannot replace '" + path.string() + "'");
     }
 #endif

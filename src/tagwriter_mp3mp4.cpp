@@ -98,12 +98,21 @@ bool ParseId3(FileSource& input, const TagEdit& e, Id3Tag& tag, std::wstring& er
     }
     size_t p = 10, end = 10 + Syncsafe(head, 6);
     if (flags & 0x40) {
+        if (end < 14) {
+            error = L"The file's ID3 tag is damaged.";
+            return false;
+        }
         std::string ext;
         if (!input.Read(10, 4, ext)) {
             error = L"Couldn't read the file's ID3 tag.";
             return false;
         }
-        p += tag.version == 4 ? Syncsafe(ext, 0) : 4 + BE32(ext, 0);  // skip (and drop) the extended header
+        uint64_t extSize = tag.version == 4 ? Syncsafe(ext, 0) : 4ull + BE32(ext, 0);
+        if ((tag.version == 4 && extSize < 6) || extSize > end - p) {
+            error = L"The file's ID3 tag is damaged.";
+            return false;
+        }
+        p += (size_t)extSize;  // skip (and drop) the extended header
     }
     std::string fh;
     while (p + 10 <= end) {
@@ -229,17 +238,24 @@ bool WriteMp3(const std::wstring& path, const TagEdit& e, std::wstring& error) {
             if (f.id != "TXXX" || f.data.empty()) return false;
             std::string desc;
             int enc = U8(f.data, 0);
-            for (size_t i = 1; i < f.data.size(); ++i) {
-                char c = f.data[i];
-                if ((enc == 1 || enc == 2) && (i == 1 || i == 2) && ((uint8_t)c == 0xFF || (uint8_t)c == 0xFE)) continue;
-                if (c == 0) {
-                    if (enc == 1 || enc == 2) {  // UTF-16: one zero byte per ASCII char; two end it
-                        if (i + 1 < f.data.size() && f.data[i + 1] == 0) break;
-                        continue;
-                    }
-                    break;
+            if (enc == 1 || enc == 2) {
+                size_t i = 1;
+                bool be = enc == 2;
+                if (enc == 1 && i + 1 < f.data.size()) {
+                    uint8_t b0 = (uint8_t)f.data[i], b1 = (uint8_t)f.data[i + 1];
+                    if (b0 == 0xFE && b1 == 0xFF) { be = true; i += 2; }
+                    else if (b0 == 0xFF && b1 == 0xFE) { be = false; i += 2; }
                 }
-                desc += (char)toupper((unsigned char)c);
+                for (; i + 1 < f.data.size(); i += 2) {
+                    uint16_t u = be ? (uint16_t)((uint8_t)f.data[i] << 8 | (uint8_t)f.data[i + 1])
+                                    : (uint16_t)((uint8_t)f.data[i] | (uint8_t)f.data[i + 1] << 8);
+                    if (u == 0) break;
+                    if (u < 128) desc += (char)toupper((unsigned char)u);
+                    else desc += '?';
+                }
+            } else {
+                for (size_t i = 1; i < f.data.size() && f.data[i] != 0; ++i)
+                    desc += (char)toupper((unsigned char)f.data[i]);
             }
             return std::any_of(keys.begin(), keys.end(), [&](const char* k) { return desc == k; });
         });
@@ -341,6 +357,10 @@ bool WriteMp3(const std::wstring& path, const TagEdit& e, std::wstring& error) {
 
     std::string body;
     for (const auto& f : frames) {
+        if ((ver == 4 && f.data.size() >= (1u << 28)) || f.data.size() > UINT32_MAX) {
+            error = L"A tag frame is too large for the ID3v2 format.";
+            return false;
+        }
         body += f.id;
         body += ver == 4 ? PutSyncsafe((uint32_t)f.data.size()) : PutBE32((uint32_t)f.data.size());
         body += PutBE16(f.flags);
@@ -350,6 +370,10 @@ bool WriteMp3(const std::wstring& path, const TagEdit& e, std::wstring& error) {
     // Keep the old tag's total size when the frames fit, so a full-file rewrite does not grow the
     // file just because the new tag is shorter.
     size_t total = tag.size && 10 + body.size() <= tag.size ? tag.size : 10 + body.size() + 2048;
+    if (total - 10 >= (1u << 28)) {
+        error = L"The tag is too large for the ID3v2 format (256 MB limit).";
+        return false;
+    }
     size_t padBytes = total - (10 + body.size());
     std::string header = "ID3" + std::string(1, (char)ver) + std::string(2, '\0') + PutSyncsafe((uint32_t)(total - 10));
     std::string newTag = header + body;
@@ -585,39 +609,48 @@ std::string RebuildContainer(sv s, const Atom& a, bool full,
 std::string NewMeta(const TagEdit& e) { return MakeAtom("meta", std::string(4, '\0') + kHdlr + BuildIlst({}, e)); }
 
 // Adds `delta` to every chunk offset (stco / co64) in `moov` that points past `after`.
-void ShiftChunkOffsets(std::string& moov, size_t begin, size_t end, int64_t delta, uint64_t after) {
+bool ShiftChunkOffsets(std::string& moov, size_t begin, size_t end, int64_t delta, uint64_t after) {
     std::vector<Atom> kids;
-    if (!ListAtoms(moov, begin, end, kids)) return;
+    if (!ListAtoms(moov, begin, end, kids)) return true;
     for (auto& k : kids) {
         if (k.type == "trak" || k.type == "mdia" || k.type == "minf" || k.type == "stbl") {
-            ShiftChunkOffsets(moov, k.Body(), k.End(), delta, after);
+            if (!ShiftChunkOffsets(moov, k.Body(), k.End(), delta, after)) return false;
         } else if (k.type == "stco" || k.type == "co64") {
             bool wide = k.type == "co64";
             size_t p = k.Body() + 4;  // version/flags
+            if (p + 4 > k.End()) return false;
             uint32_t n = BE32(moov, p);
             p += 4;
             for (uint32_t i = 0; i < n && p + (wide ? 8 : 4) <= k.End(); ++i, p += wide ? 8 : 4) {
                 uint64_t off = wide ? BE64(moov, p) : BE32(moov, p);
                 if (off <= after) continue;
-                if (wide) SetBE64(moov, p, off + delta);
-                else SetBE32(moov, p, (uint32_t)(off + delta));
+                if (delta < 0 && (uint64_t)(-delta) > off) return false;
+                uint64_t shifted = delta < 0 ? off - (uint64_t)(-delta) : off + (uint64_t)delta;
+                if (wide) {
+                    if (delta > 0 && shifted < off) return false;
+                    SetBE64(moov, p, shifted);
+                } else {
+                    if (shifted > UINT32_MAX) return false;
+                    SetBE32(moov, p, (uint32_t)shifted);
+                }
             }
         }
     }
+    return true;
 }
 
 // Checks that every container this writer will rebuild is internally consistent. Without this,
 // a malformed child list would make BuildIlst/RebuildContainer start from an empty or partial set
 // and silently drop the tags that are still there.
-bool ValidateContainers(sv s, size_t begin, size_t end, int depth) {
+bool ValidateContainers(sv s, size_t begin, size_t end, int depth, bool insideIlst = false) {
     if (depth > 64) return false;
     std::vector<Atom> kids;
     if (!ListAtoms(s, begin, end, kids)) return false;
     for (auto& k : kids) {
         size_t child = k.Body();
-        // WriteMp4 rebuilds these with 8-byte headers; a 64-bit header would be read as a child atom
-        // and every tag inside lost, so refuse it and leave the file untouched.
-        if ((k.type == "udta" || k.type == "meta" || k.type == "ilst") && k.header != 8) return false;
+        // WriteMp4 rebuilds these with 8-byte headers (and ItemPayload/FreeformName assume 8-byte
+        // headers on ilst children); refuse 64-bit headers rather than silently dropping tags.
+        if ((insideIlst || k.type == "udta" || k.type == "meta" || k.type == "ilst") && k.header != 8) return false;
         if (k.type == "meta") {
             // The writer rebuilds ISO full-box meta (4 bytes of version/flags). Reject a
             // QuickTime-style meta rather than rebuilding it with the wrong layout.
@@ -626,7 +659,7 @@ bool ValidateContainers(sv s, size_t begin, size_t end, int depth) {
         }
         if (k.type == "udta" || k.type == "meta" || k.type == "ilst" || k.type == "trak" || k.type == "mdia" ||
             k.type == "minf" || k.type == "stbl") {
-            if (!ValidateContainers(s, child, k.End(), depth + 1)) return false;
+            if (!ValidateContainers(s, child, k.End(), depth + 1, k.type == "ilst")) return false;
         }
     }
     return true;
@@ -702,6 +735,10 @@ bool WriteMp4(const std::wstring& path, const TagEdit& e, std::wstring& error) {
     });
     std::string().swap(metadata);
 
+    if (newMoov.size() > UINT32_MAX) {
+        error = L"The MP4 metadata is too large to write.";
+        return false;
+    }
     int64_t delta = (int64_t)newMoov.size() - (int64_t)moov.size;
     size_t tailStart = moov.End();
     bool dataAfter = std::any_of(top.begin(), top.end(), [&](const Atom& a) { return a.type == "mdat" && a.start > moov.start; });
@@ -711,12 +748,14 @@ bool WriteMp4(const std::wstring& path, const TagEdit& e, std::wstring& error) {
         // offsets move; otherwise shift every chunk offset past moov.
         auto next = moovIt + 1;
         if (next != top.end() && (next->type == "free" || next->type == "skip") && next->header == 8 &&
-            ((int64_t)next->size - delta >= 8 || (int64_t)next->size == delta)) {
+            (((int64_t)next->size - delta >= 8 && (uint64_t)((int64_t)next->size - delta) <= UINT32_MAX) ||
+             (int64_t)next->size == delta)) {
             int64_t left = (int64_t)next->size - delta;
             padding = (uint64_t)left;
             tailStart = next->End();
-        } else {
-            ShiftChunkOffsets(newMoov, 8, newMoov.size(), delta, moov.start);
+        } else if (!ShiftChunkOffsets(newMoov, 8, newMoov.size(), delta, moov.start)) {
+            error = L"The MP4 chunk offsets exceed the 32-bit stco limit.";
+            return false;
         }
     }
     // Padding is emitted in chunks too; a large free atom must not become a RAM allocation.

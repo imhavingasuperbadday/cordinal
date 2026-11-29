@@ -12,6 +12,14 @@ void InitUi();
 void ShutdownUi();
 void Render();
 void RenderSeek();           // the live seek bar alone, between full frames
+// The clock's quarter-second frame while a song plays: the player band, the status bar and the
+// playing row's underline drawn as parts of the window on their own (SDL_BeginWindowPart), so the
+// window's pixels go back between whole frames. False: something else may have changed, so draw
+// the whole window.
+bool RenderClock();
+// Set for a frame where only the clock's parts changed (the main loop's clock tick, a ReplayGain
+// progress tick in the status bar): RenderClock draws it unless a whole frame is due anyway.
+extern bool g_clockDue;
 bool SeekAnimationOnly();    // only the software-rendered live seek bar is moving
 void HandleEvent(const SDL_Event& e);
 void SetCover(CoverImage* image);  // takes ownership

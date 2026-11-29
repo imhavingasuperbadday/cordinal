@@ -439,7 +439,8 @@ LRESULT CALLBACK RipProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             w.detectOffset = make(0, WC_BUTTONW, L"Detect &offset", BS_PUSHBUTTON | WS_TABSTOP, kIdDetectOffset);
             w.whereLabel = make(0, WC_STATICW, L"F&older", SS_LEFT, 0);
             std::wstring folder = IniRead(L"Rip", L"Folder", L"");
-            if (folder.empty()) folder = g.libraryFolders.empty() ? MusicFolder() : g.libraryFolders.front();
+            if (folder.empty()) folder = SaveFolder();
+            if (folder.empty()) folder = MusicFolder();
             w.path = make(WS_EX_CLIENTEDGE, WC_EDITW, folder.c_str(), edit, kIdPath);
             w.browse = make(0, WC_BUTTONW, L"&Browse...", BS_PUSHBUTTON | WS_TABSTOP, kIdBrowse);
             w.status = make(0, WC_STATICW, L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, kIdStatus);

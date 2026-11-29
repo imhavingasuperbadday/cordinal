@@ -20,6 +20,7 @@
 #include "web_internal.h"
 #include "cue.h"
 #include "library.h"
+#include "sort.h"
 
 #include <algorithm>
 #include <atomic>
@@ -32,14 +33,15 @@ namespace web {
 std::string XmlEscape(std::string_view text) {
     std::string out;
     out.reserve(text.size());
-    for (char c : text) {
+    for (unsigned char c : ToUtf8(FromUtf8(text))) {
+        if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') continue;  // illegal in XML 1.0
         switch (c) {
             case '&': out += "&amp;"; break;
             case '<': out += "&lt;"; break;
             case '>': out += "&gt;"; break;
             case '"': out += "&quot;"; break;
             case '\'': out += "&apos;"; break;
-            default: out += c;
+            default: out += (char)c;
         }
     }
     return out;
@@ -50,15 +52,20 @@ std::string XmlUnescape(std::string_view text) {
         size_t end = text[i] == '&' ? text.find(';', i) : text.npos;
         if (end == text.npos || end - i > 10) { out += text[i]; continue; }
         std::string_view name = text.substr(i + 1, end - i - 1);
-        unsigned long code = 0;
         if (name == "amp") out += '&';
         else if (name == "lt") out += '<';
         else if (name == "gt") out += '>';
         else if (name == "quot") out += '"';
         else if (name == "apos") out += '\'';
-        else if (name.size() > 1 && name[0] == '#' &&
-                 (code = strtoul(std::string(name.substr(name[1] == 'x' ? 2 : 1)).c_str(), nullptr, name[1] == 'x' ? 16 : 10)) &&
-                 code < 0x110000) {
+        else if (name.size() > 1 && name[0] == '#') {
+            const bool hex = name[1] == 'x' || name[1] == 'X';
+            std::string digits(name.substr(hex ? 2 : 1));
+            char* stop = nullptr;
+            unsigned long code = digits.empty() ? 0 : strtoul(digits.c_str(), &stop, hex ? 16 : 10);
+            const bool valid = stop == digits.c_str() + digits.size() && code > 0 && code < 0x110000 &&
+                               !(code >= 0xD800 && code <= 0xDFFF) &&
+                               (code >= 0x20 || code == '\t' || code == '\n' || code == '\r');
+            if (!valid) { out += text[i]; continue; }
             if (code < 0x80) out += (char)code;
             else if (code < 0x800) { out += (char)(0xC0 | (code >> 6)); out += (char)(0x80 | (code & 0x3F)); }
             else if (code < 0x10000) {
@@ -152,7 +159,7 @@ std::string PlayerMime(const Track& t) {
     std::string ext = dot == file.npos ? std::string() : Lower(ToUtf8(file.substr(dot + 1)));
     static const std::pair<const char*, const char*> kTypes[] = {
         {"aif", "audio/aiff"}, {"aiff", "audio/aiff"}, {"aifc", "audio/aiff"}, {"ape", "audio/x-ape"},
-        {"wv", "audio/x-wavpack"}, {"wma", "audio/x-ms-wma"}, {"mka", "audio/x-matroska"}, {"dsf", "audio/x-dsf"},
+        {"wv", "audio/x-wavpack"}, {"wma", "audio/x-ms-wma"}, {"mka", "audio/x-matroska"}, {"webm", "audio/webm"}, {"dsf", "audio/x-dsf"},
         {"dff", "audio/x-dff"}, {"mpc", "audio/x-musepack"}, {"tta", "audio/x-tta"}, {"ac3", "audio/ac3"},
         {"mp2", "audio/mpeg"}, {"wav", "audio/wav"}, {"flac", "audio/flac"}};
     for (const auto& [e, m] : kTypes) if (ext == e) return m;
@@ -174,9 +181,14 @@ std::string Duration(double seconds) {
 }
 // dc:date wants a whole date: a year alone becomes its first day.
 std::string IsoDate(const std::string& date) {
-    if (date.size() >= 10 && date[4] == '-' && date[7] == '-') return date.substr(0, 10);
-    if (date.size() >= 4 && std::all_of(date.begin(), date.begin() + 4, [](char c) { return c >= '0' && c <= '9'; }))
-        return date.substr(0, 4) + "-01-01";
+    auto digits = [&](size_t at, size_t n) {
+        return at + n <= date.size() &&
+               std::all_of(date.begin() + (ptrdiff_t)at, date.begin() + (ptrdiff_t)(at + n),
+                           [](char c) { return c >= '0' && c <= '9'; });
+    };
+    if (date.size() >= 10 && date[4] == '-' && date[7] == '-' && digits(0, 4) && digits(5, 2) && digits(8, 2))
+        return date.substr(0, 10);
+    if (digits(0, 4)) return date.substr(0, 4) + "-01-01";
     return {};
 }
 
@@ -283,7 +295,7 @@ bool Children(const Snapshot& s, const std::string& id, const std::string& name,
         std::vector<const Track*> tracks;
         for (const auto& t : s.tracks) if (t.library && (id == "songs" || t.plays)) tracks.push_back(&t);
         if (id == "top") {
-            std::stable_sort(tracks.begin(), tracks.end(), [](const Track* a, const Track* b) { return a->plays > b->plays; });
+            SortObjects(tracks.begin(), tracks.end(), [](const Track* a, const Track* b) { return a->plays > b->plays; });
             if (tracks.size() > 100) tracks.resize(100);
         }
         out = Songs(id, tracks);
@@ -427,8 +439,8 @@ std::string DlnaControl(const Snapshot& s, bool contentDirectory, std::string_vi
         if (action == "GetProtocolInfo")
             return Envelope(kConnectionManager, action,
                 "<Source>http-get:*:audio/flac:*,http-get:*:audio/mpeg:*,http-get:*:audio/mp4:*,http-get:*:audio/ogg:*,"
-                "http-get:*:audio/wav:*,http-get:*:audio/aac:*,http-get:*:audio/aiff:*,http-get:*:audio/x-ape:*,"
-                "http-get:*:audio/x-wavpack:*,http-get:*:audio/x-ms-wma:*</Source><Sink></Sink>");
+                "http-get:*:audio/webm:*,http-get:*:audio/wav:*,http-get:*:audio/aac:*,http-get:*:audio/aiff:*,"
+                "http-get:*:audio/x-ape:*,http-get:*:audio/x-wavpack:*,http-get:*:audio/x-ms-wma:*</Source><Sink></Sink>");
         if (action == "GetCurrentConnectionIDs") return Envelope(kConnectionManager, action, "<ConnectionIDs>0</ConnectionIDs>");
         if (action == "GetCurrentConnectionInfo")
             return Envelope(kConnectionManager, action, "<RcsID>-1</RcsID><AVTransportID>-1</AVTransportID><ProtocolInfo>"

@@ -9,13 +9,14 @@ namespace nativeaudio {
 // Slice-by-8: table k gives a byte's contribution followed by k zero bytes, so eight bytes
 // fold per step. The tables are derived on first use into .bss.
 uint32_t OggCrc(const uint8_t* p,size_t n) {
-    static std::array<std::array<uint32_t,256>,8> table;
-    static const bool ready=[] {
-        for (unsigned i=0;i<256;++i) { uint32_t v=i<<24; for (int j=0;j<8;++j) v=(v<<1)^((v>>31)?0x04C11DB7:0); table[0][i]=v; }
-        for (unsigned k=1;k<8;++k) for (unsigned i=0;i<256;++i) table[k][i]=(table[k-1][i]<<8)^table[0][table[k-1][i]>>24];
-        return true;
+    using Table = std::array<std::array<uint32_t,256>,8>;
+    static const Table* const tablePtr = [] {
+        auto* t = new Table{};
+        for (unsigned i=0;i<256;++i) { uint32_t v=i<<24; for (int j=0;j<8;++j) v=(v<<1)^((v>>31)?0x04C11DB7:0); (*t)[0][i]=v; }
+        for (unsigned k=1;k<8;++k) for (unsigned i=0;i<256;++i) (*t)[k][i]=((*t)[k-1][i]<<8)^(*t)[0][(*t)[k-1][i]>>24];
+        return t;
     }();
-    (void)ready;
+    const auto& table = *tablePtr;
     auto run=[&](uint32_t crc,const uint8_t* q,size_t count) {
         for (;count>=8;q+=8,count-=8)
             crc=table[7][q[0]^(crc>>24)]^table[6][q[1]^((crc>>16)&255)]^table[5][q[2]^((crc>>8)&255)]^table[4][q[3]^(crc&255)]^
@@ -41,16 +42,22 @@ template<class F> bool OggStream(PacketFile& f,uint64_t& lastGranule,F&& packet)
     uint32_t serial=0,sequence=0; bool seen=false,ended=false;
     uint64_t at=0; uint32_t size=0,first=0;
     lastGranule=UINT64_MAX;
-    while (at<f.file.Size()) {
+    // Bytes after the end-of-stream page (an appended ID3v1 or APE tag, zero padding) are not the
+    // stream's, and a download cut off inside a page keeps the audio of its whole pages; other
+    // players play both. A bad page with more file after it is still damage.
+    bool cut=false;
+    while (at<f.file.Size() && !ended) {
         const uint8_t* p=f.file.View(at,27);
-        if (!p || !Is(p,"OggS") || p[4]) return false;
+        if (!p) { cut=seen; break; }
+        if (!Is(p,"OggS") || p[4]) return false;
         unsigned flags=p[5],laces=p[26];
-        p=f.file.View(at,27+laces); if (!p) return false;
+        p=f.file.View(at,27+laces); if (!p) { cut=seen; break; }
         size_t payload=0; for (unsigned i=0;i<laces;++i) payload+=p[27+i];
         size_t bytes=27+laces+payload;
-        p=f.file.View(at,bytes); if (!p || Crc(p,bytes)!=U32(p+22)) return false;
+        p=f.file.View(at,bytes); if (!p) { cut=seen; break; }
+        if (Crc(p,bytes)!=U32(p+22)) return false;
         uint32_t stream=U32(p+14),seq=U32(p+18);
-        if (ended || (seen && (stream!=serial || seq!=sequence+1 || (flags&2))) || (!seen && (!(flags&2) || (flags&1)))) return false;
+        if ((seen && (stream!=serial || seq!=sequence+1 || (flags&2))) || (!seen && (!(flags&2) || (flags&1)))) return false;
         if (bool(flags&1)!=bool(size)) return false;
         seen=true; serial=stream; sequence=seq;
         uint64_t granule=U64(p+6);
@@ -73,7 +80,7 @@ template<class F> bool OggStream(PacketFile& f,uint64_t& lastGranule,F&& packet)
         if (granule!=UINT64_MAX) { if (lastGranule!=UINT64_MAX && granule<lastGranule) return false; lastGranule=granule; }
         ended=(flags&4)!=0; at+=bytes;
     }
-    return ended && !size;
+    return (ended && !size) || cut;
 }
 }
 
@@ -97,9 +104,9 @@ bool PacketFile::OpenOggOpus(const std::wstring& path) {
             if (size<8 || memcmp(data,"OpusTags",8)) return false;
             packets.pop_back();
         } else {
-            OpusPacket framing;
-            if (!framing.Parse({data,size})) return false;
-            packets.back().start=frames; packets.back().frames=framing.samples; frames+=framing.samples;
+            unsigned samples=0;
+            if (!OpusPacket::ParseSamples({data,size},samples)) return false;
+            packets.back().start=frames; packets.back().frames=samples; frames+=samples;
         }
         ++number;
         return true;

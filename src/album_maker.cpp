@@ -1,6 +1,7 @@
 // The album maker's model, shared by both platforms (album_maker.h): a draft's starting values, its
 // order and moves, and the tag edits Save writes.
 #include "album_maker.h"
+#include "sort.h"
 
 #include <algorithm>
 #include <map>
@@ -72,7 +73,7 @@ void OrderAlbum(const Library& library, AlbumDraft& d, AlbumOrder order) {
     switch (order) {
         case AlbumOrder::Numbers:
             // Unnumbered tracks after the numbered ones, in their present order.
-            std::stable_sort(v.begin(), v.end(), [&](TrackId a, TrackId b) {
+            SortObjects(v.begin(), v.end(), [&](TrackId a, TrackId b) {
                 const Track &ta = library[a], &tb = library[b];
                 if (!ta.trackNo != !tb.trackNo) return ta.trackNo != 0;
                 return DiscTrack(ta) < DiscTrack(tb);
@@ -86,7 +87,7 @@ void OrderAlbum(const Library& library, AlbumDraft& d, AlbumOrder order) {
             std::vector<std::pair<std::wstring, TrackId>> keyed;
             keyed.reserve(v.size());
             for (TrackId id : v) keyed.emplace_back(library.Str(library[id].*field), id);
-            std::stable_sort(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) {
+            SortObjects(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) {
                 if (a.first.empty() != b.first.empty()) return b.first.empty();
                 return StrCmpLogicalW(a.first.c_str(), b.first.c_str()) < 0;
             });

@@ -23,7 +23,9 @@ HMENU FindCommand(HMENU menu, UINT id, int& position) {
 }
 
 // A cancel command is in the menus only while there is something to cancel: it appears right after
-// the command that starts the work and goes again when the work is done.
+// the command that starts the work and goes again when the work is done. When Essentials menus leave
+// that command out, its cancel stays out with it: the command palette, which started the work, lists
+// both (it reads the full menus).
 void ShowWhileRunning(HMENU menu, UINT after, UINT id, const wchar_t* text, bool running) {
     int position = 0;
     if (HMENU shown = FindCommand(menu, id, position)) {
@@ -34,7 +36,30 @@ void ShowWhileRunning(HMENU menu, UINT after, UINT id, const wchar_t* text, bool
     }
 }
 
+// Essentials menus: drops what ui::kEssentialMenuItems doesn't name (a submenu goes with its items) and
+// the separators that leaves leading, trailing or doubled, in one pass from the end.
+void TrimToEssentials(HMENU menu) {
+    bool separatorNext = true;  // what follows position i is a kept separator, or the end
+    for (int i = GetMenuItemCount(menu) - 1; i >= 0; --i) {
+        wchar_t text[256];
+        // Every item of these menus has a label, so no text means a separator.
+        const bool separator = !GetMenuStringW(menu, i, text, (int)std::size(text), MF_BYPOSITION);
+        if (separator ? separatorNext : !ui::EssentialMenuItem(text, true)) DeleteMenu(menu, i, MF_BYPOSITION);
+        else separatorNext = separator;
+    }
+    if (separatorNext) DeleteMenu(menu, 0, MF_BYPOSITION);  // a leading one; no-op on an empty menu
+}
+
 }  // namespace
+
+void RebuildMenuBar() {
+    if (!g.hwnd) return;
+    HMENU old = MainMenuBar();
+    ReplaceMenuBar(BuildMenu());
+    if (old) DestroyMenu(old);
+    if (g.accel) DestroyAcceleratorTable(g.accel);
+    g.accel = BuildAccelerators();  // also puts your keys' labels on the new menus
+}
 
 // ReplayGain on or off, and what to do to tracks. How it sounds (the preamp, how much loud songs
 // keep, measuring and estimating) is set in Preferences.
@@ -51,7 +76,7 @@ HMENU ReplayGainMenu() {
     return m;
 }
 
-HMENU BuildMenu() {
+HMENU BuildMenu(bool full) {
     HMENU bar = CreateMenu();
     HMENU file = CreatePopupMenu();
     AppendMenuW(file, MF_STRING, IDM_ADD_FILES, L"&Add files...\tCtrl+O");
@@ -147,6 +172,7 @@ HMENU BuildMenu() {
     AppendMenuW(playlist, MF_STRING, IDM_NEW_PL, L"&New playlist\tCtrl+N");
     AppendMenuW(playlist, MF_STRING, IDM_NEW_AUTO, L"New &auto-playlist...");
     AppendMenuW(playlist, MF_STRING, IDM_SAVE_SEARCH_AUTO, L"Save searc&h as auto-playlist");
+    AppendMenuW(playlist, MF_STRING, IDM_QUEUE_SAVE_PLAYLIST, L"Save queue as &playlist");
     AppendMenuW(playlist, MF_STRING, IDM_EDIT_AUTO, L"&Edit auto-playlist rules...");
     HMENU mixes = CreatePopupMenu();
     static const wchar_t* const mixMenuNames[] = {L"&Favorites", L"On Re&peat", L"For&gotten Favorites",
@@ -163,6 +189,8 @@ HMENU BuildMenu() {
     AppendMenuW(playlist, MF_STRING, IDM_MOVE_PL_LEFT, L"Move &left\tCtrl+Shift+PageUp");
     AppendMenuW(playlist, MF_STRING, IDM_MOVE_PL_RIGHT, L"Move ri&ght\tCtrl+Shift+PageDown");
     AppendMenuW(playlist, MF_STRING, IDM_PLAYING_PL, L"Reveal playing &track\tCtrl+J");
+    AppendMenuW(playlist, MF_STRING, IDM_PLAYING_SHOW_ALBUM, L"Show playing al&bum");
+    AppendMenuW(playlist, MF_STRING, IDM_PLAYING_SHOW_ARTIST, L"Show playing art&ist");
     AppendMenuW(playlist, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(playlist, MF_STRING, IDM_NEXT_PL, L"Ne&xt playlist\tCtrl+Tab");
     AppendMenuW(playlist, MF_STRING, IDM_PREV_PL, L"Pre&vious playlist\tCtrl+Shift+Tab");
@@ -216,6 +244,14 @@ HMENU BuildMenu() {
     AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(view, MF_STRING, IDM_OPEN_RADIO, L"&Radio\tCtrl+Shift+R");
     AppendMenuW(view, MF_STRING, IDM_GROUP_ALBUMS, L"&Group tracks by album");
+    HMENU albumSort = CreatePopupMenu();
+    static const wchar_t* const kSortLabels[] = {L"&Artist A\x2013Z", L"Al&bum A\x2013Z", L"&Year (newest)",
+                                                 L"&Recently added", L"&Most played", L"&Highest rated", L"Ran&dom wall"};
+    static_assert(std::size(kSortLabels) == (size_t)ui::AlbumSort::Count);
+    for (int i = 0; i < (int)ui::AlbumSort::Count; ++i)
+        AppendMenuW(albumSort, MF_STRING, IDM_ALBUM_SORT_BASE + i, kSortLabels[i]);
+    AppendMenuW(view, MF_POPUP, (UINT_PTR)albumSort, L"S&ort albums");
+    AppendMenuW(view, MF_STRING, IDM_QUICK_FILTER_TOGGLE, L"&Quick filter bar");
     AppendMenuW(view, MF_STRING, IDM_ARTIST_INFO, L"Artist &info...");
     // The panels, the window's sizes, Big mode's panels and the mini player are in the Layout menu.
     AppendMenuW(view, MF_STRING, IDM_LIGHTWEIGHT, L"Light&weight mode\tCtrl+Shift+L");
@@ -237,6 +273,10 @@ HMENU BuildMenu() {
     // The titles are shared with the Linux port's menu bar (ui_spec.h).
     HMENU menus[] = {file, edit, playback, playlist, library, view, LayoutMenu(), help};
     static_assert(std::size(menus) == std::size(ui::kMenuBar));
+    // The Layout menu is filled again each time it opens (app_custom.cpp), so Essentials leaves it be.
+    if (g.essentialMenus && !full)
+        for (size_t i = 0; i < std::size(menus); ++i)
+            if (i != (size_t)ui::kLayoutMenu) TrimToEssentials(menus[i]);
     for (size_t i = 0; i < std::size(menus); ++i) AppendMenuW(bar, MF_POPUP, (UINT_PTR)menus[i], ui::kMenuBar[i]);
     return bar;
 }
@@ -345,6 +385,9 @@ void UpdateMainMenu(HMENU m) {
         else CheckMenuItem(m, item, MF_BYCOMMAND | MF_UNCHECKED);
     }
     CheckMenuRadioItem(m, IDM_SIZE_BASE, IDM_SIZE_BASE + (int)ViewSize::Count - 1, IDM_SIZE_BASE + (int)g.size, MF_BYCOMMAND);
+    CheckMenuRadioItem(m, IDM_ALBUM_SORT_BASE, IDM_ALBUM_SORT_BASE + (int)ui::AlbumSort::Count - 1,
+                       IDM_ALBUM_SORT_BASE + (int)g.albumSort, MF_BYCOMMAND);
+    CheckMenuItem(m, IDM_QUICK_FILTER_TOGGLE, MF_BYCOMMAND | (g.quickFilters ? MF_CHECKED : MF_UNCHECKED));
     for (int i = 0; i < kPanelCount; ++i)
         CheckMenuItem(m, IDM_PANEL_BASE + i, MF_BYCOMMAND | (PanelOpen(i) ? MF_CHECKED : MF_UNCHECKED));
     UpdateLayoutMenu(m);
@@ -363,8 +406,9 @@ void UpdateMainMenu(HMENU m) {
         {IDM_REOPEN_PL, !g.closedPlaylists.empty()}, {IDM_RELOAD_TAGS, selected},
         {IDM_MOVE_PL_LEFT, g.active > 1}, {IDM_MOVE_PL_RIGHT, g.active > 0 && g.active + 1 < (int)g.playlists.size()},
         {IDM_PLAYING_PL, g.playing != kNone},
+        {IDM_PLAYING_SHOW_ALBUM, g.playing != kNone}, {IDM_PLAYING_SHOW_ARTIST, g.playing != kNone},
         {IDM_INBOX_ACCEPT_ALL, hasInbox},
-        {IDM_QUEUE_CLEAR, !g.queue.empty()}, {IDM_SPOTS, g.resumeOn}, {IDM_PLAY_HISTORY, !PlayLog().empty()}, {IDM_SAVE_SEARCH_AUTO, !g.filter.empty() && !RadioActive()}, {IDM_EDIT_AUTO, Active().kind == PlaylistKind::Auto},
+        {IDM_QUEUE_CLEAR, !g.queue.empty()}, {IDM_QUEUE_SAVE_PLAYLIST, !g.queue.empty()}, {IDM_SPOTS, g.resumeOn}, {IDM_PLAY_HISTORY, !PlayLog().empty()}, {IDM_SAVE_SEARCH_AUTO, !g.filter.empty() && !RadioActive()}, {IDM_EDIT_AUTO, Active().kind == PlaylistKind::Auto},
         {IDM_RENAME_PL, removable}, {IDM_REMOVE_PL, RadioActive() || removable},
         {IDM_REMOVE, selected && (editable || LibraryActive())}, {IDM_CROP, selected && editable},
         {IDM_CLEAR, populated}, {IDM_REMOVE_DUPES, populated}, {IDM_REMOVE_DEAD, populated},

@@ -508,6 +508,61 @@ size_t SkipSteamDuplicates(Library& library, const SteamImport& imported, bool e
     return skipped;
 }
 
+// Any path component named steamapps counts, whichever separator the path uses; Steam spells it in
+// lower case, but Windows paths compare without case.
+bool IsSteamFolder(const std::wstring& path) {
+    static const wchar_t kName[] = L"steamapps";
+    const size_t len = sizeof(kName) / sizeof(kName[0]) - 1;
+    for (size_t start = 0; start < path.size();) {
+        size_t end = path.find_first_of(L"\\/", start);
+        if (end == std::wstring::npos) end = path.size();
+        if (end - start == len) {
+            bool same = true;
+            for (size_t i = 0; i < len && same; ++i) same = std::towlower(path[start + i]) == kName[i];
+            if (same) return true;
+        }
+        start = end + 1;
+    }
+    return false;
+}
+
+std::wstring SteamGameFolder(const std::wstring& path) {
+    // Components are compared without case on both platforms: Steam's own folders are lower case,
+    // but a library folder can be typed in any case on Windows.
+    auto same = [](std::wstring_view a, const wchar_t* b) {
+        size_t n = wcslen(b);
+        if (a.size() != n) return false;
+        for (size_t i = 0; i < n; ++i)
+            if (std::towlower(a[i]) != b[i]) return false;
+        return true;
+    };
+    std::wstring_view prev2, prev1;
+    for (size_t start = 0; start < path.size();) {
+        size_t end = path.find_first_of(L"\\/", start);
+        if (end == std::wstring::npos) end = path.size();
+        std::wstring_view part(path.data() + start, end - start);
+        if (!part.empty() && same(prev2, L"steamapps") && (same(prev1, L"common") || same(prev1, L"music")))
+            return path.substr(0, end);
+        if (!part.empty()) { prev2 = prev1; prev1 = part; }
+        start = end + 1;
+    }
+    return {};
+}
+
+bool SteamGameUninstalled(const std::wstring& path) {
+    const std::wstring game = SteamGameFolder(path);
+    if (game.empty() || GetFileAttributesW(game.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+    const size_t cut = game.find_last_of(L"\\/");
+    const size_t up = cut == std::wstring::npos ? cut : game.find_last_of(L"\\/", cut - 1);
+    return up != std::wstring::npos && GetFileAttributesW(game.substr(0, up).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+std::wstring FirstSaveFolder(const std::vector<std::wstring>& folders) {
+    for (const std::wstring& folder : folders)
+        if (!folder.empty() && !IsSteamFolder(folder)) return folder;
+    return {};
+}
+
 std::vector<std::wstring> ParseSteamLibraryFolders(const std::string& vdf) {
     // Walks the tokens as key/value pairs. Values under a "path" key are library folders. The
     // old format has no "path" key: its numbered keys hold the folder directly.

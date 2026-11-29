@@ -106,7 +106,7 @@ namespace {
 std::string Extension(const Track& track) {
     std::wstring file = AudioFileOf(track.path);
     size_t dot = file.find_last_of(L'.'), slash = file.find_last_of(L"\\/");
-    if (dot == file.npos || (slash != file.npos && dot < slash)) return {};
+    if (dot == file.npos || (slash != file.npos && dot < slash) || file.size() - dot > 12) return {};
     return ToUtf8(file.substr(dot));
 }
 }
@@ -147,7 +147,10 @@ Media ZipMedia(const std::vector<const Track*>& tracks, const std::string& folde
         for (int copy = 2; !used.insert(name).second; ++copy) {
             std::string extension = Extension(*t);
             std::string stem = base + '/' + DownloadName(*t, numbered ? number : 0);
-            stem.resize(stem.size() - extension.size());
+            if (!extension.empty() && stem.size() > extension.size() && stem.ends_with(extension))
+                stem.resize(stem.size() - extension.size());
+            else
+                extension.clear();
             name = stem + " (" + std::to_string(copy) + ')' + extension;
         }
         Entry e{t, std::move(name), probe.size, total};
@@ -284,7 +287,15 @@ Media WaveMedia(std::shared_ptr<Decoder> decoder, double start, const std::atomi
             size_t n = d->Read(input.data(), input.size() / 2);
             if (n) { output.clear(); resampler.Push(input.data(), n, output); }
             else {
-                if (flushed) return false;
+                if (flushed) {
+                    std::array<char, 4096> zeros{};
+                    while (length && !cancel) {
+                        size_t bytes = std::min(length, zeros.size());
+                        if (!send(zeros.data(), bytes)) return false;
+                        length -= bytes;
+                    }
+                    return length == 0;
+                }
                 output.clear(); resampler.Flush(output); flushed = true;
             }
             size_t count = output.size() / 2;

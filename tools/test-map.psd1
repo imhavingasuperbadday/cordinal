@@ -51,6 +51,8 @@
         @{ Paths = @('src/collection.*', 'src/app_collection.*'); Suites = @('collection') }
         @{ Paths = @('src/ipod.h', 'src/ipod/*', 'src/app_ipod.*'); Suites = @('ipod', 'cd-rip') }
         @{ Paths = @('src/headsets.*', 'src/app_headphones.*'); Suites = @('headsets') }
+        @{ Paths = @('src/battery*', 'src/linux/battery.cpp'); Suites = @('ui', 'headsets')
+           Note = 'Battery levels also show on Linux (BlueZ): run .\linux.bat.' }
         @{ Paths = @('src/command_line.*'); Suites = @('explorer', 'harness') }
 
         # Tags.
@@ -139,7 +141,7 @@
         @{ Paths = @('src/linux/*', 'CMakeLists.txt', 'linux/*', 'linux.bat', 'tools/linux.ps1',
                      'tools/audio-check.sh', 'tools/platform-gui-test.sh', 'tools/wl-inject.py')
            Suites = @(); Note = 'Linux sources: run .\linux.bat (and .\linux.bat test -Suite e2e for UI changes).' }
-        @{ Paths = @('tools/test.ps1', 'tools/test-runner.ps1', 'tools/test-map.psd1', 'test.bat')
+        @{ Paths = @('tools/test.ps1', 'tools/test-runner.ps1', 'tools/test-map.psd1', 'tools/verify.ps1', 'test.bat')
            Suites = @('harness'); Note = 'Test runner changed: also run pwsh -File tools\test-runner.ps1.' }
         @{ Paths = @('tools/make-fixtures.ps1'); Suites = @('*') }
         @{ Paths = @('tools/generate-*', 'tools/test-native-decoders.*')

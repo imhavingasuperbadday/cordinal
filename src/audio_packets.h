@@ -8,7 +8,6 @@
 #include "decoder.h"
 #include <algorithm>
 #include <cmath>
-#include <map>
 #include <vector>
 
 namespace nativeaudio {
@@ -39,6 +38,8 @@ public:
     // Apple CAF with a packet table (audio_caf.cpp); codec is the 'desc' format id, such as 'alac'.
     bool OpenCaf(const std::wstring& path);
     bool OpenMatroska(const std::wstring& path,bool index=true);
+    // Continue indexing a Matroska/WebM file whose header was probed with index=false.
+    bool FinishMatroskaIndex();
     // MP4's media clock can differ from the codec's sample rate, which is known only after
     // reading its configuration. Convert its packet and edit times before playback.
     bool NormalizeMp4(unsigned sampleRate);
@@ -58,6 +59,8 @@ public:
                 double expected=first.second+frame*(1000000000.0/sampleRate);
                 if (std::abs(timestamp.second-expected)>timestampScale+2000000000.0/sampleRate) return false;
             }
+            // Timestamps are only needed for this validation pass; release them before playback.
+            std::vector<std::pair<size_t,int64_t>>().swap(timestamps);
         }
         auto samples=[&](uint64_t ns) { return (uint64_t)std::llround(ns*(double)sampleRate/1000000000); };
         uint64_t delay=samples(delayNs),end=samples(trimEndNs);
@@ -164,6 +167,7 @@ public:
     uint64_t timestampScale=1000000;
     uint32_t mp4TimeScale=0,mp4MovieScale=0;
     uint64_t mp4EditDuration=0;
+    uint64_t mkvTrack=0,mkvResumeAt=0,mkvSegmentEnd=0;
     bool matroska=false;
 private:
     static constexpr size_t kGroup=256;
@@ -222,11 +226,9 @@ public:
         pcm_.clear(); used_ = 0;failed_=false;
         if (pos_ == total_) { next_ = media_.Count();return true; }
         if (Preroll()==SIZE_MAX && !checkpoints_.empty()) {
-            auto found=checkpoints_.upper_bound(next_);
-            if (found!=checkpoints_.begin()) {
-                --found;
-                if (Restore(*found->second)) { next_=found->first;return true; }
-            }
+            size_t lo=0,hi=checkpoints_.size();
+            while (lo<hi) { size_t m=(lo+hi)/2; if (checkpoints_[m].first<=next_) lo=m+1; else hi=m; }
+            if (lo && Restore(*checkpoints_[lo-1].second)) { next_=checkpoints_[lo-1].first;return true; }
         }
         next_ -= std::min(next_,Preroll());Reset();
         return true;
@@ -278,30 +280,34 @@ private:
     // Capture codec state at most every checkpointSeconds_ of playback; a codec
     // that opts out of preroll (Preroll() == SIZE_MAX) is not checkpointed.
     void Remember(size_t packet, uint64_t frame) {
-        if (Preroll()!=SIZE_MAX || checkpoints_.contains(packet)) return;
+        if (Preroll()!=SIZE_MAX) return;
+        size_t lo=0,hi=checkpoints_.size();
+        while (lo<hi) { size_t m=(lo+hi)/2; if (checkpoints_[m].first<packet) lo=m+1; else hi=m; }
+        if (lo<checkpoints_.size() && checkpoints_[lo].first==packet) return;
         uint64_t interval=uint64_t(rate_)*checkpointSeconds_;
-        auto previous=checkpoints_.upper_bound(packet);
-        if (previous!=checkpoints_.begin() && frame-media_.At(std::prev(previous)->first).start<interval) return;
+        if (lo && frame-media_.At(checkpoints_[lo-1].first).start<interval) return;
         auto state=Capture();if (!state) return;
-        checkpoints_.emplace(packet,std::move(state));
+        checkpoints_.insert(checkpoints_.begin()+lo,{packet,std::move(state)});
         if (checkpoints_.size()>128) {
             // Coarsen the sparse history as a long stream is played. Memory stays
             // bounded, and old positions retain coverage for subsequent seeks.
-            bool remove=false;
-            for (auto it=checkpoints_.begin();it!=checkpoints_.end();) {
-                if (remove) it=checkpoints_.erase(it);else ++it;
-                remove=!remove;
-            }
+            size_t w=0;
+            for (size_t i=0;i<checkpoints_.size();i+=2) checkpoints_[w++]=std::move(checkpoints_[i]);
+            checkpoints_.resize(w);
             checkpointSeconds_*=2;
         }
     }
     uint64_t total_ = 0, pos_ = 0;
     size_t next_ = 0, used_ = 0;
     std::vector<float> pcm_;
-    std::map<size_t,std::shared_ptr<const State>> checkpoints_;
+    std::vector<std::pair<size_t,std::shared_ptr<const State>>> checkpoints_;
     unsigned checkpointSeconds_=5;
     bool failed_=false;
     bool previewing_=false;
     bool overwritePcm_=false; // The codec overwrites/resizes every sample on success.
 };
+
+// Direct packet-fed constructors for WebM/Matroska codecs, avoiding a second open & parse.
+std::unique_ptr<Decoder> OpenOpusFromPackets(PacketFile&& media);
+std::unique_ptr<Decoder> OpenVorbisFromPackets(PacketFile&& media);
 } // namespace nativeaudio

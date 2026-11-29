@@ -85,6 +85,7 @@ const char* const kCoverSourceNames[] = {"Deezer", "iTunes", "MusicBrainz"};
 const char* const kCoverSaveNames[] = {"Save as cover.jpg in the album folder", "Embed in the files' tags",
                                       "Show in cordinal only"};
 const char* const kSearchSaveNames[] = {"Preview until saved", "Play and save automatically"};
+const char* const kMenuNames[] = {"Full", "Essentials"};  // Settings::essentialMenus
 static_assert(std::size(kCoverSourceNames) == online::kCoverSources);
 static_assert(std::size(kReverbNames) == (size_t)ReverbPreset::Count);
 
@@ -115,6 +116,11 @@ const Pref kPrefs[] = {
      "Off keeps the tracks of one album gapless, so live and continuous albums flow as recorded; the crossfade "
      "then only joins different albums.", PrefType::Bool, 0, 1, 0, 1, [] { return (double)Cfg().crossfadeAlbums; },
      [](double v) { Cfg().crossfadeAlbums = v != 0; RefreshNext(); Saved(); }},
+    {"follow_ups", "Playback", "Always play after",
+     "Lets you pair two tracks so one always plays straight after the other, before the queue and Keep playing "
+     "like this. Right-click a track while another plays, or select two, to pair them. Off keeps your pairs but "
+     "ignores them.", PrefType::Bool, 0, 1, 1, 1, [] { return (double)Cfg().followUps; },
+     [](double v) { Cfg().followUps = v != 0; RefreshNext(); Saved(); }},
     {"loops", "Playback", "Game music loops", "How often a game soundtrack rip with loop points plays its loop before fading out.",
      PrefType::Choice, 0, 3, 2, 1, [] { return (double)Cfg().loops; },
      [](double v) { Cfg().loops = (int)v; ApplyEffects(); Saved(); }, kLoopNames},
@@ -287,6 +293,14 @@ const Pref kPrefs[] = {
      PrefType::Choice, 0, 2, 1, 1, [] { return Cfg().waveReflection ? 1.0 : Cfg().waveFullHeight ? 2.0 : 0.0; },
      [](double v) { Cfg().waveReflection = v == 1; if (v != 1) Cfg().waveFullHeight = v == 2; Saved(); },
      kWaveShapeNames},
+    {"volume_wedge", "View", "Wedge volume slider",
+     "Draws the volume control as a classic rising wedge with a block handle instead of a flat bar.",
+     PrefType::Bool, 0, 1, 0, 1, [] { return (double)Cfg().volumeWedge; },
+     [](double v) { Cfg().volumeWedge = v != 0; g.redraw = true; Saved(); }},
+    {"battery_status", "View", "Battery levels in the status bar",
+     "Shows how much charge connected Bluetooth headphones and speakers have left, next to what's playing.",
+     PrefType::Bool, 0, 1, 1, 1, [] { return (double)Cfg().batteryStatus; },
+     [](double v) { Cfg().batteryStatus = v != 0; g.redraw = true; Saved(); }},
     {"scrobbling_paused", "Scrobbling", "Pause scrobbling",
      "Stops collecting and sending listens to Last.fm, ListenBrainz and Libre.fm, keeping connections and queued listens.",
      PrefType::Bool, 0, 1, 0, 1, [] { return (double)listenbrainz::Paused(); },
@@ -319,6 +333,11 @@ const Pref kPrefs[] = {
      "Off, it adds only music. Folders already in the library stay until you remove them in Library folders.",
      PrefType::Bool, 0, 1, 0, 1, [] { return (double)Cfg().steamSoundEffects; },
      [](double v) { Cfg().steamSoundEffects = v != 0; Saved(); }},
+    {"ask_uninstalled_games", "Library", "Ask to remove uninstalled Steam games",
+     "When a Steam game in the library is uninstalled, asks whether to take its folder out of the library. Off, the "
+     "status bar still says so, and the folder stays until you remove it in Library folders.",
+     PrefType::Bool, 0, 1, 1, 1, [] { return (double)Cfg().askRemoveUninstalledGames; },
+     [](double v) { Cfg().askRemoveUninstalledGames = v != 0; Saved(); }},
     // Online sources, as on Windows: each says exactly what it sends, and all are off until chosen.
     {"online_covers_deezer", "Online", "Covers from Deezer",
      "Sends the album's artist and title to api.deezer.com "
@@ -397,6 +416,10 @@ const Pref kPrefs[] = {
     {"group_albums", "View", "Group tracks by album", "The track list shows a header with the cover above each album's tracks.",
      PrefType::Bool, 0, 1, 1, 1, [] { return (double)Cfg().groupAlbums; },
      [](double v) { Cfg().groupAlbums = v != 0; RebuildRows(); Saved(); }},
+    {"menus", "View", "Menus",
+     "Essentials keeps the everyday commands in the menu bar. The rest stay in the command palette (Ctrl+Shift+P) "
+     "and keep their shortcuts.", PrefType::Choice, 0, 1, 0, 1, [] { return (double)Cfg().essentialMenus; },
+     [](double v) { Cfg().essentialMenus = v != 0; g.redraw = true; Saved(); }, kMenuNames},
     {"now_playing_album", "View", "Now Playing shows the playing album",
      "While a song with an album plays, the Now Playing tab lists the whole of that album, adding any of its tracks "
      "the list lacks behind the playing song. Typing a search looks through the whole list again; songs without an "
@@ -410,6 +433,30 @@ const Pref kPrefs[] = {
     {"points_chip", "View", "Show level and points",
      "Shows your rank, level and points beside the now-playing lines, and announces a new level.", PrefType::Bool, 0, 1, 0, 1,
      [] { return (double)Cfg().layout.points; }, [](double v) { Cfg().layout.points = v != 0; Saved(); }},
+    {"layout_bar", "Layout", "Show layout top bar",
+     "Shows a live customization bar at the top of the normal window for presets, docking, parts and colours.",
+     PrefType::Bool, 0, 1, 0, 1, [] { return (double)Cfg().layoutBar; },
+     [](double v) { Cfg().layoutBar = v != 0; g.redraw = true; Saved(); }},
+    {"quick_bar", "Layout", "Show customizable quick top bar",
+     "Shows a customizable bar of your chosen actions and toggles (Favorite, EQ, Lyrics, Up next, commands) at the top of the window.",
+     PrefType::Bool, 0, 1, 0, 1, [] { return (double)Cfg().quickBar; },
+     [](double v) { Cfg().quickBar = v != 0; g.redraw = true; Saved(); }},
+    {"layout_side_width", "Layout", "Side panel width",
+     "Width of the Up next and lyrics side panels in 96-DPI pixels.", PrefType::Float, 180, 480, 300, 10,
+     [] { return (double)Cfg().layout.sideWidth; },
+     [](double v) {
+         Cfg().layout.sideWidth = Cfg().defaultLayout.sideWidth = std::clamp((int)std::lround(v), 180, 480);
+         g.redraw = true;
+         Saved();
+     }, nullptr, "px"},
+    {"layout_pad", "Layout", "Window padding",
+     "Outer margin around the player and library controls in 96-DPI pixels.", PrefType::Float, 0, 16, 4, 1,
+     [] { return (double)Cfg().layout.pad; },
+     [](double v) {
+         Cfg().layout.pad = Cfg().defaultLayout.pad = std::clamp((int)std::lround(v), 0, 16);
+         g.redraw = true;
+         Saved();
+     }, nullptr, "px"},
     {"preference_saving", "Startup", "Preference saving",
      "Whether a new theme, library view or browser becomes how cordinal opens: asked about once it settles, saved as you go, or only "
      "through Startup defaults.", PrefType::Choice, 0, 2, 0, 1, [] { return (double)(int)Cfg().preferenceSaving; },
@@ -480,6 +527,18 @@ const Pref kPrefs[] = {
      "The least space between covers in the Albums and Artists views, in pixels. A row spreads out to fill the "
      "width, up to twice this.", PrefType::Float, 4, 48, 16, 2, [] { return (double)Cfg().coverGap; },
      [](double v) { Cfg().coverGap = std::clamp((int)std::lround(v), 4, 48); CanvasRelayout(); Saved(); }, nullptr, "px"},
+    {"album_sort", "Library", "Sort albums by",
+     "How the Albums and Albums & Tracks views order your library.", PrefType::Choice, 0,
+     (double)((int)ui::AlbumSort::Count - 1), 0, 1, [] { return (double)(int)Cfg().albumSort; },
+     [](double v) {
+         Cfg().albumSort = (ui::AlbumSort)std::clamp((int)v, 0, (int)ui::AlbumSort::Count - 1);
+         CanvasRebuild();
+         Saved();
+     }, ui::kAlbumSortNames},
+    {"quick_filters", "Library", "Show quick filter bar",
+     "Adds one-click filter pills (Favorites, Unplayed, Recently added, Lossless, 4+ stars) above the library.",
+     PrefType::Bool, 0, 1, 0, 1, [] { return (double)Cfg().quickFilters; },
+     [](double v) { Cfg().quickFilters = v != 0; g.redraw = true; Saved(); }},
     {"web_start", "Library", "Start the web server with cordinal",
      "Turns on the web server whenever cordinal starts, so a paired phone or browser can play your library.", PrefType::Bool,
      0, 1, 0, 1, [] { return (double)Cfg().webStart; }, [](double v) { Cfg().webStart = v != 0; Saved(); }},
@@ -530,7 +589,9 @@ const PrefPage kPrefPages[] = {
     {"Effects", "Reverb, volume shaping and bitcrush, after the equalizer.", {{"Equalizer...", OpenEqualizer}}},
     {"View", "The seek bar and its colours, and how the window behaves.", {{"Title formatting...", OpenFormat}}, "Look"},
     {"Layout", "Where the player sits and which parts of the normal window show.",
-     {{"Customize layout...", OpenLayout}, {"Startup defaults...", OpenStartupDefaults}}},
+     {{"Customize layout...", OpenLayout}, {"Keep as default", [] { RunLayoutAction(kLayoutKeepDefault, 0); },
+       [] { return Cfg().layout != Cfg().defaultLayout; }, nullptr, true},
+      {"Startup defaults...", OpenStartupDefaults}}},
     {"Library", "New music, sizes in the library views, and the web server.",
      {{"Library folders...", OpenLibraryFolders}, {"Sync with other PCs...", OpenSync}, {"Web server...", OpenWebServer}},
      "Collection"},

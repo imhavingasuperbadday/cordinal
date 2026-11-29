@@ -72,7 +72,8 @@ std::string CleanGenre(std::string g) {
             return rest.empty() ? GenreFromId(atoi(g.c_str() + 1)) : rest;
         }
     }
-    if (!g.empty() && std::all_of(g.begin(), g.end(), ::isdigit)) return GenreFromId(atoi(g.c_str()));
+    if (!g.empty() && std::all_of(g.begin(), g.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
+        return GenreFromId(atoi(g.c_str()));
     return g;
 }
 
@@ -175,7 +176,10 @@ void ApplyUpperField(TagData& t, const std::string& key, const std::string& valu
         ReadNumberPair(value, t.disc, t.discTotal);
     }
     else if (key == "DISCTOTAL" || key == "TOTALDISCS") t.discTotal = (uint32_t)atoi(value.c_str());
-    else if (key == "BPM" || key == "WM/BEATSPERMINUTE") t.bpm = (uint32_t)(atof(value.c_str()) + 0.5);
+    else if (key == "BPM" || key == "WM/BEATSPERMINUTE") {
+        double bpm = atof(value.c_str());
+        if (std::isfinite(bpm) && bpm >= 0.5 && bpm <= 9999.0) t.bpm = (uint32_t)(bpm + 0.5);
+    }
     else if (key == "COMPILATION" || key == "WM/ISCOMPILATION") {
         std::string vstr = Upper(value);
         t.compilation = (vstr == "1" || vstr == "TRUE" || vstr == "YES");
@@ -202,32 +206,22 @@ void ApplyUpperField(TagData& t, const std::string& key, const std::string& valu
     }
 }
 
+}  // namespace
+
 std::string Base64Decode(sv in) {
-    static int8_t table[256];
-    static bool init = [] {
-        memset(table, -1, sizeof(table));
-        const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        for (int i = 0; i < 64; ++i) table[(unsigned char)a[i]] = (int8_t)i;
-        return true;
-    }();
-    (void)init;
     std::string out;
     out.reserve(in.size() * 3 / 4);
     uint32_t acc = 0;
     int bits = 0;
-    for (unsigned char c : in) {
-        if (table[c] < 0) continue;
-        acc = acc << 6 | (uint32_t)table[c];
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out += (char)(acc >> bits & 0xFF);
-        }
+    for (char c : in) {
+        int v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52
+              : c == '+' || c == '-' ? 62 : c == '/' || c == '_' ? 63 : -1;
+        if (v < 0) continue;
+        acc = acc << 6 | (uint32_t)v;
+        if ((bits += 6) >= 8) out += (char)(acc >> (bits -= 8) & 0xFF);
     }
     return out;
 }
-
-}  // namespace
 
 void ApplyField(TagData& t, sv key, const std::string& value, bool append, std::string* lyrics) {
     ApplyUpperField(t, Upper(key), value, append, lyrics);
@@ -235,14 +229,19 @@ void ApplyField(TagData& t, sv key, const std::string& value, bool append, std::
 
 // FLAC METADATA_BLOCK_PICTURE body -> image bytes. Returns the picture type, or -1.
 int ParseFlacPicture(sv b, sv& image) {
+    if (b.size() < 32) return -1;
     size_t p = 4;
     uint32_t mimeLen = BE32(b, p);
-    p += 4 + mimeLen;
+    p += 4;
+    if (mimeLen > b.size() - p || b.size() - p - mimeLen < 4) return -1;
+    p += mimeLen;
     uint32_t descLen = BE32(b, p);
-    p += 4 + descLen + 16;
+    p += 4;
+    if (descLen > b.size() - p || b.size() - p - descLen < 20) return -1;
+    p += descLen + 16;
     uint32_t len = BE32(b, p);
     p += 4;
-    if (p + len > b.size()) return -1;
+    if (len > b.size() - p) return -1;
     image = b.substr(p, len);
     return (int)BE32(b, 0);
 }
@@ -287,13 +286,16 @@ void ApplyComment(sv key, sv rawVal, TagData& t, ArtSink& art) {
 }
 
 void ParseVorbisComments(sv b, TagData& t, ArtSink& art) {
-    size_t p = 4 + LE32(b, 0);
+    if (b.size() < 8) return;
+    uint32_t vendorLen = LE32(b, 0);
+    if (vendorLen > b.size() - 8) return;
+    size_t p = 4 + (size_t)vendorLen;
     uint32_t count = LE32(b, p);
     p += 4;
     for (uint32_t i = 0; i < count && p + 4 <= b.size(); ++i) {
         uint32_t len = LE32(b, p);
         p += 4;
-        if (p + len > b.size()) break;
+        if (len > b.size() - p) break;
         sv c = b.substr(p, len);
         p += len;
         size_t eq = c.find('=');

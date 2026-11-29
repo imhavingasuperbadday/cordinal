@@ -1,6 +1,7 @@
 // Inline search query helpers: autocomplete suggestions and one-click conversion to an
 // auto-playlist.
 #include "search_query.h"
+#include "sort.h"
 
 #include "album_editions.h"
 #include "textcase.h"
@@ -90,7 +91,7 @@ void SuggestFromLibrary(const Library& library, std::wstring_view prefix, std::w
             if (t.codec != Codec::Unknown) add(CodecName(t.codec));
         }
     }
-    std::sort(items.begin(), items.end(), [&](const Entry& a, const Entry& b) {
+    SortObjects(items.begin(), items.end(), [&](const Entry& a, const Entry& b) {
         bool ap = !foldedPartial.empty() && textcase::SearchFold(a.text).starts_with(foldedPartial);
         bool bp = !foldedPartial.empty() && textcase::SearchFold(b.text).starts_with(foldedPartial);
         if (ap != bp) return ap;

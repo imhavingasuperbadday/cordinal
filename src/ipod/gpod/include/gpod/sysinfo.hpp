@@ -14,7 +14,7 @@
 
 #include <array>
 #include <cstdint>
-#include <filesystem>
+#include "gpod/path.hpp"
 #include <map>
 #include <memory>
 #include <string>
@@ -97,11 +97,11 @@ struct SysInfoExtended {
 [[nodiscard]] std::string format_sysinfo(const SysInfoMap& values);
 
 // Read Device/SysInfo below a mountpoint; an absent file yields an empty map.
-[[nodiscard]] SysInfoMap read_sysinfo(const std::filesystem::path& mountpoint);
+[[nodiscard]] SysInfoMap read_sysinfo(const gpod::fs::path& mountpoint);
 
 // Replace Device/SysInfo atomically.  Returns false when the device directory
 // does not exist or the file cannot be replaced.
-[[nodiscard]] bool write_sysinfo(const std::filesystem::path& mountpoint,
+[[nodiscard]] bool write_sysinfo(const gpod::fs::path& mountpoint,
                                  const SysInfoMap& values);
 
 // ---- SysInfoExtended -----------------------------------------------------
@@ -117,7 +117,7 @@ struct SysInfoExtended {
 // Read Device/SysInfoExtended below a mountpoint.  Returns nullptr when the
 // file is absent, unreadable or malformed; never throws.
 [[nodiscard]] std::shared_ptr<SysInfoExtended> read_sysinfo_extended(
-    const std::filesystem::path& mountpoint);
+    const gpod::fs::path& mountpoint);
 
 // ---- Device helpers ------------------------------------------------------
 
@@ -132,7 +132,7 @@ struct SysInfoExtended {
 [[nodiscard]] const IpodInfo* ipod_info_from_serial(std::string_view serial);
 
 // Number of consecutive iPod_Control/Music/F00, F01, ... directories.
-[[nodiscard]] std::int32_t count_musicdirs(const std::filesystem::path& mountpoint);
+[[nodiscard]] std::int32_t count_musicdirs(const gpod::fs::path& mountpoint);
 
 // Convert the firewire GUID string ("000A2700xxxxxxxx") into the 20-byte form
 // used by the checksum code.  Returns false when it is not valid hex.

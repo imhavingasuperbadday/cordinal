@@ -82,6 +82,9 @@ public:
 
     const GlyphImage& Image(uint16_t glyph);
     uint64_t Id() const { return id_; }  // unique per font, for atlas keys
+    // Lets go of the laid-out lines and glyph images (the atlas has its own copy of every glyph
+    // drawn); they come back as text is laid out again.
+    void ReleaseCaches();
 
     ~Font();
 

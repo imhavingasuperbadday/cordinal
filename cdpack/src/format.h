@@ -39,7 +39,7 @@ constexpr uint32_t version = 4, max_chunks = 64, max_extents = 4096;
 constexpr uint32_t workspace_slot = 32768;
 struct Anchor {
     uint8_t magic[16];
-    uint32_t self, metadata, metadata_bytes, workspace;
+    uint32_t self, metadata, metadata_bytes, workspace, imports, pad;
 };
 // What the loader tells the program about its cold code (Hook::status).
 struct ColdStatus {
@@ -69,7 +69,7 @@ struct Hook {
 };
 constexpr uint8_t hook_magic[16] = {'C', 'D', 'P', 'H', 'O', 'O', 'K', '1', 0x5a, 0xc3, 0x17, 0x9e, 0x42, 0x08, 0xd1, 0x6b};
 constexpr uint32_t hook_version = 1, evict_idle = 1;
-static_assert(sizeof(Header) == 116 && sizeof(Anchor) == 32 && sizeof(ResourceCopy) == 12 &&
+static_assert(sizeof(Header) == 116 && sizeof(Anchor) == 40 && sizeof(ResourceCopy) == 12 &&
               sizeof(Chunk) == 24 && sizeof(Extent) == 12 && sizeof(Hook) == 48 && sizeof(ColdStatus) == 56);
 
 inline uint16_t read16(const uint8_t *p) { return uint16_t(p[0] | unsigned(p[1]) << 8); }

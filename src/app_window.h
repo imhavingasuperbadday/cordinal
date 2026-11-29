@@ -24,7 +24,11 @@ void UpdateOrderButtons();
 void SetShuffle(int mode);
 void SetRepeat(Repeat repeat);
 HMENU ReplayGainMenu();
-HMENU BuildMenu();
+// The menu bar; with Essentials menus on it keeps only ui::kEssentialMenuItems, unless `full` is asked
+// for (the command palette lists every command either way).
+HMENU BuildMenu(bool full = false);
+// Builds the menu bar again and puts it in place with its accelerators, after a change to what it lists.
+void RebuildMenuBar();
 HACCEL BuildAccelerators();
 void CreateControls(HWND hwnd);
 void OnCommand(int id, int code, HWND ctl);

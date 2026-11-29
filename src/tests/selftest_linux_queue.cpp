@@ -92,6 +92,42 @@ int CheckLinuxQueue() {
     QueueMouseDown(10, 10, SDL_BUTTON_LEFT, 1, SDL_KMOD_NONE);  // elsewhere: the keyboard leaves the panel
     check(!QueueFocused(), "queue: a click outside the panel takes the keyboard back");
 
+    // Always play after, as on Windows: the row menu pairs the selected track after the playing one,
+    // offers to undo a track's pairing, and shows nothing while the preference is off.
+    const auto savedRows = g.rows;
+    const auto savedSelected = g.selected;
+    const bool savedDirty = g.libraryDirty;
+    g.rows = ids;
+    g.selected.assign(ids.size(), 0);
+    g.selected[2] = 1;
+    g.playing = ids[0];
+    g.settings.followUps = true;
+    std::vector<MenuItem> follow;
+    AppendFollowUpItems(follow, SelectedTracks());
+    check(follow.size() == 1 && follow[0].action == kFollowUp && follow[0].label.rfind("Always play after ", 0) == 0,
+          "queue: with one track selected while another plays, the row menu offers Always play after");
+    ApplyFollowUp(false);
+    check(g_lib.FollowUp(ids[0]) == ids[2], "queue: Always play after pairs the selection after the playing track");
+    g.selected.assign(ids.size(), 0);
+    g.selected[0] = 1;
+    follow.clear();
+    AppendFollowUpItems(follow, SelectedTracks());
+    check(follow.size() == 1 && follow[0].action == kFollowUpClear, "queue: a paired track's menu offers to undo it");
+    ApplyFollowUp(true);
+    check(g_lib.FollowUp(ids[0]) == kNone, "queue: undoing clears the pairing");
+    g.selected[1] = 1;
+    follow.clear();
+    AppendFollowUpItems(follow, SelectedTracks());
+    check(follow.size() == 1 && follow[0].label == "Always play the second after the first",
+          "queue: with two selected, the second can always play after the first");
+    g.settings.followUps = false;
+    follow.clear();
+    AppendFollowUpItems(follow, SelectedTracks());
+    check(follow.empty(), "queue: no Always play after items while the preference is off");
+    g.rows = savedRows;
+    g.selected = savedSelected;
+    g.libraryDirty = savedDirty;
+
     g.queue = savedQueue;
     g.queuePicks = 0;
     g.pickIndex.clear();

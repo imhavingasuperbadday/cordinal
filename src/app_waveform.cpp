@@ -550,14 +550,16 @@ bool DrawWaveform(HDC dc, const RECT& rc, const RECT& channel, double frac) {
     int cy = (rc.top + rc.bottom) / 2, half = std::max(1, (int)(rc.bottom - rc.top) / 2 - S(2));
     // The whole song's peaks, softened when Smooth seek bar is on; kept across frames until they change.
     const bool song = !live && known && g_wave.ready;
-    static SongPeaks songPeaks;
+    static auto* const songPeaksPtr = new SongPeaks();
+    auto& songPeaks = *songPeaksPtr;
     const Peaks& peaks = song ? songPeaks.Get(g_wave.peaks, g.smoothSeek, kSmoothRadius) : g_wave.peaks;
     // A track whose peaks are still unknown has no mood yet; a live waveform takes its colours from
     // the audio being heard.
     const int style = live || song ? std::clamp(g.seekStyle, 0, kSeekStyles - 1) : kSeekWaveform;
     const bool mood = style != kSeekWaveform, stripe = style == kSeekMoodbar;
     static MoodPalette moods;
-    static Peaks liveMood;
+    static auto* const liveMoodPtr = new Peaks{};
+    auto& liveMood = *liveMoodPtr;
     static LiveMood liveScale;
     float center = 0;
     if (mood) {
@@ -736,7 +738,8 @@ bool DrawWaveform(HDC dc, const RECT& rc, const RECT& channel, double frac) {
         }
     }
     FillSolid(dc, rc, bg);
-    static WaveFills fills;
+    static auto* const fillsPtr = new WaveFills();
+    auto& fills = *fillsPtr;
     fills.Reset();
     columns(fills);
     fills.Flush(dc);
@@ -752,7 +755,8 @@ void DrawMoodCell(HDC dc, const RECT& cell, TrackId id, COLORREF bg) {
     double start, end;
     if (!PeakSource(id, path, start, end)) return;
     const Track& t = g_lib[id];
-    static Peaks peaks;
+    static auto* const peaksPtr = new Peaks{};
+    auto& peaks = *peaksPtr;
     if (!ListPeaks(path, t.fileSize, t.fileTime, start, end, peaks)) return;
     const RECT r{cell.left + S(4), cell.top + S(3), cell.right - S(4), cell.bottom - S(3)};
     const int w = r.right - r.left;

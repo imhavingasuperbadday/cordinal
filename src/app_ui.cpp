@@ -535,10 +535,16 @@ void DoubleBufferedPaint(HWND hwnd, void (*draw)(HDC, RECT)) {
         HGDIOBJ oldBmp = shared || !mem || !bmp ? nullptr : SelectObject(mem, bmp);
         if (mem && (shared || bmp)) {
             if (shared) paintSurface.busy = true;
+            // Save every DC attribute (clip region, viewport, fonts, colours, bk mode) so one
+            // window's IntersectClipRect or GDI state can never bleed into the next paint.
+            const int saved = SaveDC(mem);
+            SelectClipRgn(mem, nullptr);
+            SetBkMode(mem, OPAQUE);
             SetViewportOrgEx(mem, -area.left, -area.top, nullptr);
-            if (shared) SetBkMode(mem, OPAQUE);  // a kept DC must start like a fresh one
             draw(mem, rc);
-            BitBlt(dc, area.left, area.top, w, h, mem, area.left, area.top, SRCCOPY);
+            if (saved) RestoreDC(mem, saved);
+            else SetViewportOrgEx(mem, 0, 0, nullptr);
+            BitBlt(dc, area.left, area.top, w, h, mem, 0, 0, SRCCOPY);
             if (shared) paintSurface.busy = false;
         }
         if (!shared) {

@@ -95,7 +95,7 @@ function storedTheme(){try{return localStorage.getItem('cordinal.theme')||'serve
 function storedQuality(){try{const q=localStorage.getItem('cordinal.quality');return q==='aac'||q==='balanced'?q:'original';}catch(e){return 'original';}}
 const state={tab:'library',view:'tracks',group:'',album:'',artist:'',date:'',items:[],total:0,queue:[],index:-1,current:null,
 shuffle:false,deck:[],seen:new Set(),past:[],repeat:0,history:[],themes:null,theme:storedTheme(),quality:storedQuality(),peaks:[],
-mode:'original',offset:0,sequence:0,session:'',heard:0,lastTime:0,lastWall:0,playing:false,seeking:false,started:false,
+mode:'original',offset:0,sequence:0,session:'',mediaToken:'',blobUrl:'',blobTried:false,blobAbort:null,heard:0,lastTime:0,lastWall:0,playing:false,seeking:false,started:false,
 wanted:false,loadingAt:null,resumeAt:0,lastAdvance:0,waitSince:0,loadTicket:0,pendingSource:false,
 lastReport:0,reportChain:Promise.resolve(),load:0,source:0,notice:'',action:null,actionIndex:-1,actionQueue:false};
 function message(text){state.notice=text;$('notice').textContent=text;}
@@ -198,15 +198,16 @@ function report(event){if(!state.session||(!state.started&&event!=='start'))retu
 // A kept copy plays without cordinal: its listen is logged here and sent when cordinal is reachable.
 if(state.mode==='kept'){if(event==='ended'||event==='skip')logPlay(event==='skip');return;}const packet={session:state.session,seq:++state.sequence,id:state.current.id,event,heard:state.heard.toFixed(3)};
 state.reportChain=state.reportChain.then(()=>api('listen',null,packet)).catch(e=>message('Listening history: '+e.message));state.lastReport=performance.now();}
-function finish(manual){if(!state.current)return;sample();if(state.started)report(manual?'skip':'ended');cancelRetry();state.wanted=false;state.waitSince=0;
+function finish(manual){if(!state.current)return;sample();if(state.started)report(manual?'skip':'ended');cancelRetry();dropBlob();state.wanted=false;state.waitSince=0;
 state.started=false;state.session='';state.playing=false;markPlaying();showPlay(false);}
 function mediaMetadata(){if(!('mediaSession'in navigator)||!state.current)return;const t=state.current;try{navigator.mediaSession.metadata=new MediaMetadata({title:t.title,artist:t.artist,album:t.album,
 artwork:[{src:new URL(artUrl(t.id),location.href).href}]});}catch(e){}}
 function updatePosition(){const length=state.current?state.current.duration:0,at=position();$('elapsed').textContent=duration(at);$('remaining').textContent='−'+duration(length-at);
 if(!state.seeking)$('seek').value=length?Math.min(1000,at/length*1000):0;$('seek').setAttribute('aria-valuetext',duration(at)+' of '+duration(length));drawWave();
 if('mediaSession'in navigator&&navigator.mediaSession.setPositionState&&length>0){try{navigator.mediaSession.setPositionState({duration:length,position:Math.min(at,length),playbackRate:1});}catch(e){}}}
-)js" R"js(function streamMode(t){if(kept.tracks[t.id]&&(state.offline||navigator.onLine===false||state.quality!=='original'))return 'kept';
-return state.quality!=='original'?'aac':t.original&&audio.canPlayType(t.mime)?'original':'wav';}
+)js" R"js(const ios=/iPhone|iPad|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+function streamMode(t){if(kept.tracks[t.id]&&(state.offline||navigator.onLine===false||state.quality!=='original'))return 'kept';
+return state.quality!=='original'?'aac':t.original&&!(ios&&t.mime==='audio/flac')&&audio.canPlayType(t.mime)?'original':'wav';}
 function startTrack(t){finish(true);++state.source;state.current=t;state.heard=0;state.sequence=0;state.session=key();state.mode=streamMode(t);
 retries=0;
 state.offset=0;state.peaks=[];state.lastTime=0;state.lastWall=performance.now();message('');$('title').textContent=t.title;$('subtitle').textContent=t.artist+(t.album?' · '+t.album:'');
@@ -215,9 +216,26 @@ state.history=state.history.filter(n=>n.id!==t.id);state.history.unshift(t);stat
 const source=state.source;fetch('/api/v1/peaks?id='+encodeURIComponent(t.id),{credentials:'same-origin'}).then(r=>r.ok?r.json():[]).then(p=>{if(source===state.source){state.peaks=p;drawWave();}}).catch(()=>{});
 const ahead=state.shuffle?state.deck[0]:state.index+1;if(ahead>=0&&ahead<state.queue.length)prefetchArt(state.queue[ahead].id);}
 $('cover').onload=()=>{$('cover').dataset.ready='true';};$('cover').onerror=()=>{$('cover').dataset.ready='false';$('cover').hidden=true;$('emptyCover').hidden=false;};
-function loadSource(at,resume=state.wanted){cancelRetry();const ticket=++state.loadTicket;state.wanted=resume;state.loadingAt=state.resumeAt=at;state.lastAdvance=performance.now();state.waitSince=0;
+function dropBlob(){if(state.blobAbort){state.blobAbort.abort();state.blobAbort=null;}if(state.blobUrl){URL.revokeObjectURL(state.blobUrl);state.blobUrl='';}}
+function loadViaFetch(ticket){if(!ios||state.blobTried||!state.current||state.mode==='kept'||ticket!==state.loadTicket)return false;
+const t=state.current;if(t.duration>1200)return false;
+state.blobTried=true;dropBlob();const ac=new AbortController();state.blobAbort=ac;
+const mode=state.mode==='wav'&&state.dataSaver?'aac':state.mode;
+const bitrate=state.quality==='balanced'||state.mode==='wav'?128:96;
+const query={id:t.id,format:mode,start:state.offset};if(mode==='aac')query.bitrate=bitrate;if(state.mediaToken)query.token=state.mediaToken;
+message('Loading track…');
+fetch('/api/v1/audio?'+new URLSearchParams(query),{credentials:'same-origin',signal:ac.signal}).then(async r=>{
+if(!r.ok){const d=await r.json().catch(()=>({}));throw Error(d.error||'HTTP '+r.status);}
+const blob=await r.blob();if(ticket!==state.loadTicket)return;
+state.mode=mode;state.blobUrl=URL.createObjectURL(blob);audio.src=state.blobUrl;
+const p=audio.play();if(p)p.catch(e=>{if(ticket!==state.loadTicket)return;
+if(e.name==='NotAllowedError'){state.wanted=false;showPlay(false);message('Tap Play to continue playback.');}
+else if(e.name!=='AbortError')message('Could not play this track. Tap Play to retry.');});
+}).catch(e=>{if(e.name==='AbortError'||ticket!==state.loadTicket)return;state.wanted=false;showPlay(false);message(e.message||'Could not load this track.');});
+return true;}
+function loadSource(at,resume=state.wanted){cancelRetry();dropBlob();state.blobTried=false;const ticket=++state.loadTicket;state.wanted=resume;state.loadingAt=state.resumeAt=at;state.lastAdvance=performance.now();state.waitSince=0;
 state.offset=state.mode==='aac'?Math.max(0,at):state.mode==='wav'?Math.floor(Math.max(0,at)/3600)*3600:0;const local=Math.max(0,at-state.offset);
-const bitrate=state.quality==='balanced'?128:96,query={id:state.current.id,format:state.mode,start:state.offset};if(state.mode==='aac')query.bitrate=bitrate;
+const bitrate=state.quality==='balanced'?128:96,query={id:state.current.id,format:state.mode,start:state.offset};if(state.mode==='aac')query.bitrate=bitrate;if(state.mediaToken)query.token=state.mediaToken;
 state.playing=false;state.seeking=true;
 $('format').textContent=state.mode==='kept'?'Kept on this phone · '+(kept.tracks[state.current.id].keptAs||''):state.mode==='aac'?'AAC · '+bitrate+' kb/s · '+(state.quality==='balanced'?'balanced':'low data'):state.mode==='wav'?'PCM 16-bit · 48 kHz (converted)':state.current.codec+' · original';
 audio.onloadedmetadata=()=>{if(local>0)audio.currentTime=Math.min(local,Math.max(0,audio.duration-.01));state.loadingAt=null;state.lastTime=audio.currentTime;state.lastWall=performance.now();state.lastAdvance=state.lastWall;state.seeking=false;updatePosition();};
@@ -249,7 +267,9 @@ audio.onseeking=()=>{state.seeking=true;};audio.onseeked=()=>{state.seeking=fals
 audio.ontimeupdate=()=>{sample();if(state.started&&performance.now()-state.lastReport>=5000)report('progress');updatePosition();};
 audio.onended=()=>{sample();if(state.mode==='aac'&&position()+.1<Math.min(state.current.duration,state.offset+3600)){reconnect();return;}
 if((state.mode==='wav'||state.mode==='aac')&&state.offset+3600<state.current.duration-.05){loadSource(state.offset+3600);return;}next(false);};
-audio.onerror=()=>{if(!state.current)return;if(state.mode==='original'&&audio.error&&(audio.error.code===3||audio.error.code===4)){const at=position();state.mode='wav';loadSource(at);}
+audio.onerror=()=>{if(!state.current)return;
+if(ios&&!state.blobTried&&audio.readyState===0&&state.mode!=='kept'&&loadViaFetch(state.loadTicket))return;
+if(state.mode==='original'&&audio.error&&(audio.error.code===3||audio.error.code===4)){const at=position();state.mode='wav';loadSource(at);}
 else if(state.mode==='aac'&&audio.error&&(audio.error.code===3||audio.error.code===4)){state.wanted=false;cancelRetry();showPlay(false);message('Compressed audio could not play. Try again, or choose Original quality.');}
 else if(state.mode==='kept'){state.wanted=false;showPlay(false);message('This kept track could not play. Remove it from this phone and keep it again.');}
 else if(state.session)reconnect();else message('The track could not be streamed. Check the server, then tap Play to retry.');};
@@ -260,7 +280,7 @@ if(!state.waitSince)state.waitSince=performance.now();if(navigator.onLine===fals
 message(retries>=8?'Waiting for cordinal…':'Reconnecting…');const source=state.source;
 const delay=immediate?0:retries>=8?60000:Math.min(15000,1000*2**retries);retries=Math.min(8,retries+1);
 retryTimer=setTimeout(()=>{retryTimer=0;if(source===state.source&&state.current&&state.session&&state.wanted)loadSource(position());},delay);}
-audio.onplaying=()=>{cancelRetry();retries=0;state.waitSince=0;state.lastAdvance=performance.now();if(['Reconnecting…','Buffering…','Waiting for a connection…','Waiting for cordinal…'].includes(state.notice))message('');};
+audio.onplaying=()=>{cancelRetry();retries=0;state.waitSince=0;state.lastAdvance=performance.now();if(['Reconnecting…','Buffering…','Loading track…','Waiting for a connection…','Waiting for cordinal…'].includes(state.notice))message('');};
 audio.onwaiting=audio.onstalled=()=>{if(state.wanted&&audio.readyState<3){if(!state.waitSince)state.waitSince=performance.now();message('Buffering…');}};
 addEventListener('online',()=>{if(state.wanted&&(retryTimer||state.waitSince||audio.error)){cancelRetry();retries=0;reconnect(true);}});
 addEventListener('offline',()=>{if(state.wanted&&audio.readyState<3)reconnect();});
@@ -293,7 +313,7 @@ $('back').onclick=()=>{if(state.tab==='kept'){state.keptSet='';state.group='';lo
 function deviceName(){const a=navigator.userAgent;return /iPhone/.test(a)?'iPhone':/iPad/.test(a)?'iPad':/Android/.test(a)?'Android phone':
 /Mac/.test(a)?'Mac':/Windows/.test(a)?'Windows PC':/Linux/.test(a)?'Linux PC':'Browser';}
 $('pairForm').onsubmit=async e=>{e.preventDefault();const button=e.submitter;button.disabled=true;try{await api('pair',null,{code:$('code').value,name:$('deviceName').value||deviceName()});
-$('pairing').close();$('code').value='';$('pairError').textContent='';message('');await tabs();await loadView();}catch(error){$('pairError').textContent=error.message;}finally{button.disabled=false;}};
+$('pairing').close();$('code').value='';$('pairError').textContent='';message('');await refreshLibrary();if(revision<0){await tabs();await loadView();}}catch(error){$('pairError').textContent=error.message;}finally{button.disabled=false;}};
 $('pairing').addEventListener('cancel',e=>e.preventDefault());
 $('logout').onclick=async()=>{finish(false);audio.pause();await api('logout',null,{});state.current=null;state.queue=[];state.items=[];state.peaks=[];
 $('rows').replaceChildren();$('title').textContent='cordinal';$('subtitle').textContent='Your library, on this device';
@@ -355,16 +375,19 @@ await api('played',null,{plays:batch.map(p=>[p.id,p.track,p.end,p.heard,p.manual
 const sent=new Set(batch.map(p=>p.id));savePlays(storedPlays().filter(p=>!sent.has(p.id)));}}catch(e){}finally{flushing=false;}}
 let revision=-1;
 async function refreshLibrary(){if($('pairing').open)return;try{const data=await api('state');
+if(data.media)state.mediaToken=data.media;
 $('qualitySetting').hidden=!data.dataSaver;state.dataSaver=data.dataSaver;if(state.offline){state.offline=false;revision=-1;message('');}flushPlays();
 $('awayLink').hidden=!data.away||new URL(data.away).origin===location.origin;if(!data.ready){message('Preparing the library…');return;}
 if(data.revision!==revision){revision=data.revision;await tabs();if(state.tab!=='queue'&&state.tab!=='recent')await loadView();if(state.notice==='Preparing the library…')message('');}}catch(e){}}
 async function init(){const link=new URLSearchParams(location.hash.slice(1)).get('pair');if(link){history.replaceState(null,'',location.pathname);
 try{await api('pair',null,{link,name:deviceName()});message('This browser is paired with cordinal.');}catch(e){message(e.message);}}
-await loadKept();await refreshThemes();try{await tabs();await loadView();await refreshLibrary();}catch(e){
+await loadKept();await refreshThemes();try{await refreshLibrary();if(revision<0){await tabs();await loadView();}}catch(e){
 // No connection: what is kept on this phone still plays.
 if(e instanceof TypeError&&Object.keys(kept.sets).length){state.offline=true;$('tabs').replaceChildren(makeTab('kept','On this phone'),makeTab('queue','Now Playing'));
 state.tab='kept';state.keptSet='';state.group='';loadView();message('No connection to cordinal: playing music kept on this phone.');}else if(!$('pairing').open)message(e.message);}}
 init();setInterval(()=>{refreshLibrary();
+// On iOS over cellular/HTTPS, AppleCoreMedia can stall with readyState===0 even when Safari fetch works.
+if(ios&&state.wanted&&!state.blobTried&&state.loadingAt!==null&&audio.readyState===0&&state.mode!=='kept'&&performance.now()-state.lastAdvance>7000&&loadViaFetch(state.loadTicket))return;
 // Preparing a long compressed track precedes its metadata; normal playback still recovers promptly.
 if(state.wanted&&state.waitSince&&performance.now()-state.lastAdvance>(state.loadingAt===null?25000:120000))reconnect();},5000);
 )js";
@@ -391,7 +414,7 @@ if(art){e.respondWith((async()=>{const cache=await caches.open(ART),hit=await ca
 const network=fetch(e.request).then(async r=>{if(r.ok){await cache.put(e.request,r.clone());trimArt(cache);}return r;});
 if(hit){network.catch(()=>{});return hit;}
 return network.catch(async()=>(await(await caches.open(KEPT)).match('/offline/art/'+url.searchParams.get('id')))||Response.error());})());return;}
-e.respondWith(fetch(e.request).then(r=>{if(page&&r.ok){const copy=r.clone();caches.open(SHELL).then(c=>c.put(url.pathname,copy));}return r;}).catch(async()=>
+e.respondWith(fetch(e.request,{cache:'no-cache'}).then(r=>{if(page&&r.ok){const copy=r.clone();caches.open(SHELL).then(c=>c.put(url.pathname,copy));}return r;}).catch(async()=>
 (await caches.match(url.pathname,{cacheName:SHELL}))||Response.error()));});
 )js";
 }

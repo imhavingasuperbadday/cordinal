@@ -686,7 +686,7 @@ void SanitizePlaylistPosition(Playlist& pl) {
     };
     for (TrackId* value : {&pos.focus, &pos.top, &pos.expanded}) if (!valid(*value)) *value = UINT32_MAX;
     std::erase_if(pos.selected, [&](TrackId id) { return !valid(id); });
-    std::sort(pos.selected.begin(), pos.selected.end());
+    SortObjects(pos.selected.begin(), pos.selected.end());
     pos.selected.erase(std::unique(pos.selected.begin(), pos.selected.end()), pos.selected.end());
     pos.canvasScroll = std::clamp(pos.canvasScroll, 0, INT_MAX / 2);
 }

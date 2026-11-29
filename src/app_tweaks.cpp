@@ -5,6 +5,7 @@
 // the setting already has, so the window and the menus can never disagree about what a change does.
 // Pages also link to the windows that hold the rest of their area's settings.
 #include "app.h"
+#include "sort.h"
 #include <commdlg.h>
 
 #include "metadata_fetch.h"
@@ -20,6 +21,7 @@ namespace {
 
 const wchar_t* const kRgModes[] = {L"Album", L"Track", L"By playback order"};
 const wchar_t* const kOffOn[] = {L"Off", L"On"};
+const wchar_t* const kMenuNames[] = {L"Full", L"Essentials"};  // g.essentialMenus
 const wchar_t* const kOutputNames[] = {L"Shared", L"Exclusive", L"ASIO"};  // g.output, an OutputMode
 const wchar_t* const kDsdNames[] = {L"Convert to PCM", L"Native (DoP or ASIO)"};
 const wchar_t* const kLoopNames[] = {L"Ignore loop points", L"Play the loop once, then fade",
@@ -36,6 +38,9 @@ static_assert(std::size(kBitcrushBitNames) == kBitcrushMaxBits - kBitcrushMinBit
 const wchar_t* const kUndoNames[] = {L"1 day", L"3 days", L"1 week", L"7 weeks"};
 const wchar_t* const kSavingNames[] = {L"Ask before saving", L"Save automatically", L"Manual only (don't ask)"};
 const wchar_t* const kNewMusicNames[] = {L"Add automatically", L"Review in Inbox"};
+const wchar_t* const kAlbumSortNamesW[] = {L"Artist A\x2013Z", L"Album A\x2013Z", L"Year (newest)",
+                                           L"Recently added", L"Most played", L"Highest rated", L"Random wall"};
+static_assert(std::size(kAlbumSortNamesW) == (size_t)ui::AlbumSort::Count);
 const wchar_t* const kCoverSourceNames[] = {L"Deezer", L"iTunes", L"MusicBrainz"};
 const wchar_t* const kCoverSaveNames[] = {L"Save as cover.jpg in the album folder", L"Embed in the files' tags",
                                           L"Show in cordinal only"};
@@ -143,6 +148,11 @@ const Tweak kTweaks[] = {
      L"Off keeps the tracks of one album gapless, so live and continuous albums flow as recorded; the crossfade "
      L"then only joins different albums.", TweakType::Bool, 0, 1, 0, [] { return (double)g.crossfadeAlbums; },
      [](double v) { g.crossfadeAlbums = v != 0; }, 0, ApplyCrossfade},
+    {"playback.follow_ups", L"Player", L"FollowUps", L"Always play after",
+     L"Lets you pair two tracks so one always plays straight after the other, before the queue and Keep playing "
+     L"like this. Right-click a track while another plays, or select two, to pair them. Off keeps your pairs but "
+     L"ignores them.", TweakType::Bool, 0, 1, 1, [] { return (double)g.followUps; },
+     [](double v) { g.followUps = v != 0; }, 0, [] { RefreshNext(); }},
     {"playback.game_loops", L"Player", L"Loops", L"Game music loops",
      L"How often a game soundtrack rip with loop points plays its loop before fading out.", TweakType::Choice, 0, 3, 2,
      [] { return (double)g.loops; }, [](double v) { g.loops = (int)v; }, IDM_LOOPS_BASE, nullptr, kLoopNames,
@@ -342,9 +352,22 @@ const Tweak kTweaks[] = {
      [] { return g.waveReflection ? 1.0 : g.waveFullHeight ? 2.0 : 0.0; },
      [](double v) { g.waveReflection = v == 1; if (v != 1) g.waveFullHeight = v == 2; }, 0,
      [] { if (g.seek) InvalidateRect(g.seek, nullptr, FALSE); }, kWaveShapeNames},
+    {"view.volume_wedge", L"Window", L"VolumeWedge", L"Wedge volume slider",
+     L"Draws the volume control as a classic rising wedge with a block handle instead of a flat bar.",
+     TweakType::Bool, 0, 1, 0, [] { return (double)g.volumeWedge; }, [](double v) { g.volumeWedge = v != 0; }, 0,
+     [] { if (g.volume) InvalidateRect(g.volume, nullptr, FALSE); }},
+    {"view.battery_status", L"Window", L"BatteryStatus", L"Battery levels in the status bar",
+     L"Shows how much charge connected Bluetooth headphones and speakers have left, next to what's playing.",
+     TweakType::Bool, 0, 1, 1, [] { return (double)g.batteryStatus; }, [](double v) { g.batteryStatus = v != 0; }, 0,
+     [] { UpdateStatus(); }},
     {"view.group_albums", L"Window", L"GroupAlbums", L"Group tracks by album",
      L"The track list shows a header with the cover above each album's tracks.", TweakType::Bool, 0, 1, 1,
      [] { return (double)g.groupAlbums; }, [](double v) { g.groupAlbums = v != 0; }, IDM_GROUP_ALBUMS},
+    {"view.menus", L"Window", L"EssentialMenus", L"Menus",
+     L"Essentials keeps the everyday commands in the menu bar. The rest stay in the command palette "
+     L"(Ctrl+Shift+P) and keep their shortcuts.", TweakType::Choice, 0, 1, 0,
+     [] { return (double)g.essentialMenus; }, [](double v) { g.essentialMenus = v != 0; }, 0,
+     RebuildMenuBar, kMenuNames},
     {"view.now_playing_album", L"Window", L"NowPlayingAlbumOnly", L"Now Playing shows the playing album",
      L"While a song with an album plays, the Now Playing tab lists the whole of that album, adding any of its "
      L"tracks the list lacks behind the playing song. Typing a search looks through the whole list again; "
@@ -493,6 +516,14 @@ const Tweak kTweaks[] = {
          ShowMessage(g.steamSoundEffects ? L"Add Steam soundtracks will include game sound effects."
                                          : L"Add Steam soundtracks will add only music.");
      }},
+    {"library.ask_uninstalled_games", L"Library", L"AskRemoveUninstalledGames", L"Ask to remove uninstalled Steam games",
+     L"When a Steam game in the library is uninstalled, asks whether to take its folder out of the library. Off, the "
+     L"status bar still says so, and the folder stays until you remove it in Library folders.",
+     TweakType::Bool, 0, 1, 1, [] { return (double)g.askRemoveUninstalledGames; },
+     [](double v) { g.askRemoveUninstalledGames = v != 0; }, 0, [] {
+         ShowMessage(g.askRemoveUninstalledGames ? L"cordinal will ask before removing an uninstalled Steam game."
+                                                 : L"An uninstalled Steam game will only be noted in the status bar.");
+     }},
     // Online sources: each says exactly what it sends, and all are off until chosen.
     {"online.covers_deezer", L"Online", L"CoversDeezer", L"Covers from Deezer",
      L"Sends the album's artist and title to api.deezer.com "
@@ -604,6 +635,15 @@ const Tweak kTweaks[] = {
      L"Startup defaults offers to keep it for the next start.",
      TweakType::Float, 80, 300, 160, [] { return (double)g.coverSize; },
      [](double v) { LibViewSetCoverSize((int)std::lround(v)); }, 0, nullptr, nullptr, L"px"},
+    {"library.album_sort", L"Library", L"AlbumSort", L"Sort albums by",
+     L"How the Albums and Albums & Tracks views order your library.",
+     TweakType::Choice, 0, (float)((int)ui::AlbumSort::Count - 1), 0, [] { return (double)(int)g.albumSort; },
+     [](double v) { g.albumSort = (ui::AlbumSort)std::clamp((int)v, 0, (int)ui::AlbumSort::Count - 1); },
+     IDM_ALBUM_SORT_BASE, nullptr, kAlbumSortNamesW, nullptr, kTweakRadio},
+    {"library.quick_filters", L"Library", L"QuickFilters", L"Show quick filter bar",
+     L"Adds one-click filter pills (Favorites, Unplayed, Recently added, Lossless, 4+ stars) above the library.",
+     TweakType::Bool, 0, 1, 0, [] { return (double)g.quickFilters; },
+     [](double v) { g.quickFilters = v != 0; }, IDM_QUICK_FILTER_TOGGLE},
     {"library.cover_gap", L"Library", L"CoverGap", L"Album cover spacing",
      L"The least space between covers in the Albums and Artists views, in pixels. A row spreads out to fill the "
      L"width, up to twice this.", TweakType::Float, 4, 48, 16, [] { return (double)g.coverGap; },
@@ -752,6 +792,10 @@ const Tweak kTweaks[] = {
      L"Shows a live customization bar at the top of the normal window for presets, docking, parts and colours.",
      TweakType::Bool, 0, 1, 0, [] { return (double)g.layoutBar; },
      [](double v) { g.layoutBar = v != 0; }, IDM_LAYOUT_BAR},
+    {"window.quick_bar", L"Layout", L"QuickBar", L"Show customizable quick top bar",
+     L"Shows a customizable bar of your chosen actions and toggles (Favorite, EQ, Lyrics, Up next, commands) at the top of the window.",
+     TweakType::Bool, 0, 1, 0, [] { return (double)g.quickBar; },
+     [](double v) { g.quickBar = v != 0; }, IDM_QUICKBAR_TOGGLE},
     {"window.side_panel_width", L"Layout", L"SideWidth", L"Side panel width",
      L"Width of the Up next and lyrics side panels in 96-DPI pixels.",
      TweakType::Float, 180, 480, 300, [] { return (double)g.layout.sideWidth; },
@@ -831,8 +875,8 @@ const Page kPages[] = {
     {"view.", L"View", L"The seek bar and its colours, and how the window behaves.", L"Look",
      {{IDM_FORMAT, L"Title &formatting..."}, {IDM_KEYBOARD, L"&Keyboard shortcuts..."}}},
     {"window.", L"Layout", L"Where the player sits, which parts show, and spacing.", nullptr,
-     {{IDM_LAYOUT_BAR, L"&Customize layout bar"}, {IDM_LAYOUT_SAVE, L"&Save this layout"},
-      {IDM_LAYOUT_PRESET_BASE, L"&Reset layout"}, {IDM_STARTUP_DEFAULTS, L"&Startup defaults..."}}},
+     {{IDM_LAYOUT_BAR, L"&Customize layout bar"}, {IDM_LAYOUT_KEEP_DEFAULT, L"&Keep as default"},
+      {IDM_LAYOUT_SAVE, L"&Save this layout"}, {IDM_LAYOUT_PRESET_BASE, L"&Reset layout"}}},
     {"theme.", L"Theme & colours", L"Independent Light and Dark palette colours, kept across mode switches.", nullptr,
      {{IDM_THEME_RESET_LIGHT, L"Reset &Light colours"}, {IDM_THEME_RESET_DARK, L"Reset &Dark colours"},
       {IDM_LAYOUT_BAR, L"&Customize layout bar"}}},
@@ -928,6 +972,7 @@ struct PreferencesWindow {
     HWND links[kLinks] = {};
     HFONT titleFont = nullptr;
     HBRUSH currentBrush = nullptr;  // the focused setting's row
+    Rgb currentBrushColor = 0;
     std::vector<SheetRow> rows;
     int page = 0;           // kPages index
     int current = -1;       // the kTweaks index focused or asked for
@@ -955,6 +1000,7 @@ bool LinkEnabled(int command) {
         case IDM_RG_SCAN_PL: return !manual && !Active().items.empty();
         case IDM_RG_SCAN_ALL: return !manual && replaygain::HasLibraryTracks();
         case IDM_RG_CANCEL: return manual;
+        case IDM_LAYOUT_KEEP_DEFAULT: return g.layout != g.defaultLayout;
         default: return true;
     }
 }
@@ -1010,7 +1056,7 @@ void PlaceRow(const SheetRow& row, Place place) {
         place(row.unit, cx + S(98), top + S(15), S(60), S(20));
     } else {
         place(row.control, cx, top + S(12), t.type == TweakType::Bool ? S(120) : w.controlW,
-              t.type == TweakType::Bool ? S(26) : S(300));
+              t.type == TweakType::Choice ? S(300) : S(26));
     }
     place(row.reset, cx, top + S(44), S(84), S(24));
 }
@@ -1192,6 +1238,18 @@ void RefreshValues() {
                                                                                   : L"&Reset all to defaults");
     EnableWindow(w.resetAll, any);
     InvalidateRect(w.pages, nullptr, FALSE);  // the changed counts
+    if (!Searching()) {
+        std::wstring about = kPages[w.page].about;
+        if (kPages[w.page].prefix && !strcmp(kPages[w.page].prefix, "theme.")) {
+            std::wstring badLight = PaletteLegibility(CustomPalette(false));
+            std::wstring badDark = PaletteLegibility(CustomPalette(true));
+            if (!badLight.empty()) about = L"Contrast warning (Light): " + badLight + L".";
+            else if (!badDark.empty()) about = L"Contrast warning (Dark): " + badDark + L".";
+        } else if (kPages[w.page].prefix && !strcmp(kPages[w.page].prefix, "window.") && g.layout != g.defaultLayout) {
+            about = L"Layout edits apply to this session. Click Keep as default or Startup defaults to keep them next time.";
+        }
+        SetTextIfChanged(w.about, about);
+    }
     RefreshLinks();
 }
 
@@ -1305,7 +1363,7 @@ void Rebuild(int keep) {
         for (int i = 0; i < (int)std::size(kTweaks); ++i)
             if (wanted(i) && OnPage(kTweaks[i], w.page)) picks.push_back(i);
         // All settings reads as every page in turn, each under its name.
-        std::stable_sort(picks.begin(), picks.end(), [](int a, int b) { return PageOf(kTweaks[a]) < PageOf(kTweaks[b]); });
+        SortObjects(picks.begin(), picks.end(), [](int a, int b) { return PageOf(kTweaks[a]) < PageOf(kTweaks[b]); });
     }
     std::vector<SheetRow> rows;
     int lastPage = -1;
@@ -1467,22 +1525,24 @@ void DrawSwitch(const DRAWITEMSTRUCT* di) {
     SelectObject(di->hDC, oldFont);
 }
 
+Rgb DefaultColorForTweak(const Tweak& t) {
+    const bool darkTweak = !strncmp(t.key, "theme.dark_", 11);
+    const Palette& base = darkTweak ? DarkPalette() : LightPalette();
+    if (strstr(t.key, "_accent")) return base.accent;
+    if (strstr(t.key, "_bg")) return base.bg;
+    if (strstr(t.key, "_surface2")) return base.surface2;
+    if (strstr(t.key, "_surface")) return base.surface;
+    if (strstr(t.key, "_border")) return base.border;
+    if (strstr(t.key, "_text")) return base.text;
+    if (strstr(t.key, "_sub")) return base.sub;
+    if (strstr(t.key, "_select")) return base.select;
+    return base.playing;
+}
+
 void DrawColorButton(DRAWITEMSTRUCT* di, const Tweak& t) {
     const RECT r = di->rcItem;
     const bool current = t.get() >= 0;
-    const bool darkTweak = !strncmp(t.key, "theme.dark_", 11);
-    const Rgb shown = current ? (Rgb)t.get() : [&] {
-        const Palette& base = darkTweak ? DarkPalette() : LightPalette();
-        if (strstr(t.key, "_accent")) return base.accent;
-        if (strstr(t.key, "_bg")) return base.bg;
-        if (strstr(t.key, "_surface2")) return base.surface2;
-        if (strstr(t.key, "_surface")) return base.surface;
-        if (strstr(t.key, "_border")) return base.border;
-        if (strstr(t.key, "_text")) return base.text;
-        if (strstr(t.key, "_sub")) return base.sub;
-        if (strstr(t.key, "_select")) return base.select;
-        return base.playing;
-    }();
+    const Rgb shown = current ? (Rgb)t.get() : DefaultColorForTweak(t);
     FillSolid(di->hDC, r, Ref(P().surface2));
     HPEN border = CreatePen(PS_SOLID, 1, Ref((di->itemState & ODS_FOCUS) ? P().accent : P().border));
     HGDIOBJ oldPen = SelectObject(di->hDC, border);
@@ -1605,7 +1665,11 @@ LRESULT CALLBACK SheetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SetTextColor(dc, Ref(kind == kHelp || kind == kSubHeading ? P().sub : P().text));
             SetBkColor(dc, Ref(current ? P().hover : P().surface));
             if (!current) return (LRESULT)g.surfaceBrush;
-            if (!w.currentBrush) w.currentBrush = CreateSolidBrush(Ref(P().hover));
+            if (!w.currentBrush || w.currentBrushColor != P().hover) {
+                if (w.currentBrush) DeleteObject(w.currentBrush);
+                w.currentBrush = CreateSolidBrush(Ref(P().hover));
+                w.currentBrushColor = P().hover;
+            }
             return (LRESULT)w.currentBrush;
         }
         case WM_CTLCOLORBTN:  // the Reset buttons' corners
@@ -1645,7 +1709,7 @@ LRESULT CALLBACK SheetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 RefreshValues();
             } else if (t.type == TweakType::Color && (code == BN_CLICKED || code == BN_DOUBLECLICKED)) {
                 static COLORREF custom[16]{};
-                Rgb cur = t.get() >= 0 ? (Rgb)t.get() : (!strncmp(t.key, "theme.dark_", 11) ? DarkPalette().accent : LightPalette().accent);
+                Rgb cur = t.get() >= 0 ? (Rgb)t.get() : DefaultColorForTweak(t);
                 CHOOSECOLORW cc{sizeof(cc), w.hwnd, nullptr, Ref(cur), custom, CC_RGBINIT | CC_FULLOPEN, 0, nullptr, nullptr};
                 if (ChooseColorW(&cc)) {
                     Rgb picked = ((Rgb)GetRValue(cc.rgbResult) << 16) | ((Rgb)GetGValue(cc.rgbResult) << 8) |
@@ -1863,7 +1927,8 @@ static bool TweakHasOwnIniRow(const Tweak& t) {
     const char* owned[] = {"library.cover_size", "library.browser_height", "view.apollo_analyzer",
                            "view.apollo_scope", "view.apollo_rebar", "view.apollo_opacity", "view.foobar_view",
                            "view.seek_bar", "view.seek_shows", "view.wave_reflection"};
-    if (!strncmp(t.key, "window.", 7)) return false;
+    if (!strncmp(t.key, "window.", 7) && strcmp(t.key, "window.layout_bar") != 0 && strcmp(t.key, "window.quick_bar") != 0)
+        return false;
     for (const char* key : owned)
         if (!strcmp(t.key, key)) return false;
     return true;
@@ -1890,7 +1955,8 @@ static void PersistTweak(const Tweak& t) {
     if (t.flags & kTweakOutside) return;
     // Live layout, cover size and browser height stay session-only until Startup defaults; their
     // apply paths (ApplyMainLayout / LibViewSetCoverSize) already refresh the window.
-    if (!strncmp(t.key, "window.", 7)) return;
+    if (!strncmp(t.key, "window.", 7) && strcmp(t.key, "window.layout_bar") != 0 && strcmp(t.key, "window.quick_bar") != 0)
+        return;
     if (!strcmp(t.key, "library.cover_size") || !strcmp(t.key, "library.browser_height")) return;
     // Apollo and foobar2000 rows write their own sections inside put/apply.
     if (!strncmp(t.key, "view.apollo_", 12) || !strcmp(t.key, "view.foobar_view")) return;
