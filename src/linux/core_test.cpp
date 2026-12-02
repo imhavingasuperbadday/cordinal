@@ -58,7 +58,6 @@
 #include "tests/fontmatch_checks.h"
 #include "tests/ime_fake.h"
 #include "tests/text_checks.h"
-#include "tests/wind_checks.h"
 #include "tests/metadata_checks.h"
 #include "tests/cdrip_checks.h"
 #include "tests/sound_checks.h"
@@ -618,7 +617,6 @@ int CheckEq() {
 }
 
 int CheckWaveform(const char* flac, const char* vorbis, const char* opus) {
-    if (int wind = CheckWind()) return 40 + wind;  // the track list's wind (wind.h)
     for (unsigned rate : {44100u, 48000u, 96000u}) {
         std::vector<float> note(rate / 50 * 2), silence(rate / 10 * 2);
         for (size_t i = 0; i < note.size() / 2; ++i) {
@@ -1350,12 +1348,48 @@ int CheckIpod(const char* root) {
         if (!database || database->tracks.size() != 1 || database->tracks[0]->title != "Track") return 5;
         auto again = ipod::Sync({source}, baseW, options, {});
         if (again.added || again.skippedExisting != 1) return 6;
+
+        // Also exercise Rockbox detection, FLAC folder sync, .m3u8 playlist, and .scrobbler.log.
+        std::filesystem::create_directories(base / ".rockbox", error);
+        {
+            std::ofstream info(base / ".rockbox" / "rockbox-info.txt", std::ios::binary);
+            info << "Target: ipodvideo\nVersion: 3.15\n";
+            std::ofstream slog(base / ".scrobbler.log", std::ios::binary);
+            slog << "#AUDIOSCROBBLER/1.1\nArtist\tAlbum\tTrack\t1\t200\tL\t1700000100\n";
+        }
+        const auto dual = ipod::Inspect(baseW);
+        if (!dual || !dual->classic || !dual->rockbox || dual->rockboxVersion != "3.15" || !dual->hasScrobblerLog)
+            return 8;
+        const std::filesystem::path flac = base / "track.flac";
+        {
+            std::ofstream file(flac, std::ios::binary);
+            file << "fLaCfake";
+        }
+        ipod::SourceTrack rbSource = source;
+        rbSource.path = FromUtf8(flac.string());
+        rbSource.size = std::filesystem::file_size(flac);
+        rbSource.trackNo = 1;
+        ipod::SyncOptions rbOpts;
+        rbOpts.rockbox = true;
+        rbOpts.playlistName = "Mix";
+        auto rbSync = ipod::Sync({rbSource}, baseW, rbOpts, {});
+        if (!rbSync.rockbox || rbSync.added != 1 || !rbSync.playlistWritten ||
+            !std::filesystem::exists(base / "Music" / "Artist" / "Album" / "01 - Track.flac") ||
+            !std::filesystem::exists(base / "Playlists" / "Mix.m3u8"))
+            return 9;
+        auto scrobbles = ipod::ReadScrobblerLog(baseW);
+        // No #TZ/UTC line: the stamp is the player's local wall clock, read back as the UTC moment it names.
+        std::tm wall{};
+        const std::time_t stamp = scrobbles.empty() ? 0 : (std::time_t)scrobbles[0].timestamp;
+        if (scrobbles.size() != 1 || scrobbles[0].title != "Track" || !localtime_r(&stamp, &wall) ||
+            timegm(&wall) != 1700000100 || !ipod::ArchiveScrobblerLog(baseW))
+            return 10;
     } catch (const std::exception& exception) {
         fprintf(stderr, "iPod check failed: %s\n", exception.what());
         return 7;
     }
     std::filesystem::remove_all(base, error);
-    puts("classic iPod: initialized, copied one track, round-tripped iTunesDB and skipped it again");
+    puts("classic iPod + Rockbox: initialized, synced iTunesDB and Rockbox Music/+.m3u8, and imported .scrobbler.log");
     return 0;
 }
 

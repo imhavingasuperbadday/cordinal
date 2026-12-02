@@ -257,6 +257,86 @@ AlbumColourSettings& AlbumColourConfig() {
 bool AlbumPalette(const Palette& base, double hue, Palette& out) {
     if (hue < 0 || base.from || !Tinted(base)) return false;
     const bool dark = base.dark;
+    if (IsAchromaticCover(hue)) {
+        const bool white = IsWhiteCover(hue);
+        for (double k = StrengthFactor(); k > 0.1; k *= 0.75) {
+            Palette p = base;
+            p.from = &base;
+            if (dark && !white) {
+                // Obsidian noir: sink surfaces into true pitch black with stealth achromatic accents.
+                const double tBg = std::min(1.0, 0.85 * k), tSurf = std::min(1.0, 0.78 * k);
+                const double tInk = std::min(1.0, 0.8 * k);
+                p.bg = Blend(base.bg, 0x000000, tBg);
+                p.surface = Blend(base.surface, 0x060608, tSurf);
+                p.surface2 = Blend(base.surface2, 0x111114, tSurf);
+                p.border = Blend(base.border, 0x24242A, tSurf);
+                p.hover = Blend(base.hover, 0x121216, tSurf);
+                p.select = Blend(base.select, 0x202026, std::min(1.0, 0.75 * k));
+                p.text = Blend(base.text, 0xECECF0, tInk);
+                p.sub = Blend(base.sub, 0x9696A0, tInk);
+                p.faint = Blend(base.faint, 0x5A5A64, tInk);
+                const int g = std::clamp((int)std::lround(176 - 26 * k), 126, 176);
+                p.accent = Readable((Rgb)(g << 16 | g << 8 | g), p.bg, p.select, 3.2, true);
+                p.accent2 = Blend(p.accent, 0xFFFFFF, 0.28);
+                p.playing = Readable(0xE0E0E0, p.bg, p.select, 3.2, true);
+            } else if (!dark && !white) {
+                // Sumi ink: cool smoked slate chrome with stark jet-black accents.
+                const double tBg = std::min(1.0, 0.55 * k), tSurf = std::min(1.0, 0.65 * k);
+                p.bg = Blend(base.bg, 0xEAEAEF, tBg);
+                p.surface = Blend(base.surface, 0xD2D2DA, tSurf);
+                p.surface2 = Blend(base.surface2, 0xF2F2F6, tSurf);
+                p.border = Blend(base.border, 0x9C9CA6, tSurf);
+                p.hover = Blend(base.hover, 0xC8C8D2, tSurf);
+                p.select = Blend(base.select, 0xBCBCC8, std::min(1.0, 0.7 * k));
+                p.text = 0x101014;
+                p.sub = 0x464650;
+                p.faint = 0x787882;
+                p.selectText = 0x101014;
+                const int g = std::clamp((int)std::lround(44 - 18 * k), 10, 44);
+                p.accent = Readable((Rgb)(g << 16 | g << 8 | g), p.bg, p.select, 3.2, false);
+                p.accent2 = Blend(p.accent, 0xFFFFFF, 0.22);
+                p.playing = p.accent;
+            } else if (dark && white) {
+                // Moonlit frost: lift dark chrome into cool frosted platinum with radiant white accents.
+                const double t = std::min(1.0, 0.65 * k), tInk = std::min(1.0, 0.85 * k);
+                p.bg = Blend(base.bg, 0x343740, t);
+                p.surface = Blend(base.surface, 0x424652, t);
+                p.surface2 = Blend(base.surface2, 0x4D5260, t);
+                p.border = Blend(base.border, 0x6E7384, t);
+                p.hover = Blend(base.hover, 0x454956, t);
+                p.select = Blend(base.select, 0x555A6A, std::min(1.0, 0.7 * k));
+                p.text = Blend(base.text, 0xFFFFFF, tInk);
+                p.sub = Blend(base.sub, 0xD4D7E0, tInk);
+                p.faint = Blend(base.faint, 0x9CA1B0, tInk);
+                const int g = std::clamp((int)std::lround(230 + 14 * k), 230, 255);
+                p.accent = (Rgb)(g << 16 | g << 8 | g);
+                p.accent2 = 0xFFFFFF;
+                p.playing = 0xFFFFFF;
+            } else {
+                // Pure snow porcelain: crisp alabaster surfaces with airy frosted-platinum accents.
+                const double t = std::min(1.0, 0.65 * k);
+                p.bg = Blend(base.bg, 0xFFFFFF, std::min(1.0, 0.85 * k));
+                p.surface = Blend(base.surface, 0xFAFAFC, t);
+                p.surface2 = 0xFFFFFF;
+                p.border = Blend(base.border, 0xDCDCE4, t);
+                p.hover = Blend(base.hover, 0xF0F0F6, t);
+                p.select = Blend(base.select, 0xE4E4EE, std::min(1.0, 0.75 * k));
+                p.text = 0x16161C;
+                p.sub = 0x585864;
+                p.faint = 0x9494A0;
+                p.selectText = 0x16161C;
+                const int g = std::clamp((int)std::lround(88 + 13 * k), 88, 114);
+                p.accent = Readable((Rgb)(g << 16 | g << 8 | g), p.bg, p.select, 3.2, false);
+                p.accent2 = Blend(p.accent, 0xFFFFFF, 0.16);
+                p.playing = Readable(0x525252, p.bg, p.select, 3.2, false);
+            }
+            if (PaletteLegibility(p).empty()) {
+                out = p;
+                return true;
+            }
+        }
+        return false;
+    }
     // The ground colours wash toward a deep (dark) or pale (light) shade of the hue; the selection
     // takes more of it, and the accent is the hue itself at full colour.
     const Rgb wash = dark ? HsvColor(hue, 0.55, 0.42) : HsvColor(hue, 0.45, 0.92);
@@ -284,15 +364,20 @@ bool AlbumPalette(const Palette& base, double hue, Palette& out) {
 }
 
 // Twelve 30-degree hue bins, each pixel weighted by how vivid it is; the winning bin's mean hue,
-// when that bin holds enough color to read (a few percent of a fully vivid picture).
+// when that bin holds enough color to read (a few percent of a fully vivid picture). Without a
+// winning colour, predominantly pitch-black or crisp-white covers return kCoverBlack / kCoverWhite.
 double CoverHue(const uint8_t* pixels, size_t count, bool bgr) {
     if (!pixels || !count) return -1;
     double weight[12] = {}, sx[12] = {}, sy[12] = {};
-    size_t step = std::max<size_t>(1, count / 4096), samples = 0;
+    size_t step = std::max<size_t>(1, count / 4096), samples = 0, darkPixels = 0, lightPixels = 0;
+    double lumaSum = 0;
     for (size_t i = 0; i < count; i += step, ++samples) {
         const uint8_t* px = pixels + i * 4;
         double r = px[bgr ? 2 : 0], g = px[1], b = px[bgr ? 0 : 2];
         double hi = std::max({r, g, b}), lo = std::min({r, g, b});
+        lumaSum += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+        if (hi < 48) ++darkPixels;
+        else if (lo >= 208 && hi - lo < 36) ++lightPixels;
         if (hi < 40) continue;
         double s = (hi - lo) / hi, v = hi / 255;
         if (s < 0.2) continue;
@@ -305,8 +390,15 @@ double CoverHue(const uint8_t* pixels, size_t count, bool bgr) {
         sy[bin] += w * std::sin(h * 3.14159265358979 / 180);
     }
     int best = (int)(std::max_element(std::begin(weight), std::end(weight)) - std::begin(weight));
-    if (weight[best] < 0.03 * (double)samples) return -1;
-    return std::fmod(std::atan2(sy[best], sx[best]) * 180 / 3.14159265358979 + 360, 360);
+    if (weight[best] >= 0.03 * (double)samples) {
+        double h = std::fmod(std::atan2(sy[best], sx[best]) * 180 / 3.14159265358979 + 360, 360);
+        return h >= 360.0 ? 0.0 : h;
+    }
+    if (!samples) return -1;
+    const double meanLuma = lumaSum / (double)samples;
+    if (darkPixels >= 0.60 * (double)samples && meanLuma < 0.42) return kCoverBlack;
+    if (lightPixels >= 0.60 * (double)samples && meanLuma > 0.60) return kCoverWhite;
+    return -1;
 }
 
 // An AlbumPalette is already washed with the album's hue, so its player only keeps the step from the chrome.
@@ -315,6 +407,8 @@ Rgb PlayerSurface(const Palette& p, double hue) {
     Rgb base = p.dark ? Blend(p.surface, p.text, 0.025) : p.surface;
     if (hue < 0 || p.from || AlbumColourConfig().mode == AlbumColours::Off) return base;
     const double k = StrengthFactor();
+    if (IsBlackCover(hue)) return p.dark ? LegibleWash(p, base, 0x000000, 0.45 * k) : LegibleWash(p, base, 0x404048, 0.07 * k);
+    if (IsWhiteCover(hue)) return p.dark ? LegibleWash(p, base, 0x9094A0, 0.11 * k) : LegibleWash(p, base, 0xFFFFFF, 0.45 * k);
     return p.dark ? LegibleWash(p, base, HsvColor(hue, 0.5, 0.45), 0.09 * k)
                   : LegibleWash(p, base, HsvColor(hue, 0.4, 0.9), 0.12 * k);
 }
@@ -326,6 +420,8 @@ Rgb AlbumPanelSurface(const Palette& p, double hue) {
     Rgb base = p.dark ? p.surface2 : p.surface;
     if (hue < 0 || AlbumColourConfig().mode == AlbumColours::Off) return base;
     const double k = StrengthFactor();
+    if (IsBlackCover(hue)) return p.dark ? LegibleWash(p, base, 0x000000, 0.45 * k) : LegibleWash(p, base, 0x404048, 0.10 * k);
+    if (IsWhiteCover(hue)) return p.dark ? LegibleWash(p, base, 0x9094A0, 0.14 * k) : LegibleWash(p, base, 0xFFFFFF, 0.45 * k);
     return p.dark ? LegibleWash(p, base, HsvColor(hue, 0.6, 0.5), 0.16 * k)
                   : LegibleWash(p, base, HsvColor(hue, 0.4, 0.92), 0.22 * k);
 }

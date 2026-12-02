@@ -69,7 +69,7 @@ void Stabilize(std::array<int,16>& lsf,const LsfBook& book) {
             lsf[worst]=lsf[worst-1]+book.spacing[worst];
         }
     }
-    std::sort(lsf.begin(),lsf.begin()+n);
+    for (int i=1;i<n;++i) { int v=lsf[i], j=i; while (j>0 && lsf[j-1]>v) { lsf[j]=lsf[j-1]; --j; } lsf[j]=v; }
     lsf[0]=std::max(lsf[0],(int)book.spacing[0]);
     for (int i=1;i<n;++i) lsf[i]=std::max(lsf[i],lsf[i-1]+book.spacing[i]);
     lsf[n-1]=std::min(lsf[n-1],32768-book.spacing[n]);

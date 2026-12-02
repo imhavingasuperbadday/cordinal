@@ -32,6 +32,10 @@ std::string PlaylistIdOf(std::string_view url);
 // are false with `error`.
 bool ParsePlayer(std::string_view json, WebTrack& out, std::string& error);
 
+// The video's description and length from a /player reply, for the chapters its timestamps name
+// (chapters_online.h). False when the reply is malformed or names no video.
+bool ParseDescription(std::string_view json, std::string& description, unsigned& durationSec);
+
 // A /browse reply for a playlist, in order.
 struct PlaylistEntry { std::string id, title; unsigned durationSec = 0; };
 size_t ParsePlaylist(std::string_view json, std::vector<PlaylistEntry>& out);
@@ -47,6 +51,9 @@ bool ResolveVideo(const std::string& videoId, const std::atomic<bool>& cancel,
                   WebTrack& out, std::string& error);
 bool Search(const std::string& query, const std::atomic<bool>& cancel,
             std::vector<Candidate>& out, std::string& error);
+// One /player request for the description, whatever the video's streams are.
+bool FetchDescription(const std::string& videoId, const std::atomic<bool>& cancel, std::string& description,
+                      unsigned& durationSec, std::string& error);
 // The whole list a playlist link holds, each entry resolved with its own stream and
 // numbered 1..n; paced between entries the way Puto paces an album, so YouTube is not
 // asked too fast.

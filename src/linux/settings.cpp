@@ -5,11 +5,13 @@
 #include "big_ui.h"
 #include "headphones_ui.h"
 #include "app.h"
+#include "atmosphere.h"
 #include "coverupload.h"
 #include "discord.h"
 #include "listenbrainz.h"
 #include "metadata_fetch.h"
 #include "backup.h"
+#include "mystery_door.h"
 #include "peaks.h"
 #include "radio_ui.h"
 #include "points.h"
@@ -17,6 +19,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -227,6 +230,13 @@ void LoadSettings() {
     if (auto it = v.find("quick_bar_items"); it != v.end()) s.quickBarItems = it->second;
     s.albumSort = (ui::AlbumSort)std::clamp(ToInt(v, "album_sort", 0), 0, (int)ui::AlbumSort::Count - 1);
     s.quickFilters = ToInt(v, "quick_filters", 0) != 0;
+    s.sideVerticalWave = ToInt(v, "side_vertical_wave", 0) != 0;
+    s.sideDetails = ToInt(v, "side_details", 1) != 0;
+    s.primaryPlay = ToInt(v, "primary_play", 1) != 0;
+    s.calmMood = ToInt(v, "calm_mood", 1) != 0;
+    s.titleSpill = ToInt(v, "title_spill", 1) != 0;
+    s.favGutter = ToInt(v, "fav_gutter", 1) != 0;
+    s.mixInfo = ToInt(v, "mix_info", 1) != 0;
     auto readHex = [&](const std::string& key) -> Rgb {
         auto it = v.find(key);
         if (it == v.end() || it->second.empty()) return kNoRgb;
@@ -258,7 +268,6 @@ void LoadSettings() {
     s.waveform = ToInt(v, "waveform", 1) != 0;
     s.liveWaveform = ToInt(v, "live_waveform", 0) != 0;
     s.liveFountain = ToInt(v, "live_fountain", 0) != 0;
-    s.listWind = ToInt(v, "list_wind", 0) != 0;
     s.fullLiveWaveform = ToInt(v, "full_live_waveform", 1) != 0;
     s.wave60Fps = ToInt(v, "wave_60fps", 0) != 0;
     s.bandWaveSize = std::clamp(ToInt(v, "band_wave_size", 0), 0, 5);
@@ -270,6 +279,8 @@ void LoadSettings() {
     AlbumColourConfig().mode =
         (AlbumColours)std::clamp(ToInt(v, "album_colors", (int)AlbumColours::Player), 0, (int)AlbumColours::Interface);
     AlbumColourConfig().strength = std::clamp(ToInt(v, "album_color_strength", 1), 0, kAlbumStrengths - 1);
+    atmosphere::TrackFeelConfig().enabled = ToInt(v, "track_feel", 0) != 0;
+    atmosphere::TrackFeelConfig().strength = std::clamp(ToInt(v, "track_feel_strength", 1), 0, atmosphere::kStrengthChoices - 1);
     s.smoothSeek = ToInt(v, "smooth_seek", 0) != 0;
     s.smoothScroll = ToInt(v, "smooth_scroll", 0) != 0;
     s.waveReflection = ToInt(v, "wave_reflection", 1) != 0;
@@ -288,6 +299,7 @@ void LoadSettings() {
         if (auto it = v.find(key); it != v.end() && !it->second.empty()) *target = compat::Widen(it->second.c_str());
     s.soundEffects = ToInt(v, "sound_effects", 0) != 0;
     s.roboticSounds = ToInt(v, "robotic_sounds", 1) != 0;
+    mystery::LoadFun(ToInt(v, "fun", 0), (uint32_t)std::chrono::steady_clock::now().time_since_epoch().count());
     bool folderKey = false;
     for (int i = 0;; ++i) {
         auto it = v.find("folder" + std::to_string(i));
@@ -359,6 +371,10 @@ void LoadSettings() {
             end - start <= 50 || (on != "0" && on != "1")) continue;
         s.sections[FromUtf8(key.substr(8))] = {start / 1000.0, end / 1000.0, on == "1"};
     }
+    for (const auto& [key, value] : v) {
+        if (!key.starts_with("chapters_") || value.empty()) continue;
+        s.userChapters[FromUtf8(key.substr(9))] = FromUtf8(value);
+    }
     s.exclusive = ToInt(v, "exclusive", 0) != 0;
     s.upmix = ToInt(v, "upmix", 0) != 0;
     s.repeat = (Repeat)std::clamp(ToInt(v, "repeat", 0), 0, 2);
@@ -367,6 +383,19 @@ void LoadSettings() {
     s.theme = AvailableTheme(v.count("ui_theme") ? (ThemeMode)std::clamp(ToInt(v, "ui_theme", 0), 0, (int)ThemeMode::Count - 1)
                                                  : kOldThemes[std::clamp(ToInt(v, "theme", 0), 0, 3)]);
     s.groupAlbums = ToInt(v, "group_albums", 1) != 0;
+    s.collapsedGroups.clear();
+    if (auto it = v.find("collapsed_albums"); it != v.end()) {
+        const char* p = it->second.c_str();
+        while (*p && s.collapsedGroups.size() < 4096) {
+            while (*p == ',' || *p == ' ') ++p;
+            if (!*p) break;
+            char* end = nullptr;
+            uint64_t k = strtoull(p, &end, 16);
+            if (end == p) break;
+            if (k) s.collapsedGroups.insert(k);
+            p = end;
+        }
+    }
     s.npAlbumOnly = ToInt(v, "now_playing_album", 1) != 0;
     s.groupAutoTabs = ToInt(v, "group_auto_tabs", 1) != 0;
     s.essentialMenus = ToInt(v, "essential_menus", 0) != 0;
@@ -381,10 +410,12 @@ void LoadSettings() {
     net.coverFirst = std::clamp(ToInt(v, "online_cover_first", 0), 0, online::kCoverSources - 1);
     net.coverSave = std::clamp(ToInt(v, "online_cover_save", 2), 0, 2);
     net.coverOverwrite = ToInt(v, "online_cover_overwrite", 0) != 0;
+    net.autoCovers = ToInt(v, "online_auto_covers", 0) != 0;
     net.lyrics[0] = ToInt(v, "online_lyrics_lrclib", 0) != 0;
     net.lyrics[1] = ToInt(v, "online_lyrics_ovh", 0) != 0;
     net.artistInfo = ToInt(v, "online_artist_info", 0) != 0;
     net.albumTags = ToInt(v, "online_album_tags", 0) != 0;
+    net.chapters = ToInt(v, "online_chapters", 0) != 0;
     net.accurateRip = ToInt(v, "online_accurate_rip", 0) != 0;
     net.saveMusic = ToInt(v, "online_save_music", 0) != 0;
     net.searchMusic = ToInt(v, "online_search_music", 0) != 0;
@@ -524,11 +555,25 @@ void SaveSettings() {
     for (const auto& [key, section] : s.sections)
         text += "section_" + ToUtf8(key) + "=" + std::to_string((int64_t)std::llround(section.start * 1000)) + "," +
                 std::to_string((int64_t)std::llround(section.end * 1000)) + "," + std::to_string(section.on) + "\n";
+    for (const auto& [key, encoded] : s.userChapters)
+        if (!encoded.empty()) text += "chapters_" + ToUtf8(key) + "=" + ToUtf8(encoded) + "\n";
     text += "repeat=" + std::to_string((int)s.repeat) + "\nui_theme=" + std::to_string(PackThemeMode(s.defaultTheme) ? 0 : (int)s.defaultTheme) + "\n";
     text += "ui_theme_pack=" + PackThemeKey(s.defaultTheme) + "\n";
     text += "preference_saving=" + std::to_string((int)s.preferenceSaving) + "\npreference_saving_chosen=" + std::to_string(s.preferenceSavingChosen) +
             "\nsuggestion_last_review=" + std::to_string(s.suggestionLastReview) + "\n";
     text += "group_albums=" + std::to_string(s.groupAlbums) + "\n";
+    if (!s.collapsedGroups.empty()) {
+        std::vector<uint64_t> keys(s.collapsedGroups.begin(), s.collapsedGroups.end());
+        std::sort(keys.begin(), keys.end());
+        text += "collapsed_albums=";
+        char buf[20];
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (i) text += ',';
+            snprintf(buf, sizeof(buf), "%llx", (unsigned long long)keys[i]);
+            text += buf;
+        }
+        text += "\n";
+    }
     text += "now_playing_album=" + std::to_string(s.npAlbumOnly) + "\n";
     text += "group_auto_tabs=" + std::to_string(s.groupAutoTabs) + "\n";
     text += "essential_menus=" + std::to_string(s.essentialMenus) + "\n";
@@ -540,9 +585,11 @@ void SaveSettings() {
             std::to_string(net.covers[1]) + "\nonline_covers_musicbrainz=" + std::to_string(net.covers[2]) +
             "\nonline_cover_first=" + std::to_string(net.coverFirst) + "\nonline_cover_save=" +
             std::to_string(net.coverSave) + "\nonline_cover_overwrite=" + std::to_string(net.coverOverwrite) +
+            "\nonline_auto_covers=" + std::to_string(net.autoCovers) +
             "\nonline_lyrics_lrclib=" + std::to_string(net.lyrics[0]) + "\nonline_lyrics_ovh=" + std::to_string(net.lyrics[1]) +
             "\nonline_artist_info=" + std::to_string(net.artistInfo) +
             "\nonline_album_tags=" + std::to_string(net.albumTags) +
+            "\nonline_chapters=" + std::to_string(net.chapters) +
             "\nonline_accurate_rip=" + std::to_string(net.accurateRip) +
             "\nonline_save_music=" + std::to_string(net.saveMusic) +
             "\nonline_search_music=" + std::to_string(net.searchMusic) +
@@ -572,6 +619,13 @@ void SaveSettings() {
     if (!s.quickBarItems.empty()) text += "quick_bar_items=" + s.quickBarItems + "\n";
     text += "album_sort=" + std::to_string((int)s.albumSort) + "\n";
     text += "quick_filters=" + std::to_string(s.quickFilters) + "\n";
+    text += "side_vertical_wave=" + std::to_string(s.sideVerticalWave) + "\n";
+    text += "side_details=" + std::to_string(s.sideDetails) + "\n";
+    text += "primary_play=" + std::to_string(s.primaryPlay) + "\n";
+    text += "calm_mood=" + std::to_string(s.calmMood) + "\n";
+    text += "title_spill=" + std::to_string(s.titleSpill) + "\n";
+    text += "fav_gutter=" + std::to_string(s.favGutter) + "\n";
+    text += "mix_info=" + std::to_string(s.mixInfo) + "\n";
     auto writeCustom = [&](bool dark, const char* pfx) {
         const ThemeCustomColors& c = CustomThemeColors(dark);
         auto emit = [&](const char* name, Rgb rgb) {
@@ -607,15 +661,17 @@ void SaveSettings() {
     text += "live_waveform=" + std::to_string(s.liveWaveform) + "\n";
     text += "waveform=" + std::to_string(s.waveform) + "\n";
     text += "live_fountain=" + std::to_string(s.liveFountain) + "\n";
-    text += "list_wind=" + std::to_string(s.listWind) + "\n";
     text += "cover_fade=" + std::to_string(s.coverFade) + "\n";
     text += "full_live_waveform=" + std::to_string(s.fullLiveWaveform) + "\n";
     text += "wave_60fps=" + std::to_string(s.wave60Fps) + "\n";
+    text += "fun=" + std::to_string(mystery::FunToSave()) + "\n";
     text += "band_wave_size=" + std::to_string(s.bandWaveSize) + "\n";
     text += "mood_wave_colors=" + std::to_string(s.moodWaveColors) + "\nwave_color=" + std::to_string(s.waveColor) +
             "\nwave_rest_color=" + std::to_string(s.waveRestColor) + "\n";
     text += "album_colors=" + std::to_string((int)AlbumColourConfig().mode) +
-            "\nalbum_color_strength=" + std::to_string(AlbumColourConfig().strength) + "\n";
+            "\nalbum_color_strength=" + std::to_string(AlbumColourConfig().strength) +
+            "\ntrack_feel=" + std::to_string(atmosphere::TrackFeelConfig().enabled) +
+            "\ntrack_feel_strength=" + std::to_string(atmosphere::TrackFeelConfig().strength) + "\n";
     text += "seek_style=" + std::to_string(s.seekStyle) + "\nmood_colors=" + std::to_string(s.moodColors) +
             "\nsmooth_seek=" + std::to_string(s.smoothSeek) + "\nwave_reflection=" +
             std::to_string(s.waveReflection) + "\nwave_full_height=" + std::to_string(s.waveFullHeight) +

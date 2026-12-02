@@ -164,7 +164,7 @@ void TestId3ReadPaths(const std::wstring& scratch);
 void TestReplayGainTags(const std::wstring& root, const std::wstring& scratchDir);
 void TestSteam(const std::wstring& scratch);
 void TestChapters(const std::wstring& scratch);
-void TestLyrics();
+void TestLyrics(const std::wstring& scratch);
 void TestCrashDump(const std::wstring& scratch);
 void TestListenBrainz(const std::wstring& scratch);
 void TestScrobbling(const std::wstring& scratch);

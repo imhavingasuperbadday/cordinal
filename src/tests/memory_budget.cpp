@@ -24,23 +24,21 @@ struct Budget {
     double memory;
 };
 constexpr Budget kBudgets[] = {
-    // Start-up states, measured after the media controls stopped starting with the window (November 24,
-    // 2026, docs/memory.md): 4.99, 4.66 and 7.50 to 7.72 MB, against 5.35, 5.05 and 8.14 before.
-    {L"empty", L"first start: no library, album view", 5.4},
-    {L"tracks", L"2,000-track library, track list", 5.1},
-    // The album view idle and playing: 7.91 to 7.98 and 10.20 to 10.23 MB on November 16, 2026, once the
-    // idle canvas trims WARP's working memory (soft_canvas.cpp); about 9.4 and 11.6 MB before.
+    // Start-up states, measured after empty album view stopped starting Direct2D/WARP/ThumbLoader
+    // and comdlg32/d2d1/dwrite/windowscodecs moved to /DELAYLOAD (December 1, 2026, docs/memory.md):
+    // 3.99, 4.51 and 7.51 MB, against 4.91, 4.62 and 7.52 MB before.
+    {L"empty", L"first start: no library, album view", 4.5},
+    {L"tracks", L"2,000-track library, track list", 5.0},
+    // The album view idle and playing: 7.51 and 9.75 MB on December 1, 2026, once audio_file.h
+    // unified its read window to 64 KiB on Windows (192 KiB less per open decoder).
     {L"albums", L"2,000-track library, album view with covers", 8.3},
-    {L"playing", L"2,000-track library, album view, playing", 11.25},
-    // Lightweight mode (app_lightweight.cpp): the same, playing on with the window put away and the
-    // memory it no longer needs given back, measured with the playing scenario's player: 3.94 MB on
-    // November 15, 2026.
-    {L"lightweight", L"2,000-track library, playing in Lightweight mode", 4.5},
-    // The mini player (app_mini.cpp) opened over the playing album view, and the same opened from the
-    // notification-area menu while Lightweight mode is on, measured with the lightweight scenario's
-    // player: 7.59 and 4.75 MB on November 15, 2026 (10.90 and 8.09 MB while Direct2D drew it).
-    {L"mini", L"2,000-track library, playing in the mini player", 8.5},
-    {L"mini-lightweight", L"2,000-track library, playing in the mini player in Lightweight mode", 5.25},
+    {L"playing", L"2,000-track library, album view, playing", 10.75},
+    // Lightweight mode (app_lightweight.cpp): 3.91 MB on December 1, 2026 (with 64 KiB decoder read).
+    {L"lightweight", L"2,000-track library, playing in Lightweight mode", 4.35},
+    // The mini player (app_mini.cpp) opened over the playing album view, and from Lightweight mode:
+    // 7.46 and 4.62 MB on December 1, 2026.
+    {L"mini", L"2,000-track library, playing in the mini player", 8.25},
+    {L"mini-lightweight", L"2,000-track library, playing in the mini player in Lightweight mode", 5.15},
 };
 
 // A packed build expands the whole native image into private memory, so every byte of program
@@ -73,7 +71,17 @@ constexpr Budget kBudgets[] = {
 // encoders (WebM/Opus, AIFF, Ogg Opus, ALAC, TTA, WavPack, APE, Ogg Vorbis, HE-AAC v1/v2, AC-3,
 // E-AC-3, WMA, Musepack) plus Always play after and status-bar battery brought the image to 5.50 MiB.
 // All encoder code sits in cold chunks in cdpack and stays compressed until Convert runs (docs/memory.md).
-constexpr double kProgramBudget = 5.55;
+// Raised from 5.55 to 5.65 on November 30, 2026, with the maintainer's agreement: Core/UX
+// improvements (offline tag splitter, user-pasted mix chapters, inline single-cell editing,
+// sidebar contextual panel, scrubbable moodbar, and empty-column controls) plus Rockbox sync
+// brought the native image to ~5.55 MiB (docs/memory.md).
+// Raised from 5.65 to 5.70 on December 1, 2026: real-time synced lyrics engine (Enhanced LRC
+// word-by-word sweep, instrumental breaks, live timing offset, Focus/Expand view, ID3v2 SYLT, and
+// LrcLib search fallback) added ~23 KB native (~13 KB packed, all in cold chunks; docs/memory.md).
+// Raised from 5.70 to 5.80 on December 1, 2026: intent-aware online discovery search (curated
+// playlist consensus, charts, artist top tracks) and the dedicated Online browse tab (album-cover
+// Grid/List, fullscreen expand, background cover decode with strict unload; docs/memory.md).
+constexpr double kProgramBudget = 5.80;
 
 // Where the budgets are heading: what the packed release player should show in Task Manager while
 // playing. docs/memory.md has the plan; the log reports the distance on every run.
@@ -209,7 +217,8 @@ struct Measured {
 // System DLLs only some features need. tools/build.ps1 delay-loads them, so a session that never
 // uses those features never maps them; each one mapped costs private pages and heap.
 constexpr const wchar_t* kOnDemandDlls[] = {L"winhttp.dll", L"ws2_32.dll", L"iphlpapi.dll", L"bcrypt.dll",
-                                            L"hid.dll", L"setupapi.dll", L"xmllite.dll"};
+                                            L"hid.dll", L"setupapi.dll", L"xmllite.dll", L"comdlg32.dll",
+                                            L"d2d1.dll"};
 
 std::vector<std::wstring> ModulesOf(DWORD pid) {
     std::vector<std::wstring> names;
@@ -290,6 +299,23 @@ size_t NativeImageSize(const std::wstring& exe) {
     if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew + sizeof(IMAGE_NT_HEADERS64) > bytes.size()) return 0;
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(bytes.data() + dos->e_lfanew);
     return nt->Signature == IMAGE_NT_SIGNATURE ? nt->OptionalHeader.SizeOfImage : 0;
+}
+
+// Whether cdpack packed the file: its loader's section, CDPX, is in the section table. A detached
+// image (cdpack format 4) is no larger than its file, so the size alone no longer tells.
+bool PackedByCdpack(const std::wstring& exe) {
+    const std::string bytes = ReadTestBytes(exe);
+    if (bytes.size() < sizeof(IMAGE_DOS_HEADER)) return false;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(bytes.data());
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew + sizeof(IMAGE_NT_HEADERS64) > bytes.size()) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(bytes.data() + dos->e_lfanew);
+    const size_t table = dos->e_lfanew + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + nt->FileHeader.SizeOfOptionalHeader;
+    for (size_t i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        if (table + (i + 1) * sizeof(IMAGE_SECTION_HEADER) > bytes.size()) return false;
+        const auto* section = reinterpret_cast<const IMAGE_SECTION_HEADER*>(bytes.data() + table) + i;
+        if (!memcmp(section->Name, "CDPX", 5)) return true;
+    }
+    return false;
 }
 
 // Runs every scenario against the player; the callback sees each result as it arrives. The player
@@ -410,11 +436,25 @@ void TestMemoryBudget(const std::wstring& root, const std::wstring& scratch) {
         return;
     const size_t image = NativeImageSize(exe);
     // Only a native player measures what the code itself holds; a packed one adds its whole image.
-    if (!Ready(image > 0 && image < 2 * ReadTestBytes(exe).size(), L"the player beside the companion is a native build"))
+    // The packed pair (build.bat cdpack) runs every other suite on the packed layout; its budgets
+    // are the native player's, so a packed one is skipped, not measured against them. UPX builds
+    // (build.bat, stock-nrv) have no CDPX section but declare an image far larger than their file.
+    if (!Ready(image > 0, L"the player beside the companion is a readable executable")) return;
+    if (PackedByCdpack(exe) || image >= 2 * ReadTestBytes(exe).size()) {
+        testlog::Skip(L"memory-budget: the player beside the companion is packed; its budgets are a native build's");
         return;
+    }
     const double imageMb = image / kMiB;
-    Check(imageMb <= kProgramBudget, L"native image %.2f MB is within its %.2f MB budget: a packed build holds all of "
-          L"it in private memory, so trim code or raise kProgramBudget with a reason in docs/memory.md", imageMb, kProgramBudget);
+    // build.bat fast (build\fast\) links without /LTCG or ICF, so its image runs a megabyte or more over a
+    // budget set for the shipping link. Its RAM scenarios still count; the image is checked by a normal build.
+    const std::wstring dir = DirectoryOf(ExePath());
+    const bool fastBuild = dir.size() >= 5 && !_wcsicmp(dir.c_str() + dir.size() - 5, L"\\fast");
+    if (fastBuild)
+        testlog::Skip(L"memory-budget: a fast build's image is not the shipping link's; test.bat -Suite memory-budget checks it");
+    else
+        Check(imageMb <= kProgramBudget, L"native image %.2f MB is within its %.2f MB budget: a packed build holds all of "
+              L"it in private memory, so trim code or raise kProgramBudget with a reason in docs/memory.md", imageMb,
+              kProgramBudget);
     const bool ran = RunScenarios(exe, root + L"\\media\\sine.flac", scratch + L"\\memory-budget",
                                   [imageMb](const Budget& budget, const Measured& measured) {
         fwprintf(g_log, L"memory-budget %ls (%ls):\n%ls", budget.scenario, budget.what, measured.report.c_str());

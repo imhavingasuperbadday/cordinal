@@ -5,6 +5,7 @@
 #include "native_audio.h"
 #include "backup.h"
 #include "coverupload.h"
+#include "mystery_door.h"
 #include "speakers.h"
 
 namespace app {
@@ -383,6 +384,7 @@ void SavePreferences() {
     IniWrite(L"Player", L"LastAudibleVolume", std::to_wstring(g.lastAudibleVolume));
     IniWrite(L"Player", L"Shuffle", std::to_wstring(g.shuffle));
     IniWrite(L"Player", L"Repeat", std::to_wstring((int)g.repeat));
+    IniWrite(L"Player", L"Fun", std::to_wstring(mystery::FunToSave()));
     SaveTweaks();  // everything listed in the Tweaks registry (app_tweaks.cpp)
     SaveEq();
     SaveMainLayout();
@@ -532,6 +534,7 @@ void LoadPreferences() {
     g.volumePercent = std::clamp(IniInt(L"Player", L"Volume", 80), 0, 100);
     g.lastAudibleVolume = g.volumePercent > 0 ? g.volumePercent :
         std::clamp(IniInt(L"Player", L"LastAudibleVolume", 80), 1, 100);
+    mystery::LoadFun(IniInt(L"Player", L"Fun", 0), (uint32_t)GetTickCount64() ^ (uint32_t)GetCurrentProcessId());
     // Skip-aware shuffle, radio, output, ReplayGain, effects, conversion and the view toggles.
     LoadTweaks();
     g.asioDriver = IniRead(L"Player", L"AsioDriver", L"");
@@ -563,6 +566,20 @@ void LoadPreferences() {
     g.rgHeadphoneHeadroom = 0;
     g.eqOutputId.clear();
     g.rememberOutputEq = false;
+    g.collapsedGroups.clear();
+    {
+        std::wstring raw = IniRead(L"Window", L"CollapsedAlbums", L"");
+        const wchar_t* p = raw.c_str();
+        while (*p && g.collapsedGroups.size() < 4096) {
+            while (*p == L',' || *p == L' ') ++p;
+            if (!*p) break;
+            wchar_t* end = nullptr;
+            uint64_t k = wcstoull(p, &end, 16);
+            if (end == p) break;
+            if (k) g.collapsedGroups.insert(k);
+            p = end;
+        }
+    }
     LoadMainLayout();
 }
 

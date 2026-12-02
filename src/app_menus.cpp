@@ -117,6 +117,7 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(edit, MF_STRING, IDM_PROPERTIES, L"Edit &tags...\tAlt+Enter");
     AppendMenuW(edit, MF_STRING, IDM_EDIT_ALBUM_TAGS, L"Edit al&bum tags...");
     AppendMenuW(edit, MF_STRING, IDM_MAKE_ALBUM, L"&Make album...");
+    AppendMenuW(edit, MF_STRING, IDM_PARSE_TAGS, L"Gu&ess tags from title / filename...");
     AppendMenuW(edit, MF_STRING, IDM_TAG_ALBUM_MB, L"Tag album from MusicBrain&z...");
     AppendMenuW(edit, MF_STRING, IDM_FAVORITE, L"&Favorite\tCtrl+D");
     AppendMenuW(edit, MF_STRING, IDM_TAG_UNDO, L"Undo last ta&g edit");
@@ -128,6 +129,14 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(playback, MF_STRING, IDM_MUTE, L"&Mute\tCtrl+M");
     AppendMenuW(playback, MF_STRING, IDM_PREV, L"Previo&us\tCtrl+Left");
     AppendMenuW(playback, MF_STRING, IDM_NEXT, L"Ne&xt\tCtrl+Right");
+    HMENU chapters = CreatePopupMenu();
+    AppendMenuW(chapters, MF_STRING, IDM_CHAPTER_PREV, L"&Previous chapter\tAlt+Left");
+    AppendMenuW(chapters, MF_STRING, IDM_CHAPTER_NEXT, L"&Next chapter\tAlt+Right");
+    AppendMenuW(chapters, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(chapters, MF_STRING, IDM_PASTE_CHAPTERS, L"Paste c&hapters from clipboard");
+    AppendMenuW(chapters, MF_STRING, IDM_CLEAR_CHAPTERS, L"&Clear pasted chapters");
+    AppendMenuW(chapters, MF_STRING, IDM_FIND_CHAPTERS, L"Find chapters on &YouTube");
+    AppendMenuW(playback, MF_POPUP, (UINT_PTR)chapters, L"&Jump to chapter");
     AppendMenuW(playback, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(playback, MF_STRING, IDM_SHUFFLE, L"S&huffle\tCtrl+H");
     AppendMenuW(playback, MF_STRING, IDM_SHUFFLE_ALBUMS, L"Shuffle a&lbums");
@@ -243,6 +252,7 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(view, MF_POPUP, (UINT_PTR)HelpersMenu(), L"&Helpers");
     AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(view, MF_STRING, IDM_OPEN_RADIO, L"&Radio\tCtrl+Shift+R");
+    AppendMenuW(view, MF_STRING, IDM_OPEN_ONLINE, L"Online &browse\tCtrl+Shift+B");
     AppendMenuW(view, MF_STRING, IDM_GROUP_ALBUMS, L"&Group tracks by album");
     HMENU albumSort = CreatePopupMenu();
     static const wchar_t* const kSortLabels[] = {L"&Artist A\x2013Z", L"Al&bum A\x2013Z", L"&Year (newest)",
@@ -286,6 +296,7 @@ HMENU BuildMenu(bool full) {
 std::vector<ACCEL> BuiltInAccelerators() {
     return {
         {FCONTROL | FSHIFT | FVIRTKEY, 'R', IDM_OPEN_RADIO},
+        {FCONTROL | FSHIFT | FVIRTKEY, 'B', IDM_OPEN_ONLINE},
         {FCONTROL | FSHIFT | FVIRTKEY, 'T', IDM_REOPEN_PL},
         {FCONTROL | FSHIFT | FVIRTKEY, 'D', IDM_DUPLICATE_PL},
         {FCONTROL | FSHIFT | FVIRTKEY, VK_PRIOR, IDM_MOVE_PL_LEFT},
@@ -329,12 +340,15 @@ std::vector<ACCEL> BuiltInAccelerators() {
         {FCONTROL | FVIRTKEY, 'H', IDC_SHUFFLE},
         {FCONTROL | FVIRTKEY, 'R', IDM_REPEAT_BASE + (int)Repeat::All},
         {FVIRTKEY, VK_F2, IDM_RENAME_PL},
+        {FSHIFT | FVIRTKEY, VK_F2, IDM_INLINE_EDIT},
         {FCONTROL | FVIRTKEY, VK_TAB, IDM_NEXT_PL},
         {FCONTROL | FSHIFT | FVIRTKEY, VK_TAB, IDM_PREV_PL},
         {FCONTROL | FVIRTKEY, VK_PRIOR, IDM_PREV_PL},
         {FCONTROL | FVIRTKEY, VK_NEXT, IDM_NEXT_PL},
         {FCONTROL | FVIRTKEY, VK_RIGHT, IDM_NEXT},
         {FCONTROL | FVIRTKEY, VK_LEFT, IDM_PREV},
+        {FALT | FVIRTKEY, VK_RIGHT, IDM_CHAPTER_NEXT},
+        {FALT | FVIRTKEY, VK_LEFT, IDM_CHAPTER_PREV},
     };
 }
 
@@ -408,11 +422,17 @@ void UpdateMainMenu(HMENU m) {
         {IDM_PLAYING_PL, g.playing != kNone},
         {IDM_PLAYING_SHOW_ALBUM, g.playing != kNone}, {IDM_PLAYING_SHOW_ARTIST, g.playing != kNone},
         {IDM_INBOX_ACCEPT_ALL, hasInbox},
-        {IDM_QUEUE_CLEAR, !g.queue.empty()}, {IDM_QUEUE_SAVE_PLAYLIST, !g.queue.empty()}, {IDM_SPOTS, g.resumeOn}, {IDM_PLAY_HISTORY, !PlayLog().empty()}, {IDM_SAVE_SEARCH_AUTO, !g.filter.empty() && !RadioActive()}, {IDM_EDIT_AUTO, Active().kind == PlaylistKind::Auto},
-        {IDM_RENAME_PL, removable}, {IDM_REMOVE_PL, RadioActive() || removable},
+        {IDM_QUEUE_CLEAR, !g.queue.empty()}, {IDM_QUEUE_SAVE_PLAYLIST, !g.queue.empty()}, {IDM_SPOTS, g.resumeOn}, {IDM_PLAY_HISTORY, !PlayLog().empty()}, {IDM_SAVE_SEARCH_AUTO, !g.filter.empty() && !RadioActive() && !OnlineBrowseActive()}, {IDM_EDIT_AUTO, Active().kind == PlaylistKind::Auto},
+        {IDM_RENAME_PL, removable}, {IDM_REMOVE_PL, RadioActive() || OnlineBrowseActive() || removable},
         {IDM_REMOVE, selected && (editable || LibraryActive())}, {IDM_CROP, selected && editable},
         {IDM_CLEAR, populated}, {IDM_REMOVE_DUPES, populated}, {IDM_REMOVE_DEAD, populated},
-        {IDM_PROPERTIES, selected}, {IDM_EDIT_ALBUM_TAGS, selected}, {IDM_MAKE_ALBUM, selected}, {IDM_TAG_ALBUM_MB, selected}, {IDM_TAG_UNDO, CanUndoTagEdit(undoDescription)},
+        {IDM_PROPERTIES, selected}, {IDM_EDIT_ALBUM_TAGS, selected}, {IDM_MAKE_ALBUM, selected}, {IDM_PARSE_TAGS, selected}, {IDM_TAG_ALBUM_MB, selected}, {IDM_TAG_UNDO, CanUndoTagEdit(undoDescription)},
+        {IDM_CHAPTER_PREV, g.playing != kNone && !RadioPlaying() && !PlayingChapters().empty()},
+        {IDM_CHAPTER_NEXT, g.playing != kNone && !RadioPlaying() && !PlayingChapters().empty()},
+        {IDM_PASTE_CHAPTERS, (g.playing != kNone && !RadioPlaying()) || selectedTracks.size() == 1},
+        {IDM_CLEAR_CHAPTERS, (g.playing != kNone && !RadioPlaying() && HasUserChapters(g.playing)) ||
+                                 (selectedTracks.size() == 1 && HasUserChapters(selectedTracks[0]))},
+        {IDM_FIND_CHAPTERS, (g.playing != kNone && !RadioPlaying()) || selectedTracks.size() == 1},
         {IDM_RG_SCAN_PL, !manualScan}, {IDM_RG_SCAN_SEL, selected && !manualScan},
         {IDM_RG_SCAN_ALL, replaygain::HasLibraryTracks() && !manualScan},
         {IDM_RG_CLEAR, selected && !manualScan},

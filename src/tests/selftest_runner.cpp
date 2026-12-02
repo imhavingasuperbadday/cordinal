@@ -153,7 +153,7 @@ std::vector<Suite> Suites(const std::wstring& root) {
         {L"steam", L"Steam soundtracks", L"src/tests/selftest_tags.cpp", 0, 0,
             [](const auto& s) { TestSteam(s); }},
         {L"chapters-lyrics", L"chapters and lyrics", L"src/tests/selftest_tags.cpp", 0, 0,
-            [](const auto& s) { TestChapters(s); TestLyrics(); }},
+            [](const auto& s) { TestChapters(s); TestLyrics(s); }},
         {L"crash-dumps", L"crash dumps", L"src/tests/selftest_tags.cpp", 0, 0,
             [](const auto& s) { TestCrashDump(s); }},
         {L"listenbrainz", L"native scrobbling, queues, privacy and the Discord status", L"src/tests/selftest_scrobbling.cpp", 0, 0,

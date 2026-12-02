@@ -204,6 +204,7 @@ struct HeadsetController::Impl {
     std::condition_variable wake;
     std::thread worker;
     bool quit = false, refresh = false, selectedChanged = false;
+    int interval = 2;  // seconds between passes; SetInterval
     std::string selected;
     HeadsetInfo info;
     std::optional<std::pair<std::wstring, HeadsetChanges>> pending;
@@ -262,7 +263,8 @@ struct HeadsetController::Impl {
             {
                 std::unique_lock lock(mutex);
                 if (!selectedChanged) { next.busy = pending.has_value() || refresh; info = std::move(next); }
-                wake.wait_for(lock, std::chrono::seconds(2), [&] { return quit || refresh || pending || selectedChanged; });
+                wake.wait_for(lock, std::chrono::seconds(interval),
+                              [&] { return quit || refresh || pending || selectedChanged; });
             }
         }
     }
@@ -287,6 +289,10 @@ void HeadsetController::SelectOutput(std::string node) {
     impl_->selectedChanged = true;
     impl_->info.busy = true;
     impl_->wake.notify_all();
+}
+void HeadsetController::SetInterval(int seconds) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->interval = std::max(1, seconds);  // a longer wait already under way ends at its own time
 }
 void HeadsetController::Refresh() {
     { std::lock_guard lock(impl_->mutex); impl_->refresh = true; impl_->info.busy = true; }

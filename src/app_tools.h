@@ -77,6 +77,11 @@ bool CoverFetchBusy();
 void OnCoverFetchMessage(WPARAM wp, LPARAM lp);
 void StopCoverFetch();
 void OnlineSettingsChanged();  // Preferences > Online changed a source
+void ShowCoverMenuForTrack(TrackId id, POINT screenPt);
+bool CoverContextMenu(HWND target, POINT pt);
+bool ArtLoaded();
+void AutoCoverMaybe();
+void ClearAutoCoverMissFor(const std::vector<TrackId>& ids);
 // Artist info (app_artistinfo.cpp): the selected or playing track's artist, or an explicit artist name.
 void ShowArtistInfo();
 void ShowArtistInfoFor(const std::string& artist);
@@ -117,6 +122,9 @@ bool TagEditorDialogMessage(MSG* msg);
 void ShowAlbumMaker(const std::vector<TrackId>& ids);
 bool AlbumMakerDialogMessage(MSG* msg);
 bool AlbumMakerOpen();
+// Edit > Parse tags from title / filename... (app_tagparse.cpp): offline pattern splitter with preview.
+void ShowTagParser(const std::vector<TrackId>& ids);
+bool TagParseDialogMessage(MSG* msg);
 // Edit > Tag album from MusicBrainz (app_albumtag.cpp): the selection's whole album.
 void ShowAlbumTagger(const std::vector<TrackId>& selection);
 // The self-test's stand-in for MusicBrainz (album_tagger.h); an empty one restores the network.

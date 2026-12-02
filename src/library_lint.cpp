@@ -87,40 +87,42 @@ std::string FoldSimple(std::string_view s) {
     return out;
 }
 
-const char* FoldLatinCp(uint32_t cp) {
+bool AppendFoldedLatinCp(std::string& out, uint32_t cp) {
     if (cp >= 'A' && cp <= 'Z') {
-        static char buf[2] = {};
-        buf[0] = (char)(cp + 32);
-        return buf;
+        out.push_back((char)(cp + 32));
+        return true;
     }
-    if ((cp >= 0xC0 && cp <= 0xC5) || (cp >= 0xE0 && cp <= 0xE5) || (cp >= 0x100 && cp <= 0x105)) return "a";
-    if (cp == 0xC6 || cp == 0xE6) return "ae";
-    if (cp == 0xC7 || cp == 0xE7 || (cp >= 0x106 && cp <= 0x10D)) return "c";
-    if (cp == 0xD0 || cp == 0xF0 || (cp >= 0x10E && cp <= 0x111)) return "d";
-    if ((cp >= 0xC8 && cp <= 0xCB) || (cp >= 0xE8 && cp <= 0xEB) || (cp >= 0x112 && cp <= 0x11B)) return "e";
-    if (cp >= 0x11C && cp <= 0x123) return "g";
-    if (cp >= 0x124 && cp <= 0x127) return "h";
-    if ((cp >= 0xCC && cp <= 0xCF) || (cp >= 0xEC && cp <= 0xEF) || (cp >= 0x128 && cp <= 0x131)) return "i";
-    if (cp == 0x134 || cp == 0x135) return "j";
-    if (cp == 0x136 || cp == 0x137) return "k";
-    if (cp >= 0x139 && cp <= 0x142) return "l";
-    if (cp == 0xD1 || cp == 0xF1 || (cp >= 0x143 && cp <= 0x148)) return "n";
-    if ((cp >= 0xD2 && cp <= 0xD6) || cp == 0xD8 || (cp >= 0xF2 && cp <= 0xF6) || cp == 0xF8 ||
-        (cp >= 0x14C && cp <= 0x151))
-        return "o";
-    if (cp == 0x152 || cp == 0x153) return "oe";
-    if (cp >= 0x154 && cp <= 0x159) return "r";
-    if (cp == 0xDF) return "ss";
-    if (cp >= 0x15A && cp <= 0x161) return "s";
-    if (cp == 0xDE || cp == 0xFE || (cp >= 0x162 && cp <= 0x167)) return "t";
-    if ((cp >= 0xD9 && cp <= 0xDC) || (cp >= 0xF9 && cp <= 0xFC) || (cp >= 0x168 && cp <= 0x173)) return "u";
-    if (cp == 0x174 || cp == 0x175) return "w";
-    if (cp == 0xDD || cp == 0xFD || cp == 0xFF || (cp >= 0x176 && cp <= 0x178)) return "y";
-    if (cp >= 0x179 && cp <= 0x17E) return "z";
-    if (cp == 0x2018 || cp == 0x2019) return "'";
-    if (cp == 0x201C || cp == 0x201D) return "\"";
-    if (cp == 0x2013 || cp == 0x2014) return "-";
-    return nullptr;
+    const char* rep = nullptr;
+    if ((cp >= 0xC0 && cp <= 0xC5) || (cp >= 0xE0 && cp <= 0xE5) || (cp >= 0x100 && cp <= 0x105)) rep = "a";
+    else if (cp == 0xC6 || cp == 0xE6) rep = "ae";
+    else if (cp == 0xC7 || cp == 0xE7 || (cp >= 0x106 && cp <= 0x10D)) rep = "c";
+    else if (cp == 0xD0 || cp == 0xF0 || (cp >= 0x10E && cp <= 0x111)) rep = "d";
+    else if ((cp >= 0xC8 && cp <= 0xCB) || (cp >= 0xE8 && cp <= 0xEB) || (cp >= 0x112 && cp <= 0x11B)) rep = "e";
+    else if (cp >= 0x11C && cp <= 0x123) rep = "g";
+    else if (cp >= 0x124 && cp <= 0x127) rep = "h";
+    else if ((cp >= 0xCC && cp <= 0xCF) || (cp >= 0xEC && cp <= 0xEF) || (cp >= 0x128 && cp <= 0x131)) rep = "i";
+    else if (cp == 0x134 || cp == 0x135) rep = "j";
+    else if (cp == 0x136 || cp == 0x137) rep = "k";
+    else if (cp >= 0x139 && cp <= 0x142) rep = "l";
+    else if (cp == 0xD1 || cp == 0xF1 || (cp >= 0x143 && cp <= 0x148)) rep = "n";
+    else if ((cp >= 0xD2 && cp <= 0xD6) || cp == 0xD8 || (cp >= 0xF2 && cp <= 0xF6) || cp == 0xF8 ||
+             (cp >= 0x14C && cp <= 0x151))
+        rep = "o";
+    else if (cp == 0x152 || cp == 0x153) rep = "oe";
+    else if (cp >= 0x154 && cp <= 0x159) rep = "r";
+    else if (cp == 0xDF) rep = "ss";
+    else if (cp >= 0x15A && cp <= 0x161) rep = "s";
+    else if (cp == 0xDE || cp == 0xFE || (cp >= 0x162 && cp <= 0x167)) rep = "t";
+    else if ((cp >= 0xD9 && cp <= 0xDC) || (cp >= 0xF9 && cp <= 0xFC) || (cp >= 0x168 && cp <= 0x173)) rep = "u";
+    else if (cp == 0x174 || cp == 0x175) rep = "w";
+    else if (cp == 0xDD || cp == 0xFD || cp == 0xFF || (cp >= 0x176 && cp <= 0x178)) rep = "y";
+    else if (cp >= 0x179 && cp <= 0x17E) rep = "z";
+    else if (cp == 0x2018 || cp == 0x2019) rep = "'";
+    else if (cp == 0x201C || cp == 0x201D) rep = "\"";
+    else if (cp == 0x2013 || cp == 0x2014) rep = "-";
+    if (!rep) return false;
+    out += rep;
+    return true;
 }
 
 bool HasMixedCase(std::string_view s) {
@@ -311,8 +313,9 @@ void MergeTagEdit(TagEdit& dst, const TagEdit& src) {
 }
 
 bool AddUniqueHash(std::vector<uint64_t>& seen, uint64_t h) {
-    if (std::find(seen.begin(), seen.end(), h) != seen.end()) return false;
-    seen.push_back(h);
+    auto it = std::lower_bound(seen.begin(), seen.end(), h);
+    if (it != seen.end() && *it == h) return false;
+    seen.insert(it, h);
     return true;
 }
 
@@ -330,8 +333,7 @@ std::string CanonicalArtistKey(std::string_view utf8) {
             continue;
         }
         prevSpace = false;
-        if (const char* rep = FoldLatinCp(cp)) folded += rep;
-        else AppendUtf8(folded, cp);
+        if (!AppendFoldedLatinCp(folded, cp)) AppendUtf8(folded, cp);
     }
     while (!folded.empty() && folded.back() == ' ') folded.pop_back();
     if (folded.size() > 4 && folded.compare(0, 4, "the ") == 0) folded.erase(0, 4);
@@ -375,6 +377,7 @@ void FindSplitAlbums(const Library& lib, std::vector<LintFinding>& out) {
         TrackId id;
     };
     std::vector<Entry> entries;
+    entries.reserve(lib.Count());
     for (TrackId id = 0; id < (TrackId)lib.Count(); ++id) {
         const Track& t = lib[id];
         if (!t.InLibrary() || !t.album) continue;
@@ -395,10 +398,10 @@ void FindSplitAlbums(const Library& lib, std::vector<LintFinding>& out) {
                 std::string display;
                 size_t count = 0;
             };
-            auto bump = [](std::vector<NameCount>& v, std::string k, std::string disp) {
+            auto bump = [](std::vector<NameCount>& v, std::string_view k, std::string_view disp) {
                 for (auto& e : v)
                     if (e.key == k) { ++e.count; return; }
-                v.push_back({std::move(k), std::move(disp), 1});
+                v.push_back({std::string(k), std::string(disp), 1});
             };
             std::vector<NameCount> effs, aas, arts;
             for (size_t k = i; k < j; ++k) {
@@ -406,9 +409,12 @@ void FindSplitAlbums(const Library& lib, std::vector<LintFinding>& out) {
                 std::string_view aa = t.albumArtist ? lib.View(t.albumArtist) : std::string_view{};
                 std::string_view ar = t.artist ? lib.View(t.artist) : std::string_view{};
                 std::string_view eff = !aa.empty() ? aa : ar;
-                if (!eff.empty()) bump(effs, FoldSimple(eff), std::string(eff));
-                if (!aa.empty()) bump(aas, std::string(aa), std::string(aa));
-                if (!ar.empty()) bump(arts, std::string(ar), std::string(ar));
+                if (!eff.empty()) {
+                    std::string effFold = FoldSimple(eff);
+                    bump(effs, effFold, eff);
+                }
+                if (!aa.empty()) bump(aas, aa, aa);
+                if (!ar.empty()) bump(arts, ar, ar);
             }
             if (effs.size() >= 2) {
                 auto pickTop = [](const std::vector<NameCount>& v) -> std::pair<std::string, size_t> {
@@ -498,75 +504,158 @@ void FindNearDuplicateArtists(const Library& lib, std::vector<LintFinding>& out)
         return a.name.size() > b.name.size();
     });
 
+    struct DupGroup {
+        size_t start;
+        size_t end;
+        std::vector<LintFix> fixes;
+    };
+    struct BadHandle {
+        StringPool::Handle handle;
+        size_t group;
+    };
+    std::vector<DupGroup> groups;
+    std::vector<BadHandle> badHandles;
     for (size_t i = 0; i < variants.size();) {
         size_t j = i + 1;
         while (j < variants.size() && variants[j].key == variants[i].key) ++j;
         if (j - i >= 2) {
-            const std::string& canonical = variants[i].name;
-            auto isBad = [&](StringPool::Handle h) {
-                for (size_t k = i + 1; k < j; ++k)
-                    if (variants[k].handle == h) return true;
-                return false;
-            };
-            std::vector<LintFix> fixes;
-            for (TrackId id = 0; id < (TrackId)lib.Count(); ++id) {
-                const Track& t = lib[id];
-                if (!t.InLibrary() || !CanWriteTags(lib.Path(id))) continue;
-                TagEdit edit;
-                if (t.artist && isBad(t.artist)) edit.artist = canonical;
-                if (t.albumArtist && isBad(t.albumArtist)) edit.albumArtist = canonical;
-                if (!edit.Empty()) fixes.push_back({id, std::move(edit)});
-            }
-            if (!fixes.empty()) {
-                LintFinding f;
-                f.kind = LintKind::NearDuplicateArtist;
-                f.summary = L"Near-duplicate artist \"" + FromUtf8(canonical) + L"\"";
-                for (size_t k = i + 1; k < j; ++k) {
-                    if (k > i + 1) f.before += L", ";
-                    f.before += FromUtf8(variants[k].name) + L" (" + std::to_wstring(variants[k].count) + L")";
-                }
-                f.after = L"Unify \x2192 \"" + FromUtf8(canonical) + L"\" (" + std::to_wstring(fixes.size()) +
-                          (fixes.size() == 1 ? L" track)" : L" tracks)");
-                f.fixes = std::move(fixes);
-                out.push_back(std::move(f));
-            }
+            const size_t gi = groups.size();
+            groups.push_back({i, j, {}});
+            for (size_t k = i + 1; k < j; ++k) badHandles.push_back({variants[k].handle, gi});
         }
         i = j;
+    }
+    if (groups.empty()) return;
+    SortObjects(badHandles.begin(), badHandles.end(),
+                [](const BadHandle& a, const BadHandle& b) { return a.handle < b.handle; });
+    auto findGroup = [&](StringPool::Handle h) -> size_t {
+        if (!h) return ~size_t(0);
+        size_t lo = 0, hi = badHandles.size();
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (badHandles[mid].handle < h) lo = mid + 1;
+            else hi = mid;
+        }
+        return (lo < badHandles.size() && badHandles[lo].handle == h) ? badHandles[lo].group : ~size_t(0);
+    };
+
+    // Single pass over the library to collect fixes for all near-duplicate artist groups at once.
+    for (TrackId id = 0; id < (TrackId)lib.Count(); ++id) {
+        const Track& t = lib[id];
+        if (!t.InLibrary()) continue;
+        const size_t gA = findGroup(t.artist);
+        const size_t gAA = findGroup(t.albumArtist);
+        if (gA == ~size_t(0) && gAA == ~size_t(0)) continue;
+        if (!CanWriteTags(lib.Path(id))) continue;
+        if (gA != ~size_t(0) && gAA == gA) {
+            DupGroup& g = groups[gA];
+            TagEdit edit;
+            edit.artist = variants[g.start].name;
+            edit.albumArtist = variants[g.start].name;
+            g.fixes.push_back({id, std::move(edit)});
+        } else {
+            if (gA != ~size_t(0)) {
+                DupGroup& g = groups[gA];
+                TagEdit edit;
+                edit.artist = variants[g.start].name;
+                g.fixes.push_back({id, std::move(edit)});
+            }
+            if (gAA != ~size_t(0)) {
+                DupGroup& g = groups[gAA];
+                TagEdit edit;
+                edit.albumArtist = variants[g.start].name;
+                g.fixes.push_back({id, std::move(edit)});
+            }
+        }
+    }
+
+    for (auto& g : groups) {
+        if (g.fixes.empty()) continue;
+        const std::string& canonical = variants[g.start].name;
+        LintFinding f;
+        f.kind = LintKind::NearDuplicateArtist;
+        f.summary = L"Near-duplicate artist \"" + FromUtf8(canonical) + L"\"";
+        for (size_t k = g.start + 1; k < g.end; ++k) {
+            if (k > g.start + 1) f.before += L", ";
+            f.before += FromUtf8(variants[k].name) + L" (" + std::to_wstring(variants[k].count) + L")";
+        }
+        f.after = L"Unify \x2192 \"" + FromUtf8(canonical) + L"\" (" + std::to_wstring(g.fixes.size()) +
+                  (g.fixes.size() == 1 ? L" track)" : L" tracks)");
+        f.fixes = std::move(g.fixes);
+        out.push_back(std::move(f));
     }
 }
 
 void FindMojibakeIssues(const Library& lib, std::vector<LintFinding>& out) {
+    struct CachedRepair {
+        StringPool::Handle handle;
+        std::string fixed;
+        std::wstring enc;
+    };
+    // Only non-ASCII handles are ever checked; cache results in a flat sorted vector.
+    std::vector<CachedRepair> repairs;
+    std::vector<StringPool::Handle> cleanHandles;
+
+    auto lookupRepair = [&](StringPool::Handle h) -> const CachedRepair* {
+        if (!h) return nullptr;
+        std::string_view sv = lib.View(h);
+        if (!HasNonAscii(sv)) return nullptr;
+        auto cit = std::lower_bound(cleanHandles.begin(), cleanHandles.end(), h);
+        if (cit != cleanHandles.end() && *cit == h) return nullptr;
+        for (const auto& r : repairs)
+            if (r.handle == h) return &r;
+        std::string fixed;
+        std::wstring enc;
+        if (DetectMojibake(sv, fixed, enc)) {
+            repairs.push_back({h, std::move(fixed), std::move(enc)});
+            return &repairs.back();
+        }
+        cleanHandles.insert(cit, h);
+        return nullptr;
+    };
+
     for (TrackId id = 0; id < (TrackId)lib.Count(); ++id) {
         const Track& t = lib[id];
-        if (!t.InLibrary() || !CanWriteTags(lib.Path(id))) continue;
+        if (!t.InLibrary()) continue;
+
+        const bool hasTitle = lookupRepair(t.title) != nullptr;
+        const bool hasArtist = lookupRepair(t.artist) != nullptr;
+        const bool hasAlbum = lookupRepair(t.album) != nullptr;
+        const bool hasAA = lookupRepair(t.albumArtist) != nullptr;
+        const bool hasGenre = lookupRepair(t.genre) != nullptr;
+        const bool hasComment = lookupRepair(t.comment) != nullptr;
+        if (!hasTitle && !hasArtist && !hasAlbum && !hasAA && !hasGenre && !hasComment) continue;
+
+        std::wstring path = lib.Path(id);
+        if (!CanWriteTags(path)) continue;
 
         TagEdit edit;
         std::wstring encSummary, beforeStr, afterStr;
-        auto checkField = [&](StringPool::Handle h, std::optional<std::string>& dst, const wchar_t* label) {
-            if (!h) return;
-            std::string_view val = lib.View(h);
-            std::string fixed;
-            std::wstring enc;
-            if (DetectMojibake(val, fixed, enc)) {
-                dst = fixed;
-                if (encSummary.empty()) encSummary = enc;
-                if (!beforeStr.empty()) { beforeStr += L"; "; afterStr += L"; "; }
-                beforeStr += std::wstring(label) + L": " + FromUtf8(val);
-                afterStr += std::wstring(label) + L": " + FromUtf8(fixed);
-            }
+        auto applyField = [&](StringPool::Handle h, bool matched, std::optional<std::string>& dst,
+                              const wchar_t* label) {
+            if (!matched) return;
+            const CachedRepair* r = nullptr;
+            for (const auto& c : repairs)
+                if (c.handle == h) { r = &c; break; }
+            if (!r) return;
+            dst = r->fixed;
+            if (encSummary.empty()) encSummary = r->enc;
+            if (!beforeStr.empty()) { beforeStr += L"; "; afterStr += L"; "; }
+            beforeStr += std::wstring(label) + L": " + FromUtf8(lib.View(h));
+            afterStr += std::wstring(label) + L": " + FromUtf8(r->fixed);
         };
 
-        checkField(t.title, edit.title, L"Title");
-        checkField(t.artist, edit.artist, L"Artist");
-        checkField(t.album, edit.album, L"Album");
-        checkField(t.albumArtist, edit.albumArtist, L"Album Artist");
-        checkField(t.genre, edit.genre, L"Genre");
-        checkField(t.comment, edit.comment, L"Comment");
+        applyField(t.title, hasTitle, edit.title, L"Title");
+        applyField(t.artist, hasArtist, edit.artist, L"Artist");
+        applyField(t.album, hasAlbum, edit.album, L"Album");
+        applyField(t.albumArtist, hasAA, edit.albumArtist, L"Album Artist");
+        applyField(t.genre, hasGenre, edit.genre, L"Genre");
+        applyField(t.comment, hasComment, edit.comment, L"Comment");
 
         if (!edit.Empty()) {
             LintFinding f;
             f.kind = LintKind::Mojibake;
-            f.summary = L"Garbled tags (" + encSummary + L") in " + FileNameOf(lib.Path(id));
+            f.summary = L"Garbled tags (" + encSummary + L") in " + FileNameOf(path);
             f.before = std::move(beforeStr);
             f.after = std::move(afterStr);
             f.fixes.push_back({id, std::move(edit)});
@@ -772,23 +861,28 @@ std::vector<LintFinding> LintLibrary(const Library& lib, const CoverReencoder& r
 }
 
 std::vector<std::pair<TrackId, TagEdit>> CollectCheckedEdits(const std::vector<LintFinding>& findings) {
-    std::vector<std::pair<TrackId, TagEdit>> out;
+    struct RawEdit {
+        TrackId track;
+        size_t order;
+        TagEdit edit;
+    };
+    std::vector<RawEdit> raw;
     for (const auto& f : findings) {
         if (!f.checked || !f.fixable) continue;
         for (const auto& fix : f.fixes) {
             TagEdit e = fix.edit;
             if (fix.applyReplacementCover && !f.replacementCover.empty()) e.cover = f.replacementCover;
-            if (e.Empty()) continue;
-            bool found = false;
-            for (auto& existing : out) {
-                if (existing.first == fix.track) {
-                    MergeTagEdit(existing.second, e);
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) out.emplace_back(fix.track, std::move(e));
+            if (!e.Empty()) raw.push_back({fix.track, raw.size(), std::move(e)});
         }
+    }
+    SortObjects(raw.begin(), raw.end(), [](const RawEdit& a, const RawEdit& b) {
+        return a.track != b.track ? a.track < b.track : a.order < b.order;
+    });
+    std::vector<std::pair<TrackId, TagEdit>> out;
+    out.reserve(raw.size());
+    for (auto& r : raw) {
+        if (!out.empty() && out.back().first == r.track) MergeTagEdit(out.back().second, r.edit);
+        else out.emplace_back(r.track, std::move(r.edit));
     }
     return out;
 }

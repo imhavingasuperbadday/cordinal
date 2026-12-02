@@ -50,14 +50,15 @@ enum SeekStyle { kSeekWaveform, kSeekMoodbar, kSeekMoodWaveform, kSeekStyles };
 // apart with the common colour-vision deficiencies), or the base colour alone, standing out more
 // from the background for treble.
 enum MoodColors {
-    kMoodTheme, kMoodVivid, kMoodSpectrum, kMoodWarm, kMoodCool, kMoodColorBlind, kMoodSingle, kMoodColorSchemes
+    kMoodTheme, kMoodVivid, kMoodSpectrum, kMoodWarm, kMoodCool, kMoodColorBlind, kMoodSingle,
+    kMoodBlack, kMoodWhite, kMoodColorSchemes
 };
 
 // The plain waveform's colour (Preferences, "Waveform colour"): the theme's, or a named hue. It is
 // also the base the moodbar's Theme, Vivid and Single colour schemes turn from.
 enum WaveColors {
     kWaveTheme, kWaveRed, kWaveOrange, kWaveYellow, kWaveGreen, kWaveTeal, kWaveBlue, kWavePurple, kWavePink,
-    kWaveGrey, kWaveColorChoices
+    kWaveGrey, kWaveBlack, kWaveWhite, kWaveColorChoices
 };
 // The chosen colour, its lightness moved until it stands out from `background` as much as an accent
 // must (3:1); kNoRgb for kWaveTheme or an unknown choice.

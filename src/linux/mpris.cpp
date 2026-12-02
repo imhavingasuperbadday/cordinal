@@ -256,7 +256,20 @@ void BarMethod(dbus::Call& c) {
     c.out.S(TipBody(s));
 }
 
-constexpr dbus::Method kAppMethods[] = {{"Open", "as", "", OpenMethod}, {"Bar", "", "ss", BarMethod}};
+// io.github.cordinal.TestMenu(s) and TestPopup(s): the e2e test chooses a menu item by name ("Playback >
+// Speed (pitch follows) > 0.5x"; TestPopup starts in the menu that is open), walked with the keys a person
+// uses (WalkMenu). Only a player started with CORDINAL_TEST_MENU set does it, writing "ok" or what stopped
+// it to the file that names (main.cpp).
+void TestMenuMethod(dbus::Call& c) {
+    const char* file = getenv("CORDINAL_TEST_MENU");
+    if (!file || !*file) return;
+    Post(c.msg.member == "TestPopup" ? Remote::TestPopup : Remote::TestMenu, (LPARAM) new std::string(c.in.S()));
+}
+
+constexpr dbus::Method kAppMethods[] = {{"Open", "as", "", OpenMethod},
+                                        {"Bar", "", "ss", BarMethod},
+                                        {"TestMenu", "s", "", TestMenuMethod},
+                                        {"TestPopup", "s", "", TestMenuMethod}};
 constexpr dbus::SignalInfo kAppSignals[] = {{"BarChanged", ""}};
 
 // --- the tray icon (StatusNotifierItem) and its menu (dbusmenu) ------------------------------------------

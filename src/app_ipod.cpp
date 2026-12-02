@@ -1,33 +1,44 @@
-// The Sync to iPod window: finds mounted classic iPods, shows what will be copied, and runs the
-// database work on a worker. The window closes when synchronization starts; progress and the
-// result arrive on the main window as WM_APP_IPOD, like the copy and convert windows.
+// The Sync to iPod window: finds mounted classic iPods and Rockbox players, shows what will be
+// copied, imports Rockbox .scrobbler.log play history, and runs the file/database work on a worker.
+// The window closes when synchronization starts; progress and the result arrive on the main window
+// as WM_APP_IPOD, like the copy and convert windows.
 #include "app.h"
 #include "ipod.h"
+#include "playlog.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdlib>
 #include <exception>
 #include <memory>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 
 namespace app {
 namespace {
 
 const wchar_t kIpodClass[] = L"CordinalIpod";
-enum { kIdDevice = 100, kIdRefresh, kIdInitialize, kIdSummary, kIdCount, kIdSync, kIdClose };
+enum { kIdDevice = 100, kIdRefresh, kIdInitialize, kIdSummary, kIdCount, kIdImportPlays, kIdSync, kIdClose };
 
 struct IpodWindow {
     HWND hwnd = nullptr, device = nullptr, refresh = nullptr, initialize = nullptr, summary = nullptr,
-         count = nullptr, sync = nullptr, close = nullptr;
+         count = nullptr, importPlays = nullptr, sync = nullptr, close = nullptr;
     std::vector<ipod::Device> devices;
+    int lastDevice = -1;
     bool scanning = false;
 };
 
 struct ScanResult {
     std::vector<ipod::Device> devices;
     std::wstring error;
+};
+
+struct ScrobbleResult {
+    std::wstring mountpoint;
+    std::wstring deviceName;
+    std::vector<ipod::ScrobbleEntry> entries;
 };
 
 struct Progress {
@@ -41,6 +52,12 @@ std::atomic<bool> g_cancel{false};
 std::atomic<bool> g_scanning{false}, g_syncing{false};
 std::vector<TrackId> g_ids;
 
+std::string LowerFold(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
 std::wstring Size(uint64_t bytes) {
     wchar_t text[32];
     if (bytes >= 1000000000ull) swprintf_s(text, L"%.1f GB", bytes / 1e9);
@@ -51,6 +68,7 @@ std::wstring Size(uint64_t bytes) {
 
 std::wstring DeviceText(const ipod::Device& device) {
     std::wstring text = device.name;
+    if (device.rockbox) text += L" (Rockbox)";
     if (!text.empty()) text += L"  ";
     text += device.mountpoint;
     return text;
@@ -64,22 +82,39 @@ int SelectedDevice() {
 void UpdateDetails() {
     if (!w.hwnd) return;
     const int index = SelectedDevice();
+    const bool deviceChanged = index != w.lastDevice;
+    w.lastDevice = index;
     EnableWindow(w.sync, index >= 0 && !g_scanning && !g_syncing);
     if (index < 0) {
-        SetWindowTextW(w.summary, w.devices.empty() ? L"No classic iPod found. Connect one and choose Refresh."
-                                                    : L"Choose an iPod.");
+        SetWindowTextW(w.summary, w.devices.empty() ? L"No iPod or Rockbox player found. Connect one and choose Refresh."
+                                                    : L"Choose a device.");
         SetWindowTextW(w.count, L"");
         EnableWindow(w.initialize, FALSE);
+        ShowWindow(w.importPlays, SW_HIDE);
         return;
     }
     const ipod::Device& device = w.devices[(size_t)index];
-    EnableWindow(w.sync, device.classic && !g_scanning && !g_syncing);
+    const bool usable = device.rockbox || device.classic;
+    EnableWindow(w.sync, usable && !g_scanning && !g_syncing);
     std::wstring text = FromUtf8(device.model);
+    if (device.rockbox && !device.rockboxVersion.empty()) text += L"  \x2022  Rockbox " + FromUtf8(device.rockboxVersion);
     if (device.capacity) text += L"  \x2022  " + Size(device.free) + L" free of " + Size(device.capacity);
-    text += device.initialized ? L"  \x2022  iTunes database found" : L"  \x2022  empty (no iTunes database yet)";
-    if (!device.classic) text += L"  \x2022  iOS device: unsupported";
+    if (device.rockbox) {
+        text += L"  \x2022  Music/ folders";
+        if (device.hasScrobblerLog) text += L"  \x2022  .scrobbler.log ready";
+        SetWindowTextW(w.initialize, L"Sync to &Rockbox folders (Music/ + .m3u8 playlist)");
+        if (deviceChanged) Button_SetCheck(w.initialize, BST_CHECKED);
+        EnableWindow(w.initialize, device.classic && !g_scanning && !g_syncing);
+    } else {
+        text += device.initialized ? L"  \x2022  iTunes database found" : L"  \x2022  empty (no iTunes database yet)";
+        if (!device.classic) text += L"  \x2022  iOS device: unsupported";
+        SetWindowTextW(w.initialize, L"&Initialize an empty iPod (writes a new iTunesDB)");
+        if (deviceChanged) Button_SetCheck(w.initialize, BST_UNCHECKED);
+        EnableWindow(w.initialize, !device.initialized && device.classic);
+    }
     SetWindowTextW(w.summary, text.c_str());
-    EnableWindow(w.initialize, !device.initialized && device.classic);
+    ShowWindow(w.importPlays, device.hasScrobblerLog ? SW_SHOW : SW_HIDE);
+    EnableWindow(w.importPlays, device.hasScrobblerLog && !g_scanning && !g_syncing);
     const size_t count = g_ids.size();
     uint64_t bytes = 0;
     size_t unavailable = 0;
@@ -110,6 +145,7 @@ void LayoutIpod() {
     y += S(34);
     SetWindowPos(w.count, nullptr, pad, y, rc.right - pad * 2, label, SWP_NOZORDER);
     const int bottom = rc.bottom - pad - S(30);
+    SetWindowPos(w.importPlays, nullptr, pad, bottom, S(124), S(30), SWP_NOZORDER);
     SetWindowPos(w.sync, nullptr, rc.right - pad - S(216), bottom, S(108), S(30), SWP_NOZORDER);
     SetWindowPos(w.close, nullptr, rc.right - pad - S(100), bottom, S(100), S(30), SWP_NOZORDER);
 }
@@ -140,6 +176,7 @@ void BeginScan() {
 
 void PopulateDevices(ScanResult& result) {
     w.devices = std::move(result.devices);
+    w.lastDevice = -1;
     if (w.hwnd) {
         SendMessageW(w.device, CB_RESETCONTENT, 0, 0);
         for (const ipod::Device& device : w.devices) {
@@ -159,6 +196,123 @@ void PopulateDevices(ScanResult& result) {
     }
     g_scanning = false;
     if (w.hwnd) w.scanning = false;
+}
+
+void BeginImportPlays() {
+    if (g_scanning || g_syncing) return;
+    const int index = SelectedDevice();
+    if (index < 0) return;
+    const ipod::Device device = w.devices[(size_t)index];
+    if (!device.hasScrobblerLog) return;
+    if (g_worker.joinable()) g_worker.join();
+    const HWND target = g.hwnd;
+    g_scanning = true;
+    if (w.hwnd) {
+        EnableWindow(w.importPlays, FALSE);
+        EnableWindow(w.sync, FALSE);
+        EnableWindow(w.refresh, FALSE);
+    }
+    const std::wstring name = device.name.empty() ? device.mountpoint : device.name;
+    g_worker = std::thread([target, mount = device.mountpoint, name] {
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        auto* result = new ScrobbleResult{mount, name, {}};
+        try {
+            result->entries = ipod::ReadScrobblerLog(mount);
+        } catch (const std::exception&) {}
+        if (!PostMessageW(target, WM_APP_IPOD, 3, (LPARAM)result)) delete result;
+    });
+}
+
+void ApplyScrobblerImport(const ScrobbleResult& result) {
+    if (w.hwnd) {
+        EnableWindow(w.refresh, TRUE);
+        UpdateDetails();
+    }
+    HWND owner = w.hwnd ? w.hwnd : g.hwnd;
+    if (result.entries.empty()) {
+        MessageBoxW(owner, L"No valid listening records were found in .scrobbler.log.", kAppName,
+                    MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    // Build a lookup from lowercased (artist \0 title) -> matching library TrackIds.
+    std::unordered_map<std::string, std::vector<TrackId>> byKey;
+    byKey.reserve(g_lib.Count());
+    for (TrackId id = 0; id < g_lib.Count(); ++id) {
+        if (!g_lib.Contains(id)) continue;
+        const Track& t = g_lib[id];
+        if (!t.title) continue;
+        std::string key = LowerFold(g_lib.View(t.artist));
+        key.push_back('\0');
+        key += LowerFold(g_lib.View(t.title));
+        byKey[std::move(key)].push_back(id);
+    }
+
+    struct Matched {
+        TrackId id;
+        uint32_t timestamp;
+        uint32_t durationSec;
+        bool skipped;
+    };
+    const auto& existing = PlayLog();
+    std::vector<Matched> toImport;
+    for (const ipod::ScrobbleEntry& entry : result.entries) {
+        std::string key = LowerFold(entry.artist);
+        key.push_back('\0');
+        key += LowerFold(entry.title);
+        auto it = byKey.find(key);
+        if (it == byKey.end()) continue;
+        TrackId best = it->second.front();
+        if (it->second.size() > 1 && !entry.album.empty()) {
+            const std::string wantAlbum = LowerFold(entry.album);
+            for (TrackId candidate : it->second) {
+                if (LowerFold(g_lib.View(g_lib[candidate].album)) == wantAlbum) {
+                    best = candidate;
+                    break;
+                }
+            }
+        }
+        const bool dup = std::any_of(existing.begin(), existing.end(), [&](const PlayEvent& e) {
+            const int64_t diff = static_cast<int64_t>(e.time) - static_cast<int64_t>(entry.timestamp);
+            return e.id == best && diff >= -5 && diff <= 5;
+        });
+        if (!dup) toImport.push_back({best, entry.timestamp, entry.durationSec, entry.skipped});
+    }
+
+    if (toImport.empty()) {
+        MessageBoxW(owner, L"No new plays from .scrobbler.log matched songs in your library.", kAppName,
+                    MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    size_t plays = 0, skips = 0;
+    for (const Matched& m : toImport) (m.skipped ? skips : plays)++;
+    std::wstring prompt = L"Import " + std::to_wstring(plays) + (plays == 1 ? L" play" : L" plays");
+    if (skips) prompt += L" and " + std::to_wstring(skips) + (skips == 1 ? L" skip" : L" skips");
+    prompt += L" from " + result.deviceName +
+              L"?\n\n.scrobbler.log will be renamed to .scrobbler.log.imported on the device.";
+    if (MessageBoxW(owner, prompt.c_str(), L"Import Rockbox plays", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+
+    for (const Matched& m : toImport) {
+        Track& t = g_lib[m.id];
+        LogPlay(m.id, m.timestamp, static_cast<double>(m.durationSec), !m.skipped, m.skipped);
+        if (m.skipped) {
+            ++t.skipCount;
+        } else {
+            ++t.playCount;
+            if (m.timestamp > t.lastPlayed) t.lastPlayed = m.timestamp;
+        }
+    }
+    g.dirty = true;
+    if (IsWindow(g.list)) RefreshViewKeepingSelection();
+    const bool archived = ipod::ArchiveScrobblerLog(result.mountpoint);
+    for (ipod::Device& d : w.devices)
+        if (d.mountpoint == result.mountpoint && archived) d.hasScrobblerLog = false;
+    if (w.hwnd) UpdateDetails();
+    std::wstring done = L"Imported " + std::to_wstring(toImport.size()) +
+                        (toImport.size() == 1 ? L" listen" : L" listens") + L" from " + result.deviceName + L".";
+    if (!archived) done += L" Could not rename .scrobbler.log.";
+    ShowMessage(done);
 }
 
 std::vector<ipod::SourceTrack> CaptureTracks() {
@@ -200,34 +354,47 @@ void StartSync() {
     if (g_scanning || g_syncing) return;
     const int index = SelectedDevice();
     if (index < 0) {
-        MessageBoxW(w.hwnd, L"Choose an iPod first.", kAppName, MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(w.hwnd, L"Choose a device first.", kAppName, MB_OK | MB_ICONINFORMATION);
         return;
     }
     const ipod::Device device = w.devices[(size_t)index];
-    if (!device.classic) {
+    const bool useRockbox = device.rockbox && (!device.classic || Button_GetCheck(w.initialize) == BST_CHECKED);
+    if (!useRockbox && !device.classic) {
         MessageBoxW(w.hwnd, L"iOS devices need their own music synchronization and are not supported by this window.",
                     kAppName, MB_OK | MB_ICONINFORMATION);
         return;
     }
-    const bool initialize = Button_GetCheck(w.initialize) == BST_CHECKED;
-    if (!device.initialized && !initialize) {
-        MessageBoxW(w.hwnd, L"This iPod has no iTunes database yet. Tick \x201CInitialize an empty iPod\x201D to write one.",
-                    kAppName, MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    if (!device.initialized && initialize) {
-        const int answer = MessageBoxW(w.hwnd,
-                                       L"This writes a new iTunesDB to the selected iPod. Do this only for an iPod whose "
-                                       L"database was erased or never created; existing music is not indexed by it.",
-                                       kAppName, MB_OKCANCEL | MB_ICONWARNING);
-        if (answer != IDOK) return;
+    bool initialize = false;
+    if (!useRockbox) {
+        initialize = Button_GetCheck(w.initialize) == BST_CHECKED;
+        if (!device.initialized && !initialize) {
+            MessageBoxW(w.hwnd, L"This iPod has no iTunes database yet. Tick \x201CInitialize an empty iPod\x201D to write one.",
+                        kAppName, MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        if (!device.initialized && initialize) {
+            const int answer = MessageBoxW(w.hwnd,
+                                           L"This writes a new iTunesDB to the selected iPod. Do this only for an iPod whose "
+                                           L"database was erased or never created; existing music is not indexed by it.",
+                                           kAppName, MB_OKCANCEL | MB_ICONWARNING);
+            if (answer != IDOK) return;
+        }
+        IniWrite(L"iPod", L"Initialize", initialize ? L"1" : L"0");
     }
     IniWrite(L"iPod", L"Mount", device.mountpoint);
-    IniWrite(L"iPod", L"Initialize", initialize ? L"1" : L"0");
     const auto tracks = CaptureTracks();
     if (tracks.empty()) {
         MessageBoxW(w.hwnd, L"Nothing to sync.", kAppName, MB_OK | MB_ICONINFORMATION);
         return;
+    }
+    ipod::SyncOptions options;
+    options.initializeIfNeeded = initialize;
+    options.rockbox = useRockbox;
+    if (useRockbox) {
+        const Playlist& active = Active();
+        if (active.kind != PlaylistKind::Library && !active.name.empty()) {
+            options.playlistName = ToUtf8(active.name);
+        }
     }
     g_syncing = true;
     g_cancel = false;
@@ -236,7 +403,7 @@ void StartSync() {
     DestroyWindow(w.hwnd);
     ShowMessage(L"Syncing " + std::to_wstring(tracks.size()) + L" songs to " + name + L"...");
     if (g_worker.joinable()) g_worker.join();
-    g_worker = std::thread([target = g.hwnd, mount = device.mountpoint, options = ipod::SyncOptions{initialize},
+    g_worker = std::thread([target = g.hwnd, mount = device.mountpoint, options = std::move(options),
                             tracks = std::move(tracks)]() mutable {
         SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
         auto* result = new ipod::SyncResult;
@@ -260,6 +427,7 @@ LRESULT CALLBACK IpodProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             w.hwnd = h;
+            w.lastDevice = -1;
             auto make = [&](DWORD ex, const wchar_t* cls, const wchar_t* text, DWORD style, int id) {
                 HWND control = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, h,
                                                (HMENU)(INT_PTR)id, g.inst, nullptr);
@@ -268,13 +436,16 @@ LRESULT CALLBACK IpodProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             };
             w.device = make(0, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, kIdDevice);
             w.refresh = make(0, WC_BUTTONW, L"&Refresh", BS_PUSHBUTTON | WS_TABSTOP, kIdRefresh);
-            w.summary = make(0, WC_STATICW, L"Looking for iPods...", SS_LEFT | SS_NOPREFIX, kIdSummary);
+            w.summary = make(0, WC_STATICW, L"Looking for iPods and Rockbox players...", SS_LEFT | SS_NOPREFIX, kIdSummary);
             w.initialize = make(0, WC_BUTTONW, L"&Initialize an empty iPod (writes a new iTunesDB)",
                                 BS_AUTOCHECKBOX | WS_TABSTOP, kIdInitialize);
             w.count = make(0, WC_STATICW, L"", SS_LEFT | SS_NOPREFIX, kIdCount);
+            w.importPlays = make(0, WC_BUTTONW, L"Import &plays", BS_PUSHBUTTON | WS_TABSTOP, kIdImportPlays);
+            ShowWindow(w.importPlays, SW_HIDE);
             w.sync = make(0, WC_BUTTONW, L"&Sync", BS_DEFPUSHBUTTON | WS_TABSTOP, kIdSync);
             w.close = make(0, WC_BUTTONW, L"Close", BS_PUSHBUTTON | WS_TABSTOP, kIdClose);
-            for (HWND control : {w.device, w.refresh, w.initialize, w.sync, w.close}) ApplyControlTheme(control, g.dark);
+            for (HWND control : {w.device, w.refresh, w.initialize, w.importPlays, w.sync, w.close})
+                ApplyControlTheme(control, g.dark);
             ApplyWindowTheme(h, P());
             LayoutIpod();
             BeginScan();
@@ -301,6 +472,7 @@ LRESULT CALLBACK IpodProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     break;
                 case kIdRefresh: BeginScan(); break;
                 case kIdInitialize: UpdateDetails(); break;
+                case kIdImportPlays: BeginImportPlays(); break;
                 case kIdSync:
                 case IDOK: StartSync(); break;
                 case kIdClose:
@@ -313,6 +485,7 @@ LRESULT CALLBACK IpodProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY:
             w.hwnd = nullptr;
             w.scanning = false;
+            w.lastDevice = -1;
             std::vector<ipod::Device>().swap(w.devices);
             return 0;
     }
@@ -367,6 +540,14 @@ void OnIpodMessage(WPARAM wp, LPARAM lp) {
         PopulateDevices(*result);
         return;
     }
+    if (wp == 3) {
+        std::unique_ptr<ScrobbleResult> result(reinterpret_cast<ScrobbleResult*>(lp));
+        if (g_worker.joinable()) g_worker.join();
+        g_scanning = false;
+        if (g.closing) return;
+        ApplyScrobblerImport(*result);
+        return;
+    }
     std::unique_ptr<ipod::SyncResult> result(reinterpret_cast<ipod::SyncResult*>(lp));
     if (g_worker.joinable()) g_worker.join();
     g_syncing = false;
@@ -374,12 +555,20 @@ void OnIpodMessage(WPARAM wp, LPARAM lp) {
     size_t skipped = result->skippedExisting + result->skippedMissing + result->skippedProtected +
                      result->skippedUnsupported + result->failed;
     std::wstring text;
-    if (result->databaseWritten)
+    if (result->rockbox) {
+        if (result->added)
+            text = L"Synced " + std::to_wstring(result->added) + (result->added == 1 ? L" song" : L" songs") +
+                   L" to Music/";
+        else
+            text = L"Nothing new was copied";
+        if (result->playlistWritten) text += L"; updated playlist";
+    } else if (result->databaseWritten) {
         text = L"Synced " + std::to_wstring(result->added) + (result->added == 1 ? L" song" : L" songs");
-    else if (result->added)
+    } else if (result->added) {
         text = L"Copied " + std::to_wstring(result->added) + L" songs, but the database was not written";
-    else
+    } else {
         text = L"Nothing was added";
+    }
     if (result->bytesCopied) text += L" (" + Size(result->bytesCopied) + L")";
     if (skipped) text += L"; skipped " + std::to_wstring(skipped);
     if (result->cancelled) text += L"; cancelled";
@@ -404,6 +593,7 @@ void StopIpod() {
     while (PeekMessageW(&pending, g.hwnd, WM_APP_IPOD, WM_APP_IPOD, PM_REMOVE)) {
         if (pending.wParam == 1) delete reinterpret_cast<ScanResult*>(pending.lParam);
         else if (pending.wParam == 2) delete reinterpret_cast<ipod::SyncResult*>(pending.lParam);
+        else if (pending.wParam == 3) delete reinterpret_cast<ScrobbleResult*>(pending.lParam);
         else delete reinterpret_cast<Progress*>(pending.lParam);
     }
     g_scanning = false;

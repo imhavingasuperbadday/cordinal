@@ -57,6 +57,7 @@ void OpenReview();  // Your year in music
 // tabs; OpenGames shows it on the game asked for.
 void OpenGames(int which);
 bool GamesOpen();
+bool HeadphonesOpen();  // the Headphones page is the open panel
 void ShowGame(int which);
 void ResetGameRenderer(bool restore);
 void ResetPanelRenderer(bool restore);
@@ -120,6 +121,8 @@ void CancelCoverFetch();
 bool CoverFetchBusy();
 void OnCoverFetchMessage(WPARAM wp, LPARAM lp);  // WM_APP_COVERFETCH
 void StopCoverFetch();
+void AutoCoverMaybe();
+void ClearAutoCoverMissFor(const std::vector<TrackId>& ids);
 void DrawCoverPanel(const Palette& p, float mouseX, float mouseY);
 void CoverPanelMouseDown(float x, float y, int button, int clicks);
 void CoverPanelKey(const SDL_KeyboardEvent& e);

@@ -1366,8 +1366,12 @@ void X11::Handle(const std::string& ev) {
                     maxH |= a == Atom("_NET_WM_STATE_MAXIMIZED_HORZ");
                     hidden |= a == Atom("_NET_WM_STATE_HIDDEN");
                 }
+            const bool wasHidden = w->Owner()->flags & SDL_WINDOW_MINIMIZED;
             OnWindowState(w->Owner(), (maxV && maxH ? SDL_WINDOW_MAXIMIZED : 0) | (hidden ? SDL_WINDOW_MINIMIZED : 0),
                           (maxV && maxH ? 0 : SDL_WINDOW_MAXIMIZED) | (hidden ? 0 : SDL_WINDOW_MINIMIZED));
+            // A minimized window draws nothing (main.cpp), and a compositing window manager can show
+            // one again without unmapping it or sending an Expose, so ask for the frame here.
+            if (wasHidden && !hidden) OnExposed(w->Owner());
         }
         break;
     }

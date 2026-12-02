@@ -51,13 +51,14 @@
         @{ Paths = @('src/collection.*', 'src/app_collection.*'); Suites = @('collection') }
         @{ Paths = @('src/ipod.h', 'src/ipod/*', 'src/app_ipod.*'); Suites = @('ipod', 'cd-rip') }
         @{ Paths = @('src/headsets.*', 'src/app_headphones.*'); Suites = @('headsets') }
-        @{ Paths = @('src/battery*', 'src/linux/battery.cpp'); Suites = @('ui', 'headsets')
+        @{ Paths = @('src/battery*', 'src/linux/battery.cpp', 'src/status_line.*'); Suites = @('ui', 'headsets')
            Note = 'Battery levels also show on Linux (BlueZ): run .\linux.bat.' }
         @{ Paths = @('src/command_line.*'); Suites = @('explorer', 'harness') }
 
         # Tags.
-        @{ Paths = @('src/tags*', 'src/tag_suggest.*', 'src/tag_values.*', 'src/app_tageditor.*')
-           Suites = @('tags', 'chapters-lyrics', 'replaygain-tags', 'steam') }
+        @{ Paths = @('src/tags*', 'src/tag_suggest.*', 'src/tag_values.*', 'src/tag_parse.*', 'src/chapters_user.*',
+                     'src/app_tageditor.*', 'src/app_tagparse.*')
+           Suites = @('tags', 'chapters-lyrics', 'replaygain-tags', 'steam', 'ui') }
         @{ Paths = @('src/tagwriter*'); Suites = @('tag-writing-mp4', 'tag-writing-ogg', 'replaygain-tags', 'tag-undo') }
         @{ Paths = @('src/tagundo.*'); Suites = @('tag-undo') }
         @{ Paths = @('src/steam.*'); Suites = @('steam') }
@@ -93,6 +94,7 @@
         @{ Paths = @('src/radio*', 'src/app_radio.*', 'src/audio_live.*'); Suites = @('radio', 'live-audio') }
         @{ Paths = @('src/web_*', 'src/qr.*', 'src/app_web.*', 'src/third_party/bearssl/*'); Suites = @('web') }
         @{ Paths = @('src/soundcloud.*', 'src/ytaudio.*', 'src/spotifylink.*', 'src/webfetch.*',
+                     'src/chapters_online.*', 'src/app_chapters_online.*', 'src/linux/chapters_online_ui.cpp',
                      'src/app_webfetch.*', 'src/tests/selftest_soundcloud.cpp', 'src/tests/selftest_ytaudio.cpp',
                      'src/tests/selftest_spotifylink.cpp')
             Suites = @('webfetch', 'ui'); Note = 'Resolvers are pure C++ shared with Linux: also run .\linux.bat.' }
@@ -115,7 +117,8 @@
         @{ Paths = @('src/metadata_fetch.*', 'src/coverfetch.*', 'src/customcover.*', 'src/musicbrainz.*',
                      'src/coverupload.*', 'src/app_coverfetch.*', 'src/app_artistinfo.*', 'src/app_review.*')
            Suites = @('metadata') }
-        @{ Paths = @('src/app_lyrics.*'); Suites = @('chapters-lyrics', 'metadata') }
+        @{ Paths = @('src/app_lyrics.*', 'src/lyrics.*'); Suites = @('chapters-lyrics', 'metadata')
+           Note = 'Shared with Linux: also run .\linux.bat.' }
         @{ Paths = @('src/listenbrainz.*', 'src/discord.*'); Suites = @('listenbrainz') }
         @{ Paths = @('src/helpers.*', 'src/app_helpers.*'); Suites = @('helpers') }
         # settings.ini: read by nearly every feature, and backed up with the profile.
@@ -127,12 +130,12 @@
            Suites = @('memory', 'memory-budget') }
 
         # Window, menus, preferences, themes and drawing: the native UI suite, which needs a window.
-        @{ Paths = @('src/app*', 'src/ui_spec.h', 'src/theme_*', 'src/libview*', 'src/art.*', 'src/thumbs.*',
-                     'src/discart.*', 'src/soft_canvas.*', 'src/cover_fade.*', 'src/wind.*', 'src/smtc.*',
+        @{ Paths = @('src/app*', 'src/ui_spec.h', 'src/theme_*', 'src/atmosphere.*', 'src/mystery_door.*', 'src/libview*', 'src/art.*', 'src/thumbs.*',
+                     'src/discart.*', 'src/soft_canvas.*', 'src/cover_fade.*', 'src/smtc.*',
                      'src/keymap.*', 'src/apollo/*', 'src/deltarune/*')
            Suites = @('ui') }
-        @{ Paths = @('src/theme_palette.*', 'src/ui_spec.h'); Suites = @('packs')
-           Note = 'Shared layout or palette: also run .\linux.bat for the Linux layout check.' }
+        @{ Paths = @('src/theme_palette.*', 'src/atmosphere.*', 'src/ui_spec.h'); Suites = @('packs')
+           Note = 'Shared layout, palette or atmosphere: also run .\linux.bat for the Linux layout check.' }
 
         # Vendored code with no suite of its own beyond the ones above.
         @{ Paths = @('src/third_party/*'); Suites = @('native-codecs', 'web') }

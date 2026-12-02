@@ -61,6 +61,7 @@ void Dispatch(const Message& m) {
         case WM_APP_RIP: OnRipMessage(m.wp, m.lp); break;
         case WM_APP_EXPAND: OnExpanded(); break;
         case WM_APP_UNINSTALLED_GAMES: AskRemoveUninstalledGames(); break;
+        case WM_APP_CHAPTERS_ONLINE: OnOnlineChaptersMessage(m.lp); break;
         case WM_APP_ORGANIZE: OnOrganizeDone(); break;
         case WM_APP_COPY: OnCopyMessage(m.wp, m.lp); break;
         case WM_APP_COLLECTION: OnCollectionMessage(m.wp, m.lp); break;
@@ -204,6 +205,17 @@ void OnRemote(Remote r, LPARAM value) {
         case Remote::ToggleStartOnLogin: ToggleStartOnLogin(); break;
         case Remote::ToggleLightweight: ToggleLightweight(); break;
         case Remote::PickSong: OpenSongPickerFromTray(); break;
+        case Remote::TestMenu:
+        case Remote::TestPopup: {  // the e2e test's menu walk (mpris.cpp, TestMenuMethod)
+            std::unique_ptr<std::string> path(reinterpret_cast<std::string*>(value));
+            const std::string result = WalkMenu(*path, r == Remote::TestPopup);
+            if (const char* file = getenv("CORDINAL_TEST_MENU"); file && *file)
+                if (FILE* f = fopen(file, "wb")) {
+                    fprintf(f, "%s\n", result.c_str());
+                    fclose(f);
+                }
+            break;
+        }
     }
 }
 
@@ -245,7 +257,7 @@ int Run(int argc, char** argv) {
     }
 
     SplitCodeMappings();
-    SDL_SetAppMetadata("cordinal", "0.1.20", "cordinal");
+    SDL_SetAppMetadata("cordinal", "0.1.21", "cordinal");
     SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_PREFER_LIBDECOR, "1");
     if (parity) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
@@ -386,15 +398,20 @@ int Run(int argc, char** argv) {
 
     uint64_t lastTick = 0;
     while (!g.quit) {
+        // A window nobody can see (minimized on X11, suspended by the Wayland compositor) draws
+        // nothing, as a window Lightweight mode hides; its redraw waits for it to show again, which
+        // sends an expose. On a laptop that leaves a minimized player playing with one wakeup a second.
+        const bool unseen = LightweightHidesWindow() ||
+                            (SDL_GetWindowFlags(g.window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED));
         // Wake for the clock while something plays (and the search box's caret blinks).
         int timeout = (g.playing != kNone || RadioPlaying()) && !IsPaused() ? 250 : g.searchFocused ? 530 : 2000;
-        if (LightweightHidesWindow()) timeout = std::max(timeout, 1000);  // no clock to show, nothing to draw
+        if (unseen) timeout = std::max(timeout, 1000);  // no clock to show, nothing to draw
         if (InternetRadio().browser && InternetRadio().browser->Searching()) timeout = std::min(timeout, 250);
         if (HelperVisualizersRunning()) timeout = std::min(timeout, 16);
-        if (CanvasScrollAnimating()) timeout = std::min(timeout, 16);
-        if (UiAnimating()) timeout = SeekAnimationOnly() && !g.settings.wave60Fps ? 33 : ui::kFoobarFrameMs;
+        if (CanvasScrollAnimating() && !unseen) timeout = std::min(timeout, 16);
+        if (UiAnimating() && !unseen) timeout = SeekAnimationOnly() && !g.settings.wave60Fps ? 33 : ui::kFoobarFrameMs;
         if (PlaylistImportPending()) timeout = 0;
-        if (PackGlobalKeysActive()) timeout = std::min(timeout, 100);
+        if (int wait = PackGlobalKeysWaitMs(); wait >= 0) timeout = std::min(timeout, wait);
         if (WebRunning()) timeout = std::min(timeout, 20);
         if (PanelReplanPending()) {  // the organize preview, once typing pauses
             timeout = std::min(timeout, 100);
@@ -444,7 +461,7 @@ int Run(int argc, char** argv) {
         if (g.libraryDirty && now - g.lastSave > 5 * 60 * 1000) SaveLibraryFile(false);
         const bool seekOnly = SeekAnimationOnly();
         if (UiAnimating() && !seekOnly) g.redraw = true;
-        if (!LightweightHidesWindow()) {  // a hidden window keeps its redraw for when it shows again
+        if (!unseen) {  // a hidden window keeps its redraw for when it shows again
             if (g_clockDue && !g.redraw && !RenderClock()) g.redraw = true;
             if (g.redraw) Render();
             else if (seekOnly && !g_clockDue) RenderSeek();
@@ -485,6 +502,7 @@ int Run(int argc, char** argv) {
     SyncFinish();  // publishes this PC's changes before the last save
     ShutdownRadio();
     DiscoverShutdown();
+    OnlineChaptersShutdown();
     StopOnlineSearch();
     StopPickerOnline();
     musicbrainz::Stop();

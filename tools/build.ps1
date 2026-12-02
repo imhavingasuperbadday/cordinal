@@ -315,23 +315,23 @@ $plainApp = @($appSources | Where-Object {
 # keeps unwinding anyway. The group links last, so a template that code with unwinding also uses keeps
 # the copy that unwinds. CORDINAL_UNWIND_ALL=1 builds every file with unwinding, the checker's baseline.
 $noUnwindNames = @(
-    'album_editions_edit', 'album_editions_title', 'album_maker',
-    'app', 'app_albummaker', 'app_albumtag', 'app_apollo', 'app_art', 'app_artistinfo',
-    'app_badges', 'app_big', 'app_browser', 'app_columns', 'app_commands', 'app_controls',
+    'album_editions_edit', 'album_editions_title', 'album_maker', 'album_tagger',
+    'app', 'app_albummaker', 'app_albumtag', 'app_apollo', 'app_art', 'app_artistinfo', 'app_autoplaylist',
+    'app_badges', 'app_big', 'app_browser', 'app_chapters_online', 'app_columns', 'app_commands', 'app_controls',
     'app_convert', 'app_copy', 'app_coverfetch', 'app_custom', 'app_deltarune', 'app_dialogs', 'app_discover',
-    'app_duplicates', 'app_editions', 'app_eq', 'app_foobar', 'app_format', 'app_fountain', 'app_games', 'app_groups', 'app_headphones', 'app_helpers', 'app_import', 'app_ini', 'app_keys', 'app_layout', 'app_library',
-    'app_lifecycle', 'app_lightweight', 'app_lint', 'app_lyrics', 'app_memory', 'app_menus', 'app_mini', 'app_organize',
+    'app_duplicates', 'app_eq', 'app_editions', 'app_foobar', 'app_format', 'app_fountain', 'app_games', 'app_groups', 'app_headphones', 'app_helpers', 'app_import', 'app_ini', 'app_keys', 'app_layout', 'app_library',
+    'app_lifecycle', 'app_lightweight', 'app_lint', 'app_lyrics', 'app_memory', 'app_menus', 'app_mini', 'app_mystery', 'app_organize',
     'app_packfiles', 'app_packs', 'app_palette', 'app_panels', 'app_playback', 'app_playlists', 'app_points',
     'app_preferences', 'app_radio', 'app_recent', 'app_region', 'app_releaseradar', 'app_review', 'app_rip',
-    'app_search_online', 'app_settings', 'app_sizes', 'app_spots', 'app_sync', 'app_tabs', 'app_tabstrip', 'app_tageditor',
+    'app_search_online', 'app_settings', 'app_sizes', 'app_spots', 'app_sync', 'app_tabs', 'app_tabstrip', 'app_tageditor', 'app_tagparse',
     'app_taskbar', 'app_toast', 'app_tray', 'app_tweaks', 'app_ui', 'app_ui_controls', 'app_ui_menu',
     'app_ui_trackbar', 'app_waveform', 'app_web', 'app_webfetch', 'app_window', 'app_workers', 'art',
-    'asio_output', 'audio_encode', 'audio_kernels', 'audio_output', 'cdrip', 'column_layout', 'convert', 'cord_export', 'cover_fade',
+    'asio_output', 'atmosphere', 'audio_encode', 'audio_kernels', 'audio_output', 'battery', 'battery_win', 'cdrip', 'chapters_online', 'chapters_user', 'column_layout', 'convert', 'cord_export', 'cover_fade',
     'coverupload', 'crashdump', 'delayload', 'devicecopy', 'discart',
-    'discord', 'duplicates', 'eq_profile', 'headsets', 'inflate', 'keymap', 'library_lint', 'libview', 'libview_draw', 'libview_input', 'md5',
-    'memory_report', 'mp4_remux', 'musicbrainz', 'online_search', 'packed_image', 'packs', 'playlist_files', 'playlist_import', 'qr',
+    'discord', 'duplicates', 'eq_profile', 'headsets', 'inflate', 'keymap', 'library_lint', 'libview', 'libview_draw', 'libview_input', 'lyrics', 'md5',
+    'memory_report', 'mp4_remux', 'musicbrainz', 'mystery_door', 'online_search', 'packed_image', 'packs', 'playlist_files', 'playlist_import', 'qr',
     'recycle', 'rediscover', 'release_radar', 'replaygain', 'sfx', 'sfx_output', 'smtc',
-    'soft_canvas', 'soundcloud', 'speakers', 'spotifylink', 'streamfile', 'syncfolder', 'tag_suggest', 'tagundo', 'tagwriter', 'tagwriter_cord',
+    'soft_canvas', 'soundcloud', 'speakers', 'spotifylink', 'status_line', 'streamfile', 'syncfolder', 'tag_parse', 'tag_suggest', 'tagundo', 'tagwriter', 'tagwriter_cord',
     'tagwriter_flacogg', 'tagwriter_matroska', 'tagwriter_mp3mp4', 'tempo', 'theme_palette', 'theme_win', 'thumbs',
     'upmix', 'web_library', 'web_remote', 'webfetch', 'ytaudio', 'audio_live', 'coverfetch', 'discovery',
     'dsp', 'search_query', 'titleformat', 'trimwatch')
@@ -551,7 +551,8 @@ $libraries = @('ucrt.lib', 'user32.lib', 'gdi32.lib', 'comctl32.lib', 'comdlg32.
 # costs private pages and heap in every session, used or not. src/delayload.cpp loads them from
 # System32 only.
 $libraries += @('winhttp.dll', 'crypt32.dll', 'hid.dll', 'setupapi.dll', 'ws2_32.dll', 'bcrypt.dll',
-    'iphlpapi.dll', 'xmllite.dll') | ForEach-Object { "/DELAYLOAD:$_" }
+    'iphlpapi.dll', 'xmllite.dll', 'comdlg32.dll', 'd2d1.dll', 'dwrite.dll', 'windowscodecs.dll') |
+    ForEach-Object { "/DELAYLOAD:$_" }
 $appExe = Join-Path $outDir 'cordinal.exe'
 $testExe = Join-Path $outDir 'cordinal-test.exe'
 

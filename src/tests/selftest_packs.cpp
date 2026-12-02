@@ -201,9 +201,12 @@ void TestPacks(const std::wstring& scratch) {
         setup.eq[0] = 3.5f;
         setup.layout = L"player = bottom\nmenu_bar = 0\n";
         const std::string rules = SerializeAutoPlaylist(AutoPlaylist{});
-        setup.autoPlaylists = {{L"a/b", rules}, {L"A:b", rules}};
+        setup.autoPlaylists = {{L"a/b", rules}, {L"A:b", rules}, {L"a\\b", rules}};
         std::vector<PackEntry> files;
+        bool flat = true;  // a slash or backslash in a playlist's name must not make a folder
         for (const auto& [path, text] : StarterPackFiles(setup)) {
+            if (path.rfind(L"autoplaylists/", 0) == 0)
+                flat = flat && path.find_first_of(L"\\/", 14) == std::wstring::npos;
             std::wstring lower = path;
             for (auto& c : lower) c = (wchar_t)towlower(c);
             files.push_back({lower, ToUtf8(text)});
@@ -216,8 +219,8 @@ void TestPacks(const std::wstring& scratch) {
                   made.columnSets[0].show == std::vector<std::wstring>{L"Title", L"Artist"} && made.presets.size() == 1 &&
                   made.presets[0].gains[0] == 3.5f && made.layouts.size() == 1 && made.layouts[0].values.Get(L"menu_bar") &&
                   *made.layouts[0].values.Get(L"menu_bar") == L"0" && !made.groups.any && made.keys.empty() &&
-                  made.autoPlaylists.size() == 2 && made.autoPlaylists[0].name != made.autoPlaylists[1].name &&
-                  made.warnings.empty(),
+                  made.autoPlaylists.size() == 3 && made.autoPlaylists[0].name != made.autoPlaylists[1].name &&
+                  made.autoPlaylists[1].name != made.autoPlaylists[2].name && flat && made.warnings.empty(),
               L"a starter pack reads back as the setup it was made from, one file per auto-playlist");
     }
 

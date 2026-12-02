@@ -274,8 +274,11 @@ struct VorbisEncoder::Impl {
             window[kLongBlock - 1 - i] = w;
         }
         std::iota(std::begin(floorSorted), std::end(floorSorted), 0u);
-        std::sort(std::begin(floorSorted), std::end(floorSorted),
-                  [](unsigned a, unsigned b) { return kFloorX[a] < kFloorX[b]; });
+        for (unsigned i = 1; i < kFloorPoints; ++i) {
+            unsigned v = floorSorted[i], j = i;
+            while (j > 0 && kFloorX[floorSorted[j - 1]] > kFloorX[v]) { floorSorted[j] = floorSorted[j - 1]; --j; }
+            floorSorted[j] = v;
+        }
         for (unsigned i = 2; i < kFloorPoints; ++i) {
             floorLow[i] = 0;
             floorHigh[i] = 1;

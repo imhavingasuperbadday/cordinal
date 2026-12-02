@@ -9,6 +9,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -314,11 +315,14 @@ std::string QuotedValue(std::string_view text, std::string_view key) {
 }
 
 // Without a visitor id the player API answers every request with "Sign in to confirm you're not a
-// bot". It is fetched once per process and kept: every network function here runs on the queue's
-// single worker thread, so the cache needs no lock. A failed handshake leaves it empty and the
-// resolution goes ahead anyway, because YouTube sometimes answers without one; if the bot wall
-// then appears, the missing id is the likely cause.
+// bot". It is fetched once per process and kept. The web-save queue, Discover, online search and
+// the chapter lookup each call in from their own worker, so the cache is locked, the handshake too:
+// two workers starting at once share one id rather than racing for the string. A failed handshake
+// leaves it empty and the resolution goes ahead anyway, because YouTube sometimes answers without
+// one; if the bot wall then appears, the missing id is the likely cause.
 std::string VisitorId(const std::atomic<bool>* cancel, bool renew) {
+    static std::mutex lock;
+    std::lock_guard hold(lock);
     static std::string cached;
     static bool asked = false;
     if (asked && !renew) return cached;
@@ -704,6 +708,18 @@ bool ParsePlayer(std::string_view json, WebTrack& out, std::string& error) {
     return true;
 }
 
+bool ParseDescription(std::string_view json, std::string& description, unsigned& durationSec) {
+    description.clear();
+    durationSec = 0;
+    web::JsonValue root;
+    if (!web::ParseJson(json, root) || root.kind != JsonKind::Object) return false;
+    const web::JsonValue& details = root["videoDetails"];
+    if (!VideoId(details.String("videoId"))) return false;
+    description = details.String("shortDescription");
+    durationSec = Number(details.String("lengthSeconds"));
+    return true;
+}
+
 size_t ParsePlaylist(std::string_view json, std::vector<PlaylistEntry>& out) {
     out.clear();
     web::JsonValue root;
@@ -791,6 +807,36 @@ bool Search(const std::string& query, const std::atomic<bool>& cancel, std::vect
     if (!Post("search", SearchBody(query, visitor), visitor, &cancel, json, error)) return false;
     ParseSearch(json, out);
     return true;
+}
+
+bool FetchDescription(const std::string& videoId, const std::atomic<bool>& cancel, std::string& description,
+                      unsigned& durationSec, std::string& error) {
+    description.clear();
+    durationSec = 0;
+    error.clear();
+    if (!VideoId(videoId)) {
+        error = "That isn't a YouTube video id.";
+        return false;
+    }
+    // videoDetails can come back even when the streams are refused, so a bot check that keeps a video
+    // from being saved needn't keep its chapters away. Only a refusal without a description is worth
+    // the fresh visitor id ResolveVideo would try.
+    for (bool renew : {false, true}) {
+        const std::string visitor = VisitorId(&cancel, renew);
+        std::string json;
+        if (!Post("player", PlayerBody(videoId, visitor), visitor, &cancel, json, error)) return false;
+        const bool parsed = ParseDescription(json, description, durationSec);
+        if (parsed && !description.empty()) return true;
+        WebTrack ignored;
+        std::string why;
+        if (ParsePlayer(json, ignored, why) || why != kBotMessage) {
+            if (parsed) return true;  // the video simply has no description
+            break;
+        }
+        error = why;
+    }
+    if (error.empty()) error = "YouTube sent back something unexpected. Try again in a moment.";
+    return false;
 }
 
 bool ResolvePlaylist(const std::string& playlistId, const std::atomic<bool>& cancel,

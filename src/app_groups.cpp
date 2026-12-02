@@ -118,7 +118,84 @@ int HeaderRows() { return FoobarMode() ? 1 : 2; }
 
 namespace {
 
-uint32_t GroupSpan(const TrackGroup& gr) { return (uint32_t)HeaderRows() + gr.count + gr.pad; }
+int g_hoverGroup = -1;
+bool g_hoverGroupBtn = false;
+
+uint32_t GroupSpan(const TrackGroup& gr) {
+    return (uint32_t)HeaderRows() + (gr.collapsed ? 0 : gr.count + gr.pad);
+}
+
+uint64_t HashBytes(std::string_view s, uint64_t h = 14695981039346656037ull) {
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+uint64_t HashGroupKey(const std::wstring& s) {
+    uint64_t h = 14695981039346656037ull;
+    for (wchar_t ch : s) {
+        h ^= (uint64_t)ch;
+        h *= 1099511628211ull;
+    }
+    return h ? h : 1;
+}
+
+uint64_t MakeCollapseKey(const TrackGroup& gr, const std::wstring* customKey) {
+    if (customKey && !customKey->empty()) return HashGroupKey(*customKey);
+    uint64_t h = HashBytes(g_lib.View(gr.album));
+    h ^= 0xff;
+    h *= 1099511628211ull;
+    h = HashBytes(g_lib.View(gr.artist), h);
+    return h ? h : 1;
+}
+
+void SaveCollapsedGroups() {
+    if (g.collapsedGroups.empty()) {
+        IniWrite(L"Window", L"CollapsedAlbums", L"");
+        return;
+    }
+    std::vector<uint64_t> keys(g.collapsedGroups.begin(), g.collapsedGroups.end());
+    std::sort(keys.begin(), keys.end());
+    std::wstring out;
+    wchar_t buf[20];
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (i) out += L',';
+        swprintf_s(buf, L"%llx", (unsigned long long)keys[i]);
+        out += buf;
+    }
+    IniWrite(L"Window", L"CollapsedAlbums", out);
+}
+
+void RepaintGroupHeader(int group) {
+    if (!g.list || group < 0 || group >= (int)g.groups.size()) return;
+    int first = (int)g.groups[group].firstRow, h = HeaderRows();
+    for (int r = 0; r < h; ++r) {
+        RECT rc{};
+        if (ListView_GetItemRect(g.list, first + r, &rc, LVIR_BOUNDS)) InvalidateRect(g.list, &rc, FALSE);
+    }
+}
+
+// Computes the cover rect, optional hover toggle button rect, and text start x for a 2-row header.
+void GroupHeaderLayout(const RECT& all, int h, bool showToggle, RECT* outCover, RECT* outBtn, int* outX) {
+    int size = 2 * h - S(8);
+    const PackGroups* look = PackGroupLook();
+    RECT cover{all.left + S(8), all.top + S(5), all.left + S(8) + size, all.top + S(5) + size};
+    if (look && !look->cover) cover.right = cover.left - S(10);
+    int x = cover.right + S(10);
+    RECT btn{};
+    if (showToggle) {
+        int btnSize = std::min(S(18), std::max(S(12), 2 * h - S(10)));
+        int btnLeft = (look && !look->cover) ? all.left + S(6) : cover.right + S(6);
+        int btnTop = all.top + (2 * h - btnSize) / 2;
+        btn = {btnLeft, btnTop, btnLeft + btnSize, btnTop + btnSize};
+        x = btn.right + S(6);
+    }
+    if (outCover) *outCover = cover;
+    if (outBtn) *outBtn = btn;
+    if (outX) *outX = x;
+}
 
 bool SameFoobarGroup(const Track& a, const Track& b) {
     if (!a.album || !b.album) return !a.album && !b.album;  // untagged runs share one "? - ?" group
@@ -134,10 +211,12 @@ bool SameFoobarGroup(const Track& a, const Track& b) {
 // format groups runs of two or more tracks whose formatted text matches instead.
 void BuildRows() {
     g.groups.clear();
+    g_hoverGroup = -1;
+    g_hoverGroupBtn = false;
     if (!GroupingActive() || g.playlists.empty()) return;
     const auto& items = Active().items;
     bool foobar = FoobarMode();
-    uint32_t n = (uint32_t)g.view.size(), extra = 0, coverRows = foobar ? FoobarCoverRows() : 0;
+    uint32_t n = (uint32_t)g.view.size(), nextRow = 0, prevViewEnd = 0, coverRows = foobar ? FoobarCoverRows() : 0;
     const PackGroups* look = foobar ? nullptr : PackGroupLook();
     std::vector<std::wstring> keys;
     if (look && !look->by.empty())
@@ -152,7 +231,7 @@ void BuildRows() {
         else if (first.album)
             while (q < n && SameAlbum(first, g_lib[items[g.view[q]]])) ++q;
         if (foobar || ((first.album || !keys.empty()) && q - p >= 2)) {
-            TrackGroup gr{p, q - p, p + extra};
+            TrackGroup gr{p, q - p, nextRow + (p - prevViewEnd)};
             gr.album = first.album;
             gr.artist = first.albumArtist;
             gr.date = first.date;
@@ -165,7 +244,10 @@ void BuildRows() {
                 if (!gr.date) gr.date = t.date;
             }
             if (!gr.artist) gr.artist = oneArtist ? first.artist : 0;
-            extra += (uint32_t)HeaderRows() + gr.pad;
+            gr.collapseKey = MakeCollapseKey(gr, !keys.empty() ? &keys[p] : nullptr);
+            gr.collapsed = !foobar && g.collapsedGroups.count(gr.collapseKey) != 0;
+            nextRow = gr.firstRow + GroupSpan(gr);
+            prevViewEnd = q;
             g.groups.push_back(gr);
         }
         p = q;
@@ -188,10 +270,12 @@ static int ViewPosAt(int row, bool closest) {
     int local = row - (int)gr.firstRow, h = HeaderRows();
     if (local < h) return closest ? (int)gr.firstView : -1;
     local -= h;
-    if (local < (int)gr.count) return (int)gr.firstView + local;
-    local -= (int)gr.count;
-    if (local < (int)gr.pad) return closest ? (int)(gr.firstView + gr.count) - 1 : -1;
-    return (int)(gr.firstView + gr.count) + local - (int)gr.pad;
+    uint32_t vis = gr.collapsed ? 0 : gr.count;
+    if (local < (int)vis) return (int)gr.firstView + local;
+    local -= (int)vis;
+    uint32_t pad = gr.collapsed ? 0 : gr.pad;
+    if (local < (int)pad) return closest ? (int)(gr.firstView + gr.count) - 1 : -1;
+    return (int)(gr.firstView + gr.count) + local - (int)pad;
 }
 
 int ViewPosOfRow(int row) { return ViewPosAt(row, false); }
@@ -204,8 +288,8 @@ int RowOfViewPos(int pos) {
     if (it == g.groups.begin()) return pos;
     const TrackGroup& gr = *(it - 1);
     int h = HeaderRows(), into = pos - (int)gr.firstView;
-    if (into < (int)gr.count) return (int)gr.firstRow + h + into;
-    return (int)(gr.firstRow + h + gr.count + gr.pad) + into - (int)gr.count;
+    if (into < (int)gr.count) return gr.collapsed ? (int)gr.firstRow : (int)gr.firstRow + h + into;
+    return (int)(gr.firstRow + GroupSpan(gr)) + into - (int)gr.count;
 }
 
 int HeaderGroupOfRow(int row) {
@@ -252,11 +336,87 @@ void SelectGroup(int group, bool add) {
     if (group < 0 || group >= (int)g.groups.size()) return;
     const TrackGroup& gr = g.groups[group];
     if (!add) ClearSelection();
+    if (gr.collapsed) {
+        ListView_SetItemState(g.list, gr.firstRow, LVIS_FOCUSED, LVIS_FOCUSED);
+        g.statsDirty = true;
+        return;
+    }
     int h = HeaderRows(), first = (int)gr.firstRow + h;
     for (int r = first; r < first + (int)gr.count; ++r) ListView_SetItemState(g.list, r, LVIS_SELECTED, LVIS_SELECTED);
     for (int r = 0; r < h; ++r) ListView_SetItemState(g.list, gr.firstRow + r, 0, LVIS_SELECTED);
     ListView_SetItemState(g.list, first, LVIS_FOCUSED, LVIS_FOCUSED);
     g.statsDirty = true;
+}
+
+void ToggleGroupCollapse(int group) {
+    if (group < 0 || group >= (int)g.groups.size() || FoobarMode()) return;
+    const uint64_t key = g.groups[group].collapseKey;
+    const bool wasCollapsed = g.groups[group].collapsed;
+    if (wasCollapsed) g.collapsedGroups.erase(key);
+    else g.collapsedGroups.insert(key);
+    SaveCollapsedGroups();
+    if (!g.list) {
+        BuildRows();
+        return;
+    }
+    std::vector<int> selView;
+    for (int r = ListView_GetNextItem(g.list, -1, LVNI_SELECTED); r >= 0;
+         r = ListView_GetNextItem(g.list, r, LVNI_SELECTED)) {
+        if (int pos = ViewPosOfRow(r); pos >= 0) selView.push_back(pos);
+    }
+    ListView_SetItemState(g.list, -1, 0, LVIS_SELECTED);
+    BuildRows();
+    ListView_SetItemCountEx(g.list, RowCount(), LVSICF_NOSCROLL);
+    for (int pos : selView) {
+        const TrackGroup* gr = GroupOfViewPos(pos);
+        if (gr && gr->collapsed) continue;
+        if (int row = RowOfViewPos(pos); row >= 0) ListView_SetItemState(g.list, row, LVIS_SELECTED, LVIS_SELECTED);
+    }
+    InvalidateRect(g.list, nullptr, FALSE);
+    g.statsDirty = true;
+}
+
+namespace {
+
+RECT GroupHeaderBounds(int group) {
+    if (!g.list || FoobarMode() || group < 0 || group >= (int)g.groups.size()) return {};
+    RECT r0{}, client{};
+    if (!ListView_GetItemRect(g.list, (int)g.groups[group].firstRow, &r0, LVIR_BOUNDS)) return {};
+    GetClientRect(g.list, &client);
+    int h = r0.bottom - r0.top;
+    if (h <= 0) return {};
+    return {r0.left, r0.top, std::min(r0.right, client.right), r0.top + 2 * h};
+}
+
+}  // namespace
+
+RECT GroupToggleRect(int group) {
+    RECT all = GroupHeaderBounds(group);
+    if (IsRectEmpty(&all)) return {};
+    RECT btn{};
+    GroupHeaderLayout(all, (all.bottom - all.top) / 2, true, nullptr, &btn, nullptr);
+    return btn;
+}
+
+RECT GroupCoverRect(int group) {
+    RECT all = GroupHeaderBounds(group);
+    if (IsRectEmpty(&all)) return {};
+    RECT cover{};
+    GroupHeaderLayout(all, (all.bottom - all.top) / 2, true, &cover, nullptr, nullptr);
+    return cover.right > cover.left ? cover : RECT{};
+}
+
+void SetGroupHover(int group, bool overBtn) {
+    if (FoobarMode()) {
+        group = -1;
+        overBtn = false;
+    }
+    if (group == g_hoverGroup && overBtn == g_hoverGroupBtn) return;
+    int oldGroup = g_hoverGroup;
+    g_hoverGroup = group;
+    g_hoverGroupBtn = overBtn;
+    if (oldGroup >= 0) RepaintGroupHeader(oldGroup);
+    if (group >= 0 && group != oldGroup) RepaintGroupHeader(group);
 }
 
 // The cover for a group (see Cover), for the foobar2000 theme's cover column.
@@ -292,10 +452,14 @@ void DrawGroupRow(HDC dc, int row, RECT rc) {
     int save = SaveDC(dc);
     IntersectClipRect(dc, rc.left, rc.top, rc.right, rc.bottom);
     FillSolid(dc, rc, WindowBg());
+    DrawListAtmosphere(dc, rc, WindowBg());
     if (part == 0 && gr.firstRow > 0) FillSolid(dc, {all.left, all.top, all.right, all.top + 1}, Ref(P().border));
     int size = 2 * h - S(8);
     const PackGroups* look = PackGroupLook();
-    RECT cover{all.left + S(8), all.top + S(5), all.left + S(8) + size, all.top + S(5) + size};
+    bool showToggle = k == g_hoverGroup;
+    RECT cover{}, btn{};
+    int x = 0;
+    GroupHeaderLayout(all, h, showToggle, &cover, &btn, &x);
     static std::wstring album, artist, year, stats, line2text, edition;
     AssignPool(album, gr.album);
     // The cover fills its square; an album without art gets its own tile, and one still decoding a
@@ -306,13 +470,44 @@ void DrawGroupRow(HDC dc, int row, RECT rc) {
         else if (art) DrawCoverPlaceholder(dc, cover, album);
         else FillSolid(dc, cover, Ref(P().surface2));
         DrawCoverFrame(dc, cover);
-    } else {
-        cover.right = cover.left - S(10);
+    }
+    if (showToggle) {
+        COLORREF fill = g_hoverGroupBtn ? Ref(P().surface2) : WindowBg();
+        COLORREF border = g_hoverGroupBtn ? Ref(P().border) : Ref(P().surface2);
+        HPEN pen = CreatePen(PS_SOLID, 1, border);
+        HBRUSH brush = CreateSolidBrush(fill);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        HGDIOBJ oldBrush = SelectObject(dc, brush);
+        RoundRect(dc, btn.left, btn.top, btn.right, btn.bottom, S(4), S(4));
+        COLORREF iconCol = g_hoverGroupBtn ? TextColor() : SubColor();
+        HPEN triPen = CreatePen(PS_SOLID, 1, iconCol);
+        HBRUSH triBrush = CreateSolidBrush(iconCol);
+        SelectObject(dc, triPen);
+        SelectObject(dc, triBrush);
+        int cx = (btn.left + btn.right) / 2, cy = (btn.top + btn.bottom) / 2;
+        int d = std::max(S(3), 2), d2 = std::max(S(2), 1);
+        POINT tri[3];
+        if (gr.collapsed) {
+            tri[0] = {cx - d2, cy - d};
+            tri[1] = {cx - d2, cy + d};
+            tri[2] = {cx + d, cy};
+        } else {
+            tri[0] = {cx - d, cy - d2};
+            tri[1] = {cx + d, cy - d2};
+            tri[2] = {cx, cy + d2};
+        }
+        Polygon(dc, tri, 3);
+        SelectObject(dc, oldPen);
+        SelectObject(dc, oldBrush);
+        DeleteObject(triPen);
+        DeleteObject(triBrush);
+        DeleteObject(pen);
+        DeleteObject(brush);
     }
     SetBkMode(dc, TRANSPARENT);
     // Line 1: the album, and the track count and length on the right.
     // Line 2: the artist and year. The buffers stay, so scrolling a grouped list does not allocate them.
-    int x = cover.right + S(10), right = all.right - S(10);
+    int right = all.right - S(10);
     if (gr.artist) AssignPool(artist, gr.artist);
     else artist.assign(L"Various artists", 15);
     AssignPool(year, gr.date);

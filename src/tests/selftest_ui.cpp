@@ -1724,6 +1724,27 @@ void TestUiControls(const std::wstring& scratch) {
     RefreshTabs();
     Layout();
     {
+        // An inline cell edit ended by the keys going elsewhere (a click on the search box) closes and leaves
+        // them there; Escape in it hands them back to the list. The Library's track list, not its album view.
+        const LibraryMode mode = g.libMode;
+        if (CanvasActive()) SetLibraryMode(LibraryMode::Tracks);
+        int row = 0;  // the first track's, after any album header
+        while (row < ListView_GetItemCount(g.list) && RowTrack(row) == kNone) ++row;
+        StartInlineCellEdit(row, SubitemOf(2));
+        const bool opened = InlineCellEditing();
+        if (g.search) SetFocus(g.search);
+        const bool left = !InlineCellEditing() && GetFocus() == g.search;
+        StartInlineCellEdit(row, SubitemOf(2));
+        HWND edit = GetFocus();
+        const bool reopened = InlineCellEditing() && edit && edit != g.search;
+        if (reopened) SendMessageW(edit, WM_KEYDOWN, VK_ESCAPE, 0);
+        Check(opened && left && reopened && !InlineCellEditing() && GetFocus() == g.list,
+              L"an inline cell edit closes when the search box takes the keys and leaves them there, and Escape "
+              L"gives them back to the list (opened %d, left %d, reopened %d, rows %d, focus %p)",
+              opened, left, reopened, ListView_GetItemCount(g.list), (void*)GetFocus());
+        if (g.libMode != mode) SetLibraryMode(mode);
+    }
+    {
         // The tag editor offers values already in the library; this is the field wiring, while the
         // shared matching rule is covered by the "tags" suite (tag_suggest_checks.h).
         ShowTagEditor({0});
@@ -1940,6 +1961,21 @@ void TestUiControls(const std::wstring& scratch) {
         batch.Next(L"UI: rapid song changes keep one lyric read in flight and load the newest lyrics");
         Check(lyricsFiles && results.size() == 1 && LyricsReadyFor(2, L"Latest lyric"),
               L"UI: rapid song changes keep one lyric read in flight and load the newest lyrics");
+        // Expanded Focus mode fills the main content area and collapses back to restore the active view cleanly.
+        auto visibleStyle = [](HWND h) { return h && (GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE) != 0; };
+        HWND activeView = CanvasActive() && g.libView ? g.libView : g.list;
+        RECT sideRc{}, expRc{}, backRc{};
+        GetWindowRect(lyrics, &sideRc);
+        ToggleLyricsExpanded();
+        GetWindowRect(lyrics, &expRc);
+        const bool expandedOk = LyricsExpanded() && !visibleStyle(activeView) &&
+                                (expRc.right - expRc.left) > (sideRc.right - sideRc.left);
+        ToggleLyricsExpanded();
+        GetWindowRect(lyrics, &backRc);
+        batch.Next(L"UI: expanding lyrics fills the list area and collapsing restores the track list");
+        Check(expandedOk && !LyricsExpanded() && visibleStyle(activeView) &&
+                  (backRc.right - backRc.left) == (sideRc.right - sideRc.left),
+              L"UI: expanding lyrics fills the list area and collapsing restores the track list");
         g.playing = kNone;
         LyricsTrackChanged();
         if (!wasShown) ToggleLyricsPanel();
@@ -2133,16 +2169,86 @@ void TestUiControls(const std::wstring& scratch) {
             RECT client{}, overlap{};
             GetClientRect(g.hwnd, &client);
             RECT list = rect(g.list), seek = rect(g.seek), play = rect(g.buttons[1]), volume = rect(g.volume);
-            bool vertical = dock >= (int)Dock::Left;
             bool ok = !IntersectRect(&overlap, &list, &seek) && !IntersectRect(&overlap, &list, &play) &&
                       !IntersectRect(&overlap, &list, &volume) && !IntersectRect(&overlap, &seek, &play) &&
                       seek.left >= 0 && seek.top >= 0 && seek.right <= client.right && seek.bottom <= client.bottom &&
-                      list.right - list.left >= S(200) && SeekVertical() == vertical &&
-                      (vertical ? seek.bottom - seek.top >= S(80) : seek.right - seek.left > seek.bottom - seek.top);
+                      list.right - list.left >= S(200) && !SeekVertical() &&
+                      seek.right - seek.left > seek.bottom - seek.top;
             if (!ok) layoutBad += L" " + std::to_wstring(dock) + L"/" + std::to_wstring(wave);
         }
     batch.Next(L"UI: the player docks at every edge in every waveform size");
     Check(layoutBad.empty(), L"UI: the player docks at every edge in every waveform size%s", layoutBad.c_str());
+    {
+        // Classic vertical side waveform preference: restores full-height vertical seek bar on Left/Right docks.
+        const bool savedVert = g.sideVerticalWave;
+        const MainLayout savedL = g.layout;
+        g.sideVerticalWave = true;
+        bool vertOk = true;
+        for (Dock dock : {Dock::Left, Dock::Right}) {
+            g.layout = MainLayout{};
+            g.layout.player = dock;
+            Layout();
+            RECT client{}, overlap{};
+            GetClientRect(g.hwnd, &client);
+            RECT list = rect(g.list), seek = rect(g.seek), play = rect(g.buttons[1]), volume = rect(g.volume);
+            vertOk = vertOk && SeekVertical() && !IntersectRect(&overlap, &list, &seek) &&
+                     !IntersectRect(&overlap, &seek, &play) && !IntersectRect(&overlap, &seek, &volume) &&
+                     seek.bottom - seek.top > seek.right - seek.left && seek.bottom <= client.bottom;
+        }
+        g.sideVerticalWave = false;
+        g.layout = MainLayout{};
+        g.layout.player = Dock::Left;
+        Layout();
+        vertOk = vertOk && !SeekVertical();
+        {
+            // The side details repaint without an erase, so they must lay down their own background:
+            // drawn over stale pixels, a changed "ends at" time overlapped the old one.
+            const bool savedDetails = g.sideDetails;
+            g.sideDetails = true;
+            Layout();
+            RECT client{};
+            GetClientRect(g.hwnd, &client);
+            // Just above the body's bottom edge (LayoutColumn ends it S(12) over the volume slider).
+            const RECT order = rect(g.buttons[5]), vol = rect(g.volume);
+            const POINT probe{(g.playerRect.left + g.playerRect.right) / 2, vol.top - S(16)};
+            bool fresh = false;
+            if (HDC screen = GetDC(g.hwnd)) {
+                HDC dc = CreateCompatibleDC(screen);
+                HBITMAP bmp = CreateCompatibleBitmap(screen, client.right, client.bottom);
+                HGDIOBJ old = SelectObject(dc, bmp);
+                const COLORREF stale = RGB(255, 0, 255);
+                HBRUSH brush = CreateSolidBrush(stale);
+                FillRect(dc, &client, brush);
+                DeleteObject(brush);
+                PaintLayoutChrome(dc);
+                fresh = probe.y > order.bottom + S(64) && GetPixel(dc, probe.x, probe.y) != stale;
+                SelectObject(dc, old);
+                DeleteObject(bmp);
+                DeleteDC(dc);
+                ReleaseDC(g.hwnd, screen);
+            }
+            g.sideDetails = savedDetails;
+            Layout();
+            batch.Next(L"UI: the side column details paint their own background");
+            Check(fresh, L"UI: the side column details paint their own background");
+        }
+        // Verify the new View tweaks exist and toggle cleanly.
+        for (const char* key : {"view.side_vertical_wave", "view.side_details", "view.primary_play",
+                                "view.calm_mood", "view.title_spill", "view.fav_gutter", "view.mix_info"}) {
+            const Tweak* t = FindTweak(key);
+            if (!t) { vertOk = false; continue; }
+            double orig = t->get();
+            SetTweak(*t, orig ? 0.0 : 1.0);
+            vertOk = vertOk && (t->get() != orig);
+            SetTweak(*t, orig);
+            vertOk = vertOk && (t->get() == orig);
+        }
+        g.sideVerticalWave = savedVert;
+        g.layout = savedL;
+        Layout();
+        batch.Next(L"UI: vertical side waveform and View preferences toggle cleanly");
+        Check(vertOk, L"UI: vertical side waveform and View preferences toggle cleanly");
+    }
     {
         const int savedBandSize = g.bandWaveSize;
         const UINT savedDpi = g.dpi;
@@ -2247,10 +2353,10 @@ void TestUiControls(const std::wstring& scratch) {
     Layout();
     RECT seekClient{};
     GetClientRect(g.seek, &seekClient);
-    batch.Next(L"UI: a vertical waveform seeks from top to bottom and hidden layout parts give their room to the list");
-    Check(BarFracAt(g.seek, {seekClient.right / 2, 0}) == 0.0 && BarFracAt(g.seek, {seekClient.right / 2, seekClient.bottom}) == 1.0 &&
-              std::fabs(BarFracAt(g.seek, {0, seekClient.bottom / 2}) - 0.5) < 0.02,
-          L"UI: a vertical waveform seeks from its top to its bottom");
+    batch.Next(L"UI: a side-docked horizontal waveform seeks from left to right and hidden layout parts give their room to the list");
+    Check(BarFracAt(g.seek, {0, seekClient.bottom / 2}) == 0.0 && BarFracAt(g.seek, {seekClient.right, seekClient.bottom / 2}) == 1.0 &&
+              std::fabs(BarFracAt(g.seek, {seekClient.right / 2, 0}) - 0.5) < 0.02,
+          L"UI: a side-docked horizontal waveform seeks from left to right");
     g.layout = MainLayout{};
     Layout();
     HWND body = CanvasActive() ? g.libView : g.list;  // whichever view the Library shows
@@ -2324,6 +2430,16 @@ void TestUiControls(const std::wstring& scratch) {
     Check(SelectedTracks().size() == 3, L"UI: clicking an album header selects its tracks");
     Check(GroupHidesCell(0, 4, RowTrack(2)) && GroupHidesCell(0, 3, RowTrack(2)) && !GroupHidesCell(0, 2, RowTrack(2)),
           L"UI: grouped tracks leave the album and its artist to the header");
+    ToggleGroupCollapse(0);
+    Check(g.groups.size() == 1 && g.groups[0].collapsed && RowCount() == 2 && RowTrack(0) == kNone &&
+              RowTrack(1) == kNone && RowOfViewPos(0) == 0 && !GroupToggleRect(0).right == false &&
+              GroupCoverRect(0).right > GroupCoverRect(0).left &&
+              !IniRead(L"Window", L"CollapsedAlbums", L"").empty(),
+          L"UI: collapsing an album header hides its tracks");
+    ToggleGroupCollapse(0);
+    Check(g.groups.size() == 1 && !g.groups[0].collapsed && RowCount() == 5 && RowTrack(2) != kNone &&
+              RowOfViewPos(0) == 2 && IniRead(L"Window", L"CollapsedAlbums", L"").empty(),
+          L"UI: expanding an album header restores its tracks");
     {
         // The default columns run Title, Artist, Album, Year, Rating: the title's text may use the
         // Artist and Album cells the header holds, but never reaches the rating.
@@ -2335,6 +2451,35 @@ void TestUiControls(const std::wstring& scratch) {
         Check(SubitemOf(4) > SubitemOf(2) && right >= album.right && right <= rating.left,
               L"UI: a grouped title runs over the blank Artist and Album cells up to the rating");
     }
+    {
+        // Ungrouped tracks with empty Artist/Album/Year cells also let Title spill across them.
+        const bool savedGroup = g.groupAlbums;
+        const TrackId target = RowTrack(2);
+        const auto savedArtist = g_lib[target].artist, savedAlbum = g_lib[target].album, savedDate = g_lib[target].date;
+        g.groupAlbums = false;
+        g_lib[target].artist = g_lib[target].album = g_lib[target].date = 0;
+        g_lib.Touch();
+        RebuildView();
+        int bareRow = -1;
+        for (int r = 0; r < RowCount(); ++r)
+            if (RowTrack(r) == target) { bareRow = r; break; }
+        RECT title{}, album{}, rating{};
+        LONG right = 0;
+        if (bareRow >= 0) {
+            ListView_GetSubItemRect(g.list, bareRow, SubitemOf(2), LVIR_BOUNDS, &title);
+            ListView_GetSubItemRect(g.list, bareRow, SubitemOf(4), LVIR_BOUNDS, &album);
+            ListView_GetSubItemRect(g.list, bareRow, SubitemOf(kColRating), LVIR_BOUNDS, &rating);
+            right = CellTextRight(bareRow, SubitemOf(2), title.right);
+        }
+        Check(bareRow >= 0 && right >= album.right && right <= rating.left,
+              L"UI: an ungrouped untagged title spills across genuinely empty Artist/Album/Year cells");
+        g_lib[target].artist = savedArtist;
+        g_lib[target].album = savedAlbum;
+        g_lib[target].date = savedDate;
+        g_lib.Touch();
+        g.groupAlbums = savedGroup;
+        RebuildView();
+    }
     Check(!ui::ShowEmptyStars(0, false, false) && ui::ShowEmptyStars(0, true, false) &&
               ui::ShowEmptyStars(0, false, true) && ui::ShowEmptyStars(20, false, false),
           L"UI: unrated tracks show empty stars only on hover or selection");
@@ -2345,6 +2490,40 @@ void TestUiControls(const std::wstring& scratch) {
     Check(ui::PlayedWidth(900, 0, 60) == 0 && ui::PlayedWidth(900, 30, 60) == 450 && ui::PlayedWidth(900, 90, 60) == 900 &&
               ui::PlayedWidth(900, 10, 0) == 0,
           L"UI: the playing row's underline follows the position");
+    Check(ui::HeartedMarkX(0, 40, 6, 24) == 6 && ui::HeartedMarkX(0, 28, 6, 24) == 4 && ui::HeartedMarkX(10, 38, 6, 40) == 10,
+          L"UI: the playing mark and its heart stay inside the gutter");
+    {
+        // The mark's inked pixels, drawn unclipped, must all fall inside its own rect and short of the heart.
+        constexpr int kWidth = 96, kHeight = 32;
+        HDC dc = CreateCompatibleDC(nullptr);
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), kWidth, -kHeight, 1, 32, BI_RGB};
+        void* bits = nullptr;
+        HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        HGDIOBJ old = SelectObject(dc, bitmap);
+        bool apart = bitmap != nullptr;
+        for (const wchar_t* mark : {L"\x25B6", L"\x2759\x2759"}) {
+            if (!apart) break;
+            RECT markRect{}, heartRect{};
+            HeartedMarkRects(dc, {0, 0, S(ui::kColumns[0].width), kHeight}, mark, g.fontBold, markRect, heartRect);
+            RECT all{0, 0, kWidth, kHeight};
+            FillRect(dc, &all, (HBRUSH)GetStockObject(WHITE_BRUSH));
+            HGDIOBJ oldFont = SelectObject(dc, g.fontBold);
+            SetTextColor(dc, RGB(0, 0, 0));
+            SetBkMode(dc, TRANSPARENT);
+            DrawTextW(dc, mark, -1, &markRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+            SelectObject(dc, oldFont);
+            int ink = -1;
+            for (int y = 0; y < kHeight; ++y)
+                for (int x = 0; x < kWidth; ++x)
+                    if (GetPixel(dc, x, y) != RGB(255, 255, 255)) ink = std::max(ink, x);
+            apart = ink >= 0 && ink < markRect.right && ink + 1 < heartRect.left;
+        }
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        Check(apart, L"UI: a playing favorite's heart clears the whole play or pause mark");
+    }
     {
         // At 1.1x tempo a 31:35 mix at 148 BPM is heard as 28:43 at 163; the normal rate and other
         // columns keep the tags' own values, and an untagged BPM stays blank.
@@ -3078,12 +3257,32 @@ void TestUiControls(const std::wstring& scratch) {
         online::Config().searchMusic = true;
         app::OnlineSearchSettingChanged();
         app::SetOnlineSearchTestRows({
+            {"deezer", "album:1", "Reality Awaits", "The Strokes", "Reality Awaits", "", 0, 1, 9, true},
             {"deezer", "1", "Unowned One", "Artist A", "Album A", "", 200},
             {"itunes", "2", "Unowned Two", "Artist B", "Album B", "", 210},
         });
         Layout();
         const bool panePopulated =
-            app::OnlineSearchVisible() && app::OnlineSearchRowCount() == 2 && app::OnlineSearchWantedHeight(400) > S(48);
+            app::OnlineSearchVisible() && app::OnlineSearchRowCount() == 3 && app::OnlineSearchWantedHeight(400) > S(48);
+        ActivatePlaylist(1);
+        const bool searchKeptAcrossTabs =
+            g.filter == L"xyznonexistent999" && WindowText(g.search) == L"xyznonexistent999" &&
+            app::OnlineSearchVisible() && app::OnlineSearchRowCount() == 3;
+        // Open the dedicated Online browse tab (expanded/fullscreen), populate a cover, then verify
+        // covers unload completely when switching away and the tab closes cleanly.
+        app::ActivateOnlineBrowse(true);
+        const bool browseOpened =
+            app::OnlineBrowseActive() && app::OnlineBrowseTabOpen() && app::OnlineBrowseExpanded() &&
+            !app::OnlineSearchVisible() && app::OnlineBrowseCount() == 3;
+        app::SetOnlineBrowseTestCover("https://cdn.example/test-cover-250x250.jpg");
+        const bool coverLoaded = app::OnlineBrowseCoverCacheSize() == 1;
+        app::ToggleOnlineBrowseExpanded();
+        const bool browseCollapsed = app::OnlineBrowseActive() && !app::OnlineBrowseExpanded();
+        ActivatePlaylist(0);
+        const bool unloadedOnLeave =
+            !app::OnlineBrowseActive() && app::OnlineBrowseTabOpen() && app::OnlineBrowseCoverCacheSize() == 0;
+        app::CloseOnlineBrowse();
+        const bool closedCleanly = !app::OnlineBrowseTabOpen() && !app::OnlineBrowseActive();
         SetWindowTextW(g.search, L"");
         FlushSearch();
         const bool hiddenOnClear = !app::OnlineSearchVisible();
@@ -3091,10 +3290,12 @@ void TestUiControls(const std::wstring& scratch) {
         online::Config().searchSave = prevSearchSave;
         app::OnlineSearchSettingChanged();
         Layout();
-        batch.Next(L"UI: unified online search shows prompt on empty local hits and a two-tier pane when enabled");
-        Check(localHitHidden && promptOnEmptyLocal && panePopulated && hiddenOnClear,
-              L"UI: unified online search prompt and two-tier pane (localHitHidden=%d prompt=%d rows=%d clear=%d view=%zu)",
-              localHitHidden, promptOnEmptyLocal, panePopulated, hiddenOnClear, g.view.size());
+        batch.Next(L"UI: unified online search and Online browse tab fullscreen/unload");
+        Check(localHitHidden && promptOnEmptyLocal && panePopulated && searchKeptAcrossTabs && browseOpened &&
+                  coverLoaded && browseCollapsed && unloadedOnLeave && closedCleanly && hiddenOnClear,
+              L"UI: online search + browse tab (localHitHidden=%d prompt=%d rows=%d kept=%d browse=%d cov=%d col=%d unload=%d close=%d clear=%d)",
+              localHitHidden, promptOnEmptyLocal, panePopulated, searchKeptAcrossTabs, browseOpened, coverLoaded,
+              browseCollapsed, unloadedOnLeave, closedCleanly, hiddenOnClear);
     }
     {
         // Batch 4 regressions: empty quick bar stays empty, named workspaces round-trip quickBar=0,

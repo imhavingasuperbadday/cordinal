@@ -19,6 +19,7 @@ struct ArtFade {
     std::vector<uint32_t> square;  // `from` at the side last painted
     int side = 0;
 } s_fade;
+bool s_artLoaded = false;
 
 bool AnimationsOn() {
     BOOL on = TRUE;
@@ -138,6 +139,7 @@ void LoadArtFor(TrackId id, bool refresh) {
     }
     if (id != kNone && !g.closing && !g.artWorker.joinable()) g.artWorker = std::thread(ArtWorker, g.hwnd);
     g.artFor = id;
+    s_artLoaded = false;
     g.art = g.disc = ArtImage{};
     g.artJpeg.clear();
     ++g.artGeneration;
@@ -165,6 +167,7 @@ void OnArtResult(LPARAM lp) {
     g.art = std::move(result->image);
     g.disc = std::move(result->disc);
     g.artJpeg = std::move(result->jpeg);
+    s_artLoaded = true;
     if (s_fade.waiting) {
         const bool same = g.art.width == s_fade.from.width && g.art.height == s_fade.from.height &&
                           g.art.pixels == s_fade.from.pixels;
@@ -177,6 +180,9 @@ void OnArtResult(LPARAM lp) {
     PlatformArtChanged();
     MiniPlayerTick();
     PanelsTick();
+    if (g.art.Empty()) AutoCoverMaybe();
 }
+
+bool ArtLoaded() { return s_artLoaded; }
 
 }  // namespace app

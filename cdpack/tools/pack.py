@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Independent CDP1 PE64 packer/verifier (format version 4). No UPX invocation or UPX-format support."""
+"""Independent CDP1 PE64 packer/verifier (format version 5, CDX codec). No UPX invocation or UPX-format support."""
 import argparse
 import hashlib
 import json
-import lzma
 import os
 from pathlib import Path
 import re
@@ -15,7 +14,7 @@ import zlib
 
 
 HEADER = struct.Struct("<8s19I32s")
-# format.h Chunk: output bytes, input offset/bytes, output and input Adler-32, flags.
+# format.h Chunk: output bytes, input offset/bytes, transformed Adler-32 and input Adler-32, flags.
 CHUNK = struct.Struct("<6I")
 # format.h Extent: offset from memory_rva, bytes, chunk. Sorted by offset; each chunk's output is
 # the bytes of its extents in that order.
@@ -26,11 +25,11 @@ DETACHED = 1  # Header flags: the native image lives in private memory of its ow
 HOOK_MAGIC = b"CDPHOOK1\x5a\xc3\x17\x9e\x42\x08\xd1\x6b"
 HOOK_BYTES = 48
 MAGIC = b"CDPACK1\0"
-VERSION = 4
+VERSION = 5
 MAX_CHUNKS = 64
 MAX_EAGER = 8  # chunks decoded at start-up, each on its own thread
 MAX_EXTENTS = 4096
-WORKSPACE_SLOT = 32768  # format.h workspace_slot: one model set per decoding thread
+WORKSPACE_SLOT = 12288  # format.h workspace_slot: one 12 KiB CDX model set per decoding thread
 # Cold code is cut into blocks of about this much, each decoded as a whole on its first fault:
 # smaller blocks leave more code compressed and compress worse, larger ones decode more than runs.
 # 256 KiB since cordinal links its hot code first (November 16, 2026): 2.5 MiB of code is cold, and
@@ -41,9 +40,11 @@ LAZY_BLOCK = 256 * 1024
 DEFAULT_CHUNKS = 4
 CHUNKED_FROM = 1 << 20
 # Runs of at least this many zero pages outside code are left out of the chunks: the loader never
-# writes them, so they stay demand-zero instead of private memory. The player's .data has one of
-# 207 pages (its uninitialized tail).
-ZERO_GAP_PAGES = 16
+# writes them, so they stay demand-zero instead of private memory. The player's .data had one of
+# 207 pages (its uninitialized tail) until its decoder tables left the image; the 13 left by
+# November 30, 2026 fell under the old 16-page floor, so every run counts now. An extent costs 12
+# bytes of metadata, and data extents need no filter scan.
+ZERO_GAP_PAGES = 1
 ANCHOR = b"CDPANCHOR20261\0\0"
 LIMIT = 128 * 1024 * 1024
 
@@ -437,17 +438,6 @@ def dependency_imports(pe, new_rva):
     return data, directory_bytes, (iat_start, iat_end - iat_start), iat_start
 
 
-def lzma_raw(data):
-    dictionary = max(1 << 23, 1 << max(1, (len(data) - 1).bit_length()))
-    compressed = lzma.compress(data, format=lzma.FORMAT_RAW, filters=[dict(
-        id=lzma.FILTER_LZMA1, dict_size=dictionary, lc=3, lp=0, pb=2,
-        mode=lzma.MODE_NORMAL, nice_len=80, mf=lzma.MF_BT4, depth=128)])
-    oracle = lzma.decompress(compressed, format=lzma.FORMAT_RAW, filters=[dict(
-        id=lzma.FILTER_LZMA1, dict_size=dictionary, lc=3, lp=0, pb=2)])
-    require(oracle == data, "encoder/oracle byte equality")
-    return compressed, dictionary
-
-
 def zero_pages(pe, memory, copies, relocations):
     """Page numbers in runs of at least ZERO_GAP_PAGES zero pages outside code, resource copies and
     relocation targets. No chunk covers them: CDP0 is demand-zero, so they stay out of memory."""
@@ -470,14 +460,27 @@ def zero_pages(pe, memory, copies, relocations):
     return pages
 
 
+def extent_kind(pe, rva):
+    """Extent transform class: 1=executable code (.text), 2=exception table (.pdata), 0=other."""
+    sec = section_of(pe, rva)
+    if not sec:
+        return 0
+    if sec["flags"] & 0x20000000:
+        return 1
+    pdata_rva, pdata_bytes = pe.directory(3)
+    if pdata_rva and pdata_bytes:
+        span = align(max(sec["virtual"], sec["raw_bytes"]))
+        if sec["rva"] <= pdata_rva < sec["rva"] + span:
+            return 2
+    return 0
+
+
 def balanced(memory, pages, count):
     """Splits pages into `count` runs with about equal compressed size, which decode time follows."""
     if count <= 1 or len(pages) < count:
         return [pages]
     step = max(1, min(32, len(pages) // (count * 16)))
-    weights = [len(lzma.compress(b"".join(memory[p * 4096:(p + 1) * 4096] for p in pages[i:i + step]),
-                                 format=lzma.FORMAT_RAW, filters=[dict(id=lzma.FILTER_LZMA1, dict_size=1 << 23,
-                                                                       lc=3, lp=0, pb=2)]))
+    weights = [len(zlib.compress(b"".join(memory[p * 4096:(p + 1) * 4096] for p in pages[i:i + step]), 1))
                for i in range(0, len(pages), step)]
     total, cuts, running = sum(weights), [0], 0
     for index, weight in enumerate(weights):
@@ -556,6 +559,15 @@ def code_profile_hash(obj, name):
     return value
 
 
+LAMBDA_NUMBER = re.compile(r"<lambda_\d+>")
+
+
+def name_key(name):
+    """FNV-1a of '|name' with lambda numbers left out, as tools/make-code-profile.py writes it on
+    lines starting with '='. It finds a profiled function whose object or lambda number changed."""
+    return code_profile_hash("", LAMBDA_NUMBER.sub("<lambda_>", name))
+
+
 MAP_FUNCTION = re.compile(r"^\s*0001:([0-9a-f]{8})\s+(\S+)\s+[0-9a-f]{16}\s+f\s.*?(\S+)\s*$")
 
 
@@ -565,16 +577,19 @@ def is_dll(pe):
 
 def profile_code(pe, map_text, profile_text):
     """RVA ranges the profile marks hot, found through the linker map of exactly this image, and
-    how many of the profile's function hashes the map still has. A hash the map lacks is a function
-    that changed or disappeared since the profile was taken; its pages simply stay cold and decode
-    when they first run."""
+    how many of the profile's lines the map still has, of how many. A line lists a function by the
+    hash of its object and name, or (starting with '=') of its name alone (name_key). One the map
+    lacks is a function that changed or disappeared since the profile was taken; its pages simply
+    stay cold and decode when they first run."""
     stamp = re.search(r"Timestamp is ([0-9a-f]{8})", map_text)
     require(stamp and int(stamp.group(1), 16) == u32(pe.data, pe.pe + 8), "the map does not belong to this image")
     code = pe.sections[0]  # the map's section 0001
     require(code["flags"] & 0x20000000, "the map's first section is not code")
-    listed = {}
+    listed, by_name = {}, set()
     for line in profile_text.splitlines():
-        if line.strip():
+        if line.startswith("="):
+            by_name.add(int(line[1:].split()[0], 16))
+        elif line.strip():
             value, _, spans = line.strip().partition(" ")
             listed[int(value, 16)] = [tuple(int(x, 16) for x in span.split(":")) for span in spans.split(",")] \
                 if spans else None
@@ -583,17 +598,20 @@ def profile_code(pe, map_text, profile_text):
         match = MAP_FUNCTION.match(line)
         if match:
             functions.setdefault(int(match.group(1), 16), []).append((match.group(3).rpartition(":")[2], match.group(2)))
-    addresses, ranges, found = sorted(functions), [], set()
+    addresses, ranges, found, named = sorted(functions), [], set(), set()
     for index, offset in enumerate(addresses):
         end = max(addresses[index + 1] if index + 1 < len(addresses) else code["virtual"], offset + 1)
         hashes = [code_profile_hash(obj, name) for obj, name in functions[offset]]
         known = [value for value in hashes if value in listed]
-        if not known:
+        keys = {name_key(name) for _, name in functions[offset]} & by_name
+        if not known and not keys:
             continue
         found.update(known)
-        for low, high in listed[known[0]] or [(0, end - offset)]:
+        named.update(keys)
+        spans = listed[known[0]] or [(0, end - offset)] if known else [(0, end - offset)]
+        for low, high in spans:
             ranges.append((code["rva"] + offset + low, code["rva"] + offset + min(high, end - offset)))
-    return ranges, len(found), len(listed)
+    return ranges, len(found) + len(named), len(listed) + len(by_name)
 
 
 def find_hook(pe, memory):
@@ -614,6 +632,7 @@ def pack_image(native, loader, chunks=None, cold=None, profile=None, detach=Fals
     code always implies. `cold_cap` limits how many cold chunks stay committed at once (0: no limit)."""
     pe = Pe(native)
     validate_native(pe)
+    profile_report = {}
     native_targets = native_relocations(pe)
     memory = pe.memory()
     resources, copies, leaves = resource_image(pe, memory)
@@ -622,6 +641,7 @@ def pack_image(native, loader, chunks=None, cold=None, profile=None, detach=Fals
         require(cold is None, "cold pages or a profile, not both")
         hot, found, total = profile_code(pe, *profile)
         require(found, f"none of the profile's {total} functions is in this image")
+        profile_report = dict(ProfileLines=total, ProfileMatched=found)
         # A DLL unloads the code its fault handler still points at, so it stays eager.
         cold = set() if is_dll(pe) else cold_pages(pe, hot, native_targets)
     require(not (cold and is_dll(pe)), "cold code needs an EXE")
@@ -634,34 +654,54 @@ def pack_image(native, loader, chunks=None, cold=None, profile=None, detach=Fals
     require(not (detached and is_dll(pe)), "a detached image needs an EXE")
     require(0 <= cold_cap <= MAX_CHUNKS, "cold chunk cap")
     hook_rva = find_hook(pe, memory)
-    # Extents in image order. Each chunk's input is its extents' filtered bytes in that order.
+    # Extents in image order. Each chunk's input is its extents' raw bytes in that order; the
+    # native CDX encoder transforms (x64 split + .pdata delta) and compresses all chunks in parallel.
     extents = []
     for index, (_, spans) in enumerate(pieces):
         for rva, size in spans:
             extents.append((rva - first, size, index))
     extents.sort()
     require(1 <= len(extents) <= MAX_EXTENTS, "extent count")
-    filtered = bytearray(pe.size - first)
-    compressed, table, dictionary = bytearray(), [], 0
-    for index, (flags, _) in enumerate(pieces):
-        data = bytearray()
-        for offset, size, chunk in extents:
-            if chunk != index:
-                continue
-            rva = first + offset
-            segment = bytearray(memory[rva:rva + size])
-            # Each extent is a scan of its own, so a cut may fall anywhere and the loader can
-            # reverse one extent without having decoded its neighbours.
-            if section_of(pe, rva)["flags"] & 0x20000000:
-                filter_code(segment, 0, size, False, rva)
-            data += segment
-            filtered[offset:offset + size] = segment
-        stream, size = lzma_raw(bytes(data))
-        table.append((len(data), len(compressed), len(stream), zlib.adler32(data),
-                      zlib.adler32(stream), flags))
-        compressed += stream
-        dictionary = max(dictionary, size)
+    encoder = Path(loader).resolve().parent / "encode.exe"
+    require(encoder.is_file(), f"missing CDX encoder: {encoder}")
+    compressed, table = bytearray(), []
+    with tempfile.TemporaryDirectory(prefix="cdx-enc-", dir=Path(loader).resolve().parent) as temp:
+        tdir = Path(temp)
+        manifest_lines = []
+        chunk_sizes = []
+        for index, (flags, _) in enumerate(pieces):
+            raw_path = tdir / f"c{index}.raw"
+            out_path = tdir / f"c{index}.cdx"
+            data = bytearray()
+            ext_lines = []
+            for offset, size, chunk in extents:
+                if chunk != index:
+                    continue
+                rva = first + offset
+                ext_lines.append(f"ext {len(data)} {rva} {size} {extent_kind(pe, rva)}")
+                data += memory[rva:rva + size]
+            raw_path.write_bytes(bytes(data))
+            chunk_sizes.append((len(data), flags, out_path))
+            manifest_lines.append(f"chunk {index} {raw_path} {out_path}")
+            manifest_lines.extend(ext_lines)
+        manifest = tdir / "manifest.txt"
+        manifest.write_text("\n".join(manifest_lines) + "\n")
+        res = subprocess.run([str(encoder), "--pack-chunks", str(manifest)],
+                             check=True, capture_output=True, text=True)
+        adlers = {}
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 4 and parts[0] == "chunk":
+                adlers[int(parts[1])] = (int(parts[2]), int(parts[3]))
+        for index, (out_bytes, flags, out_path) in enumerate(chunk_sizes):
+            require(index in adlers, f"encoder missed chunk {index}")
+            stream = out_path.read_bytes()
+            require(len(stream) == adlers[index][0], "encoded chunk size mismatch")
+            table.append((out_bytes, len(compressed), len(stream), adlers[index][1],
+                          zlib.adler32(stream), flags))
+            compressed += stream
     require(1 <= len(table) <= MAX_CHUNKS, "chunk count")
+    memory_payload = bytes(memory[first:])
     gaps, cursor = [], pe.headers
     for section in sorted(pe.sections, key=lambda s: s["raw"]):
         if not section["raw_bytes"]:
@@ -713,9 +753,12 @@ def pack_image(native, loader, chunks=None, cold=None, profile=None, detach=Fals
         if leaf["path"][0] != "#10":
             w32(resources, leaf["entry"], u32(resources, leaf["entry"]) + resource_rva)
     workspace_rva = align(resource_rva + len(resources))
-    # A state page, then one model slot per chunk, each deliberately larger than the checked
-    # sizeof(Models); no model storage is on the stack. Never written to the file.
-    workspace_bytes = 4096 + len(table) * WORKSPACE_SLOT
+    # A state page, then one model slot per decoding thread, each deliberately larger than the
+    # checked sizeof(Models); no model storage is on the stack. Never written to the file. The
+    # loader starts at most one thread per eager chunk, and cold chunks decode one at a time in the
+    # first slot, so slots beyond the eager count were commit charge nothing used (11 of the
+    # player's 15 on November 30, 2026: 352 KiB).
+    workspace_bytes = 4096 + max(1, len(table) - lazy_count) * WORKSPACE_SLOT
     reloc_rva = workspace_rva + workspace_bytes
     tls_rva = data_rva + tls_offset
     # Windows writes the TLS index where AddressOfIndex points. An attached image lets it land in the
@@ -737,7 +780,7 @@ def pack_image(native, loader, chunks=None, cold=None, profile=None, detach=Fals
     for extent in extents:
         extra += EXTENT.pack(*extent)
     fields = [MAGIC, VERSION, metadata_bytes, 0, first, pe.size - first, compressed_offset, len(compressed),
-              zlib.adler32(filtered), len(native), pe.headers, len(gaps), len(copies), tls_index, len(table),
+              zlib.adler32(memory_payload), len(native), pe.headers, len(gaps), len(copies), tls_index, len(table),
               len(extents), DETACHED if detached else 0, hook_rva, cold_cap, 0, hashlib.sha256(native).digest()]
     metadata = bytearray(HEADER.pack(*fields)) + extra
     w32(metadata, 16, zlib.adler32(metadata))
@@ -792,12 +835,12 @@ def pack_image(native, loader, chunks=None, cold=None, profile=None, detach=Fals
         if data:
             result += data + b"\0" * (raw_bytes - len(data))
     result += overlay
-    return bytes(result), bytes(filtered), dict(DecoderBytes=len(stub), CompressedBytes=len(compressed),
+    return bytes(result), memory_payload, dict(DecoderBytes=len(stub), CompressedBytes=len(compressed),
         ExpandedBytes=pe.size - first, MetadataBytes=metadata_bytes, ResourcePayloads=len(leaves),
-        DictionaryBytes=dictionary, FilterProfile=1, FormatVersion=VERSION, Chunks=len(table),
-        LazyChunks=lazy_count, Detached=detached, ColdCap=cold_cap, HookRva=hook_rva,
+        WorkspaceSlotBytes=WORKSPACE_SLOT, Codec="cdx5", FilterProfile=2, FormatVersion=VERSION,
+        Chunks=len(table), LazyChunks=lazy_count, Detached=detached, ColdCap=cold_cap, HookRva=hook_rva,
         LazyBytes=sum(table[i][0] for i in range(len(table)) if table[i][5] & LAZY),
-        Extents=len(extents), ZeroPagesSkipped=zero)
+        Extents=len(extents), ZeroPagesSkipped=zero, **profile_report)
 
 
 def unpack_image(packed, decoder, scratch):
@@ -845,6 +888,13 @@ def unpack_image(packed, decoder, scratch):
         require(flags in (0, LAZY) and output_bytes == totals[index] and output_bytes and input_bytes,
                 "chunk fields")
         require(not flags & LAZY or header_flags & DETACHED, "cold chunks need a detached image")
+    header = metadata[HEADER.size:HEADER.size + native_header_bytes]
+    # Pe validates raw extents too; use the declared native file size as a zero-filled template.
+    require(native_header_bytes <= file_bytes, "native header extent")
+    result = bytearray(file_bytes)
+    result[:native_header_bytes] = header
+    native = Pe(result)
+    require(native.size == first + expanded, "native memory size")
     decoded = bytearray(expanded)
     with tempfile.TemporaryDirectory(prefix="verify-", dir=scratch) as temp:
         source, destination = Path(temp) / "stream.packed", Path(temp) / "memory.bin"
@@ -854,9 +904,12 @@ def unpack_image(packed, decoder, scratch):
             piece_bytes = stream[input_at:input_at + input_bytes]
             require(zlib.adler32(piece_bytes) == input_adler, "chunk input checksum")
             source.write_bytes(piece_bytes)
-            subprocess.run([str(decoder), "--decode", str(source), str(destination), str(output_bytes)], check=True)
+            spec = ",".join(f"{first + offset}:{size}:{extent_kind(native, first + offset)}"
+                            for offset, size, chunk in extents if chunk == index)
+            subprocess.run([str(decoder), "--decode-chunk", str(source), str(destination),
+                            str(output_bytes), str(adler), spec], check=True)
             piece = destination.read_bytes()
-            require(len(piece) == output_bytes and zlib.adler32(piece) == adler, "chunk checksum")
+            require(len(piece) == output_bytes, "chunk output size")
             at_piece = 0
             for offset, size, chunk in extents:
                 if chunk == index:
@@ -867,23 +920,10 @@ def unpack_image(packed, decoder, scratch):
         require(reached == compressed_bytes, "chunk input coverage")
     require(zlib.adler32(decoded) == memory_adler, "memory checksum")
     memory = bytearray(first) + decoded
-    header = metadata[HEADER.size:HEADER.size + native_header_bytes]
-    # Pe validates raw extents too; use the declared native file size as a zero-filled template.
-    require(native_header_bytes <= file_bytes, "native header extent")
-    result = bytearray(file_bytes)
-    result[:native_header_bytes] = header
-    native = Pe(result)
-    require(native.size == len(memory), "native memory size")
     for low, high in skipped:
         require(not any(s["flags"] & 0x20000000 and low < s["rva"] + s["raw_bytes"] and s["rva"] < high
                         for s in native.sections), "skipped zero pages inside code")
         require(memory[low:high] == bytes(high - low), "skipped pages are zero")
-    # Exactly as the loader does: every extent reverses its own scan, so both the memory checksum
-    # above and the full-file hash below prove every extent boundary.
-    for offset, size, chunk in extents:
-        begin = first + offset
-        if any(s["flags"] & 0x20000000 and s["rva"] <= begin < s["rva"] + s["raw_bytes"] for s in native.sections):
-            filter_code(memory, begin, size, True)
     cursor = HEADER.size + native_header_bytes
     gaps = []
     for _ in range(gap_count):
@@ -940,6 +980,8 @@ def main():
     parser.add_argument("--map", type=Path, help="linker map of the input image, with --profile")
     parser.add_argument("--detach", action="store_true", help="restore into private memory without cold code")
     parser.add_argument("--cold-cap", type=int, default=0, help="most cold chunks committed at once (0: no limit)")
+    parser.add_argument("--lazy-block", type=int, default=LAZY_BLOCK // 1024,
+                        help="KiB of cold code per chunk decoded on demand")
     args = parser.parse_args()
     tools = args.tools.resolve()
     if args.mode == "check-loader":
@@ -947,6 +989,7 @@ def main():
         print(f"loader bytes={len(blob)} symbols={symbols} imports=0 relocations=0 writable-globals=0")
         return
     require(args.profile is None or args.map is not None, "--profile needs --map")
+    require(4 <= args.lazy_block <= 4096 and args.lazy_block % 4 == 0, "--lazy-block is whole pages, 4 to 4096 KiB")
     source = args.input.read_bytes()
     if args.mode == "pack":
         require(args.output is not None, "pack needs an output path")
@@ -955,7 +998,7 @@ def main():
             profile = (args.map.read_text(errors="replace"), args.profile.read_text())
         start = time.perf_counter()
         packed, expanded, report = pack_image(source, tools / "loader.exe", profile=profile, detach=args.detach,
-                                              cold_cap=args.cold_cap)
+                                              lazy_block=args.lazy_block * 1024, cold_cap=args.cold_cap)
         elapsed = (time.perf_counter() - start) * 1000
         restored = unpack_image(packed, tools / "decode.exe", tools)
         require(restored == source, "independent full-file round trip")
@@ -979,5 +1022,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, struct.error, subprocess.CalledProcessError, lzma.LZMAError) as error:
+    except (ValueError, OSError, struct.error, subprocess.CalledProcessError) as error:
         raise SystemExit(f"cdpack: {error}")

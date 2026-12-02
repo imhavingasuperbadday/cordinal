@@ -80,6 +80,14 @@ inline constexpr int kDefaultColumns[] = {0, 1, 2, 3, 4, 5, kColRating, 6, 7};
 // hovered or selected, where a click rates it, so a mostly unrated library isn't a column of grey stars.
 constexpr bool ShowEmptyStars(int rating, bool hover, bool selected) { return rating > 0 || hover || selected; }
 
+// A favorite's heart shares column 0 with the playing mark, on its right. The mark keeps its usual `pad`
+// while the `pair` (mark, gap, heart) fits the cell from there; in a tighter cell both slide left, never
+// past its edge. Returns where the mark starts.
+constexpr int HeartedMarkX(int left, int right, int pad, int pair) {
+    const int x = right - pair < left + pad ? right - pair : left + pad;
+    return x < left ? left : x;
+}
+
 // A long recording (a mix, a DJ set, an ambience video) is hard to read on a bar alone, so from this
 // length the seek bar is notched at round times and the status bar says when the track will end.
 constexpr double kLongTrackSeconds = 20 * 60;
@@ -284,6 +292,8 @@ struct QuickFilterDef {
 inline constexpr QuickFilterDef kQuickFilters[] = {
     {"All",            ""},
     {"Favorites",      "favorite:yes"},
+    {"Mixes",          "mix:yes"},
+    {"Untagged",       "missing:artist"},
     {"Unplayed",       "played:never"},
     {"Recently added", "added:30d"},
     {"Lossless",       "format:lossless"},
@@ -320,7 +330,26 @@ constexpr int kLargeLineHeight = 18, kLargeLineGap = 2;  // the two lines beside
 constexpr int NowPlayingTextTop(int cover, int line, int gap) { return (cover - 2 * line - gap) / 2; }
 constexpr int kTabRow = 24;        // the tab strip
 constexpr int kRadioTabWidth = 84;  // Radio and its close box at the right end of the tab strip
+constexpr int kOnlineTabWidth = 86; // Online browse tab and its close box beside Radio
 constexpr int kSearchWidth = 200;  // the search box (at most a third of the window)
+
+// Starter discovery chips shown in the Online browse tab when no query is typed yet (shared by Windows and Linux).
+struct OnlineBrowseChip {
+    const char* label;
+    const char* query;
+};
+inline constexpr OnlineBrowseChip kOnlineBrowseChips[] = {
+    {"Top hits", "top songs"},
+    {"Rap", "rap songs"},
+    {"80s rock", "best rock music from 1980s"},
+    {"90s hip hop", "90s hip hop"},
+    {"Pop", "pop songs"},
+    {"Chill lofi", "chill lofi beats"},
+    {"Jazz", "jazz classics"},
+    {"Metal", "metal songs"},
+    {"Indie", "indie rock songs"},
+    {"Electronic", "electronic music"},
+};
 constexpr int kSearchGap = 6;      // between the tabs and the search box
 constexpr int kViewRow = 30;       // the Library's view row
 constexpr int kViewButton = 22;    // a view button's height, 4 under the tabs

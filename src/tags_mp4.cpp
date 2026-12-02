@@ -1,5 +1,5 @@
 // The tag reader's MP4 and ASF (tags_read.h): the atoms of MP4, M4A and QuickTime files (ilst items, mdta
-// keys and each track's codec and length) and the header objects of WMA and WMV.
+// keys, each track's codec and length, and chapters) and the header objects of WMA and WMV.
 #include "tags_read.h"
 
 #include <vector>
@@ -13,10 +13,25 @@ namespace {
 struct Mp4Reader {
     TagData& t;
     ArtSink& art;
+    const File& file;
     uint32_t movieScale = 0;
     uint64_t movieDuration = 0;
     bool sawAudio = false;
+    Codec audioCodec = Codec::Unknown;
+    Codec videoCodec = Codec::Unknown;
     std::vector<std::string> keys;  // mdta key names, indexed by an ilst item's numeric type
+    // Chapters come two ways: a Nero 'chpl' box in udta (FFmpeg and yt-dlp write it), and a QuickTime
+    // text track that another track's tref/chap names (Apple's audiobooks; FFmpeg writes both). The
+    // text track's titles live in mdat, so it is read after the walk, when its tables are known.
+    struct TextTrack {
+        uint32_t id = 0, scale = 0;
+        sv stts, stsc, stsz, stco;
+        bool co64 = false;
+    };
+    std::vector<TextTrack> textTracks;
+    std::vector<uint32_t> chapterTrackIds;
+    std::vector<Chapter> neroChapters;
+    static constexpr uint32_t kMaxChapters = 4096;
 
     // ISO mdta metadata names its fields in a 'keys' box and refers to them by index, as iPhone
     // and some QuickTime/ffmpeg files do instead of the ©nam/©ART atoms.
@@ -52,6 +67,8 @@ struct Mp4Reader {
                 Track(c);
             } else if (type == "keys") {
                 Keys(c);
+            } else if (type == "chpl") {
+                if (art.chapters) Nero(c);
             } else if (type == "udta" || type == "ilst") {
                 Walk(c, depth + 1);
             } else if (type == "meta") {
@@ -67,6 +84,7 @@ struct Mp4Reader {
         sv hdlr, stsd;
         uint32_t scale = 0;
         uint64_t duration = 0;
+        TextTrack text;
         Find(trak, [&](sv type, sv c) {
             if (type == "hdlr") hdlr = c;
             else if (type == "stsd") stsd = c;
@@ -74,30 +92,119 @@ struct Mp4Reader {
                 bool v1 = U8(c, 0) == 1;
                 scale = BE32(c, v1 ? 20 : 12);
                 duration = v1 ? BE64(c, 24) : BE32(c, 16);
+            } else if (!art.chapters) {
+                return;
+            } else if (type == "tkhd") {
+                text.id = BE32(c, U8(c, 0) == 1 ? 20 : 12);
+            } else if (type == "tref") {
+                Find(c, [&](sv refType, sv ids) {
+                    if (refType != "chap") return;
+                    for (size_t i = 0; i + 4 <= ids.size(); i += 4) chapterTrackIds.push_back(BE32(ids, i));
+                });
+            } else if (type == "stts") text.stts = c;
+            else if (type == "stsc") text.stsc = c;
+            else if (type == "stsz") text.stsz = c;
+            else if (type == "stco" || type == "co64") {
+                text.stco = c;
+                text.co64 = type == "co64";
             }
         });
         sv handler = Sub(hdlr, 8, 4);
+        if (art.chapters && (handler == "text" || handler == "sbtl") && text.id) {
+            text.scale = scale;
+            textTracks.push_back(text);
+        }
         sv entry = Sub(stsd, 8);
         sv format = Sub(entry, 4, 4);
         if (handler == "soun" && !sawAudio) {
             sawAudio = true;
             t.channels = BE16(entry, 24);
             t.sampleRate = BE32(entry, 32) >> 16;
-            if (format == "mp4a") t.codec = t.video ? t.codec : Codec::AAC;
-            else if (format == "alac") t.codec = t.video ? t.codec : Codec::ALAC;
-            else if (format == "ac-3" || format == "ec-3") t.codec = t.video ? t.codec : Codec::AC3;
-            else if (format == "Opus") t.codec = t.video ? t.codec : Codec::Opus;
-            else if (format == "fLaC") t.codec = t.video ? t.codec : Codec::FLAC;
+            if (format == "mp4a") audioCodec = Codec::AAC;
+            else if (format == "alac") audioCodec = Codec::ALAC;
+            else if (format == "ac-3" || format == "ec-3") audioCodec = Codec::AC3;
+            else if (format == "Opus") audioCodec = Codec::Opus;
+            else if (format == "fLaC") audioCodec = Codec::FLAC;
+            else if (format == ".mp3" || format == "mp3 ") audioCodec = Codec::MP3;
+            else if (format == "lpcm" || format == "sowt" || format == "twos" || format == "raw ") audioCodec = Codec::PCM;
             if (scale && duration && t.duration <= 0) t.duration = (double)duration / scale;
         } else if (handler == "vide") {
             t.video = true;
-            if (format == "avc1" || format == "avc3") t.codec = Codec::H264;
-            else if (format == "hvc1" || format == "hev1") t.codec = Codec::HEVC;
-            else if (format == "av01") t.codec = Codec::AV1;
-            else if (format == "vp09") t.codec = Codec::VP9;
-            else if (format == "mp4v") t.codec = Codec::MPEG4;
-            else t.codec = Codec::Video;
+            if (videoCodec == Codec::Unknown) {
+                if (format == "avc1" || format == "avc3") videoCodec = Codec::H264;
+                else if (format == "hvc1" || format == "hev1") videoCodec = Codec::HEVC;
+                else if (format == "av01") videoCodec = Codec::AV1;
+                else if (format == "vp09") videoCodec = Codec::VP9;
+                else if (format == "mp4v") videoCodec = Codec::MPEG4;
+                else videoCodec = Codec::Video;
+            }
         }
+    }
+
+    // Nero chapters: version and flags, 4 more bytes from version 1, a one-byte count, then each
+    // chapter's start in 100 ns units and a length-prefixed UTF-8 title.
+    void Nero(sv c) {
+        size_t p = U8(c, 0) ? 8 : 4;
+        uint32_t count = U8(c, p++);
+        for (uint32_t i = 0; i < count && p + 9 <= c.size(); ++i) {
+            const uint32_t len = U8(c, p + 8);
+            neroChapters.push_back({(double)BE64(c, p) / 1e7, Trim(std::string(Sub(c, p + 9, len)))});
+            p += 9 + len;
+        }
+    }
+
+    // The titles of a QuickTime chapter track: each sample is a 16-bit length and the text (UTF-8,
+    // or UTF-16 after a byte order mark), timed by stts and found through stsc, stsz and stco.
+    std::vector<Chapter> TextTrackChapters(const TextTrack& tt) const {
+        std::vector<Chapter> out;
+        if (!tt.scale) return out;
+        // Each table's count is held to the entries its box has room for: past the end every read is 0, so a
+        // corrupt count of four billion would otherwise spin through empty entries for minutes.
+        auto room = [](sv table, size_t header, size_t entry) {
+            return [=](uint32_t count) {
+                return (uint32_t)std::min<size_t>(count, table.size() > header ? (table.size() - header) / entry : 0);
+            };
+        };
+        std::vector<uint64_t> times;
+        uint64_t at = 0;
+        for (uint32_t e = 0, n = room(tt.stts, 8, 8)(BE32(tt.stts, 4)); e < n && times.size() < kMaxChapters; ++e) {
+            const uint32_t count = BE32(tt.stts, 8 + (size_t)e * 8), delta = BE32(tt.stts, 12 + (size_t)e * 8);
+            for (uint32_t s = 0; s < count && times.size() < kMaxChapters; ++s, at += delta) times.push_back(at);
+        }
+        const uint32_t uniform = BE32(tt.stsz, 4), samples = std::min<uint32_t>(BE32(tt.stsz, 8), (uint32_t)times.size());
+        const uint32_t chunks = room(tt.stco, 8, tt.co64 ? 8 : 4)(BE32(tt.stco, 4)), entries = room(tt.stsc, 8, 12)(BE32(tt.stsc, 4));
+        uint32_t sample = 0;
+        for (uint32_t e = 0; e < entries && sample < samples; ++e) {
+            const uint32_t first = BE32(tt.stsc, 8 + (size_t)e * 12), perChunk = BE32(tt.stsc, 12 + (size_t)e * 12);
+            const uint32_t next = e + 1 < entries ? BE32(tt.stsc, 8 + (size_t)(e + 1) * 12) : chunks + 1;
+            if (first == 0 || next <= first) break;
+            if (perChunk == 0) continue;  // chunks with no samples hold no titles
+            for (uint32_t chunk = first; chunk < next && chunk <= chunks && sample < samples; ++chunk) {
+                uint64_t offset = tt.co64 ? BE64(tt.stco, 8 + (size_t)(chunk - 1) * 8) : BE32(tt.stco, 8 + (size_t)(chunk - 1) * 4);
+                for (uint32_t s = 0; s < perChunk && sample < samples; ++s, ++sample) {
+                    const uint32_t size = uniform ? uniform : BE32(tt.stsz, 12 + (size_t)sample * 4);
+                    std::string b = file.Read(offset, std::min<uint32_t>(size, 1024));
+                    offset += size;
+                    sv text = Sub(b, 2, BE16(b, 0));
+                    std::string title = text.starts_with("\xFE\xFF") ? Utf16ToUtf8(text.substr(2), true) : std::string(text);
+                    out.push_back({(double)times[sample] / tt.scale, Trim(title)});
+                }
+            }
+        }
+        return out;
+    }
+
+    // The chapter track wins over Nero chapters: it has no 255-chapter limit and is what Apple reads.
+    void FinishChapters() {
+        if (!art.chapters) return;
+        std::vector<Chapter> chosen;
+        for (const TextTrack& tt : textTracks)
+            if (std::find(chapterTrackIds.begin(), chapterTrackIds.end(), tt.id) != chapterTrackIds.end()) {
+                chosen = TextTrackChapters(tt);
+                if (!chosen.empty()) break;
+            }
+        if (chosen.empty()) chosen = std::move(neroChapters);
+        for (Chapter& c : chosen) (*art.chapters)[(int)art.chapters->size()] = std::move(c);
     }
 
     template <class F>
@@ -200,8 +307,11 @@ bool ReadMp4(const File& f, TagData& t, ArtSink& art) {
         if (box < hl || box > size - pos) break;
         if (Sub(h, 4, 4) == "moov" && box < (128u << 20)) {  // h is short if the read failed
             std::string moov = f.Read(pos + hl, (size_t)(box - hl));
-            Mp4Reader r{t, art};
+            Mp4Reader r{t, art, f};
             r.Walk(moov, 0);
+            r.FinishChapters();
+            if (r.audioCodec != Codec::Unknown) t.codec = r.audioCodec;
+            else if (t.codec == Codec::Unknown && r.videoCodec != Codec::Unknown) t.codec = r.videoCodec;
             if (r.movieScale && r.movieDuration) t.duration = (double)r.movieDuration / r.movieScale;
             sawMoov = true;
         }
@@ -236,6 +346,7 @@ bool ReadAsf(const File& f, TagData& t, ArtSink& art) {
     std::string hdr = f.Read(0, (size_t)std::min<uint64_t>(hsize, 64u << 20));
     sv b = hdr;
     t.codec = Codec::WMA;
+    bool sawAudio = false;
     size_t p = 30;
     while (p + 24 <= b.size()) {
         uint64_t size = LE64(b, p + 16);
@@ -246,12 +357,14 @@ bool ReadAsf(const File& f, TagData& t, ArtSink& art) {
             if (dur > 0) t.duration = dur;
         } else if (GuidIs(b, p, kAsfStreamProps)) {
             if (GuidIs(o, 0, kAsfAudio) && !t.sampleRate) {
+                sawAudio = true;
+                t.codec = Codec::WMA;
                 t.channels = LE16(o, 54 + 2);
                 t.sampleRate = LE32(o, 54 + 4);
                 t.bitrate = LE32(o, 54 + 8) * 8 / 1000;
             } else if (GuidIs(o, 0, kAsfVideo)) {
                 t.video = true;
-                t.codec = Codec::WMV;
+                if (!sawAudio) t.codec = Codec::WMV;
             }
         } else if (GuidIs(b, p, kAsfContent)) {
             uint32_t lens[5];

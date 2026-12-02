@@ -386,7 +386,7 @@ void TestSpeakers() {
         Probe refused;
         stream = speakers::Stream::Open("upnp:uuid:fake-renderer " + refusing.Location() + " Fake", kRate, true,
                                         refused.Callbacks(), [&] { ++refused.failures; }, error);
-        Pump(6000, [&] { return stream->Failed(); });
+        Pump(6000, [&] { return stream->Failed() && refused.failures > 0; });
         Check(stream->Failed() && refused.failures == 1 && stream->Problem().find("714") != std::string::npos &&
                   stream->Problem().find("refused") != std::string::npos && refused.rendered == 0,
               L"a speaker that refuses the stream fails once, saying its UPnP error, without rendering anything");
@@ -396,7 +396,7 @@ void TestSpeakers() {
         Probe missing;
         stream = speakers::Stream::Open("upnp:uuid:cordinal-test-missing http://127.0.0.1:9/desc.xml Kitchen", kRate, true,
                                         missing.Callbacks(), [&] { ++missing.failures; }, error);
-        Pump(9000, [&] { return stream->Failed(); });
+        Pump(9000, [&] { return stream->Failed() && missing.failures > 0; });
         Check(stream->Failed() && missing.failures == 1 && stream->Problem().find("Kitchen isn't answering") != std::string::npos,
               L"a speaker that can't be found fails with its name and what to check");
         Check(!speakers::Stream::Open("alsa_output.pci", kRate, true, missing.Callbacks(), {}, error) && !error.empty(),

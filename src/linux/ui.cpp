@@ -126,6 +126,7 @@ SDL_Texture* g_disc = nullptr;  // the cover's disc art, when its album has some
 TrackId g_coverFor = kNone, g_coverWanted = kNone;
 std::string g_coverFile;  // g_coverFor's encoded image, saved for MPRIS
 double g_coverHue = -1;  // the cover's hue (CoverHue), which the player's background takes on
+atmosphere::ArtProfile g_artProfile{};
 int g_coverWidth = 0, g_coverHeight = 0;
 uint32_t g_lastRebuild = 0;
 size_t g_sourceCount = 0;  // active tab's tracks before the search
@@ -221,24 +222,38 @@ const Palette& ThemeBase() {
 }  // namespace
 
 // With Album colours on the whole interface, the theme's palette turned toward the shown album's cover
-// (AlbumPalette), worked out again only when the theme, the hue or the strength changes.
+// (AlbumPalette), and with Track feel active, graded for the playing track's atmosphere (FeelPalette),
+// worked out again only when the theme, hue, feel or strengths change.
 const Palette& CurrentPalette() {
     const Palette& base = ThemeBase();
-    if (AlbumColourConfig().mode != AlbumColours::Interface) return base;
     const TrackId shown = g.playing != kNone ? g.playing : g.settings.resumeOn ? g.resumeTrack : kNone;
-    const double hue = g_lib.Contains(shown) && g_coverFor == shown && !RadioPlaying() ? g_coverHue : -1;
-    static Palette album;
-    static const Palette* albumBase = nullptr;
-    static double albumHue = -1;
-    static int albumStrength = -1;
-    static bool albumOk = false;
-    if (&base != albumBase || hue != albumHue || AlbumColourConfig().strength != albumStrength) {
-        albumBase = &base;
-        albumHue = hue;
-        albumStrength = AlbumColourConfig().strength;
-        albumOk = AlbumPalette(base, hue, album);
+    const bool wantAlbum = AlbumColourConfig().mode == AlbumColours::Interface;
+    const double hue = wantAlbum && g_lib.Contains(shown) && g_coverFor == shown && !RadioPlaying() ? g_coverHue : -1;
+    const int feelStrength = atmosphere::TrackFeelConfig().EffectiveStrength();
+    const atmosphere::TrackFeel feel = feelStrength > 0 ? TargetTrackFeel() : atmosphere::TrackFeel{};
+    if (hue < 0 && !feel.Active()) return base;
+    static Palette turned;
+    static const Palette* lastBase = nullptr;
+    static double lastHue = -1;
+    static int lastAlbumStrength = -1;
+    static atmosphere::TrackFeel lastFeel{};
+    static int lastFeelStrength = -1;
+    static bool turnedOk = false;
+    if (&base != lastBase || hue != lastHue || AlbumColourConfig().strength != lastAlbumStrength ||
+        feel != lastFeel || feelStrength != lastFeelStrength) {
+        lastBase = &base;
+        lastHue = hue;
+        lastAlbumStrength = AlbumColourConfig().strength;
+        lastFeel = feel;
+        lastFeelStrength = feelStrength;
+        const Palette* cur = &base;
+        Palette album{};
+        if (hue >= 0 && AlbumPalette(*cur, hue, album)) cur = &album;
+        if (feel.Active() && feelStrength > 0 && atmosphere::FeelPalette(*cur, feel, feelStrength, turned)) cur = &turned;
+        else if (cur == &album) turned = album;
+        turnedOk = cur != &base;
     }
-    return albumOk ? album : base;
+    return turnedOk ? turned : base;
 }
 
 void ApplyTheme() {
@@ -254,7 +269,7 @@ bool UiAnimating() {
             !IsPaused() && L.seek.w > 0) || PauseFading() ||
            (MiniActive() && g.playing != kNone && !IsPaused()) || PointsChipAnimating() || LyricsAnimating() ||
            (FountainStyleShown() && FountainAppearance().motion && g.playing != kNone && !IsPaused()) ||
-           GamesAnimating() || ListWindAnimating() || CoverFading() || ((g.settings.theme == ThemeMode::Foobar || g.settings.theme == ThemeMode::Apollo) &&
+           GamesAnimating() || CoverFading() || FeelAnimating() || ((g.settings.theme == ThemeMode::Foobar || g.settings.theme == ThemeMode::Apollo) &&
            (g.playing != kNone ? !IsPaused() : g_visuals.Moving()));
 }
 
@@ -267,7 +282,7 @@ bool SeekAnimationOnly() {
           !IsPaused() && L.seek.w > 0)) return false;
     if (g_drag != Drag::None || g.searchFocused || !g_popups.empty() || g_folders.open || g_aboutOpen ||
         g_web.open || g_exclude.open || PanelOpen() || StartupReviewOpen() || MiniActive()) return false;
-    if (PointsChipAnimating() || LyricsAnimating() || GamesAnimating() || ListWindAnimating() || CoverFading()) return false;
+    if (PointsChipAnimating() || LyricsAnimating() || GamesAnimating() || CoverFading() || FeelAnimating()) return false;
     if (FountainStyleShown() && FountainAppearance().motion && g.playing != kNone && !IsPaused()) return false;
     return !((g.settings.theme == ThemeMode::Foobar || g.settings.theme == ThemeMode::Apollo) &&
              (g.playing != kNone ? !IsPaused() : g_visuals.Moving()));
@@ -299,6 +314,7 @@ void ShutdownUi() {
     if (g_disc) SDL_DestroyTexture(g_disc);
     g_cover = g_disc = nullptr;
     ReleaseCoverFade();
+    ReleaseCoverAura();
     for (auto& [key, t] : g_thumbs)
         if (t.texture) SDL_DestroyTexture(t.texture);
     g_thumbs.clear();
@@ -368,7 +384,13 @@ void SetCover(CoverImage* image) {
     g_cover = g_disc = nullptr;
     g_coverFor = image->id;
     g_coverFile = image->file;
-    g_coverHue = image->width > 0 ? CoverHue(image->rgba.data(), (size_t)image->width * image->height, false) : -1;
+    if (image->width > 0 && atmosphere::TrackFeelConfig().EffectiveStrength() > 0) {
+        g_artProfile = atmosphere::AnalyzeArt(image->rgba.data(), (size_t)image->width * image->height, false);
+        g_coverHue = g_artProfile.hue;
+    } else {
+        g_artProfile = {};
+        g_coverHue = image->width > 0 ? CoverHue(image->rgba.data(), (size_t)image->width * image->height, false) : -1;
+    }
     MprisSetArt(image->id, image->file);
     g_coverWidth = g_coverHeight = 0;
     if (image->width > 0) {
@@ -402,6 +424,7 @@ void SetCover(CoverImage* image) {
         }
     }
     g.redraw = true;
+    if (!g_cover) AutoCoverMaybe();
 }
 
 const uint32_t* CoverPixels() {
@@ -483,7 +506,7 @@ bool ClockPartsOnly() {
     if (g_drag != Drag::None || g.searchFocused || !g_popups.empty() || g_folders.open || g_recent.open || g_aboutOpen ||
         g_web.open || g_exclude.open || PanelOpen() || StartupReviewOpen())
         return false;
-    if (PointsChipAnimating() || LyricsShown() || GamesAnimating() || ListWindAnimating() || CoverFading() || PauseFading() ||
+    if (PointsChipAnimating() || LyricsShown() || GamesAnimating() || CoverFading() || PauseFading() ||
         (FountainStyleShown() && FountainAppearance().motion) || g_timeFieldShown)
         return false;
     if (UiAnimating() && !SeekAnimationOnly()) return false;
@@ -587,6 +610,7 @@ void HandleEvent(const SDL_Event& e) {
         case SDL_EVENT_TEXT_EDITING: TextEditing(e.editing); break;
         case SDL_EVENT_WINDOW_MOUSE_LEAVE:
             g_mouseX = g_mouseY = -1;
+            SetListAtmospherePointer(0, 0, false);
             g.redraw = true;
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:

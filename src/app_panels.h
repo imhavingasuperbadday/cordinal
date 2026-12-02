@@ -67,6 +67,8 @@ void CreateLyricsPanel(HWND parent);
 void StopLyrics();
 void ToggleLyricsPanel();
 bool LyricsPanelShown();
+bool LyricsExpanded();
+void ToggleLyricsExpanded();
 int LyricsPanelWidth();
 void LyricsTrackChanged();
 void LyricsLibraryChanged();  // compaction renumbered track ids: drop the loaded lyrics
@@ -88,6 +90,7 @@ bool SeekVertical();
 void AlignTimes(bool column);
 void LayoutNormal(HDWP& dwp, RECT r);
 void PaintLayoutChrome(HDC dc);
+void ColumnBodyTick();  // repaints the side column details when "ends at" or the current chapter moves
 void SetQuickFilterRect(RECT r);
 bool LayoutMouse(UINT msg, LPARAM lp);
 bool LayoutSetCursor(POINT pt);

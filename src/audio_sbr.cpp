@@ -316,7 +316,7 @@ struct SbrElement {
                 int s1 = (int)std::lround(stopMin * std::pow(64.0 / stopMin, (i + 1) / 13.0));
                 stopDk[i] = s1 - s0;
             }
-            std::sort(stopDk, stopDk + 13);
+            for (int i = 1; i < 13; ++i) { int v = stopDk[i], j = i; while (j > 0 && stopDk[j - 1] > v) { stopDk[j] = stopDk[j - 1]; --j; } stopDk[j] = v; }
             k2i = stopMin;
             for (unsigned i = 0; i < header.stopFreq && i < 13; ++i) k2i += stopDk[i];
         }
@@ -372,7 +372,14 @@ struct SbrElement {
                 vDk0[i] = b - a;
             }
             if (vDk0[0] <= 0) return false;
-            std::sort(vDk0.begin(), vDk0.end());
+            auto sortInts = [](std::vector<int>& vec) {
+                for (size_t i = 1; i < vec.size(); ++i) {
+                    int v = vec[i]; size_t j = i;
+                    while (j > 0 && vec[j - 1] > v) { vec[j] = vec[j - 1]; --j; }
+                    vec[j] = v;
+                }
+            };
+            sortInts(vDk0);
             std::vector<int> vDk1;
             if (twoRegions && k2 > k1) {
                 int numBands1 = std::max(2, (int)(2 * std::lround(bands * std::log2((double)k2 / k1) / (2.0 * warp))));
@@ -382,12 +389,12 @@ struct SbrElement {
                     int b = (int)std::lround(k1 * std::pow((double)k2 / k1, (double)(i + 1) / numBands1));
                     vDk1[i] = b - a;
                 }
-                std::sort(vDk1.begin(), vDk1.end());
+                sortInts(vDk1);
                 if (vDk1[0] < vDk0.back()) {
                     int change = std::min(vDk0.back() - vDk1[0], (vDk1.back() - vDk1[0]) / 2);
                     vDk1[0] += change;
                     vDk1.back() -= change;
-                    std::sort(vDk1.begin(), vDk1.end());
+                    sortInts(vDk1);
                 }
                 if (vDk1[0] <= 0) return false;
             }
@@ -466,7 +473,7 @@ struct SbrElement {
             static constexpr double kLimOct[4] = {0.0, 1.2, 2.0, 3.0};
             std::vector<unsigned> lim(fLow, fLow + nLow + 1);
             for (unsigned p = 1; p < numPatches; ++p) lim.push_back(patchBorders[p]);
-            std::sort(lim.begin(), lim.end());
+            for (size_t i = 1; i < lim.size(); ++i) { unsigned v = lim[i]; size_t j = i; while (j > 0 && lim[j - 1] > v) { lim[j] = lim[j - 1]; --j; } lim[j] = v; }
             lim.erase(std::unique(lim.begin(), lim.end()), lim.end());
             size_t k = 1;
             while (k < lim.size()) {

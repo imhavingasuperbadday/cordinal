@@ -3,6 +3,7 @@
 #include "cover.h"
 
 #include <string>
+#include <string_view>
 
 #include "platform/sdl_api.h"
 
@@ -22,6 +23,9 @@ bool RenderClock();
 extern bool g_clockDue;
 bool SeekAnimationOnly();    // only the software-rendered live seek bar is moving
 void HandleEvent(const SDL_Event& e);
+// The e2e test's menu walk by name ("Playback > Speed (pitch follows) > 0.5x"), from the bar or with `open`
+// from the menu already open; "ok" or what stopped it (mpris.cpp, TestMenu).
+std::string WalkMenu(std::string_view path, bool open);
 void SetCover(CoverImage* image);  // takes ownership
 // The encoded file of `id`'s cover as SetCover last received it (the one MPRIS shows), or "" when another track's
 // cover is up or it has none.

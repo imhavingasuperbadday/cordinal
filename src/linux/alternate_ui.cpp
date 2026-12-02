@@ -1,6 +1,7 @@
 // SDL counterparts of the private foobar2000 and Apollo windows and waveform appearance.
 // Theme columns and filters stay separate from the normal view; playback uses the shared engine.
 #include "alternate_ui.h"
+#include "search_online_ui.h"
 #include "ui_internal.h"
 #include "apollo_images.inc"
 #include "textcase.h"
@@ -92,7 +93,7 @@ struct ColorDialog {
     int focus = 0;
 } color;
 int Mode() {
-    if (g.settings.size != ViewSize::Normal || InternetRadio().active) return 0;
+    if (g.settings.size != ViewSize::Normal || InternetRadio().active || OnlineBrowseActive()) return 0;
     return kExtraThemes && g.settings.theme == ThemeMode::Foobar ? 1 : g.settings.theme == ThemeMode::Apollo ? 2 : 0;
 }
 int Integer(const std::map<std::string, std::string>& values, const char* key, int def, int low, int high) {
@@ -653,7 +654,7 @@ void ApplyAlternateLayout() {
         a.tree = {S(3), cy + S(96), sideW - S(6), std::max(0.f, bottom - cy - S(99))};
         float listX = sideW + S(4), listW = std::max(0.f, W - listX), tabsY = cy + S(3);
         L.tabs = {listX, tabsY, listW, S(ui::kTabRow)};
-        L.radioTab = L.search = {}; L.tabRects.clear();
+        L.onlineTab = L.radioTab = L.search = {}; L.tabRects.clear();
         float tx = listX + S(2);
         for (size_t i = 0; i < g.playlists.size(); ++i) {
             float w = TextWidth(Font::Normal, TabName(i)) + S(30);
@@ -661,7 +662,7 @@ void ApplyAlternateLayout() {
         }
         ListGeometry({listX, L.tabs.B() + S(2), listW, std::max(0.f, bottom - L.tabs.B() - S(2))});
     } else {
-        L.tabs = L.search = L.radioTab = {}; L.tabRects.clear();
+        L.tabs = L.search = L.onlineTab = L.radioTab = {}; L.tabRects.clear();
         float tb = std::min(W / 2, S(380)), volume = std::clamp(W / 5, S(110), S(190));
         float x = S(8), row = top + S(3), button = std::min(S(22), (tb - S(16)) / 15);
         for (int i = 0; i < 15; ++i) a.tools[i] = {x + i * button, row, button, S(22)};

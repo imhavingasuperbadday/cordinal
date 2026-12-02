@@ -24,6 +24,21 @@ std::wstring Format(const std::vector<Device>& devices) {
     return out;
 }
 
+// Drops exactly the devices Format drops, so the two lines always list the same levels.
+std::wstring FormatLevels(const std::vector<Device>& devices) {
+    std::wstring out;
+    std::vector<std::wstring> seen;
+    for (const Device& d : devices) {
+        if (d.percent < 0 || d.percent > 100) continue;
+        std::wstring name = d.name.empty() ? L"Headphones" : d.name;
+        if (name.size() > 32) name = name.substr(0, 31) + L"\x2026";
+        if (std::find(seen.begin(), seen.end(), name) != seen.end()) continue;
+        seen.push_back(name);
+        out += (out.empty() ? L"" : L", ") + std::to_wstring(d.percent) + L"%";
+    }
+    return out;
+}
+
 namespace {
 
 // Lives as long as its thread does, so stopping never has to wait on a slow device query.

@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <memory>
+#include <set>
 #include <thread>
 
 namespace app {
@@ -35,7 +36,7 @@ const wchar_t kPickerClass[] = L"CordinalCoverSearch";
 const wchar_t kGridClass[] = L"CordinalCoverGrid";
 const wchar_t kReviewClass[] = L"CordinalCoverReview";
 const wchar_t kRowsClass[] = L"CordinalCoverRows";
-enum : WPARAM { kMsgFound, kMsgSearched, kMsgProgress, kMsgBatch, kMsgSaved, kMsgOwn };
+enum : WPARAM { kMsgFound, kMsgSearched, kMsgProgress, kMsgBatch, kMsgSaved, kMsgOwn, kMsgAuto };
 enum {
     kIdArtist = 100, kIdAlbum, kIdSearch, kIdGrid, kIdStatus, kIdFolder, kIdEmbed, kIdUse, kIdClose, kIdRows, kIdSave,
     kIdCustom, kIdFile, kIdPaste, kIdGoogle
@@ -63,6 +64,12 @@ struct Own {
     online::CoverFound cover;  // its image is empty when `error` says why
     std::wstring error;
 };
+struct AutoDone {
+    TrackId id = kNone;
+    std::string missKey;
+    coverfetch::FolderResult result;
+    bool missed = false;
+};
 
 void DeletePayload(WPARAM kind, LPARAM lp) {
     switch (kind) {
@@ -72,6 +79,7 @@ void DeletePayload(WPARAM kind, LPARAM lp) {
         case kMsgBatch: delete reinterpret_cast<BatchDone*>(lp); break;
         case kMsgSaved: delete reinterpret_cast<Saved*>(lp); break;
         case kMsgOwn: delete reinterpret_cast<Own*>(lp); break;
+        case kMsgAuto: delete reinterpret_cast<AutoDone*>(lp); break;
     }
 }
 
@@ -210,6 +218,12 @@ bool OnSaveChoice(WPARAM wp) {
 
 std::thread g_writer;
 std::atomic<bool> g_writing{false};
+struct AutoState {
+    std::thread worker;
+    std::shared_ptr<online::Cancel> cancel;
+    bool running = false;
+} s_auto;
+std::set<std::string> s_autoMissed;
 
 // A folder cover changes what an album shows without changing its files, so the cached
 // thumbnails and the now-playing cover are dropped and decoded again.
@@ -223,6 +237,7 @@ void RefreshCovers(const std::vector<TrackId>& ids) {
 
 void SaveCovers(std::vector<coverfetch::CoverChoice> choices) {
     if (choices.empty()) return;
+    for (const auto& c : choices) s_autoMissed.erase(coverfetch::AutoCoverMissKey(c.album));
     const int mode = online::Config().coverSave;
     if (mode == (int)online::CoverSave::Embed) {
         size_t unsupported = 0;
@@ -281,7 +296,7 @@ struct Picker {
          search = nullptr, grid = nullptr, status = nullptr, file = nullptr, paste = nullptr, google = nullptr,
          use = nullptr, close = nullptr;
     HWND saves[3] = {};  // by CoverSave
-    coverfetch::Album target;
+    std::vector<coverfetch::Album> targets;
     std::function<void(const std::string&)> pick;
     // The user's own images first, newest first; then the found ones, grouped by source in the
     // user's order, best first.
@@ -709,11 +724,16 @@ void OpenGoogleImages() {
 void UsePick() {
     if (pk.selected < 0 || pk.selected >= (int)pk.results.size()) return;
     std::string image = pk.results[(size_t)pk.selected].image;
+    std::string url = pk.results[(size_t)pk.selected].candidate.url;
     auto pick = pk.pick;
-    coverfetch::Album target = pk.target;
+    auto targets = std::move(pk.targets);
     DestroyWindow(pk.hwnd);
     if (pick) pick(image);
-    else SaveCovers({{std::move(target), std::move(image)}});
+    else {
+        std::vector<coverfetch::CoverChoice> choices;
+        for (auto& target : targets) choices.push_back({std::move(target), image, url});
+        SaveCovers(std::move(choices));
+    }
 }
 
 void MoveSelection(int delta) {
@@ -820,9 +840,9 @@ LRESULT CALLBACK PickerProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 return c;
             };
             pk.artistLabel = make(0, WC_STATICW, L"&Artist", SS_LEFT, 0);
-            pk.artist = make(WS_EX_CLIENTEDGE, WC_EDITW, FromUtf8(pk.target.artist).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, kIdArtist);
+            pk.artist = make(WS_EX_CLIENTEDGE, WC_EDITW, FromUtf8(pk.targets[0].artist).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, kIdArtist);
             pk.albumLabel = make(0, WC_STATICW, L"Al&bum", SS_LEFT, 0);
-            pk.album = make(WS_EX_CLIENTEDGE, WC_EDITW, FromUtf8(pk.target.album).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, kIdAlbum);
+            pk.album = make(WS_EX_CLIENTEDGE, WC_EDITW, FromUtf8(pk.targets[0].album).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, kIdAlbum);
             pk.search = make(0, WC_BUTTONW, L"&Search", BS_PUSHBUTTON | WS_TABSTOP, kIdSearch);
             pk.grid = make(0, kGridClass, L"Covers found", WS_TABSTOP | WS_VSCROLL, kIdGrid);
             pk.status = make(0, WC_STATICW, L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, kIdStatus);
@@ -1248,7 +1268,7 @@ void OnBatchDone(std::unique_ptr<BatchDone> done) {
 }  // namespace
 
 void ShowCoverSearch(const std::vector<TrackId>& ids, std::function<void(const std::string&)> pick) {
-    auto albums = coverfetch::AlbumsOf(ids);
+    auto albums = pick ? coverfetch::AlbumsOf(ids) : coverfetch::AlbumTargets(ids);
     if (albums.empty()) {
         ShowMessage(L"Select an album or some of its tracks to find a cover for.");
         return;
@@ -1258,7 +1278,7 @@ void ShowCoverSearch(const std::vector<TrackId>& ids, std::function<void(const s
     // Dropping and OLE's clipboard need OLE on the UI thread, already in COM's apartment.
     static const bool ole = SUCCEEDED(OleInitialize(nullptr));
     (void)ole;
-    pk.target = std::move(albums.front());
+    pk.targets = std::move(albums);
     pk.pick = std::move(pick);
     RegisterAppClass(kGridClass, GridProc, CS_DBLCLKS, false);
     RegisterAppClass(kPickerClass, PickerProc);
@@ -1267,9 +1287,9 @@ void ShowCoverSearch(const std::vector<TrackId>& ids, std::function<void(const s
     RECT box;
     GetWindowRect(owner ? owner : g.hwnd, &box);
     const int width = r.right - r.left, height = r.bottom - r.top;
-    std::wstring what = pk.target.Label();
-    if (pk.target.tracks.size() == 1 && g_lib.Contains(pk.target.tracks[0]))
-        if (std::wstring title = g_lib.Str(g_lib[pk.target.tracks[0]].title); !title.empty()) what = title;
+    std::wstring what = pk.targets[0].Label();
+    if (pk.targets.size() == 1 && pk.targets[0].tracks.size() == 1 && g_lib.Contains(pk.targets[0].tracks[0]))
+        if (std::wstring title = g_lib.Str(g_lib[pk.targets[0].tracks[0]].title); !title.empty()) what = title;
     std::wstring title = L"Change cover \x2013 " + what;
     CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kPickerClass, title.c_str(),
                     WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX & ~WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
@@ -1526,6 +1546,17 @@ void OnCoverFetchMessage(WPARAM wp, LPARAM lp) {
         }
         case kMsgBatch: OnBatchDone(std::unique_ptr<BatchDone>(reinterpret_cast<BatchDone*>(lp))); break;
         case kMsgSaved: OnSaved(std::unique_ptr<Saved>(reinterpret_cast<Saved*>(lp))); break;
+        case kMsgAuto: {
+            std::unique_ptr<AutoDone> done(reinterpret_cast<AutoDone*>(lp));
+            if (s_auto.worker.joinable()) s_auto.worker.join();
+            s_auto.running = false;
+            s_auto.cancel.reset();
+            if (!done || g.closing) break;
+            if (done->missed) s_autoMissed.insert(done->missKey);
+            if (!done->result.changed.empty()) RefreshCovers(done->result.changed);
+            if (g.playing != kNone && g.playing != done->id) AutoCoverMaybe();
+            break;
+        }
         default: DeletePayload(wp, lp); break;
     }
 }
@@ -1534,13 +1565,18 @@ void StopCoverFetch() {
     if (pk.hwnd) DestroyWindow(pk.hwnd);
     if (rv.hwnd) DestroyWindow(rv.hwnd);
     if (bt.cancel) bt.cancel->Stop();
+    if (s_auto.cancel) s_auto.cancel->Stop();
     if (bt.worker.joinable()) bt.worker.join();
     if (g_writer.joinable()) g_writer.join();
+    if (s_auto.worker.joinable()) s_auto.worker.join();
     MSG pending;
     while (PeekMessageW(&pending, g.hwnd, WM_APP_COVERFETCH, WM_APP_COVERFETCH, PM_REMOVE))
         DeletePayload(pending.wParam, pending.lParam);
     bt.running = false;
     bt.cancel.reset();
+    s_auto.running = false;
+    s_auto.cancel.reset();
+    s_autoMissed.clear();
     g_writing = false;
     online::Stop();
 }
@@ -1552,6 +1588,68 @@ void OnlineSettingsChanged() {
     if (pk.hwnd && !pk.searching && pk.results.empty())
         Status(online::AnyCoverSource() ? L"Choose Search to ask the sources now on."
                                         : L"Choose From file, Paste or Google Images, or Search to find covers online.");
+    AutoCoverMaybe();
+}
+
+void ShowCoverMenuForTrack(TrackId id, POINT pt) {
+    if (id == kNone || !g_lib.Contains(id)) return;
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 1, L"&Find cover...");
+    AppendMenuW(m, MF_STRING, 2, L"Choose &image file...");
+    AppendMenuW(m, MF_STRING | (ClipboardMayHoldCover() ? MF_ENABLED : MF_GRAYED), 3, L"&Paste image from clipboard");
+    const auto albumTracks = AlbumTracksOf({id});
+    if (HasCustomCover(albumTracks)) {
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, 4, L"Restore origi&nal cover");
+    }
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
+    DestroyMenu(m);
+    if (!g_lib.Contains(id)) return;
+    switch (cmd) {
+        case 1: ShowCoverSearch({id}); break;
+        case 2: ChooseCoverFile({id}); break;
+        case 3: PasteCover({id}); break;
+        case 4: RestoreOriginalCovers(AlbumTracksOf({id})); break;
+    }
+}
+
+bool CoverContextMenu(HWND target, POINT pt) {
+    if (target != g.hwnd || (pt.x == -1 && pt.y == -1)) return false;
+    POINT client = pt;
+    ScreenToClient(g.hwnd, &client);
+    if (IsRectEmpty(&g.artRect) || !PtInRect(&g.artRect, client)) return false;
+    if (g.artFor == kNone || !g_lib.Contains(g.artFor)) return false;
+    ShowCoverMenuForTrack(g.artFor, pt);
+    return true;
+}
+
+void AutoCoverMaybe() {
+    if (g.closing || RadioPlaying() || g.playing == kNone || g.artFor != g.playing || !ArtLoaded() || !g.art.Empty()) return;
+    if (!online::Config().autoCovers || !online::AnyCoverSource() || s_auto.running) return;
+    std::vector<coverfetch::Album> albums;
+    std::string missKey;
+    if (!coverfetch::AutoCoverTarget(g.playing, albums, missKey) || s_autoMissed.count(missKey)) return;
+    if (s_auto.worker.joinable()) s_auto.worker.join();
+    s_auto.cancel = std::make_shared<online::Cancel>();
+    s_auto.running = true;
+    const TrackId track = g.playing;
+    const bool saveToFolder = online::Config().coverSave == (int)online::CoverSave::Folder;
+    const bool overwrite = online::Config().coverOverwrite;
+    const HWND target = g.hwnd;
+    s_auto.worker = std::thread([track, albums = std::move(albums), missKey = std::move(missKey),
+                                 cancel = s_auto.cancel, saveToFolder, overwrite, target] {
+        auto* done = new AutoDone{track, missKey};
+        coverfetch::AutoFetchCover(albums, missKey, *cancel, DecodeFetched, saveToFolder, overwrite, done->result,
+                                   done->missed);
+        if (!PostMessageW(target, WM_APP_COVERFETCH, kMsgAuto, (LPARAM)done)) delete done;
+    });
+}
+
+void ClearAutoCoverMissFor(const std::vector<TrackId>& ids) {
+    if (ids.empty()) return;
+    auto albums = coverfetch::AlbumTargets(ids);
+    for (const auto& a : albums) s_autoMissed.erase(coverfetch::AutoCoverMissKey(a));
+    coverfetch::ClearAutoCoverMiss(albums);
 }
 
 }  // namespace app

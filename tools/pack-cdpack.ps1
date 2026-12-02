@@ -33,7 +33,15 @@ foreach ($name in @('cordinal.exe', 'cordinal-test.exe')) {
     & $python[0] @($python | Select-Object -Skip 1) (Join-Path $source 'tools\pack.py') pack $native $packed `
         --tools $tools --report $report @extra
     if ($LASTEXITCODE) { throw "Independent packing/verification failed: $name" }
-    $reports += Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
+    $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
+    # Each profiled function the build no longer has may run at start-up from a cold chunk and pull
+    # its whole block in: two days after a refresh, 98.3% still matched and 7 of 12 cold chunks
+    # decoded at first start (docs/memory.md, "Code profile matched by name").
+    if ($result.ProfileLines -and $result.ProfileMatched / $result.ProfileLines -lt 0.99) {
+        Write-Warning (("The code profile matches {0} of its {1} functions; refresh it with " -f
+            $result.ProfileMatched, $result.ProfileLines) + 'py -3 tools/make-code-profile.py after build.bat unpacked.')
+    }
+    $reports += $result
 }
 # The standalone verifier has already compared every original file byte and visible resource.
 # Publish neither executable until both checks pass, matching the stock pipeline's pair contract.

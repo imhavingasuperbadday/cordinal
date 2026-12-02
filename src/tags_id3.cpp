@@ -1,9 +1,11 @@
 // The tag reader's ID3 family (tags_read.h): ID3v2 (2.2 to 2.4, read whole or streamed), ID3v1 and APEv2
 // tags, and the technical details of MPEG audio (from the first frame and a Xing, Info or VBRI header) and
 // Musepack (SV7 and SV8 stream headers).
+#include "lyrics.h"
 #include "tags_read.h"
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace tagread {
@@ -59,9 +61,72 @@ static sv Id3Terminated(int enc, sv s, sv& rest) {
     return s;
 }
 
+static std::string Id3RawText(int enc, sv s) {
+    switch (enc) {
+        case 0: return Latin1ToUtf8(s);
+        case 1: {
+            bool be = s.size() >= 2 && U8(s, 0) == 0xFE && U8(s, 1) == 0xFF;
+            bool bom = s.size() >= 2 && ((U8(s, 0) == 0xFF && U8(s, 1) == 0xFE) || be);
+            return Utf16ToUtf8(bom ? s.substr(2) : s, be);
+        }
+        case 2: return Utf16ToUtf8(s, true);
+        default: return std::string(s);
+    }
+}
+
+// Decodes an ID3v2 SYLT/SLT frame (millisecond timestamps) directly into standard or Enhanced LRC.
+static std::string DecodeSylt(int enc, sv f) {
+    if (f.size() < 7 || U8(f, 4) != 2 || U8(f, 5) > 2) return {};
+    sv rest;
+    Id3Terminated(enc, Sub(f, 6), rest);
+    bool hasNewline = false;
+    int count = 0;
+    for (sv cur = rest, after; cur.size() >= 5 && count < 8192; ++count, cur = Sub(after, 4)) {
+        sv raw = Id3Terminated(enc, cur, after);
+        if (after.size() < 4 || after.size() >= cur.size()) break;
+        if (!hasNewline && (raw.find('\n') != sv::npos || raw.find('\r') != sv::npos)) hasNewline = true;
+    }
+    if (count < 3) return {};
+
+    std::string out;
+    bool atLine = true;
+    char stamp[16];
+    for (int i = 0; i < count; ++i) {
+        sv after, raw = Id3Terminated(enc, rest, after);
+        uint32_t cs = (BE32(after, 0) + 5) / 10;
+        std::string piece = Id3RawText(enc, raw);
+        rest = Sub(after, 4);
+        if (!hasNewline) {
+            std::snprintf(stamp, sizeof(stamp), "[%02u:%02u.%02u]", cs / 6000, (cs / 100) % 60, cs % 100);
+            out += stamp;
+            out += piece;
+            out += '\n';
+            continue;
+        }
+        for (size_t pos = 0;;) {
+            size_t nl = piece.find('\n', pos);
+            sv part = nl == std::string::npos ? sv(piece).substr(pos) : sv(piece).substr(pos, nl - pos);
+            if (!part.empty() && part.back() == '\r') part.remove_suffix(1);
+            if (!part.empty()) {
+                std::snprintf(stamp, sizeof(stamp), "%c%02u:%02u.%02u%c", atLine ? '[' : '<', cs / 6000, (cs / 100) % 60,
+                              cs % 100, atLine ? ']' : '>');
+                out += stamp;
+                atLine = false;
+                out.append(part);
+            }
+            if (nl == std::string::npos) break;
+            if (!atLine) out += '\n';
+            atLine = true;
+            pos = nl + 1;
+        }
+    }
+    if (!out.empty() && out.back() != '\n') out += '\n';
+    return out;
+}
+
 // One registry describes both the frame filter and its decoder, including ID3v2.2 aliases.
 namespace {
-enum class Id3Kind { Text, Genre, Date, Track, Disc, MovementNo, Bpm, Compilation, User, Comment, Lyrics, Picture, Chapter, Credit, Involved };
+enum class Id3Kind { Text, Genre, Date, Track, Disc, MovementNo, Bpm, Compilation, User, Comment, Lyrics, SyncedLyrics, Picture, Chapter, Credit, Involved };
 struct Id3Frame {
     const char* id;
     const char* legacy;
@@ -85,7 +150,7 @@ static const Id3Frame* FindId3Frame(sv id) {
         {"TRCK", "TRK", Id3Kind::Track}, {"TPOS", "TPA", Id3Kind::Disc}, {"TBPM", "TBP", Id3Kind::Bpm},
         {"TCMP", "TCP", Id3Kind::Compilation}, {"TDRC", "TDRC", Id3Kind::Date}, {"TYER", "TYE", Id3Kind::Date},
         {"TXXX", "TXX", Id3Kind::User}, {"COMM", "COM", Id3Kind::Comment}, {"USLT", "ULT", Id3Kind::Lyrics},
-        {"APIC", "PIC", Id3Kind::Picture}, {"CHAP", "CHAP", Id3Kind::Chapter},
+        {"SYLT", "SLT", Id3Kind::SyncedLyrics}, {"APIC", "PIC", Id3Kind::Picture}, {"CHAP", "CHAP", Id3Kind::Chapter},
     };
     for (const auto& frame : frames)
         if (id == frame.id || id == frame.legacy) return &frame;
@@ -97,7 +162,8 @@ static bool WantsId3Frame(sv id, const ArtSink& art) {
     if (!frame) return false;
     switch (frame->kind) {
         case Id3Kind::Picture: return art.WantsImage();
-        case Id3Kind::Lyrics: return art.lyrics != nullptr;
+        case Id3Kind::Lyrics:
+        case Id3Kind::SyncedLyrics: return art.lyrics != nullptr;
         case Id3Kind::Chapter: return art.chapters != nullptr;
         default: return true;
     }
@@ -175,7 +241,19 @@ static void ParseId3Frame(int version, sv id, uint16_t fflags, sv f, TagData& t,
             sv value;
             sv desc = Id3Terminated(enc, Sub(f, 4), value);
             std::string* target = frame->kind == Id3Kind::Comment ? &t.comment : art.lyrics;
-            if (Id3Text(enc, desc).empty() && target) *target = Id3Text(enc, value);
+            if (Id3Text(enc, desc).empty() && target) {
+                std::string decoded = Id3Text(enc, value);
+                if (frame->kind == Id3Kind::Comment || target->empty() || lyrics::LooksSynced(decoded) ||
+                    !lyrics::LooksSynced(*target))
+                    *target = std::move(decoded);
+            }
+            break;
+        }
+        case Id3Kind::SyncedLyrics: {
+            if (art.lyrics) {
+                std::string lrc = DecodeSylt(enc, f);
+                if (!lrc.empty()) *art.lyrics = std::move(lrc);
+            }
             break;
         }
         case Id3Kind::Picture: {

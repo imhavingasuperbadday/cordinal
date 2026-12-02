@@ -2,8 +2,12 @@
 // without SaveState: changes must already be on disk before the application exits.
 #include "selftest_common.h"
 
+#include "app_mystery.h"
+#include "app_ui.h"
+#include "atmosphere.h"
 #include "battery.h"
 #include "metadata_fetch.h"
+#include "mystery_door.h"
 
 namespace {
 HWND ProcessWindow(const wchar_t* className) {
@@ -13,6 +17,292 @@ HWND ProcessWindow(const wchar_t* className) {
         if (process == GetCurrentProcessId()) return window;
     }
     return nullptr;
+}
+
+// The Preferences window (app_tweaks.cpp) is two trees, a dozen windows however many settings it lists.
+// Changes apply at once; Cancel puts back what the window changed and Apply keeps it.
+void TestPreferencesWindow(testlog::Batch& batch, const std::wstring& scratch) {
+    using namespace app;
+    const Tweak* nightMode = FindTweak("effects.night_mode");
+    const Tweak* preamp = FindTweak("replaygain.preamp");
+    if (!Ready(nightMode && preamp, L"Preferences lists night mode and the ReplayGain preamp")) return;
+    HWND window = nullptr, pageTree = nullptr, tree = nullptr, apply = nullptr;
+    auto open = [&](const char* key) {
+        ShowPreferences(key);
+        window = ProcessWindow(L"CordinalPreferences");
+        pageTree = window ? GetDlgItem(window, 103) : nullptr;
+        tree = window ? GetDlgItem(window, 104) : nullptr;
+        apply = window ? GetDlgItem(window, 109) : nullptr;
+    };
+    auto text = [](HWND in, HTREEITEM item) {
+        wchar_t s[256]{};
+        TVITEMW it{};
+        it.mask = TVIF_TEXT | TVIF_HANDLE;
+        it.hItem = item;
+        it.pszText = s;
+        it.cchTextMax = (int)std::size(s);
+        return item && TreeView_GetItem(in, &it) ? std::wstring(s) : std::wstring();
+    };
+    auto check = [&](HTREEITEM item) { return (TreeView_GetItemState(tree, item, TVIS_STATEIMAGEMASK) >> 12) & 15; };
+    // Every node is open, so the visible items are all of them.
+    auto leaves = [&] {
+        std::vector<HTREEITEM> found;
+        for (HTREEITEM i = tree ? TreeView_GetRoot(tree) : nullptr; i; i = TreeView_GetNextVisible(tree, i))
+            if (!TreeView_GetChild(tree, i)) found.push_back(i);
+        return found;
+    };
+    auto find = [&](HWND in, const std::wstring& wanted) {
+        for (HTREEITEM i = in ? TreeView_GetRoot(in) : nullptr; i; i = TreeView_GetNextVisible(in, i))
+            if (text(in, i) == wanted) return i;
+        return (HTREEITEM) nullptr;
+    };
+    auto choose = [&](const wchar_t* page) {
+        if (HTREEITEM item = find(pageTree, page)) TreeView_SelectItem(pageTree, item);
+    };
+    // Enter on the chosen item, as the dialog keys send it.
+    auto enter = [&](HTREEITEM item) {
+        if (!item) return;
+        TreeView_SelectItem(tree, item);
+        SetFocus(tree);
+        SendMessageW(window, WM_COMMAND, IDOK, 0);
+    };
+
+    open("effects.night_mode");
+    int windows = 0;
+    if (window) EnumChildWindows(window, [](HWND, LPARAM n) { return ++*(int*)n, TRUE; }, (LPARAM)&windows);
+    HTREEITEM night = tree ? TreeView_GetSelection(tree) : nullptr;
+    HTREEITEM sound = pageTree ? TreeView_GetRoot(pageTree) : nullptr;
+    batch.Next(L"Preferences is two trees with check boxes, and Cancel puts back what it changed");
+    Check(window && tree && pageTree && apply && windows <= 12 && text(tree, night) == nightMode->label &&
+              check(night) == (g.nightMode ? 2u : 1u) && GetFocus() == tree && WindowText(window) == L"Preferences: Effects" &&
+              text(pageTree, sound) == L"Sound" && text(pageTree, TreeView_GetChild(pageTree, sound)) == L"Playback" &&
+              !IsWindowEnabled(apply) && find(tree, L"Volume shaping") && find(tree, L"Bitcrush"),
+          L"Preferences opens on the asked setting's page, under its headings, as a tree of %d windows, the pages "
+          L"grouped under their captions and an on/off setting a check box", windows);
+    const bool nightBefore = g.nightMode;
+    if (tree) SendMessageW(tree, WM_KEYDOWN, VK_SPACE, 0);
+    const bool flipped = g.nightMode != nightBefore && check(night) == (g.nightMode ? 2u : 1u) && IsWindowEnabled(apply) &&
+                         (TreeView_GetItemState(tree, night, TVIS_BOLD) & TVIS_BOLD) ==
+                             (TweakChanged(*nightMode) ? TVIS_BOLD : 0u);
+    if (tree) SendMessageW(tree, WM_KEYDOWN, VK_DELETE, 0);
+    const bool reset = g.nightMode == (nightMode->def != 0);
+    if (window) SendMessageW(window, WM_COMMAND, IDCANCEL, 0);
+    Check(flipped && reset && !ProcessWindow(L"CordinalPreferences") && g.nightMode == nightBefore,
+          L"Space flips a check box at once, Delete resets it, and Cancel closes the window and puts it back");
+
+    open("replaygain.preamp");
+    const float preampBefore = g.rgPreamp;
+    HTREEITEM gain = tree ? TreeView_GetSelection(tree) : nullptr;
+    if (tree) SetFocus(tree);
+    if (tree) SendMessageW(tree, WM_KEYDOWN, VK_F2, 0);  // as Enter and a double-click do
+    HWND edit = tree ? TreeView_GetEditControl(tree) : nullptr;
+    const std::wstring editing = edit ? WindowText(edit) : L"";
+    if (edit) SetWindowTextW(edit, L"3.5");
+    if (tree) TreeView_EndEditLabelNow(tree, FALSE);
+    Pump(500, [&] { return text(tree, gain) == L"Preamp : 3.5 dB"; });
+    const bool typed = g.rgPreamp == 3.5f && text(tree, gain) == L"Preamp : 3.5 dB" && !editing.empty() &&
+                       editing.find(L':') == std::wstring::npos && apply && IsWindowEnabled(apply);
+    if (apply) SendMessageW(apply, BM_CLICK, 0, 0);
+    const bool applied = apply && !IsWindowEnabled(apply);
+    if (window) SendMessageW(window, WM_COMMAND, IDCANCEL, 0);
+    Check(typed && applied && !ProcessWindow(L"CordinalPreferences") && g.rgPreamp == 3.5f,
+          L"a number is typed in place and shows as \"Label : value\", and Apply keeps it through Cancel");
+    SetTweak(*preamp, preampBefore);
+
+    // Choosing another page ends the edit and rebuilds the tree before the typed value goes in: it still goes
+    // to the setting typed into, not the one the new page has on that row.
+    open("replaygain.preamp");
+    std::vector<double> valuesBefore;
+    for (const Tweak& t : Tweaks()) valuesBefore.push_back(t.get());
+    if (tree) SetFocus(tree);
+    if (tree) SendMessageW(tree, WM_KEYDOWN, VK_F2, 0);
+    edit = tree ? TreeView_GetEditControl(tree) : nullptr;
+    if (edit) SetWindowTextW(edit, L"4.5");
+    if (pageTree) SetFocus(pageTree);  // as a click on it does, before it chooses the page
+    choose(L"Playback");
+    Pump(200, [] { return false; });
+    std::wstring others;
+    for (size_t i = 0; i < valuesBefore.size(); ++i)
+        if (&Tweaks()[i] != preamp && Tweaks()[i].get() != valuesBefore[i])
+            others += L" " + std::wstring(Tweaks()[i].key, Tweaks()[i].key + strlen(Tweaks()[i].key));
+    const bool moved = edit && g.rgPreamp == 4.5f && others.empty() && WindowText(window) == L"Preferences: Playback";
+    if (window) SendMessageW(window, WM_COMMAND, IDCANCEL, 0);
+    Check(moved && g.rgPreamp == preampBefore,
+          L"a number typed in place goes to its own setting when another page is chosen before the edit ends "
+          L"(preamp %.2f, others changed:%ls)", g.rgPreamp, others.empty() ? L" none" : others.c_str());
+    SetTweak(*preamp, preampBefore);
+
+    open(nullptr);
+    // All settings lists every setting this build has, each page under its name.
+    std::vector<std::wstring> listed;
+    for (HTREEITEM i : leaves()) listed.push_back(text(tree, i));
+    std::wstring missing;
+    int shown = 0;
+    for (const Tweak& t : Tweaks()) {
+        if (!TweakShown(t)) continue;
+        ++shown;
+        const std::wstring label = t.label;
+        const bool there = std::any_of(listed.begin(), listed.end(), [&](const std::wstring& s) {
+            return s == label || s.rfind(label + L" : ", 0) == 0;
+        });
+        if (!there) missing += (missing.empty() ? L"" : L", ") + label;
+    }
+    Check(shown > 100 && missing.empty() && text(tree, TreeView_GetRoot(tree)) == L"Playback" && find(tree, L"Online") &&
+              WindowText(window) == L"Preferences: All settings",
+          L"All settings lists every tweak this build has, under each page's name%ls",
+          missing.empty() ? L"" : (L" (missing: " + missing + L")").c_str());
+    // At the smallest window, the help under the tree holds every setting's help and default.
+    RECT original{};
+    if (window) GetWindowRect(window, &original);
+    if (window) SetWindowPos(window, nullptr, 0, 0, S(660), S(440), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    HWND help = window ? GetDlgItem(window, 99) : nullptr;
+    RECT room{};
+    if (help) GetClientRect(help, &room);
+    int tallest = 0, settings = 0;
+    std::wstring longest;
+    if (HDC dc = help ? GetDC(help) : nullptr) {
+        HGDIOBJ old = SelectObject(dc, g.font);
+        for (HTREEITEM i : leaves()) {
+            TreeView_SelectItem(tree, i);
+            const std::wstring helpText = WindowText(help);
+            RECT r{0, 0, room.right, 0};
+            DrawTextW(dc, helpText.c_str(), -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+            ++settings;
+            if (r.bottom > tallest) tallest = r.bottom, longest = text(tree, i);
+        }
+        SelectObject(dc, old);
+        ReleaseDC(help, dc);
+    }
+    if (tree) TreeView_SelectItem(tree, nullptr);
+    Check(settings > 100 && tallest > 0 && tallest <= room.bottom,
+          L"the help under the tree holds every setting's at the smallest window (%d px of %d, tallest: %ls)", tallest,
+          (int)room.bottom, longest.c_str());
+    // Every part fits the smallest window without overlapping, at normal and double scaling.
+    bool fits = window != nullptr;
+    const UINT dpi = g.dpi;
+    for (UINT scale : {dpi, dpi * 2}) {
+        g.dpi = scale;
+        SetWindowPos(window, nullptr, 0, 0, S(660), S(440), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        RECT client;
+        GetClientRect(window, &client);
+        auto rect = [&](int id) {
+            RECT r{};
+            GetWindowRect(GetDlgItem(window, id), &r);
+            MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&r), 2);
+            return r;
+        };
+        const RECT pages = rect(103), filter = rect(100), settingsTree = rect(104), helpLine = rect(99);
+        fits &= pages.right <= filter.left && pages.right <= settingsTree.left && filter.bottom <= settingsTree.top &&
+                settingsTree.bottom <= helpLine.top && pages.bottom <= client.bottom;
+        int right = 0;
+        for (int id : {106, 105, 108, (int)IDCANCEL, 109}) {  // Reset all, Reset page, OK, Cancel, Apply
+            const RECT r = rect(id);
+            fits &= r.left >= right && r.right <= client.right && r.top >= helpLine.bottom && r.bottom <= client.bottom;
+            right = r.right;
+        }
+    }
+    g.dpi = dpi;
+    if (window)
+        SetWindowPos(window, nullptr, 0, 0, original.right - original.left, original.bottom - original.top,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    Check(fits, L"the trees, help and five buttons fit the smallest window without overlap at normal and double scaling");
+
+    HWND filter = window ? GetDlgItem(window, 100) : nullptr;
+    if (filter) SetWindowTextW(filter, L"night");
+    const bool filtered = leaves().size() == 1 && text(pageTree, TreeView_GetSelection(pageTree)) == L"All settings" &&
+                          WindowText(window) == L"Preferences: All settings";
+    // Down goes from the filter to the first match, not its page; Escape there clears the filter and
+    // leaves the window open.
+    if (tree) TreeView_SelectItem(tree, nullptr);
+    if (filter) SendMessageW(filter, WM_KEYDOWN, VK_DOWN, 0);
+    const bool down = GetFocus() == tree && text(tree, TreeView_GetSelection(tree)) == nightMode->label;
+    // The best match leads even when other pages' help mentions the words: their pages come after its page.
+    if (filter) SetWindowTextW(filter, L"seek bar");
+    if (tree) TreeView_SelectItem(tree, nullptr);
+    if (filter) SetFocus(filter);
+    if (filter) SendMessageW(filter, WM_KEYDOWN, VK_DOWN, 0);
+    const bool best = text(tree, TreeView_GetSelection(tree)).rfind(L"Seek bar : ", 0) == 0;
+    if (filter) SetFocus(filter);
+    if (filter) SendMessageW(filter, WM_KEYDOWN, VK_ESCAPE, 0);
+    const bool escaped = filter && GetWindowTextLengthW(filter) == 0 && ProcessWindow(L"CordinalPreferences");
+    if (filter) SetWindowTextW(filter, L"");
+    sound = pageTree ? TreeView_GetRoot(pageTree) : nullptr;  // this window's own item
+    if (sound) TreeView_SelectItem(pageTree, sound);
+    const bool group = text(tree, TreeView_GetRoot(tree)) == L"Playback" && WindowText(window) == L"Preferences: Sound" &&
+                       leaves().size() > 10;
+    Check(filtered && down && best && escaped && group,
+          L"the filter covers every page, Down goes from it to the best match, Escape clears it, and a group lists "
+          L"each of its pages under its name");
+
+    // Changed settings lists what differs from its default; one reset there stays listed, no longer bold.
+    // (Reset page there would reset everything changed, Start with Windows' Run key too, so a test never does.)
+    const bool nightOn = g.nightMode;
+    SetTweak(*nightMode, nightMode->def == 0);
+    int differ = 0;
+    for (const Tweak& t : Tweaks()) differ += TweakShown(t) && TweakChanged(t);
+    choose(L"Changed settings");
+    HTREEITEM changedNight = find(tree, nightMode->label);
+    const bool changedView = (int)leaves().size() == differ && changedNight &&
+                             WindowText(window) == L"Preferences: Changed settings" &&
+                             (TreeView_GetItemState(pageTree, find(pageTree, L"Changed settings"), TVIS_BOLD) & TVIS_BOLD) &&
+                             IsWindowEnabled(GetDlgItem(window, 105));
+    if (changedNight) TreeView_SelectItem(tree, changedNight);
+    if (tree) SendMessageW(tree, WM_KEYDOWN, VK_DELETE, 0);
+    const bool stays = !TweakChanged(*nightMode) && find(tree, nightMode->label) &&
+                       !(TreeView_GetItemState(tree, find(tree, nightMode->label), TVIS_BOLD) & TVIS_BOLD);
+    // Ctrl+Enter is OK from anywhere: GetKeyState reads the thread's key table, which this sets.
+    BYTE keys[256]{};
+    GetKeyboardState(keys);
+    const BYTE control = keys[VK_CONTROL];
+    keys[VK_CONTROL] |= 0x80;
+    SetKeyboardState(keys);
+    if (window) SendMessageW(window, WM_COMMAND, IDOK, 0);
+    keys[VK_CONTROL] = control;
+    SetKeyboardState(keys);
+    Check(changedView && stays && !TweakChanged(*nightMode) && !ProcessWindow(L"CordinalPreferences"),
+          L"Changed settings lists the %d settings that differ from their defaults, one reset there stays listed, "
+          L"no longer bold, and Ctrl+Enter (OK) keeps it", differ);
+    SetTweak(*nightMode, nightOn);
+
+    // ReplayGain's page lists its scans and Cancel scan, which run as from the menu and keep Preferences open.
+    Pump(5000, [] { return !g.rgRunning; });
+    if (!Ready(!g.rgRunning, L"ReplayGain controls have an idle worker")) return;
+    const bool automatic = g.rgAutoScan;
+    g.rgAutoScan = false;
+    const std::wstring a = scratch + L"\\rg-controls-a.wav", b = scratch + L"\\rg-controls-b.wav";
+    if (Ready(WriteTestBytes(a, MakeSineWav(1, 1)) && WriteTestBytes(b, MakeSineWav(1, 1)),
+              L"ReplayGain controls have two available library files")) {
+        for (const auto& path : {a, b}) g_lib[g_lib.Add(path)].flags |= Track::kInLibrary;
+        const auto targets = replaygain::LibraryTracks();
+        const auto active = Active().items, selected = SelectedTracks();
+        open(nullptr);
+        choose(L"ReplayGain");
+        HTREEITEM scans[3] = {find(tree, L"Scan selection"), find(tree, L"Scan playlist"), find(tree, L"Scan library")};
+        HTREEITEM cancel = find(tree, L"Cancel scan");
+        batch.Next(L"ReplayGain Preferences scans the whole library and keeps its actions in step with the worker");
+        Check(scans[0] && scans[1] && scans[2] && cancel, L"ReplayGain Preferences lists selection, playlist and library scans and Cancel scan");
+        MSG action{};
+        auto posted = [&](int command) {
+            const bool got = PeekMessageW(&action, g.hwnd, WM_COMMAND, WM_COMMAND, PM_REMOVE) && LOWORD(action.wParam) == command;
+            if (got) DispatchMessageW(&action);
+            return got;
+        };
+        enter(scans[2]);
+        bool covers = posted(IDM_RG_SCAN_ALL) && g.rgRunning && !g.rgAuto && g.rgRunIds.size() == targets.size();
+        for (TrackId id : targets) covers &= g.rgRunIds.count(id) != 0;
+        Check(covers && Active().items == active && SelectedTracks() == selected,
+              L"Scan library queues every available library track without changing the playlist or selection");
+        SendMessageW(window, WM_TIMER, 1, 0);
+        enter(scans[2]);
+        const bool again = posted(IDM_RG_SCAN_ALL);
+        enter(cancel);
+        const bool cancelled = posted(IDM_RG_CANCEL);
+        Pump(10000, [] { return !g.rgRunning; });
+        Check(!again && cancelled && !g.rgRunning && !g.rgWorker.joinable() && ProcessWindow(L"CordinalPreferences"),
+              L"a running scan can't be started twice, and Cancel scan finishes it without closing Preferences");
+        if (window) DestroyWindow(window);
+    }
+    g.rgAutoScan = automatic;
 }
 
 // True when `menu` or one of its submenus holds command `id`.
@@ -45,6 +335,16 @@ void TestWaveform(const std::wstring& scratch) {
     batch.Next(L"chapters keep the playing title and section navigation while loading works at both edges");
     Check(CurrentChapterText() == L"Chapter 1/1" && ChapterStartAfter(0) == 30,
           L"waveform chapters remain available for the playing title and section navigation");
+    {
+        // The fixture has no artist: its chapter must not trail a separator with nothing before it.
+        const std::wstring savedSub = g.fmtSub;
+        g.fmtSub = L"[%artist%]";
+        Check(PlayingSubtitle(CurrentChapterText()) == L"Chapter 1/1", L"an untagged file's subtitle is just its chapter");
+        g.fmtSub = L"Someone";
+        Check(PlayingSubtitle(CurrentChapterText()) == L"Someone  \x00B7  Chapter 1/1",
+              L"a subtitle with text keeps the separator before the chapter");
+        g.fmtSub = savedSub;
+    }
     g.themeMode = ThemeMode::Dark;
     ApplyTheme();
     g.size = ViewSize::Normal;
@@ -795,14 +1095,14 @@ void TestTweaks(const std::wstring& scratch) {
             if (!strncmp(t.key, "online.covers_", 14)) named = named && wcsstr(t.help, L"Sends ") && wcsstr(t.help, L"artist and title");
             if (!strncmp(t.key, "online.lyrics_", 14)) named = named && wcsstr(t.help, L"Sends the song's artist");
         }
-        for (const char* key : {"online.covers_deezer", "online.covers_musicbrainz", "online.cover_save"})
+        for (const char* key : {"online.covers_deezer", "online.covers_musicbrainz", "online.cover_save", "online.auto_covers"})
             if (const Tweak* t = FindTweak(key)) SetTweak(*t, 1);
         online::Config() = online::Settings{};
         LoadPreferences();
         kept = online::Config().covers[0] && !online::Config().covers[1] && online::Config().covers[2] &&
-               online::Config().coverSave == 1 && online::CoverOrder().size() == 2 &&
-               IniRead(L"Online", L"CoversDeezer", L"") == L"1";
-        for (const char* key : {"online.covers_deezer", "online.covers_musicbrainz", "online.cover_save"})
+               online::Config().coverSave == 1 && online::Config().autoCovers && online::CoverOrder().size() == 2 &&
+               IniRead(L"Online", L"CoversDeezer", L"") == L"1" && IniRead(L"Online", L"AutoCovers", L"") == L"1";
+        for (const char* key : {"online.covers_deezer", "online.covers_musicbrainz", "online.cover_save", "online.auto_covers"})
             if (const Tweak* t = FindTweak(key)) SetTweak(*t, t->def);
         Check(rows >= 8 && off && named && kept && !online::AnyCoverSource(),
               L"online sources default to off, each names what it sends, and choices round-trip settings.ini");
@@ -851,11 +1151,9 @@ void TestTweaks(const std::wstring& scratch) {
     const struct { const char* key; const wchar_t* ini; bool* value; } liveRows[] = {
         {"view.live_fountain", L"LiveFountain", &g.liveFountain},
         {"view.seek_glow", L"SeekGlow", &g.seekGlow},
-        {"view.pause_fade", L"PauseFade", &g.pauseFade},
-        {"view.list_wind", L"ListWind", &g.listWind}
+        {"view.pause_fade", L"PauseFade", &g.pauseFade}
     };
-    const Tweak* wind = FindTweak("view.list_wind");
-    Check(wind && wind->def == 0, L"Wind behind the track list starts off");
+    Check(!FindTweak("view.list_wind"), L"Wind behind the track list has been removed");
     if (const Tweak* fade = FindTweak("view.cover_fade"); fade && fade->type == TweakType::Choice && fade->max == 2) {
         const int saved = g.coverFade;
         SetTweak(*fade, 2);
@@ -867,9 +1165,9 @@ void TestTweaks(const std::wstring& scratch) {
               L"Cover change starts off, offers black and white and colour, and keeps the choice through a reload");
     } else Check(false, L"Preferences includes Cover change with its three choices");
     if (g.list) {
-        // The wind has to show beside narrow columns, where the rows' own drawing never reaches.
-        bool savedWind = g.listWind;
-        g.listWind = true;
+        // Track feel's 2.5D circles have to show beside narrow columns, where the rows' own drawing never reaches.
+        const auto savedFeel = atmosphere::TrackFeelConfig();
+        atmosphere::TrackFeelConfig() = {true, 2};
         HWND header = ListView_GetHeader(g.list);
         std::vector<int> widths;
         for (int i = 0, n = header ? Header_GetItemCount(header) : 0; i < n; ++i) {
@@ -877,7 +1175,7 @@ void TestTweaks(const std::wstring& scratch) {
             ListView_SetColumnWidth(g.list, i, S(16));
         }
         const float loud[3] = {0.2f, 0.1f, 0.05f}, quiet[3] = {0.02f, 0.01f, 0.005f};
-        for (int i = 0; i < 90; ++i) StepListWindForTest(i % 8 ? quiet : loud, 1.0f / 30);
+        for (int i = 0; i < 60; ++i) StepListAtmosphereForTest(i % 8 ? quiet : loud, i % 8 ? 0.25f : 0.85f, 1.0f / 30);
         // Only beside the rows: under the last one the list was already painted by hand.
         int rows = ListView_GetItemCount(g.list);
         RECT last{};
@@ -891,7 +1189,7 @@ void TestTweaks(const std::wstring& scratch) {
         info.bmiHeader = {sizeof(BITMAPINFOHEADER), client.right, -client.bottom, 1, 32, BI_RGB};
         void* pixels = nullptr;
         HBITMAP bitmap = client.right > 0 && client.bottom > 0 ? CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0) : nullptr;
-        size_t windPixels = 0;
+        size_t circlePixels = 0;
         if (bitmap && pixels) {
             HGDIOBJ old = SelectObject(dc, bitmap);
             FillSolid(dc, client, WindowBg());  // a fresh bitmap is black, which a dark theme isn't
@@ -902,18 +1200,18 @@ void TestTweaks(const std::wstring& scratch) {
             LONG from = std::max(0L, ListColumnsRight());
             for (LONG y = rowsTop; y < std::min(rowsEnd, client.bottom); ++y)
                 for (LONG x = from; x < client.right; ++x)
-                    windPixels += (((const uint32_t*)pixels)[y * client.right + x] & 0xFFFFFF) != plain;
+                    circlePixels += (((const uint32_t*)pixels)[y * client.right + x] & 0xFFFFFF) != plain;
             SelectObject(dc, old);
         }
         if (bitmap) DeleteObject(bitmap);
         DeleteDC(dc);
         for (size_t i = 0; i < widths.size(); ++i) ListView_SetColumnWidth(g.list, (int)i, widths[i]);
-        g.listWind = false;
-        ListWindChanged();  // clears the streaks
-        g.listWind = savedWind;
-        batch.Next(L"the track list's wind shows beside narrow columns");
-        Check(rows > 0 && windPixels > 0, L"the track list's wind shows beside the columns (%d rows, %zu pixels)", rows,
-              windPixels);
+        atmosphere::TrackFeelConfig().enabled = false;
+        ListAtmosphereChanged();  // clears the circles
+        atmosphere::TrackFeelConfig() = savedFeel;
+        batch.Next(L"Track feel's 2.5D circles show beside narrow columns");
+        Check(rows > 0 && circlePixels > 0, L"Track feel's 2.5D circles show beside the columns (%d rows, %zu pixels)",
+              rows, circlePixels);
     }
     for (const auto& row : liveRows) {
         const Tweak* live = FindTweak(row.key);
@@ -926,8 +1224,8 @@ void TestTweaks(const std::wstring& scratch) {
         liveSettings.Add(enabled && !*row.value && IniRead(L"Window", row.ini, L"") == L"0", FromUtf8(row.key));
         SetTweak(*live, live->def);
     }
-    batch.Next(L"View preferences save and reload the live fountain, seek bar glow and list wind");
-    Check(liveSettings.Passed(), L"View preferences saves and reloads the live fountain, seek bar glow and list wind%ls",
+    batch.Next(L"View preferences save and reload the live fountain, seek bar glow and pause fade");
+    Check(liveSettings.Passed(), L"View preferences saves and reloads the live fountain, seek bar glow and pause fade%ls",
           liveSettings.failed.c_str());
     if (const Tweak* size = FindTweak("view.band_wave_size")) {
         SetTweak(*size, 3); g.bandWaveSize = 0; LoadPreferences();
@@ -1035,7 +1333,7 @@ void TestTweaks(const std::wstring& scratch) {
     const Tweak* albumColors = FindTweak("view.album_colors");
     const Tweak* albumStrength = FindTweak("view.album_color_strength");
     if (albumColors && albumStrength) {
-        const bool defaults = albumColors->def == (float)AlbumColours::Player && albumStrength->def == 1;
+        const bool albumDefaults = albumColors->def == (float)AlbumColours::Player && albumStrength->def == 1;
         SetTweak(*albumColors, (double)AlbumColours::Interface);
         SetTweak(*albumStrength, 3);
         AlbumColourConfig() = {};
@@ -1064,10 +1362,37 @@ void TestTweaks(const std::wstring& scratch) {
         SetTweak(*albumStrength, 1);
         LoadPreferences();
         Check(apolloStill && lightTurns, L"a new album's colour re-applies Light, but not a theme that keeps its own look");
-        Check(defaults && kept && AlbumColourConfig().mode == AlbumColours::Player && AlbumColourConfig().strength == 1 &&
+        Check(albumDefaults && kept && AlbumColourConfig().mode == AlbumColours::Player && AlbumColourConfig().strength == 1 &&
                   !AlbumPaletteStale() && P().from == nullptr,
               L"album colours and their strength persist both ways, the player's background at Normal by default");
     } else Check(false, L"View preferences includes Album colours and Album colour strength");
+    // Track feel (atmosphere.h) toggle and strength persist under [Window], defaulting to Off / Normal.
+    const Tweak* trackFeel = FindTweak("view.track_feel");
+    const Tweak* trackFeelStrength = FindTweak("view.track_feel_strength");
+    if (trackFeel && trackFeelStrength) {
+        const auto savedFeel = atmosphere::TrackFeelConfig();
+        const bool defaultsOk = trackFeel->def == 0 && trackFeelStrength->def == 1;
+        SetTweak(*trackFeel, 1);
+        SetTweak(*trackFeelStrength, 2);
+        atmosphere::TrackFeelConfig() = {false, 0};
+        LoadPreferences();
+        const bool keptOnRich = atmosphere::TrackFeelConfig().enabled && atmosphere::TrackFeelConfig().strength == 2 &&
+                                atmosphere::TrackFeelConfig().EffectiveStrength() == 3 &&
+                                IniRead(L"Window", L"TrackFeel", L"") == L"1" &&
+                                IniRead(L"Window", L"TrackFeelStrength", L"") == L"2";
+        SetTweak(*trackFeel, 0);
+        SetTweak(*trackFeelStrength, 0);
+        atmosphere::TrackFeelConfig() = {true, 2};
+        LoadPreferences();
+        const bool keptOffSubtle = !atmosphere::TrackFeelConfig().enabled && atmosphere::TrackFeelConfig().strength == 0 &&
+                                   atmosphere::TrackFeelConfig().EffectiveStrength() == 0 &&
+                                   IniRead(L"Window", L"TrackFeel", L"") == L"0" &&
+                                   IniRead(L"Window", L"TrackFeelStrength", L"") == L"0";
+        SetTweak(*trackFeel, savedFeel.enabled ? 1 : 0);
+        SetTweak(*trackFeelStrength, savedFeel.strength);
+        Check(defaultsOk && keptOnRich && keptOffSubtle,
+              L"track feel toggle and strength persist both ways under [Window], defaulting to Off / Normal");
+    } else Check(false, L"View preferences includes Track feel toggle and Track feel strength");
     if (const Tweak* reflection = FindTweak("view.wave_reflection")) {
         // Upper half, Mirrored and Full height, through WaveReflection (the older on/off key, so 0 and 1
         // mean what they always did) and WaveFullHeight beside it.
@@ -1163,9 +1488,55 @@ void TestTweaks(const std::wstring& scratch) {
         cases.Add(many == L"WH-1000XM4 battery 80%  \x2022  Headphones battery 55%  \x2022  " +
                           std::wstring(31, L'x') + L"\x2026 battery 5%", L"many");
         cases.Add(battery::Format({}).empty(), L"none");
+        // The short form lists the same devices without names, for a status bar too narrow for names.
+        cases.Add(battery::FormatLevels({{L"Razer BlackShark V2 Pro", 80}}) == L"80%", L"levels one");
+        cases.Add(battery::FormatLevels({{L"WH-1000XM4", 80}, {L"", 55}, {L"WH-1000XM4", 79}, {L"Speaker", 101},
+                                         {L"Speaker", -1}, {std::wstring(40, L'x'), 5}}) == L"80%, 55%, 5%",
+                  L"levels many");
+        cases.Add(battery::FormatLevels({}).empty(), L"levels none");
         Check(cases.Passed(), L"battery levels in the status bar start on, persist, and format each device once%ls",
               cases.failed.c_str());
     } else Check(false, L"View preferences includes Battery levels in the status bar");
+    {
+        // The playing line in a narrow status bar (status_line.h): the battery drops its name first,
+        // then the chapter title is cut, never below a few letters, so tempo, "ends at" and the level
+        // stay in view. One pixel a character keeps the expected lines exact.
+        const std::wstring dot = L"  \x2022  ";
+        const std::vector<statusline::Piece> line = {
+            {L"", L"Opus | 9:12 / 45:09"},
+            statusline::Chapter(dot, L"Chapter 3/15: The great Hidden pizzeria of the animatronics"),
+            {dot, L"0.9x tempo"},
+            {dot, L"ends at 5:10 AM"},
+            {dot, L"Razer BlackShark V2 Pro battery 80%", L"80%"}};
+        const auto chars = [](const std::wstring& s) { return (double)s.size(); };
+        const std::wstring full = statusline::Join(line);
+        const std::wstring tail = dot + L"0.9x tempo" + dot + L"ends at 5:10 AM" + dot + L"80%";
+        const std::wstring levels = L"Opus | 9:12 / 45:09" + dot + L"Chapter 3/15: The great Hidden pizzeria of the animatronics" + tail;
+        const std::wstring cut = L"Opus | 9:12 / 45:09" + dot + L"Chapter 3/15: The great\x2026" + tail;
+        const std::wstring shortest = L"Opus | 9:12 / 45:09" + dot + L"Chapter 3/15" + tail;
+        testlog::Cases cases;
+        cases.Add(statusline::Fit(line, (double)full.size(), chars) == full, L"room for everything");
+        cases.Add(statusline::Fit(line, (double)levels.size(), chars) == levels, L"battery drops its name first");
+        cases.Add(statusline::Fit(line, (double)cut.size(), chars) == cut, L"chapter title cut to fit");
+        cases.Add(statusline::Fit(line, (double)shortest.size() + 3, chars) == shortest, L"no one-letter title");
+        cases.Add(statusline::Fit(line, 5, chars) == shortest, L"too narrow keeps the shortest");
+        cases.Add(statusline::Chapter(dot, L"Chapter 2/4").narrow.empty(), L"untitled chapter has nothing to cut");
+        // The real draw path: part 0 fits the line to the width it's given with the DC's font, and a
+        // message set over it draws as it is.
+        const std::wstring before = g.statusParts[0];
+        HDC dc = CreateCompatibleDC(nullptr);
+        SIZE size{};
+        GetTextExtentPoint32W(dc, levels.c_str(), (int)levels.size(), &size);
+        SetStatusLine(line);
+        cases.Add(StatusPartText(0, dc, 100000) == full, L"wide window shows names");
+        cases.Add(StatusPartText(0, dc, size.cx) == levels, L"narrow window shows the level");
+        SetStatusPart(0, L"A message");
+        cases.Add(StatusPartText(0, dc, 1) == L"A message", L"message keeps its text");
+        SetStatusLine({{L"", before}});
+        DeleteDC(dc);
+        Check(cases.Passed(), L"a narrow status bar shortens the battery and chapter so the details stay%ls",
+              cases.failed.c_str());
+    }
     {
         // The rows for features that had no registry entry: layout parts and the two library sizes
         // apply to the session at once (startup defaults approves them), while speed, Apollo's
@@ -1334,123 +1705,7 @@ void TestTweaks(const std::wstring& scratch) {
     Check(serviceUi, L"Scrobbling setup exposes all three services and switches between token and browser authentication");
     if (scrobbling) DestroyWindow(scrobbling);
 
-    int effects = 0;
-    for (const Tweak& t : Tweaks()) effects += TweakShown(t) && !strncmp(t.key, "effects.", 8);
-    const int night = (int)(FindTweak("effects.night_mode") - Tweaks().data());
-    ShowPreferences("effects.night_mode");
-    HWND window = ProcessWindow(L"CordinalPreferences");
-    HWND sheet = window ? FindWindowExW(window, nullptr, L"CordinalPrefSheet", nullptr) : nullptr;
-    HWND search = window ? FindWindowExW(window, nullptr, WC_EDITW, nullptr) : nullptr;
-    HWND pages = window ? FindWindowExW(window, nullptr, WC_LISTBOXW, nullptr) : nullptr;
-    auto choosePage = [&](int page) {
-        SendMessageW(pages, LB_SETCURSEL, page, 0);
-        SendMessageW(window, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(pages), LBN_SELCHANGE), (LPARAM)pages);
-    };
-    // The sheet holds one control per setting shown, numbered from 1000 by its place in the registry,
-    // with its reset at 3000 on; headings are static text.
-    auto settingsShown = [&] {
-        int n = 0;
-        for (HWND c = sheet ? GetWindow(sheet, GW_CHILD) : nullptr; c; c = GetWindow(c, GW_HWNDNEXT))
-            n += GetDlgCtrlID(c) >= 1000 && GetDlgCtrlID(c) < 1000 + (int)Tweaks().size();
-        return n;
-    };
-    auto hasText = [&](const wchar_t* text) {
-        for (HWND c = sheet ? GetWindow(sheet, GW_CHILD) : nullptr; c; c = GetWindow(c, GW_HWNDNEXT))
-            if (WindowText(c) == text) return true;
-        return false;
-    };
-    // Rows out of view get their windows a few at a time after the window shows (app_tweaks.cpp).
-    auto filled = [&](int n) {
-        Pump(5000, [&] { return settingsShown() == n; });
-        return settingsShown() == n;
-    };
-    batch.Next(L"Preferences opens on the asked setting, lists every tweak and searches across all pages");
-    Check(sheet && pages && filled(effects) && GetFocus() && GetDlgCtrlID(GetFocus()) == 1000 + night &&
-              hasText(L"Volume shaping") && hasText(L"Bitcrush"),
-          L"Preferences opens on the asked-for setting's page, under its headings, with that setting's control focused");
-    HWND nightSwitch = sheet ? GetDlgItem(sheet, 1000 + night) : nullptr, nightReset = sheet ? GetDlgItem(sheet, 3000 + night) : nullptr;
-    const bool nightBefore = g.nightMode;
-    if (nightSwitch) SendMessageW(nightSwitch, BM_CLICK, 0, 0);
-    const bool flipped = g.nightMode != nightBefore && IsWindowVisible(nightReset) == (g.nightMode != false);
-    if (nightReset && IsWindowVisible(nightReset)) SendMessageW(nightReset, BM_CLICK, 0, 0);
-    Check(flipped && !g.nightMode && !IsWindowVisible(nightReset),
-          L"a setting's switch changes it at once and shows its reset, which puts the default back and hides again");
-    if (pages) choosePage(0);
-    const auto shownTweaks = std::count_if(Tweaks().begin(), Tweaks().end(), TweakShown);
-    const int atOnce = settingsShown();
-    Check(atOnce > 0 && atOnce < (int)shownTweaks,
-          L"All settings makes the rows in view at once (%d of %d) and leaves the rest for later", atOnce,
-          (int)shownTweaks);
-    Check(filled((int)shownTweaks) && hasText(L"Playback") && hasText(L"Online"),
-          L"All settings lists every tweak this build has, under each page's name");
-    if (pages) choosePage(1);
-    if (search) SetWindowTextW(search, L"night");
-    Check(settingsShown() == 1 && SendMessageW(pages, LB_GETCURSEL, 0, 0) == 0,
-          L"a search from any page covers every page");
-    if (search) SetWindowTextW(search, L"");
-    Pump(5000, [] { return !g.rgRunning; });
-    if (Ready(window && pages && !g.rgRunning, L"ReplayGain controls have an idle worker and an open Preferences window")) {
-        const bool automatic = g.rgAutoScan;
-        g.rgAutoScan = false;
-        const std::wstring a = scratch + L"\\rg-controls-a.wav", b = scratch + L"\\rg-controls-b.wav";
-        if (Ready(WriteTestBytes(a, MakeSineWav(1, 1)) && WriteTestBytes(b, MakeSineWav(1, 1)),
-                  L"ReplayGain controls have two available library files")) {
-            for (const auto& path : {a, b}) g_lib[g_lib.Add(path)].flags |= Track::kInLibrary;
-            const auto targets = replaygain::LibraryTracks();
-            const auto active = Active().items, selected = SelectedTracks();
-            choosePage(3);
-            HWND scans[3] = {GetDlgItem(window, 110), GetDlgItem(window, 111), GetDlgItem(window, 112)};
-            HWND cancel = GetDlgItem(window, 113);
-            batch.Next(L"ReplayGain Preferences scans the whole library and keeps its controls in step with the worker");
-            Check(IsWindowVisible(scans[0]) && IsWindowVisible(scans[1]) && IsWindowVisible(scans[2]) &&
-                  IsWindowEnabled(scans[2]) && !IsWindowVisible(cancel),
-                  L"ReplayGain Preferences exposes selection, playlist and library scans with cancellation hidden while idle");
-            SendMessageW(scans[2], BM_CLICK, 0, 0);
-            MSG action{};
-            bool posted = PeekMessageW(&action, g.hwnd, WM_COMMAND, WM_COMMAND, PM_REMOVE) &&
-                          LOWORD(action.wParam) == IDM_RG_SCAN_ALL;
-            if (posted) DispatchMessageW(&action);
-            bool covers = posted && g.rgRunning && !g.rgAuto && g.rgRunIds.size() == targets.size();
-            for (TrackId id : targets) covers &= g.rgRunIds.count(id) != 0;
-            Check(covers && Active().items == active && SelectedTracks() == selected,
-                  L"the real Scan library button queues every available library track without changing the playlist or selection");
-            SendMessageW(window, WM_TIMER, 1, 0);
-            Check(!IsWindowEnabled(scans[0]) && !IsWindowEnabled(scans[1]) && !IsWindowEnabled(scans[2]) &&
-                  IsWindowVisible(cancel) && IsWindowEnabled(cancel),
-                  L"a manual scan disables duplicate starts and exposes Cancel scan while Preferences stays open");
-            RECT originalBounds;
-            GetWindowRect(window, &originalBounds);
-            bool fits = true;
-            const UINT dpi = g.dpi;
-            for (UINT scale : {dpi, dpi * 2}) {
-                g.dpi = scale;
-                SetWindowPos(window, nullptr, 0, 0, S(700), S(520), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-                RECT client;
-                GetClientRect(window, &client);
-                int right = 0;
-                for (HWND button : {scans[0], scans[1], scans[2], cancel}) {
-                    RECT r;
-                    GetWindowRect(button, &r);
-                    MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&r), 2);
-                    fits &= r.left >= right && r.right <= client.right && r.top >= 0 && r.bottom <= client.bottom;
-                    right = r.right;
-                }
-            }
-            g.dpi = dpi;
-            SetWindowPos(window, nullptr, 0, 0, originalBounds.right - originalBounds.left,
-                         originalBounds.bottom - originalBounds.top,
-                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-            Check(fits, L"ReplayGain scan and cancel buttons fit the minimum window at normal and double scaling");
-            SendMessageW(cancel, BM_CLICK, 0, 0);
-            if (PeekMessageW(&action, g.hwnd, WM_COMMAND, WM_COMMAND, PM_REMOVE)) DispatchMessageW(&action);
-            Pump(10000, [] { return !g.rgRunning; });
-            SendMessageW(window, WM_TIMER, 1, 0);
-            Check(!g.rgRunning && !g.rgWorker.joinable() && !IsWindowVisible(cancel) && IsWindowEnabled(scans[2]),
-                  L"Cancel scan finishes the worker and restores the scan buttons without closing Preferences");
-        }
-        g.rgAutoScan = automatic;
-    }
-    if (window) DestroyWindow(window);
+    TestPreferencesWindow(batch, scratch);
 
     std::vector<std::wstring> texts = {L"Display mode", L"Play / Pause Playback", L"Repeat playlist Playback",
                                        L"Remove Edit"};
@@ -1596,9 +1851,12 @@ void TestThemes() {
         return CoverHue(px.data(), px.size() / 4, false);
     };
     double red = cover({0xC02020, 0x101010, 0x101010}), blue = cover({0x2040D0, 0x3050E0, 0xD0D0D0}), gray = cover({0x808080, 0x202020});
-    batch.Next(L"a cover's hue is its vivid pixels' and a gray cover has none");
-    Check(red >= 0 && (red < 10 || red > 350) && blue > 220 && blue < 235 && gray < 0,
-          L"a cover's hue is its vivid pixels' (red %.0f, blue %.0f) and a gray cover has none (%.0f)", red, blue, gray);
+    double black = cover({0x080808, 0x080808, 0x080808, 0xF0F0F0}), white = cover({0xF8F8F8, 0xF8F8F8, 0xF8F8F8, 0x101010});
+    batch.Next(L"a cover's hue is its vivid pixels', black/white monochrome covers are detected, and a gray cover has none");
+    Check(red >= 0 && (red < 10 || red > 350) && blue > 220 && blue < 235 && gray < 0 &&
+              IsBlackCover(black) && IsWhiteCover(white),
+          L"a cover's hue is its vivid pixels' (red %.0f, blue %.0f), black (%.0f) and white (%.0f) are detected, and a gray cover has none (%.0f)",
+          red, blue, black, white, gray);
     bool legible = true, tinted = true;
     for (const Palette* p : {&LightPalette(), &DarkPalette()}) {
         for (double hue = 0; hue < 360; hue += 15) {
@@ -1666,13 +1924,178 @@ void TestThemes() {
         }
         Palette unused = foobar;
         const bool refused = !AlbumPalette(foobar, 0, unused) && !AlbumPalette(DarkPalette(), -1, unused) &&
+                             !AlbumPalette(foobar, kCoverBlack, unused) && !AlbumPalette(foobar, kCoverWhite, unused) &&
                              unused.bg == foobar.bg;
+        // Black and white covers turn the whole interface and player surfaces cleanly at every strength.
+        bool bwOk = true;
+        for (const Palette* p : {&LightPalette(), &DarkPalette()}) {
+            for (double achromatic : {kCoverBlack, kCoverWhite}) {
+                for (int strength = 0; strength < kAlbumStrengths; ++strength) {
+                    AlbumColourConfig() = {AlbumColours::Interface, strength};
+                    Palette album = *p;
+                    const bool neutralAccent =
+                        AlbumPalette(*p, achromatic, album) && PaletteLegibility(album).empty() && album.from == p &&
+                        album.bg != p->bg && album.select != p->select && album.accent != p->accent &&
+                        ((album.accent >> 16 & 255) == (album.accent >> 8 & 255)) &&
+                        ((album.accent >> 8 & 255) == (album.accent & 255));
+                    bwOk = bwOk && neutralAccent;
+                    for (Rgb s : {PlayerSurface(album, achromatic), AlbumPanelSurface(album, achromatic), RowStripe(album)})
+                        bwOk = bwOk && Contrast(album.text, s) >= 7 && Contrast(album.sub, s) >= 4.5;
+                }
+                AlbumColourConfig() = {AlbumColours::Player, 0};
+                const int subtle = apart(PlayerSurface(*p, achromatic), PlayerSurface(*p, -1));
+                AlbumColourConfig() = {AlbumColours::Player, 3};
+                const Rgb boldSurf = PlayerSurface(*p, achromatic);
+                bwOk = bwOk && subtle > 0 && apart(boldSurf, PlayerSurface(*p, -1)) > subtle &&
+                       Contrast(p->text, boldSurf) >= 7 && Contrast(p->sub, boldSurf) >= 4.5 &&
+                       Contrast(p->accent, boldSurf) >= 3;
+            }
+        }
+        AlbumColourConfig() = {AlbumColours::Interface, 3};
+        Palette darkBlack = DarkPalette(), darkWhite = DarkPalette(), lightWhite = LightPalette();
+        bwOk = bwOk && AlbumPalette(DarkPalette(), kCoverBlack, darkBlack) && darkBlack.bg == 0x000000 &&
+               AlbumPalette(DarkPalette(), kCoverWhite, darkWhite) && darkWhite.accent == 0xFFFFFF &&
+               AlbumPalette(LightPalette(), kCoverWhite, lightWhite) && lightWhite.bg == 0xFFFFFF;
         AlbumColourConfig() = saved;
         batch.Next(L"album colours: off, stronger or across the whole interface, Light and Dark stay legible");
-        Check(off && scaled && whole && readable && refused,
+        Check(off && scaled && whole && readable && refused && bwOk,
               L"album colours: off (%d), stronger (%d) or across the whole interface (%d), Light and Dark stay legible (%d), "
-              L"other themes keep theirs (%d)",
-              off, scaled, whole, readable, refused);
+              L"other themes keep theirs (%d), black/white covers (%d)",
+              off, scaled, whole, readable, refused, bwOk);
+    }
+    // Track atmosphere (atmosphere.h): all six feelings classify cleanly from peaks and art, stay
+    // legible on Light and Dark alone or stacked on AlbumPalette, tint glows and rims, and fade their
+    // cover aura cleanly to the exact background at the outer border.
+    {
+        auto makePeaks = [](uint8_t bass, uint8_t mid, uint8_t treble, uint8_t rms, uint8_t peak, uint8_t swing) {
+            Peaks p{};
+            for (int i = 0; i < kPeakBuckets; ++i) {
+                int delta = (i % 2 ? (int)swing : -(int)swing);
+                p.mood[kMoodBass][i] = bass;
+                p.mood[kMoodMid][i] = mid;
+                p.mood[kMoodTreble][i] = treble;
+                p.rms[i] = (uint8_t)std::clamp((int)rms + delta, 10, 255);
+                p.v[i] = (uint8_t)std::clamp((int)peak + delta, (int)p.rms[i], 255);
+            }
+            return p;
+        };
+        auto makeArt = [](uint8_t r, uint8_t gr, uint8_t b) {
+            std::vector<uint8_t> px(64 * 64 * 4);
+            for (size_t i = 0; i < 64 * 64; ++i) {
+                px[i * 4 + 0] = r;
+                px[i * 4 + 1] = gr;
+                px[i * 4 + 2] = b;
+                px[i * 4 + 3] = 255;
+            }
+            return atmosphere::AnalyzeArt(px.data(), 64 * 64, false);
+        };
+        const auto warmFeel = atmosphere::Evaluate(atmosphere::AnalyzePeaks(makePeaks(160, 185, 55, 115, 130, 8)), makeArt(220, 120, 48));
+        const auto coolFeel = atmosphere::Evaluate(atmosphere::AnalyzePeaks(makePeaks(65, 165, 155, 100, 120, 10)), makeArt(56, 175, 225));
+        const auto darkFeel = atmosphere::Evaluate(atmosphere::AnalyzePeaks(makePeaks(220, 85, 35, 125, 165, 45)), makeArt(18, 16, 26));
+        const auto brightFeel = atmosphere::Evaluate(atmosphere::AnalyzePeaks(makePeaks(55, 130, 220, 165, 195, 14)), makeArt(245, 232, 175));
+        const auto dreamyFeel = atmosphere::Evaluate(atmosphere::AnalyzePeaks(makePeaks(75, 210, 75, 58, 68, 4)), makeArt(172, 140, 205));
+        const auto electricFeel = atmosphere::Evaluate(atmosphere::AnalyzePeaks(makePeaks(205, 80, 205, 205, 252, 24)), makeArt(245, 42, 160));
+        const bool kindsOk = warmFeel.kind == atmosphere::FeelKind::Warm && coolFeel.kind == atmosphere::FeelKind::Cool &&
+                             darkFeel.kind == atmosphere::FeelKind::Dark && brightFeel.kind == atmosphere::FeelKind::Bright &&
+                             dreamyFeel.kind == atmosphere::FeelKind::Dreamy && electricFeel.kind == atmosphere::FeelKind::Electric;
+        const auto audioOnly = atmosphere::Evaluate(atmosphere::AnalyzePeaks(makePeaks(215, 80, 30, 130, 170, 40)), {});
+        const auto artOnly = atmosphere::Evaluate({}, makeArt(240, 140, 40));
+        float liveBands[32 * kMoodBands]{};
+        uint8_t livePeaks[32]{};
+        for (int i = 0; i < 32; ++i) {
+            liveBands[i * kMoodBands + kMoodBass] = 0.002f;
+            liveBands[i * kMoodBands + kMoodMid] = 0.02f;
+            liveBands[i * kMoodBands + kMoodTreble] = 0.25f;
+            livePeaks[i] = 180;
+        }
+        const auto liveFeel = atmosphere::Evaluate(atmosphere::AnalyzeLive(liveBands, livePeaks, 32), {});
+        const bool fallbacksOk = audioOnly.kind == atmosphere::FeelKind::Dark &&
+                                 artOnly.kind == atmosphere::FeelKind::Warm &&
+                                 liveFeel.kind == atmosphere::FeelKind::Bright;
+        const atmosphere::TrackFeel allFeels[] = {warmFeel, coolFeel, darkFeel, brightFeel, dreamyFeel, electricFeel};
+        bool palettesOk = true, glowOk = true, auraOk = true, fieldOk = true;
+        const float activeBands[3] = {0.06f, 0.08f, 0.05f};
+        for (const Palette* base : {&LightPalette(), &DarkPalette()}) {
+            Palette albumBase = *base;
+            AlbumPalette(*base, 12.0, albumBase);
+            for (const auto& f : allFeels) {
+                for (int s = 1; s < atmosphere::kStrengths; ++s) {
+                    Palette turned = *base, stacked = albumBase;
+                    palettesOk = palettesOk && atmosphere::FeelPalette(*base, f, s, turned) &&
+                                 PaletteLegibility(turned).empty() && turned.bg != base->bg &&
+                                 atmosphere::FeelPalette(albumBase, f, s, stacked) && PaletteLegibility(stacked).empty();
+                    const Rgb surf = atmosphere::FeelPlayerSurface(*base, base->surface, f, s);
+                    palettesOk = palettesOk && Contrast(base->text, surf) >= 7.0 && Contrast(base->sub, surf) >= 4.5 &&
+                                 Contrast(base->accent, surf) >= 3.0;
+                }
+                glowOk = glowOk && atmosphere::FeelWaveGlow(0x808080, f, 2, 0.5f, 0.6f) != 0x808080 &&
+                         atmosphere::FeelWaveGlow(0x808080, f, 0, 0.5f, 0.6f) == 0x808080 &&
+                         atmosphere::FeelCoverRim(*base, f, 2, 0.5f) != atmosphere::FeelCoverRim(*base, {}, 2, 0.5f);
+            }
+        }
+        Palette foobarOut = foobar;
+        palettesOk = palettesOk && !atmosphere::FeelPalette(foobar, warmFeel, 2, foobarOut) &&
+                     !atmosphere::FeelPalette(DarkPalette(), warmFeel, 0, foobarOut);
+        std::vector<uint32_t> auraPx(80 * 80, 0);
+        const Rgb bg = 0x18181D;
+        for (const auto& f : allFeels) {
+            atmosphere::RenderCoverAura(auraPx.data(), 80, 80, 20, 20, 40, 40, bg, true, f, 2, 1.0f, 0.5f, true);
+            auraOk = auraOk && (auraPx[0] & 0xFFFFFFu) == bg && (auraPx[79] & 0xFFFFFFu) == bg &&
+                     (auraPx[79 * 80] & 0xFFFFFFu) == bg && (auraPx[79 * 80 + 79] & 0xFFFFFFu) == bg &&
+                     (auraPx[40 * 80 + 18] & 0xFFFFFFu) != bg;
+            atmosphere::OrbField field(42);
+            field.Step(f, activeBands, 0.5f, true, 1.0f / 60.0f);
+            bool zeroPop = true;
+            for (const auto& o : field.Orbs())
+                if (o.active && atmosphere::OrbField::OrbAlpha(o) > 0.05f) zeroPop = false;
+            for (int i = 0; i < 120; ++i) field.Step(f, activeBands, i % 12 == 0 ? 0.85f : 0.2f, true, 1.0f / 60.0f);
+            field.SetPointer(0.55f, 0.50f, true);
+            field.NudgeScroll(0.06f);
+            size_t order[atmosphere::OrbField::kMaxOrbs];
+            const size_t n = field.SortedOrder(order);
+            bool sorted = n >= 6;
+            bool hasLarge = false, hasSmall = false, hasSpinner = false;
+            float spinBefore = 0.0f;
+            size_t spinIdx = atmosphere::OrbField::kMaxOrbs;
+            for (size_t i = 0; i < n; ++i) {
+                const auto& cur = field.Orbs()[order[i]];
+                if (cur.tier == 0) hasLarge = true;
+                if (cur.tier == 2) hasSmall = true;
+                if (cur.spinner && spinIdx == atmosphere::OrbField::kMaxOrbs) {
+                    hasSpinner = true;
+                    spinIdx = order[i];
+                    spinBefore = cur.angle;
+                }
+                if (i > 0) {
+                    const auto& prev = field.Orbs()[order[i - 1]];
+                    if (prev.z > cur.z || (prev.z == cur.z && prev.serial >= cur.serial)) sorted = false;
+                }
+            }
+            for (int i = 0; i < 15; ++i) field.Step(f, activeBands, 0.4f, true, 1.0f / 60.0f);
+            const bool spinnerMoved = hasSpinner && std::abs(field.Orbs()[spinIdx].angle - spinBefore) > 0.02f;
+            const Rgb rowGlow = atmosphere::FeelPlayingRowBg(DarkPalette().bg, f, 2, true, 0.2f, 0.5f);
+            fieldOk = fieldOk && zeroPop && field.Active() && field.Beat() > 0.1f && field.Primary() != kNoRgb && sorted &&
+                      hasLarge && hasSmall && spinnerMoved && rowGlow != DarkPalette().bg &&
+                      Contrast(DarkPalette().text, rowGlow) >= 7.0 &&
+                      atmosphere::FeelPlayingRowBg(DarkPalette().bg, f, 0, true, 0.2f, 0.5f) == DarkPalette().bg;
+            for (int i = 0; i < 600 && field.Active(); ++i) field.Step(f, activeBands, 0.0f, false, 0.05f);
+            fieldOk = fieldOk && !field.Active();
+        }
+        atmosphere::FeelSmoother smoother;
+        smoother.SetTarget(warmFeel, 0.0, false);
+        smoother.SetTarget(coolFeel, 1.0, true);
+        const bool midStep = smoother.Step(1.2) && smoother.Current().primary != warmFeel.primary &&
+                             smoother.Current().primary != coolFeel.primary;
+        const bool endStep = !smoother.Step(2.0) && smoother.Current() == coolFeel;
+        smoother.SetTarget(warmFeel, 2.0, true);
+        smoother.Clear();
+        const bool clearOk = !smoother.Transitioning() && !smoother.Current().Active() && !smoother.Target().Active();
+        atmosphere::RenderCoverAura(auraPx.data(), 0, 80, 0, 0, 40, 40, bg, true, warmFeel, 2, 1.0f, 0.5f, true);
+        atmosphere::RenderCoverAura(auraPx.data(), -4, 80, 0, 0, 40, 40, bg, true, warmFeel, 2, 1.0f, 0.5f, true);
+        batch.Next(L"track feel: all six feelings classify, stay legible, tint glow, and drive 2.5D beat circles");
+        Check(kindsOk && fallbacksOk && palettesOk && glowOk && auraOk && midStep && endStep && clearOk && fieldOk,
+              L"track feel: kinds (%d), fallbacks (%d), palettes (%d), glow (%d), aura (%d), smoother (%d/%d/%d), field (%d)",
+              kindsOk, fallbacksOk, palettesOk, glowOk, auraOk, midStep, endStep, clearOk, fieldOk);
     }
     batch.Next(L"a release offers Light, Dark, Apollo and the system theme; a saved theme it lacks opens as Light or Dark");
     bool offered = true;
@@ -1682,6 +2105,56 @@ void TestThemes() {
         offered = offered && (kExtraThemes ? AvailableTheme(t) == t
                                            : !ThemeAvailable(t) && AvailableTheme(t) == (ThemeInfo(t).palette->dark ? ThemeMode::Dark : ThemeMode::Light));
     Check(offered, L"a release offers Light, Dark, Apollo and the system theme; a saved theme it lacks opens as Light or Dark");
+
+    // Secret Grey Door (Fun == 66): only manifests on the 1-in-10 hallway roll (or whisper) when
+    // Fun == 66, draws distinct closed/open door and calm/startled Mystery Man frames, synthesizes
+    // bounded stereo audio, opens/closes cleanly over the main window, and consumes Fun on exit.
+    {
+        const int savedFun = mystery::FunValue();
+        mystery::LoadFun(66, 1);
+        const bool kept66 = mystery::FunValue() == 66 && !mystery::DoorVisible();
+        mystery::LoadFun(0, 12345);
+        const bool rolled = mystery::FunValue() >= 1 && mystery::FunValue() <= 100;
+        mystery::SetFunForTest(42);
+        const bool blocked = !mystery::OnHallwayStep(0) && !mystery::DoorVisible() && !mystery::OnSearchWhisper("entry 17");
+        mystery::SetFunForTest(66);
+        const bool miss = !mystery::OnHallwayStep(3) && !mystery::DoorVisible();
+        const bool hit = mystery::OnHallwayStep(20) && mystery::DoorVisible();
+        const bool vanishedOnStep = mystery::OnHallwayStep(7) && !mystery::DoorVisible();
+        const bool whispered = mystery::OnSearchWhisper("entry 17") && mystery::DoorVisible();
+        const bool sprites = mystery::DoorPixel(18, 20, false) != 0xFFFFFF && mystery::DoorPixel(18, 20, true) == 0xFFFFFF &&
+                             mystery::ManPixel(12, 8, false) != mystery::ManPixel(12, 8, true) &&
+                             mystery::GlyphPixel('G', 0, 2) && mystery::CrypticPixel(0, 2, 0);
+        auto clipOk = [](const std::vector<float>& c) {
+            if (c.size() < 200 || (c.size() & 1)) return false;
+            float peak = 0;
+            for (float s : c) {
+                if (!std::isfinite(s) || std::fabs(s) > 1.0f) return false;
+                peak = std::max(peak, std::fabs(s));
+            }
+            return peak > 0.05f;
+        };
+        const bool audioOk = clipOk(mystery::RenderHallwayDroneClip(24000)) &&
+                             clipOk(mystery::RenderDoorOpenClip(24000)) &&
+                             clipOk(mystery::RenderGasterThemeClip(24000)) &&
+                             clipOk(mystery::RenderVanishClip(24000));
+        bool overlayOk = true;
+        if (g.hwnd && g.size == ViewSize::Normal) {
+            ShowMysteryOverlay();
+            overlayOk = MysteryOverlayOpen();
+            CloseMysteryOverlay();
+            overlayOk = overlayOk && !MysteryOverlayOpen();
+        }
+        mystery::ConsumeEncounter(777);
+        const bool consumed = mystery::FunValue() != 66 && !mystery::DoorVisible() && mystery::Encountered();
+        mystery::SetFunForTest(savedFun);
+        mystery::HideDoor();
+        batch.Next(L"the secret Grey Door only opens at Fun 66, synthesizes audio, and consumes Fun on exit");
+        Check(kept66 && rolled && blocked && miss && hit && vanishedOnStep && whispered && sprites && audioOk &&
+                  overlayOk && consumed,
+              L"secret Grey Door: fun66=%d roll=%d blocked=%d miss=%d hit=%d step=%d whisper=%d sprites=%d audio=%d overlay=%d consumed=%d",
+              kept66, rolled, blocked, miss, hit, vanishedOnStep, whispered, sprites, audioOk, overlayOk, consumed);
+    }
 
     const ThemeMode original = g.themeMode;
     auto face = [] {

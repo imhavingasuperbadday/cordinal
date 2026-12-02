@@ -3,6 +3,7 @@
 // Every stored index into g.playlists (active, playing, shuffle, resume, token lookups) is kept
 // consistent here whenever the vector changes.
 #include "app.h"
+#include "app_mystery.h"
 
 namespace app {
 
@@ -69,7 +70,7 @@ void RefreshTabs() {
     while (TabCtrl_GetItemCount(g.tabs) > count) TabCtrl_DeleteItem(g.tabs, TabCtrl_GetItemCount(g.tabs) - 1);
     for (int tab = 0; tab < count; ++tab) {
         const Playlist& pl = g.playlists[g.tabSlots[tab]];
-        std::wstring name = (pl.kind == PlaylistKind::Auto ? L"\x26A1 " : L"") + pl.name;
+        std::wstring name = (pl.kind == PlaylistKind::Auto ? L"\x25C7 " : L"") + pl.name;
         if (IsAutoTab(tab)) name += L" \x25BE";
         if (g.layout.tabCounts) name += L" (" + std::to_wstring(pl.items.size()) + L")";
         TCITEMW item{};
@@ -78,8 +79,8 @@ void RefreshTabs() {
         if (tab < TabCtrl_GetItemCount(g.tabs)) TabCtrl_SetItem(g.tabs, tab, &item);
         else TabCtrl_InsertItem(g.tabs, tab, &item);
     }
-    TabCtrl_SetCurSel(g.tabs, RadioActive() ? -1 : TabOfPlaylistIndex(g.active));
-    if (!RadioActive()) TabCtrl_SetCurFocus(g.tabs, TabOfPlaylistIndex(g.active));
+    TabCtrl_SetCurSel(g.tabs, (RadioActive() || OnlineBrowseActive()) ? -1 : TabOfPlaylistIndex(g.active));
+    if (!RadioActive() && !OnlineBrowseActive()) TabCtrl_SetCurFocus(g.tabs, TabOfPlaylistIndex(g.active));
     SendMessageW(g.tabs, WM_SETREDRAW, TRUE, 0);
     FitTabs();
 }
@@ -87,6 +88,10 @@ void RefreshTabs() {
 void UpdateSearchCue() {
     if (!g.search || g.playlists.empty()) return;
     if (RadioActive()) { SendMessageW(g.search, EM_SETCUEBANNER, TRUE, (LPARAM)L"Name, call sign or FM/AM number"); return; }
+    if (OnlineBrowseActive()) {
+        SendMessageW(g.search, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search songs, genres or decades (e.g. 80s rock)");
+        return;
+    }
     const Playlist& pl = Active();
     std::wstring cue = (pl.kind == PlaylistKind::Library ? L"Search library" : L"Search " + pl.name) + L" (Ctrl+F)";
     SendMessageW(g.search, EM_SETCUEBANNER, TRUE, (LPARAM)cue.c_str());
@@ -144,12 +149,14 @@ void RestorePosition(const PlaylistPosition& position) {
 // change is not treated as typing.
 void ActivatePlaylist(int index) {
     if (index < 0 || index >= (int)g.playlists.size()) return;
-    bool wasRadio = RadioActive();
+    bool wasSpecial = RadioActive() || OnlineBrowseActive();
     LeaveRadio();
+    LeaveOnlineBrowse();
     EndRename(true);
     FlushSearch();
     bool contentFocused = GetFocus() == g.list || GetFocus() == g.libView;
-    if (index != g.active && !wasRadio) Active().position = RememberPosition();
+    const bool switched = index != g.active;
+    if (switched && !wasSpecial) Active().position = RememberPosition();
     g.active = index;
     // Another auto-playlist renames the shared tab; any other playlist only moves the selection.
     if (g.playlists[index].kind == PlaylistKind::Auto && g.playlists[index].identity != g.autoTabShown) RefreshTabs();
@@ -159,17 +166,16 @@ void ActivatePlaylist(int index) {
     g.sortColumn = pl.sortColumn;
     g.sortAscending = pl.sortAscending;
     SetSortArrow(g.sortColumn, g.sortAscending);
-    g.filter = pl.position.search;
     g.restoringView = true;
     SetTextIfChanged(g.search, g.filter);
     g.restoringView = false;
     ClearSelection();
     RebuildView();
-    OnlineSearchQueryChanged(g.filter);
     InvalidateRect(g.tabs, nullptr, TRUE);
     Layout();  // the Library tab has its own browser and view buttons
     RestorePosition(pl.position);
     if (contentFocused) SetFocus(CanvasActive() ? g.libView : g.list);
+    if (switched) OnMysteryHallwayStep();
 }
 
 std::wstring UniquePlaylistName(const std::wstring& base) {

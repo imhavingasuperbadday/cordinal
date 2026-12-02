@@ -134,6 +134,7 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
         if (WebDialogMessage(&msg)) continue;
         if (TagEditorDialogMessage(&msg)) continue;
         if (AlbumMakerDialogMessage(&msg)) continue;
+        if (TagParseDialogMessage(&msg)) continue;
         if (AlbumTaggerDialogMessage(&msg)) continue;
         if (DuplicatesDialogMessage(&msg)) continue;
         if (LintDialogMessage(&msg)) continue;

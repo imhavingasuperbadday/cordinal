@@ -729,9 +729,11 @@ bool SubmitTagWrites(const std::vector<std::pair<TrackId, TagEdit>>& items, bool
         return false;
     }
     WriteJob job{{}, {}, announce, undoable ? TagUndoDir() : std::wstring(), std::move(journalAfter)};
+    std::vector<TrackId> coverTracks;
     size_t deferred = 0, unsupported = 0;
     bool cueSkipped = false;
     for (const auto& [id, edit] : items) {
+        if (edit.cover && !edit.cover->empty()) coverTracks.push_back(id);
         std::wstring path = g_lib.Path(id);
         if (IsSubtrack(path)) {
             cueSkipped = true;
@@ -760,6 +762,7 @@ bool SubmitTagWrites(const std::vector<std::pair<TrackId, TagEdit>>& items, bool
         skipped += std::to_wstring(deferred) + L" playing file(s) will be updated when playback moves on.";
     }
     if (!skipped.empty()) ShowMessage(skipped);
+    ClearAutoCoverMissFor(coverTracks);
     if (job.files.empty()) return true;
     if (g_writer.joinable()) g_writer.join();
     g_writeDone = 0;

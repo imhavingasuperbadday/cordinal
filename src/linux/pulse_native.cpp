@@ -756,7 +756,10 @@ private:
         auto lastLatency = std::chrono::steady_clock::now() - std::chrono::seconds(1);
         while (!quit_) {
             pollfd fds[2] = {{conn_.Fd(), POLLIN, 0}, {wakeFd_, POLLIN, 0}};
-            int n = poll(fds, 2, 20);
+            // The 20 ms tick asks for the latency the clock and visualizers follow. A corked stream
+            // (paused) plays nothing, so it sleeps until the server or the player has something:
+            // waking 50 times a second for nothing kept a laptop's CPU, and the server's, awake.
+            int n = poll(fds, 2, activeSent_ ? 20 : -1);
             if (n < 0 && errno != EINTR) break;
             if (quit_) break;
             if (fds[1].revents & POLLIN) {
@@ -783,7 +786,7 @@ private:
                 if (upmixer_) upmixer_->Reset();
             }
             auto now = std::chrono::steady_clock::now();
-            if (latencyTag_ == kInvalid && now - lastLatency > std::chrono::milliseconds(20)) {
+            if (activeSent_ && latencyTag_ == kInvalid && now - lastLatency > std::chrono::milliseconds(20)) {
                 lastLatency = now;
                 timeval tv;
                 gettimeofday(&tv, nullptr);

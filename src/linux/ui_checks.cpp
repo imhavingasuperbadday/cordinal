@@ -77,6 +77,10 @@ int CheckLayout() {
                  ui::ShowEmptyStars(0, false, true) && ui::ShowEmptyStars(20, false, false);
     printf("%s unrated tracks show empty stars only on hover or selection\n", stars ? "ok  " : "FAIL");
     off += !stars;
+    bool hearted = ui::HeartedMarkX(0, 40, 6, 24) == 6 && ui::HeartedMarkX(0, 28, 6, 24) == 4 &&
+                   ui::HeartedMarkX(10, 38, 6, 40) == 10;
+    printf("%s the playing mark and its heart stay inside the gutter\n", hearted ? "ok  " : "FAIL");
+    off += !hearted;
     bool notches = ui::SeekNotchSeconds(19 * 60) == 0 && ui::SeekNotchSeconds(30 * 60 + 16) == 5 * 60 &&
                    ui::SeekNotchSeconds(6 * 3600 + 3 * 60) == 3600 && ui::PlayedWidth(900, 30, 60) == 450;
     // Duration and BPM as heard at the playback rate (library.h HeardCell), as the Windows ui suite checks.
@@ -224,6 +228,23 @@ int CheckLayout() {
         g.searchFocused = savedFocus;
         if (!savedFocus) SDL_StopTextInput(g.window);
         g.search = savedSearch;
+    }
+    {
+        // The e2e test's menu walk (WalkMenu) chooses by name through the menu keys, and says plainly when
+        // an item isn't there or can't be chosen, so a menu change fails the step that meant it.
+        const bool night = g.settings.nightMode;
+        const bool flipped = WalkMenu("Playback > Night mode", false) == "ok" && g.settings.nightMode != night &&
+                             g_popups.empty();
+        const bool back = WalkMenu("Playback > Night m*", false) == "ok" && g.settings.nightMode == night;
+        const bool submenu = WalkMenu("Playback > Tempo (pitch stays) > Normal", false) == "ok" && g_popups.empty();
+        const bool missing = WalkMenu("Playback > No such item", false) == "no \"No such item\" in Playback" &&
+                             WalkMenu("Nowhere > Night mode", false) == "no \"Nowhere\" on the menu bar" &&
+                             WalkMenu("Rating", true) == "no menu is open" && g_popups.empty();
+        const bool disabled = g.playing != kNone || WalkMenu("Playback > Stop", false) == "\"Stop\" is disabled in Playback";
+        const bool walked = flipped && back && submenu && missing && disabled;
+        printf("%s the e2e test's menu walk chooses items by name and says which one is missing or disabled\n",
+               walked ? "ok  " : "FAIL");
+        off += !walked;
     }
     off += platform::ime::CheckParsing();  // what fcitx5 and ibus send X11 windows over the bus
     off += CheckWindowLayouts() + CheckPreferences() + CheckLinuxPacks() + CheckLinuxHeadsets() + CheckLinuxBig() + CheckLinuxHelperFeed() + CheckLinuxAlternateThemes() + CheckTagSuggestions() + CheckLinuxQueue() + CheckLinuxTabs() + CheckLinuxLightweight() +

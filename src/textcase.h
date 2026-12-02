@@ -44,14 +44,54 @@ inline std::wstring Path(std::wstring s) {
     return s;
 }
 
+// Video titles often spell words in symbols that look like styled letters: fullwidth
+// "ＤＥＬＴＡＲＵＮＥ", bold "𝐏𝐥𝐚𝐲𝐥𝐢𝐬𝐭", script "𝓢𝓾𝓷𝓼𝓮𝓽", circled "Ⓐ". Returns the plain lowercase
+// letter or digit (or space) `cp` stands for, or 0 when it's an ordinary character.
+inline wchar_t StyledLetter(char32_t cp) {
+    if (cp >= 0xFF01 && cp <= 0xFF5E) {  // fullwidth ASCII
+        const wchar_t c = wchar_t(cp - 0xFEE0);
+        return c >= L'A' && c <= L'Z' ? wchar_t(c + (L'a' - L'A')) : c;
+    }
+    if (cp == 0x3000) return L' ';  // ideographic space, between fullwidth words
+    if (cp >= 0x24B6 && cp <= 0x24E9) return wchar_t(L'a' + (cp - 0x24B6) % 26);  // circled letters
+    // Mathematical Alphanumeric Symbols: 13 styles of A-Z then a-z, two dotless letters, then digits.
+    if (cp >= 0x1D400 && cp <= 0x1D6A3) return wchar_t(L'a' + (cp - 0x1D400) % 26);
+    if (cp == 0x1D6A4 || cp == 0x1D6A5) return cp == 0x1D6A4 ? L'i' : L'j';
+    if (cp >= 0x1D7CE && cp <= 0x1D7FF) return wchar_t(L'0' + (cp - 0x1D7CE) % 10);
+    // Letterlike Symbols fill the styles' gaps (script e is U+212F, double-struck R U+211D, ...).
+    if (cp >= 0x2102 && cp <= 0x2134) {
+        static constexpr char kLetterlike[] = "c......." "ghhhh." "iill." "n..." "pqrrr......" "z..." "z." "kabc." "eef." "mo";
+        static_assert(sizeof(kLetterlike) == 0x2134 - 0x2102 + 2);
+        const char c = kLetterlike[cp - 0x2102];
+        return c == '.' ? L'\0' : wchar_t(c);
+    }
+    return 0;
+}
+
 // Lowercase + Latin diacritic folding for search: "Björk" -> "bjork", "Sigur Rós" -> "sigur ros",
 // decomposed "A\u030A" -> "a". Pure ASCII takes a single pass with no table lookups.
 inline std::wstring SearchFold(std::wstring_view text) {
     std::wstring out;
     out.reserve(text.size());
-    for (wchar_t c : text) {
+    for (size_t i = 0; i < text.size(); ++i) {
+        const wchar_t c = text[i];
         if (c < 0x80) {
             out += (c >= L'A' && c <= L'Z') ? wchar_t(c + (L'a' - L'A')) : c;
+            continue;
+        }
+        // Styled symbols (StyledLetter) search as their plain letters. Windows holds the
+        // mathematical ones as surrogate pairs; Linux's 32-bit wchar_t holds them whole.
+        char32_t cp = (char32_t)c;
+        size_t units = 1;
+        if constexpr (sizeof(wchar_t) == 2) {
+            if (c >= 0xD800 && c <= 0xDBFF && i + 1 < text.size() && text[i + 1] >= 0xDC00 && text[i + 1] <= 0xDFFF) {
+                cp = 0x10000 + ((char32_t)(c - 0xD800) << 10) + (char32_t)(text[i + 1] - 0xDC00);
+                units = 2;
+            }
+        }
+        if (const wchar_t plain = StyledLetter(cp)) {
+            out += plain;
+            i += units - 1;
             continue;
         }
         // Combining diacritical marks (NFD decomposed accents).

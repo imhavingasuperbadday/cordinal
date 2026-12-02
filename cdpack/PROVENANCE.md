@@ -42,3 +42,12 @@ decoder itself is unchanged. `..\upx\cdpack` keeps version 1 and was not changed
 
 November 9, 2026, format version 3 (in cordinal only): zero pages left out of the chunks and the
 packed IAT directory are original work written in cordinal; the decoder is unchanged.
+
+November 24, 2026, format version 4 (in cordinal only): detached private-memory loader using standard
+`kernel32.dll` imports, `RtlAddFunctionTable`, and IAT shims without touching PEB/LDR/`ntdll!.mrdata`,
+allowing cold chunks to be decommitted on idle trim.
+
+December 2, 2026, format version 5 (in cordinal only): CDX PE64 codec (`src/encoder/encode.cpp`,
+`src/decoder/stream.h`, `src/filter.h`) — optimal-parsed LZ + 10-bit split rANS with reversible x64
+rel32 stream splitting and `.pdata` 3-stream delta-varint coding, replacing LZMA. Original work written
+for cordinal.

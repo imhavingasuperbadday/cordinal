@@ -26,6 +26,7 @@
 // still computing them), the chapters, and what the last paint looked like. The entry points only
 // move that block forward, so a paint can never mix two tracks.
 #include "app.h"
+#include "chapters_user.h"
 #include "cue.h"
 #include "peaks.h"
 #include "taste.h"
@@ -61,15 +62,27 @@ void Repaint() {
     if (g.seek) InvalidateRect(g.seek, nullptr, FALSE);
 }
 
-// The playing track's chapters, read once per track. Only a plain file has them: a CUE subtrack's
-// chapters belong to the sheet's tracks, not to the slice, and game-music songs have none.
+std::wstring UserChapterKey(TrackId id) {
+    if (id == kNone || id >= g_lib.Count()) return {};
+    const Track& t = g_lib[id];
+    return PeaksKeyName(g_lib.Path(id), t.fileSize, t.fileTime);
+}
+
+// The playing track's chapters, read once per track. User-pasted chapters ([Chapters] in
+// settings.ini, keyed by audio identity) override or supply chapters for long mixes without
+// modifying the audio file.
 const std::vector<Chapter>& Chapters() {
     if (g.playing == g_wave.chapterTrack) return g_wave.chapters;
     g_wave.chapterTrack = g.playing;
     g_wave.chapters.clear();
     if (g.playing != kNone && g.playing < g_lib.Count()) {
-        std::wstring path = g_lib.Path(g.playing);
-        if (!IsSubtrack(path)) ReadChapters(path, g_wave.chapters);
+        std::wstring key = UserChapterKey(g.playing);
+        std::wstring saved = key.empty() ? std::wstring{} : IniRead(L"Chapters", key.c_str(), L"");
+        if (!saved.empty()) g_wave.chapters = userchapters::Decode(saved);
+        if (g_wave.chapters.empty()) {
+            std::wstring path = g_lib.Path(g.playing);
+            if (!IsSubtrack(path)) ReadChapters(path, g_wave.chapters);
+        }
     }
     return g_wave.chapters;
 }
@@ -134,8 +147,11 @@ struct WaveShades {
 
 WaveShades ShadesOf(COLORREF c, COLORREF bg) {
     WaveShades s{};
+    // Near-white colours can't lighten further at the center line, so shade them gently outward instead.
+    const bool bright = GetRValue(c) > 220 && GetGValue(c) > 220 && GetBValue(c) > 220;
     for (int i = 0; i < WaveShades::kBands; ++i) {
-        s.body[i] = Mix(c, RGB(255, 255, 255), 24 * (WaveShades::kBands - 1 - i) / (WaveShades::kBands - 1));
+        s.body[i] = bright ? Mix(c, bg, 16 * i / (WaveShades::kBands - 1))
+                           : Mix(c, Ref(0xFFFFFF), 24 * (WaveShades::kBands - 1 - i) / (WaveShades::kBands - 1));
         s.mirror[i] = Mix(c, bg, 30 + 40 * i / (WaveShades::kBands - 1));
     }
     s.edge = Mix(c, bg, 35);
@@ -439,14 +455,20 @@ void WaveformTrackChanged(bool refresh) {
     g_wave.track = track;
     g_wave.request = 0;
     g_wave.ready = g_wave.track != kNone && Request(g_wave.track, g_wave.peaks, g_wave.request);
+    RefreshAtmosphereAudio(g_wave.ready ? &g_wave.peaks : nullptr);
     g_wave.drawnPos = -1;
     Repaint();
 }
 
 // The worker has more peaks or has finished: take them only for the request we still want.
+void RefreshAtmosphereFromWaveform() {
+    RefreshAtmosphereAudio(g_wave.ready ? &g_wave.peaks : nullptr);
+}
+
 void OnPeaksReady(uint32_t requestId) {
     if (g_wave.track == kNone || !requestId || requestId != g_wave.request) return;
     g_wave.ready = Request(g_wave.track, g_wave.peaks, g_wave.request);
+    RefreshAtmosphereAudio(g_wave.ready ? &g_wave.peaks : nullptr);
     g_wave.drawnPos = -1;
     Repaint();
 }
@@ -494,6 +516,91 @@ bool WaveformStep(UINT_PTR id) {
 
 int ChapterCount() {
     return (int)Chapters().size();
+}
+
+const std::vector<Chapter>& PlayingChapters() {
+    return Chapters();
+}
+
+void InvalidateWaveformChapters() {
+    g_wave.chapterTrack = kNone;
+    g_wave.chapters.clear();
+    Repaint();
+    if (g.hwnd && !IsRectEmpty(&g.playerRect)) InvalidateRect(g.hwnd, &g.playerRect, FALSE);
+}
+
+std::wstring ChapterKeyOf(TrackId id) { return UserChapterKey(id); }
+
+bool HasUserChapters(TrackId id) {
+    std::wstring key = UserChapterKey(id);
+    return !key.empty() && !IniRead(L"Chapters", key.c_str(), L"").empty();
+}
+
+bool PasteChaptersFromClipboard(TrackId id) {
+    if (id == kNone || !g_lib.Contains(id)) return false;
+    std::wstring clip;
+    if (OpenClipboard(g.hwnd)) {
+        if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+            if (const wchar_t* p = (const wchar_t*)GlobalLock(h)) {
+                clip = p;
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+    }
+    if (clip.empty()) {
+        ShowMessage(L"Clipboard has no text to parse as chapters.");
+        return false;
+    }
+    auto chapters = userchapters::ParseTracklist(clip, g_lib[id].Duration());
+    if (chapters.empty()) {
+        ShowMessage(L"No timestamps found in clipboard text (expected lines like 0:00 Intro).");
+        return false;
+    }
+    std::wstring key = UserChapterKey(id);
+    if (key.empty()) return false;
+    IniWrite(L"Chapters", key.c_str(), userchapters::Encode(chapters));
+    if (id == g.playing) {
+        InvalidateWaveformChapters();
+        UpdateNowPlaying();
+    }
+    ShowMessage(L"Saved " + std::to_wstring(chapters.size()) + (chapters.size() == 1 ? L" chapter" : L" chapters") +
+                L" from clipboard.");
+    return true;
+}
+
+void ClearUserChapters(TrackId id) {
+    std::wstring key = UserChapterKey(id);
+    if (key.empty()) return;
+    IniWrite(L"Chapters", key.c_str(), L"");
+    OnlineChaptersCleared(id);  // chapters found on YouTube stay cleared instead of coming back next play
+    if (id == g.playing) {
+        InvalidateWaveformChapters();
+        UpdateNowPlaying();
+    }
+    ShowMessage(L"Cleared pasted chapters.");
+}
+
+bool JumpChapter(int delta) {
+    if (g.playing == kNone || RadioPlaying() || delta == 0) return false;
+    const auto& ch = Chapters();
+    if (ch.empty()) return false;
+    const double pos = g.engine.Position();
+    int cur = -1;
+    for (int i = 0; i < (int)ch.size(); ++i)
+        if (ch[i].start <= pos + 0.5) cur = i;
+    int target = 0;
+    if (delta > 0) {
+        target = cur + 1;
+        if (target >= (int)ch.size()) return false;
+    } else {
+        if (cur >= 0 && pos - ch[cur].start > 3.0) target = cur;
+        else target = std::max(0, cur - 1);
+    }
+    RequestSeek(ch[target].start);
+    std::wstring label = ch[target].title.empty() ? FormatDuration(ch[target].start) : FromUtf8(ch[target].title);
+    ShowMessage(L"Chapter " + std::to_wstring(target + 1) + L"/" + std::to_wstring(ch.size()) + L": " + label);
+    return true;
 }
 
 // The next chapter start past `pos` (0 when there is none): what a section marked on the seek bar
@@ -632,6 +739,13 @@ bool DrawWaveform(HDC dc, const RECT& rc, const RECT& channel, double frac) {
     EndGlow firstEnd, lastEnd;
     const COLORREF playedTint = WaveformPlayedColor(), restTint = WaveformRestColor();
     const WaveShades playedShades = ShadesOf(playedTint, bg), restShades = ShadesOf(restTint, bg);
+    const auto& feel = ActiveTrackFeel();
+    const int feelStrength = atmosphere::TrackFeelConfig().EffectiveStrength();
+    auto glowTintFor = [&](COLORREF baseTint, int xPos) {
+        if (!feel.Active() || feelStrength <= 0) return baseTint;
+        const float pos01 = width > 1 ? (float)(xPos - left) / (float)(width - 1) : 0.0f;
+        return Ref(atmosphere::FeelWaveGlow(RgbOf(baseTint), feel, feelStrength, pos01, beat));
+    };
     // The rows of band `i`, counted from the center line out.
     const int span = half + 1;
     auto bandStart = [span](int i) { return i * span / WaveShades::kBands; };
@@ -673,9 +787,10 @@ bool DrawWaveform(HDC dc, const RECT& rc, const RECT& channel, double frac) {
                     const int top = cy - stripeHalf, bottom = reflect ? cy + stripeHalf + 1 : cy + 1;
                     fills.Add(tint, {x, top, end, bottom});
                     const int percent = glowPercent(tone.level, played);
-                    halo(fills, x, end, tint, percent, top, bottom, true);
-                    if (x == left) firstEnd = {tint, percent};
-                    lastEnd = {tint, percent};
+                    const COLORREF haloTint = glowTintFor(tint, x);
+                    halo(fills, x, end, haloTint, percent, top, bottom, true);
+                    if (x == left) firstEnd = {haloTint, percent};
+                    lastEnd = {haloTint, percent};
                     continue;
                 }
                 if (tint != moodShadesOf) {
@@ -705,7 +820,7 @@ bool DrawWaveform(HDC dc, const RECT& rc, const RECT& channel, double frac) {
             // The glow starts past the column's tip, and past its fractional end pixel when it has one.
             const int tipRow = alpha ? cy - h - 1 : cy - h;
             const int mirrorRow = !reflect ? cy + 1 : alpha ? cy + h + 2 : cy + h + 1;
-            halo(fills, x, end, tint, glowPercent(v / 255.0f, played), tipRow, mirrorRow, fullHeight);
+            halo(fills, x, end, glowTintFor(tint, x), glowPercent(v / 255.0f, played), tipRow, mirrorRow, fullHeight);
         }
         if (stripe && glow) {
             const int top = cy - stripeHalf, bottom = reflect ? cy + stripeHalf + 1 : cy + 1;
@@ -747,10 +862,10 @@ bool DrawWaveform(HDC dc, const RECT& rc, const RECT& channel, double frac) {
     return true;
 }
 
-// The Mood column: the track's moodbar as a stripe in the Moodbar colours scheme, one row of
-// pixels stretched to the cell's height. The peaks come from ListPeaks' memory, so a paint never
-// decodes; a track not known yet leaves its cell empty until OnListPeaksReady.
-void DrawMoodCell(HDC dc, const RECT& cell, TrackId id, COLORREF bg) {
+// The Mood column: the track's moodbar as a calm centered ribbon in the Moodbar colours scheme.
+// Inactive rows soften toward `bg` so the list stays legible; hovering, selecting or playing brings
+// the bar to full strength, and `hoverX` marks where a click will jump into the track.
+void DrawMoodCell(HDC dc, const RECT& cell, TrackId id, COLORREF bg, bool active, int hoverX) {
     std::wstring path;
     double start, end;
     if (!PeakSource(id, path, start, end)) return;
@@ -758,7 +873,12 @@ void DrawMoodCell(HDC dc, const RECT& cell, TrackId id, COLORREF bg) {
     static auto* const peaksPtr = new Peaks{};
     auto& peaks = *peaksPtr;
     if (!ListPeaks(path, t.fileSize, t.fileTime, start, end, peaks)) return;
-    const RECT r{cell.left + S(4), cell.top + S(3), cell.right - S(4), cell.bottom - S(3)};
+    const int cellH = cell.bottom - cell.top;
+    const int ribbonH = g.calmMood
+                            ? std::max(S(5), std::min<int>(active ? S(9) : S(7), cellH - S(6)))
+                            : std::max(S(6), cellH - S(6));
+    const int top = cell.top + (cellH - ribbonH) / 2;
+    const RECT r{cell.left + S(4), top, cell.right - S(4), top + ribbonH};
     const int w = r.right - r.left;
     if (w <= 0 || r.bottom <= r.top) return;
     static MoodPalette moods;
@@ -771,11 +891,18 @@ void DrawMoodCell(HDC dc, const RECT& cell, TrackId id, COLORREF bg) {
     for (int x = 0; x < w; ++x) {
         BucketSpan buckets = BucketsFor(x, x + 1, 0, w);
         MoodTone tone = MoodOf(peaks, buckets.first, buckets.last, center);
-        row[x] = DibColor(tone.level > 0 ? Ref(moods.Pick(tone, true)) : bg);  // silence shows the row
+        COLORREF c = bg;
+        if (tone.level > 0) {
+            COLORREF full = Ref(moods.Pick(tone, true));
+            c = (!g.calmMood || active) ? full : Mix(bg, full, 58);
+        }
+        row[x] = DibColor(c);
     }
     BITMAPINFO info{};
     info.bmiHeader = {sizeof(BITMAPINFOHEADER), w, 1, 1, 32, BI_RGB};
     StretchDIBits(dc, r.left, r.top, w, r.bottom - r.top, 0, 0, w, 1, row.data(), &info, DIB_RGB_COLORS, SRCCOPY);
+    if (hoverX >= r.left && hoverX < r.right)
+        FillSolid(dc, {hoverX, cell.top + S(2), hoverX + std::max(1, S(1)), cell.bottom - S(2)}, TextColor());
 }
 
 Rgb PreferredWaveColor() {

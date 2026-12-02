@@ -544,6 +544,14 @@ int InlineFilterTerm(const Library& library, TrackId id, std::wstring_view word,
             return !library.Favorite(id) ? 1 : 0;
         return 0;
     }
+    if (key == L"mix") {
+        const bool isMix = t.Duration() >= 3600.0;
+        if (foldedVal == L"yes" || foldedVal == L"true" || foldedVal == L"1" || foldedVal == L"on")
+            return isMix ? 1 : 0;
+        if (foldedVal == L"no" || foldedVal == L"false" || foldedVal == L"0" || foldedVal == L"off")
+            return !isMix ? 1 : 0;
+        return 0;
+    }
     if (key == L"played") return MatchDateFilter(val, t.lastPlayed, now, true) ? 1 : 0;
     if (key == L"added") return MatchDateFilter(val, t.added, now, false) ? 1 : 0;
     return -1;

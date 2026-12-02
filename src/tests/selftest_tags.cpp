@@ -1,6 +1,9 @@
 // Tag checks of the self test (see selftest.cpp): tag reading, ReplayGain tags, chapters and
 // lyrics, Steam soundtracks, crash dumps and ListenBrainz.
 #include "selftest_common.h"
+#include "chapters_user.h"
+#include "lyrics.h"
+#include "tag_parse.h"
 #include "tag_values.h"
 
 #include "tests/tag_suggest_checks.h"
@@ -38,6 +41,76 @@ void TestTags(const std::wstring& dir) {
     }
     Check(bad.empty(), L"TAGS all %zu media files read their codec, duration, rate, channels and tags%ls", files.size(),
           bad.c_str());
+
+    // Video containers with an audio stream must report their audio codec (e.g. AAC), not H.264.
+    {
+        auto box = [](const char type[4], const std::string& body) {
+            uint32_t sz = (uint32_t)(8 + body.size());
+            std::string b(8, '\0');
+            b[0] = (char)(sz >> 24); b[1] = (char)(sz >> 16); b[2] = (char)(sz >> 8); b[3] = (char)sz;
+            memcpy(&b[4], type, 4);
+            return b + body;
+        };
+        auto trak = [&](const char hdlr[4], const char fmt[4]) {
+            std::string h(16, '\0');
+            memcpy(&h[8], hdlr, 4);
+            std::string entry(40, '\0');
+            entry[3] = 40;
+            memcpy(&entry[4], fmt, 4);
+            entry[25] = 2;             // channels = 2
+            entry[32] = '\xBB'; entry[33] = '\x80'; entry[34] = 0; entry[35] = 0;  // 48000 Hz
+            std::string stsd(8, '\0');
+            stsd[7] = 1;
+            stsd += entry;
+            std::string mdhd(24, '\0');
+            mdhd[14] = 0x03; mdhd[15] = '\xE8';  // scale 1000
+            mdhd[18] = 0x13; mdhd[19] = '\x88';  // duration 5000 (5s)
+            return box("trak", box("mdia", box("mdhd", mdhd) + box("hdlr", h) + box("minf", box("stbl", box("stsd", stsd)))));
+        };
+        std::string ftyp = box("ftyp", std::string("isom\0\0\0\0isom", 12));
+        std::string avMp4 = ftyp + box("moov", trak("vide", "avc1") + trak("soun", "mp4a"));
+        std::string voMp4 = ftyp + box("moov", trak("vide", "avc1"));
+        const std::wstring avPath = dir + L"\\..\\scratch-av.mp4";
+        const std::wstring voPath = dir + L"\\..\\scratch-vo.mp4";
+        TagData avTag, voTag;
+        bool avOk = WriteTestBytes(avPath, avMp4) && ReadTags(avPath, avTag);
+        bool voOk = WriteTestBytes(voPath, voMp4) && ReadTags(voPath, voTag);
+        DeleteFileW(avPath.c_str());
+        DeleteFileW(voPath.c_str());
+        Check(avOk && avTag.video && avTag.codec == Codec::AAC && avTag.sampleRate == 48000 &&
+                  voOk && voTag.video && voTag.codec == Codec::H264,
+              L"TAGS MP4 with H.264 video + AAC audio reports AAC (got %ls); video-only still reports H.264 (got %ls)",
+              CodecName(avTag.codec), CodecName(voTag.codec));
+    }
+
+    // Offline tag splitter (tag_parse.h) and user-pasted mix chapters (chapters_user.h).
+    {
+        Library lib;
+        TrackId a = lib.Add(L"C:\\music\\David Bowie - Heroes - 2017 Remaster.mp3");
+        lib[a].title = lib.Intern("David Bowie - Heroes - 2017 Remaster");
+        TrackId b = lib.Add(L"C:\\music\\02. Artist \xE2\x80\x93 Song (2024).flac");
+        lib[b].title = lib.Intern("Artist \xE2\x80\x93 Song (2024)");
+        lib[b].artist = lib.Intern("Existing Artist");
+        TagEdit e1, e2, e3;
+        std::wstring s1, s2, s3;
+        bool ok1 = tagparse::MatchPattern(L"David Bowie - Heroes - 2017 Remaster", L"%artist% - %title%", lib, a, false, e1, s1) &&
+                   e1.artist == "David Bowie" && e1.title == "Heroes - 2017 Remaster";
+        bool ok2 = tagparse::MatchPattern(L"Artist \x2013 Song (2024)", L"%artist% - %title% (%year%)", lib, b, false, e2, s2) &&
+                   !e2.artist.has_value() && e2.title == "Song" && e2.date == "2024";
+        bool ok3 = tagparse::MatchPattern(L"Artist \x2013 Song (2024)", L"%artist% - %title% (%year%)", lib, b, true, e3, s3) &&
+                   e3.artist == "Artist" && e3.title == "Song" && e3.date == "2024";
+        Check(ok1 && ok2 && ok3, L"tag_parse: splits Artist - Title, respects overwrite flag, and handles en-dashes");
+
+        auto ch = userchapters::ParseTracklist(L"0:00 Intro\n4:12 - Boss Theme\n1:23:45 [Finale]\nOutro 2:00:00\n9:00:00 Too Late", 7500.0);
+        auto round = userchapters::Decode(userchapters::Encode(ch));
+        Check(ch.size() == 4 && round.size() == 4 &&
+                  ch[0].start == 0.0 && ch[0].title == "Intro" &&
+                  ch[1].start == 252.0 && ch[1].title == "Boss Theme" &&
+                  ch[2].start == 5025.0 && ch[2].title == "Finale" &&
+                  ch[3].start == 7200.0 && ch[3].title == "Outro" &&
+                  round[2].title == "Finale" && std::fabs(round[2].start - 5025.0) < 0.01,
+              L"chapters_user: parses tracklist timestamps, clamps past duration, and round-trips INI encoding");
+    }
 }
 
 // The tags2/ "full" fixtures: composer, comment, grouping, label, track/disc totals, BPM,
@@ -143,10 +216,10 @@ void TestExtendedTags(const std::wstring& dir) {
     std::string flac = "fLaC";
     // STREAMINFO (type 0, 34 bytes)
     std::string si(34, '\0');
-    si[10] = 0x0A; si[11] = (char)0xC4; si[12] = 0x42;  // 44100 Hz, 2ch, 16-bit
+    si[10] = 0x0A; si[11] = '\xC4'; si[12] = 0x42;  // 44100 Hz, 2ch, 16-bit
     flac += std::string("\x00\x00\x00\x22", 4) + si;
     // VORBIS_COMMENT (type 4 + last block 0x84)
-    flac += std::string(1, (char)0x84) + std::string(1, (char)((vc.size() >> 16) & 255)) +
+    flac += std::string(1, '\x84') + std::string(1, (char)((vc.size() >> 16) & 255)) +
             std::string(1, (char)((vc.size() >> 8) & 255)) + std::string(1, (char)(vc.size() & 255)) + vc;
     const std::wstring flacPath = dir + L"\\..\\scratch-mv.flac";
     if (WriteTestBytes(flacPath, flac)) {
@@ -290,7 +363,7 @@ void TestShortTagHeaders(const std::wstring& scratch) {
             return out + std::string(type) + body;
         };
         std::string mvhd(100, '\0');
-        mvhd[12] = mvhd[13] = mvhd[14] = mvhd[15] = (char)0xFF;  // timescale 4294967295
+        mvhd[12] = mvhd[13] = mvhd[14] = mvhd[15] = '\xFF';  // timescale 4294967295
         mvhd[19] = 1;                                            // duration 1
         const std::wstring mp4 = scratch + L"\\tiny-duration.m4a";
         const std::string file = box("ftyp", std::string("M4A \0\0\0\0", 8)) + box("moov", box("mvhd", mvhd));
@@ -647,7 +720,7 @@ void TestSteam(const std::wstring& scratch) {
     DeleteTestFolder(lib);
 }
 
-// ID3 CHAP frames, as yt-dlp writes them into an MP3.
+// ID3 CHAP frames, as yt-dlp writes them into an MP3, and MP4's two kinds of chapters.
 void TestChapters(const std::wstring& scratch) {
     auto be32 = [](uint32_t v) {
         return std::string{(char)(v >> 24), (char)(v >> 16), (char)(v >> 8), (char)v};
@@ -673,11 +746,77 @@ void TestChapters(const std::wstring& scratch) {
               ChapterTextAt(chapters, 95.5) == L"Chapter 2/2: Second part" && ChapterStartAfter(chapters, 0) == 95.5,
           L"CHAPTERS ID3 CHAP frames: %zu read, sorted, with titles", chapters.size());
     DeleteFileW(path.c_str());
+
+    // MP4: a Nero chpl box (as FFmpeg and yt-dlp write it), and a QuickTime chapter text track named by
+    // the audio track's tref/chap (as Apple's audiobooks have it), which wins when a file has both.
+    auto box = [&](const char* type, const std::string& payload) { return be32((uint32_t)payload.size() + 8) + type + payload; };
+    auto full = [&](const char* type, char version, const std::string& payload) {
+        return box(type, std::string{version, 0, 0, 0} + payload);
+    };
+    auto zeros = [](size_t count) { return std::string(count, '\0'); };
+    auto nero = [&](std::initializer_list<std::pair<uint64_t, std::string>> marks) {
+        std::string body = zeros(4) + std::string(1, (char)marks.size());
+        for (const auto& [start, title] : marks) body += be32((uint32_t)(start >> 32)) + be32((uint32_t)start) + (char)title.size() + title;
+        return box("udta", full("chpl", 1, body));
+    };
+    auto track = [&](uint32_t id, const char* handler, const std::string& stbl, const std::string& tref) {
+        return box("trak", full("tkhd", 0, zeros(8) + be32(id) + zeros(68)) + tref +
+                               box("mdia", full("mdhd", 0, zeros(8) + be32(1000) + be32(300000) + zeros(4)) +
+                                               full("hdlr", 0, zeros(4) + handler + zeros(13)) +
+                                               box("minf", box("stbl", stbl))));
+    };
+    const std::string samples = std::string("\0\x05Intro", 7) + std::string("\0\x0BSecond part", 13);
+    // `corrupt` gives the chapter track tables whose counts claim billions of entries their boxes don't hold.
+    auto mp4 = [&](bool textTrack, const std::string& udta, bool corrupt = false) {
+        auto moov = [&](uint32_t sampleOffset) {
+            std::string audio = track(1, "soun", full("stsd", 0, be32(1) + be32(36) + "mp4a" + zeros(28)),
+                                      textTrack ? box("tref", box("chap", be32(2))) : "");
+            const std::string tables =
+                corrupt ? full("stts", 0, be32(0xFFFFFFFF) + be32(1) + be32(95500)) +
+                              full("stsc", 0, be32(1) + be32(1) + be32(0) + be32(1)) +
+                              full("stsz", 0, be32(0) + be32(2) + be32(7) + be32(13)) +
+                              full("stco", 0, be32(0xFFFFFFF0) + be32(sampleOffset))
+                        : full("stts", 0, be32(2) + be32(1) + be32(95500) + be32(1) + be32(204500)) +
+                              full("stsc", 0, be32(1) + be32(1) + be32(2) + be32(1)) +
+                              full("stsz", 0, be32(0) + be32(2) + be32(7) + be32(13)) +
+                              full("stco", 0, be32(1) + be32(sampleOffset));
+            std::string text = textTrack ? track(2, "text", full("stsd", 0, be32(1) + be32(16) + "text" + zeros(8)) + tables, "")
+                                         : "";
+            return box("moov", full("mvhd", 0, zeros(8) + be32(1000) + be32(300000) + zeros(80)) + audio + text + udta);
+        };
+        std::string ftyp = box("ftyp", std::string("M4A ") + zeros(4) + "M4A isom");
+        const uint32_t offset = (uint32_t)(ftyp.size() + moov(0).size() + 8);
+        return ftyp + moov(offset) + box("mdat", samples + zeros(4096));
+    };
+    testlog::Cases mp4Cases;
+    std::wstring m4a = scratch + L"\\chapters.m4a";
+    WriteTestBytes(m4a, mp4(false, nero({{0, "Nero intro"}, {600000000ull, "Nero two"}})));
+    read = ReadChapters(m4a, chapters);
+    mp4Cases.Add(read && chapters.size() == 2 && chapters[0].title == "Nero intro" && chapters[0].start == 0 &&
+                     chapters[1].title == "Nero two" && std::abs(chapters[1].start - 60.0) < 1e-9,
+                 L"Nero chpl");
+    WriteTestBytes(m4a, mp4(true, nero({{0, "Nero intro"}})));
+    read = ReadChapters(m4a, chapters);
+    mp4Cases.Add(read && chapters.size() == 2 && chapters[0].title == "Intro" && chapters[0].start == 0 &&
+                     chapters[1].title == "Second part" && std::abs(chapters[1].start - 95.5) < 1e-9,
+                 L"chapter track ahead of chpl");
+    WriteTestBytes(m4a, mp4(false, ""));
+    read = ReadChapters(m4a, chapters);
+    mp4Cases.Add(!read && chapters.empty(), L"no chapters");
+    WriteTestBytes(m4a, mp4(true, "", true));
+    const ULONGLONG started = GetTickCount64();
+    read = ReadChapters(m4a, chapters);
+    const ULONGLONG took = GetTickCount64() - started;
+    mp4Cases.Add(!read && chapters.empty() && took < 1000,
+                 L"chapter track with corrupt counts (" + std::to_wstring(took) + L" ms)");
+    DeleteFileW(m4a.c_str());
+    Check(mp4Cases.Passed(), L"CHAPTERS MP4 chpl boxes and QuickTime chapter tracks%s", mp4Cases.failed.c_str());
 }
 
-// LRC lyrics: timestamps, [ar:]/[offset:] metadata, a line with several stamps, and that untimed
-// "plain" lyrics are passed through untouched.
-void TestLyrics() {
+// LRC lyrics: timestamps, [ar:]/[offset:] metadata, a line with several stamps, Enhanced LRC
+// word-by-word timing, simultaneous/duet lines, instrumental breaks, live offset rewriting,
+// ID3v2 SYLT synced tags, and plain lyrics untouched.
+void TestLyrics(const std::wstring& scratch) {
     testlog::Batch batch;
     batch.Next(L"LRC stamps, metadata and offsets parse into timed lines, and plain lyrics pass through untouched");
     bool timed = false;
@@ -690,6 +829,73 @@ void TestLyrics() {
     lines = app::ParseLyrics(L"[Chorus]\nLa la la\n\n", timed);
     Check(!timed && lines.size() == 2 && lines[0].second == L"[Chorus]" && lines[0].first < 0,
           L"LYRICS plain lyrics stay as they are");
+
+    batch.Next(L"Enhanced LRC word timing, simultaneous duet lines, instrumental breaks and offset rewriting");
+    const std::string enhanced =
+        "[00:06.00]<00:06.00>Hello <00:06.50>world<00:07.00>\n"
+        "[00:06.00]Hola mundo\n"
+        "[00:10.00]\n"
+        "[00:22.00]<00:22.00>Back <00:22.50>again<00:23.00>\n";
+    lyrics::Document doc = lyrics::Parse(enhanced);
+    Check(doc.synced && doc.wordSynced && doc.lines.size() == 4 && doc.LineText(0) == "Hello world" &&
+              doc.lines[0].wordCount == 2 && doc.lines[2].instrumental,
+          L"LYRICS enhanced LRC parses clean text, word spans and instrumental markers");
+
+    // Intro break before first vocal at 6.0 s.
+    lyrics::LiveState intro = lyrics::Evaluate(doc, 2.0, 0.0, 30.0);
+    Check(intro.inBreak && intro.activeFirst < 0 && intro.breakAnchor == 0 && intro.breakProgress > 0.25 &&
+              intro.breakProgress < 0.45,
+          L"LYRICS intro break reports animated break state before first vocal");
+
+    // Simultaneous lines at 6.0 s highlight together; word sweep tracks mid-word progress.
+    lyrics::LiveState duet = lyrics::Evaluate(doc, 6.25, 0.0, 30.0);
+    lyrics::WordSweep sw = lyrics::EvaluateWords(doc, 0, 6.25);
+    Check(!duet.inBreak && duet.activeFirst == 0 && duet.activeLast == 1 && sw.completedBytes == 0 &&
+              sw.activeOffset == 0 && sw.activeLength == 6 && sw.activeFraction > 0.4 && sw.activeFraction < 0.6,
+          L"LYRICS simultaneous lines highlight together and word sweep tracks sub-word progress");
+
+    // Explicit instrumental break between 10.0 s and 22.0 s.
+    lyrics::LiveState gap = lyrics::Evaluate(doc, 16.0, 0.0, 30.0);
+    Check(gap.inBreak && gap.activeFirst < 0 && gap.breakAnchor == 3 && gap.breakProgress > 0.45 && gap.breakProgress < 0.55,
+          L"LYRICS mid-song instrumental gap reports break state");
+
+    // Live timing offset shifts active position and rewrites [offset:] cleanly.
+    lyrics::LiveState nudged = lyrics::Evaluate(doc, 5.5, +0.6, 30.0);
+    std::string reOffset = lyrics::ApplyOffsetToLrc("[offset:+500]\n[00:06.00]Line\n", -0.25);
+    std::string newOffset = lyrics::ApplyOffsetToLrc("[00:06.00]Line\n", +0.5);
+    const std::string bomLrc = "\xEF\xBB\xBF[00:01.00]A\n[00:02.00]B\n[00:03.00]C\n";
+    std::string bomOffset = lyrics::ApplyOffsetToLrc("\xEF\xBB\xBF[offset:+100]\n[00:01.00]A\n", +0.2);
+    Check(nudged.activeFirst == 0 && reOffset.find("[offset:+250]") == 0 && newOffset.find("[offset:+500]\n") == 0 &&
+              lyrics::LooksSynced(bomLrc) && bomOffset == "\xEF\xBB\xBF[offset:+300]\n[00:01.00]A\n" &&
+              lyrics::PlainText(doc) == "Hello world\nHola mundo\n\nBack again",
+          L"LYRICS live timing offset shifts playback, handles UTF-8 BOM, rewrites [offset:] and strips plain text");
+
+    batch.Next(L"ID3v2 SYLT synced lyrics decode to LRC and take precedence over plain USLT");
+    // Build a minimal ID3v2.3 file containing a SYLT frame (ms timestamps) followed by plain USLT.
+    auto be32 = [](uint32_t v) {
+        return std::string{(char)(v >> 24), (char)(v >> 16), (char)(v >> 8), (char)v};
+    };
+    auto frame = [&](const char id[4], const std::string& body) {
+        return std::string(id, 4) + be32((uint32_t)body.size()) + std::string("\0\0", 2) + body;
+    };
+    std::string syltBody = std::string("\x03" "eng\x02\x01\0", 7);  // UTF-8, eng, ms, lyrics, empty desc
+    syltBody += std::string("First line\0", 11) + be32(1500);
+    syltBody += std::string("Second line\0", 12) + be32(4250);
+    syltBody += std::string("Third line\0", 11) + be32(8000);
+    std::string usltBody = std::string("\x03" "eng\0Plain fallback", 19);
+    std::string frames = frame("SYLT", syltBody) + frame("USLT", usltBody);
+    uint32_t sz = (uint32_t)frames.size();
+    std::string ss{(char)((sz >> 21) & 0x7F), (char)((sz >> 14) & 0x7F), (char)((sz >> 7) & 0x7F), (char)(sz & 0x7F)};
+    std::string mp3 = std::string("ID3\x03\0\0", 6) + ss + frames;
+    std::wstring tmpPath = scratch + L"\\sylt-check.mp3";
+    bool wrote = WriteTestBytes(tmpPath, mp3);
+    std::string readBack;
+    bool got = wrote && ReadLyrics(tmpPath, readBack);
+    lyrics::Document syltDoc = lyrics::Parse(readBack);
+    DeleteFileW(tmpPath.c_str());
+    Check(got && syltDoc.synced && syltDoc.lines.size() == 3 && syltDoc.LineText(0) == "First line" &&
+              std::abs(syltDoc.lines[0].time - 1.5) < 0.02 && syltDoc.LineText(2) == "Third line",
+          L"LYRICS ID3v2 SYLT decodes synced lyrics and is not overwritten by plain USLT");
 }
 
 void TestCrashDump(const std::wstring& scratch) {
@@ -728,7 +934,7 @@ void TestCrashDump(const std::wstring& scratch) {
 void TestListenBrainz(const std::wstring& scratch) {
     using namespace listenbrainz;
     const std::string info = "\"media_player\":\"cordinal\",\"submission_client\":\"cordinal\","
-                             "\"submission_client_version\":\"0.1.20\"";
+                             "\"submission_client_version\":\"0.1.21\"";
 
     Listen a;
     a.listenedAt = 1700000000;

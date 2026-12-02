@@ -130,6 +130,7 @@ struct CoverSearch {
     std::vector<CoverSource> sources;  // the enabled ones, in the user's order
     bool manual = false;               // every usable result, or only the best one
     int thumbSize = 0;
+    bool* reached = nullptr;           // optional: true if any provider responded (not offline/error)
 };
 // Blocking: runs on a worker. The providers are asked in parallel and the whole search ends after
 // 20 seconds; each image download may take 6. A manual search reports every usable cover through
@@ -190,6 +191,7 @@ struct LyricsFound {
     std::string text;                  // LRC when synced, else plain lines
     bool synced = false;
     double score = 0;
+    unsigned duration = 0;             // track length as the provider reports it (0: unknown)
 };
 
 // LrcLib's reply to /api/get (one object) or /api/search (an array): synced lyrics preferred, then
@@ -281,9 +283,11 @@ struct Settings {
     int coverFirst = 0;               // the provider asked first and preferred on ties
     int coverSave = 2;                // CoverSave
     bool coverOverwrite = false;      // replace an existing cover.jpg
+    bool autoCovers = false;          // search for missing album covers automatically when playing
     bool lyrics[kLyricsSources] = {};  // per lyrics provider, all off
     bool artistInfo = false;           // MusicBrainz and Wikipedia for Artist info...
     bool albumTags = false;            // MusicBrainz for Tag album from MusicBrainz
+    bool chapters = false;             // YouTube for long tracks' chapters (chapters_online.h)
     bool accurateRip = false;          // AccurateRip verification and offset calibration
     bool saveMusic = false;            // Save music from the web (webfetch.h)
     bool releaseRadar = false;         // New releases by favorite artists (release_radar.h)
@@ -302,6 +306,12 @@ void Stop();  // saves the cache
 // The cache itself: answers found stay 30 days, misses one. False when there is no fresh entry.
 bool CacheGet(const std::string& key, std::string& value, bool& found);
 void CachePut(const std::string& key, const std::string& value, bool found);
+// Persistent auto-cover miss tracking: remembers albums with no cover found across restarts
+// until a cover is added for the album.
+std::string AutoCoverMissKey(std::string_view dirUtf8, std::string_view artist, std::string_view album);
+bool HasAutoCoverMiss(std::string_view key);
+void RememberAutoCoverMiss(std::string_view key);
+void ClearAutoCoverMiss(std::string_view key);
 
 // Results arrive by message long after they were asked for. A front end bumps a Generation when
 // what the user is looking at changes; a result tagged with an older one is dropped.

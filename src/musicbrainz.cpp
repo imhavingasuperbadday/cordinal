@@ -212,7 +212,7 @@ std::string Fetch(const Candidate& candidate, bool& offline) {
     std::string query = "releasegroup:\"" + cleanLucene(candidate.title) + "\" AND artist:\"" +
                         cleanLucene(candidate.artist) + "\"";
     std::string url = "https://musicbrainz.org/ws/2/release-group?query=" + Encode(query) + "&fmt=json&limit=25";
-    std::string headers = "User-Agent: cordinal/0.1.20 (https://github.com/imhavingasuperbadday/cordinal)\r\n"
+    std::string headers = "User-Agent: cordinal/0.1.21 (https://github.com/imhavingasuperbadday/cordinal)\r\n"
                           "Accept: application/json\r\n";
 #ifdef _WIN32
     void* session = nullptr;

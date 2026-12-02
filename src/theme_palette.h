@@ -69,9 +69,15 @@ Rgb TextOn(Rgb fill);
 Rgb PausedWaveColor(const Palette& p, Rgb playing);
 // `h` 0..360, `s` and `v` 0..1.
 Rgb HsvColor(double h, double s, double v);
-// The hue (0..360) a cover reads as: the one its vivid pixels gather around most, or -1 for a gray,
-// dark or washed-out picture. `pixels` holds `count` four-byte pixels, red first, or blue first
-// when `bgr` (Windows' 0x00RRGGBB).
+// The hue (0..360) a cover reads as: the one its vivid pixels gather around most, kCoverBlack /
+// kCoverWhite for a predominantly black or white monochrome cover, or -1 for a gray or washed-out
+// picture. `pixels` holds `count` four-byte pixels, red first, or blue first when `bgr`
+// (Windows' 0x00RRGGBB).
+constexpr double kCoverBlack = 400.0;
+constexpr double kCoverWhite = 401.0;
+inline bool IsBlackCover(double hue) { return hue == kCoverBlack; }
+inline bool IsWhiteCover(double hue) { return hue == kCoverWhite; }
+inline bool IsAchromaticCover(double hue) { return hue >= kCoverBlack; }
 double CoverHue(const uint8_t* pixels, size_t count, bool bgr);
 // The docked player's background: in Light and Dark, the surface faintly washed with `hue` (-1:
 // none) and, in Dark, a step lighter than the chrome around it; any other palette's own surface.

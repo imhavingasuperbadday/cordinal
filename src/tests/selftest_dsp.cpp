@@ -4,7 +4,6 @@
 #include "selftest_common.h"
 #include "tempo.h"
 #include "upmix.h"
-#include "wind_checks.h"
 
 #include <winioctl.h>
 #include <xmmintrin.h>
@@ -103,8 +102,6 @@ void TestWaveformMotion() {
 
 void TestVisuals() {
     TestWaveformMotion();
-    int wind = CheckWind();
-    Check(wind == 0, L"the track list's wind stays still in silence, gusts on attacks and drifts off on pause (check %d)", wind);
     testlog::Batch batch;
     AudioVisuals frame;
     batch.Next(L"VIS stopped audio stays silent, a 1 kHz tone lands in its band at each rate, and stop "
@@ -1447,7 +1444,8 @@ void TestPeaks(const std::wstring& scratch) {
     // Every hue-table scheme, turned from the accent or from any Waveform colour, keeps the accents'
     // contrast at full level and tells bass from treble; each Waveform colour keeps it too.
     testlog::Cases contrast;
-    const int tableSchemes[] = {kMoodTheme, kMoodVivid, kMoodWarm, kMoodCool, kMoodColorBlind, kMoodSingle};
+    const int tableSchemes[] = {kMoodTheme, kMoodVivid, kMoodWarm, kMoodCool, kMoodColorBlind, kMoodSingle,
+                                kMoodBlack, kMoodWhite};
     for (const Palette* palette : {&LightPalette(), &DarkPalette()}) {
         for (int wave = kWaveTheme; wave < kWaveColorChoices; ++wave) {
             const Rgb chosen = WaveColorOn(wave, palette->surface), base = chosen != kNoRgb ? chosen : palette->accent;
@@ -1474,6 +1472,28 @@ void TestPeaks(const std::wstring& scratch) {
           L"MOODBAR and Waveform colours keep 3:1 on the player in every scheme, differ when unplayed and tell "
           L"bass from treble%ls",
           contrast.failed.c_str());
+
+    // Black and White waveform choices sit on opposite sides of Grey, and Black/White moodbars span
+    // distinct bass, mid and treble shades on both dark and light surfaces without clamping flat.
+    auto brightness = [](Rgb c) { return (int)(c >> 16 & 255) + (int)(c >> 8 & 255) + (int)(c & 255); };
+    bool bwWaveOk = true, bwMoodOk = true;
+    for (const Palette* palette : {&LightPalette(), &DarkPalette()}) {
+        const Rgb blk = WaveColorOn(kWaveBlack, palette->surface), gry = WaveColorOn(kWaveGrey, palette->surface),
+                  wht = WaveColorOn(kWaveWhite, palette->surface);
+        bwWaveOk = bwWaveOk && brightness(blk) < brightness(gry) && brightness(gry) < brightness(wht);
+        for (int scheme : {kMoodBlack, kMoodWhite}) {
+            MoodPalette m;
+            m.Make(palette->accent, palette->surface, scheme);
+            const Rgb bass = m.Pick({-1.0f, 1}, true), mid = m.Pick({0.0f, 1}, true), treble = m.Pick({1.0f, 1}, true);
+            bwMoodOk = bwMoodOk && bass != mid && mid != treble && bass != treble;
+        }
+        MoodPalette whiteTheme;
+        whiteTheme.Make(wht, palette->surface, kMoodTheme);
+        bwMoodOk = bwMoodOk && whiteTheme.Pick({-1.0f, 1}, true) != whiteTheme.Pick({0.0f, 1}, true) &&
+                   whiteTheme.Pick({0.0f, 1}, true) != whiteTheme.Pick({1.0f, 1}, true);
+    }
+    Check(bwWaveOk && bwMoodOk, L"MOODBAR and Waveform black/white choices keep ordered lightness (%d) and full bass-mid-treble range (%d)",
+          (int)bwWaveOk, (int)bwMoodOk);
 
     // Spectrum puts the bands on red, green and blue; Vivid spreads its hues further than Theme.
     MoodPalette spectrum, vivid, theme;

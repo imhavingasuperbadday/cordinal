@@ -26,13 +26,14 @@
 #include <atomic>
 #include <cctype>
 #include <memory>
+#include <set>
 #include <tuple>
 
 namespace lx {
 
 namespace {
 
-enum : WPARAM { kMsgFound, kMsgSearched, kMsgProgress, kMsgBatch, kMsgSaved, kMsgOwn };
+enum : WPARAM { kMsgFound, kMsgSearched, kMsgProgress, kMsgBatch, kMsgSaved, kMsgOwn, kMsgAuto };
 
 struct Found {
     uint64_t generation;
@@ -55,6 +56,12 @@ struct Own {
     online::CoverFound cover;  // its image is empty when `error` says why
     std::wstring error;
 };
+struct AutoDone {
+    TrackId id = kNone;
+    std::string missKey;
+    coverfetch::FolderResult result;
+    bool missed = false;
+};
 
 void DeletePayload(WPARAM kind, LPARAM lp) {
     switch (kind) {
@@ -64,6 +71,7 @@ void DeletePayload(WPARAM kind, LPARAM lp) {
         case kMsgBatch: delete reinterpret_cast<BatchDone*>(lp); break;
         case kMsgSaved: delete reinterpret_cast<Saved*>(lp); break;
         case kMsgOwn: delete reinterpret_cast<Own*>(lp); break;
+        case kMsgAuto: delete reinterpret_cast<AutoDone*>(lp); break;
     }
 }
 
@@ -205,9 +213,16 @@ void DrawThumb(const Rect& r, const online::Decoded& d, std::shared_ptr<Texture>
 
 std::thread g_writer;
 std::atomic<bool> g_writing{false};
+struct AutoState {
+    std::thread worker;
+    std::shared_ptr<online::Cancel> cancel;
+    bool running = false;
+} s_auto;
+std::set<std::string> s_autoMissed;
 
 void SaveCovers(std::vector<coverfetch::CoverChoice> choices) {
     if (choices.empty()) return;
+    for (const auto& c : choices) s_autoMissed.erase(coverfetch::AutoCoverMissKey(c.album));
     if (online::Config().coverSave == (int)online::CoverSave::Embed) {
         size_t unsupported = 0;
         auto edits = coverfetch::EmbedEdits(choices, unsupported);
@@ -265,7 +280,7 @@ struct Tile {
 
 struct PickerState {
     bool open = false, overTags = false;
-    coverfetch::Album target;
+    std::vector<coverfetch::Album> targets;
     std::function<void(const std::string&)> pick;
     Field artist, album;
     int focus = 0;  // 0 artist, 1 album, 2 the grid
@@ -514,11 +529,16 @@ void OpenGoogleImages() {
 void UsePick() {
     if (pk.selected < 0 || pk.selected >= (int)pk.tiles.size()) return;
     std::string image = pk.tiles[(size_t)pk.selected].cover.image;
+    std::string url = pk.tiles[(size_t)pk.selected].cover.candidate.url;
     auto pick = pk.pick;
-    coverfetch::Album target = pk.target;
+    auto targets = std::move(pk.targets);
     if (pick) pick(image);
     CoverPanelDone();
-    if (!pick) SaveCovers({{std::move(target), std::move(image)}});
+    if (!pick) {
+        std::vector<coverfetch::CoverChoice> choices;
+        for (auto& target : targets) choices.push_back({std::move(target), image, url});
+        SaveCovers(std::move(choices));
+    }
 }
 
 constexpr float kTile = 140, kCellW = 154, kCellH = 198;
@@ -766,7 +786,7 @@ bool EnsureCoverSources() {
 }
 
 void OpenPicker(const std::vector<TrackId>& ids, std::function<void(const std::string&)> pick, bool overTags) {
-    auto albums = coverfetch::AlbumsOf(ids);
+    auto albums = pick ? coverfetch::AlbumsOf(ids) : coverfetch::AlbumTargets(ids);
     if (albums.empty()) {
         ShowMessage(L"Select an album or some of its tracks to find a cover for.");
         return;
@@ -774,10 +794,10 @@ void OpenPicker(const std::vector<TrackId>& ids, std::function<void(const std::s
     if (pk.open) CoverPanelClose();
     pk.open = true;
     pk.overTags = overTags;
-    pk.target = std::move(albums.front());
+    pk.targets = std::move(albums);
     pk.pick = std::move(pick);
-    pk.artist = {FromUtf8(pk.target.artist), 0, {}};
-    pk.album = {FromUtf8(pk.target.album), 0, {}};
+    pk.artist = {FromUtf8(pk.targets[0].artist), 0, {}};
+    pk.album = {FromUtf8(pk.targets[0].album), 0, {}};
     pk.artist.caret = pk.artist.text.size();
     pk.album.caret = pk.album.text.size();
     pk.focus = 2;
@@ -1079,8 +1099,47 @@ void OnCoverFetchMessage(WPARAM wp, LPARAM lp) {
         }
         case kMsgBatch: OnBatchDone(std::unique_ptr<BatchDone>(reinterpret_cast<BatchDone*>(lp))); break;
         case kMsgSaved: OnSaved(std::unique_ptr<Saved>(reinterpret_cast<Saved*>(lp))); break;
+        case kMsgAuto: {
+            std::unique_ptr<AutoDone> done(reinterpret_cast<AutoDone*>(lp));
+            if (s_auto.worker.joinable()) s_auto.worker.join();
+            s_auto.running = false;
+            s_auto.cancel.reset();
+            if (!done || g_stopped) break;
+            if (done->missed) s_autoMissed.insert(done->missKey);
+            if (!done->result.changed.empty()) ForgetCoverArt();
+            if (g.playing != kNone && g.playing != done->id) AutoCoverMaybe();
+            break;
+        }
         default: DeletePayload(wp, lp); break;
     }
+}
+
+void AutoCoverMaybe() {
+    if (g_stopped || RadioPlaying() || g.playing == kNone || g_coverFor != g.playing || g_cover) return;
+    if (!online::Config().autoCovers || !online::AnyCoverSource() || s_auto.running) return;
+    std::vector<coverfetch::Album> albums;
+    std::string missKey;
+    if (!coverfetch::AutoCoverTarget(g.playing, albums, missKey) || s_autoMissed.count(missKey)) return;
+    if (s_auto.worker.joinable()) s_auto.worker.join();
+    s_auto.cancel = std::make_shared<online::Cancel>();
+    s_auto.running = true;
+    const TrackId track = g.playing;
+    const bool saveToFolder = online::Config().coverSave == (int)online::CoverSave::Folder;
+    const bool overwrite = online::Config().coverOverwrite;
+    s_auto.worker = std::thread([track, albums = std::move(albums), missKey = std::move(missKey),
+                                 cancel = s_auto.cancel, saveToFolder, overwrite] {
+        auto* done = new AutoDone{track, missKey};
+        coverfetch::AutoFetchCover(albums, missKey, *cancel, DecodeFetchedCover, saveToFolder, overwrite, done->result,
+                                   done->missed);
+        Post(kMsgAuto, done);
+    });
+}
+
+void ClearAutoCoverMissFor(const std::vector<TrackId>& ids) {
+    if (ids.empty()) return;
+    auto albums = coverfetch::AlbumTargets(ids);
+    for (const auto& a : albums) s_autoMissed.erase(coverfetch::AutoCoverMissKey(a));
+    coverfetch::ClearAutoCoverMiss(albums);
 }
 
 void StopCoverFetch() {
@@ -1089,9 +1148,14 @@ void StopCoverFetch() {
     StopSearch();
     StopOwn();
     if (bt.cancel) bt.cancel->Stop();
+    if (s_auto.cancel) s_auto.cancel->Stop();
     if (bt.worker.joinable()) bt.worker.join();
     if (g_writer.joinable()) g_writer.join();
+    if (s_auto.worker.joinable()) s_auto.worker.join();
     bt.running = false;
+    s_auto.running = false;
+    s_auto.cancel.reset();
+    s_autoMissed.clear();
     g_writing = false;
     g_pending = {};
     g_havePending = false;

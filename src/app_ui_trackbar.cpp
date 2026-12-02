@@ -88,10 +88,11 @@ bool DrawSeekWaveform(HDC dc, const RECT& rc, const RECT& channel, double frac) 
     return true;
 }
 
-// The seek bar of a player docked at a side runs down its column. The common control has no
-// vertical bar that keeps the horizontal one's messages, so the bar stays horizontal underneath and
-// is painted here through a transposed world transform: the horizontal drawing code then lays
-// time out top to bottom. Its channel is the whole height, inset a little at each end.
+// The seek bar of a player docked at a side runs down its column when Vertical waveform is on.
+// The common control has no vertical bar that keeps the horizontal one's messages, so the bar stays
+// horizontal underneath and is painted here through a transposed world transform: the horizontal
+// drawing code then lays time out top to bottom. Its channel is the whole height, inset a little at
+// each end.
 RECT VerticalChannel(const RECT& client) { return {client.top + S(4), client.left, client.bottom - S(4), client.right}; }
 
 void PaintPlayerBar(HWND bar, HDC printDC = nullptr) {

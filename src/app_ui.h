@@ -3,6 +3,7 @@
 // UI-thread only and sizes itself through S() using g.dpi.
 #pragma once
 #include "app_state.h"
+#include "status_line.h"
 
 namespace app {
 
@@ -42,6 +43,11 @@ void SetTextIfChanged(HWND h, const std::wstring& text);
 // The control's current text. Safe for any length, including an empty control.
 std::wstring WindowText(HWND h);
 void SetStatusPart(int part, const std::wstring& text);
+// Part 0's playing line as pieces, so a narrow status bar can shorten them (status_line.h).
+void SetStatusLine(const std::vector<statusline::Piece>& line);
+// The text a status part draws in `width` pixels with `dc`'s font: part 0's playing line fitted to
+// the width, anything else as set.
+std::wstring StatusPartText(int part, HDC dc, int width);
 void ShowMessage(const std::wstring& text);
 std::wstring EmptyViewText();
 bool TranslateMainKey(MSG* msg);

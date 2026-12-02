@@ -4,8 +4,10 @@
 // OnEngineEvent, and UI ticks call UpdateStatus/WaveformTick from MainTick.
 #include "app.h"
 #include "asio.h"
+#include "atmosphere.h"
 #include "audio_output.h"
 #include "battery.h"
+#include "status_line.h"
 #include "cue.h"
 #include "discart.h"
 #include "game_music.h"
@@ -13,6 +15,8 @@
 #include "playlog.h"
 #include "speakers.h"
 #include "taste.h"
+
+#include <array>
 
 namespace app {
 
@@ -25,6 +29,10 @@ static ULONGLONG s_seekUntil = 0;
 static void CancelSeekPreview() {
     s_seekTo = -1;
     s_seekUntil = 0;
+}
+
+namespace {
+void FeelTick();
 }
 
 PlayItem MakeItem(unsigned long long token, TrackId id) {
@@ -885,7 +893,7 @@ std::wstring RateText() {
 // "ends at 9:41 PM" in the user's clock format for a long track playing on, since on a six-hour mix
 // the time left says less than the time it will be over. Empty for short tracks, while paused, and
 // when the track repeats.
-static std::wstring EndsAtText(double pos, double dur) {
+std::wstring EndsAtText(double pos, double dur) {
     if (dur < ui::kLongTrackSeconds || g.engine.Paused() || g.repeat == Repeat::One) return L"";
     double left = std::max(0.0, dur - pos) / std::max(0.05, g.speed * g.tempo);
     FILETIME now;
@@ -904,7 +912,9 @@ static std::wstring EndsAtText(double pos, double dur) {
 // Battery levels for the status bar: a supported USB headset (through the headphones worker), then
 // whatever Bluetooth gear reports a level. Waits until playback starts so cold startup never maps
 // setupapi.dll or hid.dll, and only runs while the preference is on.
-static std::wstring BatteryText() {
+// `levels` gets the short form without device names (battery::FormatLevels).
+static std::wstring BatteryText(std::wstring& levels) {
+    levels.clear();
     static bool started = false;
     if (g.playing != kNone || RadioPlaying()) started = true;
     const bool watch = g.batteryStatus && started;
@@ -925,6 +935,7 @@ static std::wstring BatteryText() {
         devices.push_back({name, h.battery});
     }
     for (battery::Device& d : battery::Latest()) devices.push_back(std::move(d));
+    levels = battery::FormatLevels(devices);
     return battery::Format(devices);
 }
 
@@ -1004,6 +1015,14 @@ void SeekBy(double seconds) {
 // ---------------------------------------------------------------------------
 // Now playing, status bar
 
+// A file with no artist (most video downloads) has an empty subtitle, so the chapter stands alone
+// there rather than behind a separator with nothing before it.
+std::wstring PlayingSubtitle(const std::wstring& chapter) {
+    std::wstring sub = FormatTitle(g.fmtSub, Lookup(g.playing, true));
+    if (!chapter.empty()) sub += (sub.empty() ? L"" : L"  \x00B7  ") + chapter;
+    return sub;
+}
+
 void UpdateNowPlaying() {
     FollowNowPlayingAlbum();  // every change of the playing track comes through here
     if (RadioPlaying()) {
@@ -1014,9 +1033,7 @@ void UpdateNowPlaying() {
     } else if (g.playing != kNone) {
         auto lookup = Lookup(g.playing, true);
         SetTextIfChanged(g.npTitle, FormatTitle(g.fmtTitle, lookup));
-        std::wstring sub = FormatTitle(g.fmtSub, lookup), chapter = CurrentChapterText();
-        if (!chapter.empty()) sub += L"  \x00B7  " + chapter;
-        SetTextIfChanged(g.npSub, sub);
+        SetTextIfChanged(g.npSub, PlayingSubtitle(CurrentChapterText()));
         SetTextIfChanged(g.hwnd, ApolloMode() ? ApolloWindowTitle() : FormatTitle(g.fmtWindow, lookup));
     } else if (g.resumeOn && g.resumeTrack != kNone && g.resumeTrack < g_lib.Count()) {
         // Stopped: offer to continue where playback stopped.
@@ -1044,10 +1061,12 @@ void UpdateNowPlaying() {
     LoadArtFor(RadioPlaying() ? kNone : g.playing != kNone ? g.playing : g.resumeOn ? g.resumeTrack : kNone);
     PlatformTrackChanged();
     WaveformTrackChanged();
+    OnlineChaptersMaybe();  // after the waveform's chapters reset for this track
     RegionTrackChanged();
     LyricsTrackChanged();
     MiniPlayerTick();
     PanelsTick();
+    if (g.hwnd && !IsRectEmpty(&g.playerRect)) InvalidateRect(g.hwnd, &g.playerRect, FALSE);
 }
 
 void UpdateStatus() {
@@ -1083,10 +1102,21 @@ void UpdateStatus() {
         SetTextIfChanged(g.time, L"");
     }
     PlayingRowTick();
-    ListWindWake();
+    FeelTick();
     const bool seekEnabled = active && dur > 0;
     if (!!IsWindowEnabled(g.seek) != seekEnabled) EnableWindow(g.seek, seekEnabled);
     WaveformTick();  // the waveform's color follows play/pause and the warnings
+    ColumnBodyTick();
+    // The subtitle names the chapter playing (UpdateNowPlaying), which moves with playback and seeks.
+    static std::wstring shownChapter;
+    if (active) {
+        if (std::wstring ch = CurrentChapterText(); ch != shownChapter) {
+            shownChapter = ch;
+            SetTextIfChanged(g.npSub, PlayingSubtitle(ch));
+        }
+    } else {
+        shownChapter.clear();
+    }
     if (ApolloMode()) {  // Apollo's status window and two-part status bar
         ApolloTick();
         ApolloStatus();
@@ -1094,6 +1124,10 @@ void UpdateStatus() {
     }
 
     if (GetTickCount64() >= g.messageUntil) {
+        // Built as pieces so a narrow window can shorten the wordy ones and keep the small details at
+        // the end in view (status_line.h; DrawMainItem fits them).
+        constexpr const wchar_t* kDot = L"  \x2022  ";
+        std::vector<statusline::Piece> line;
         std::wstring text;
         if (RadioPlaying()) text = g.engine.Paused() ? L"Radio paused." : L"Live radio: " + RadioStationName();
         else if (FoobarMode())  // foobar2000's: the playing file's format and time
@@ -1101,20 +1135,37 @@ void UpdateStatus() {
                                 FormatTitle(L"[%codec%][ | %bitrate% kbps][ | %samplerate% Hz][ | %channels%] | %playback_time%[ / %length%]",
                                             Lookup(g.playing, true))
                           : L"Playback stopped.";
-        else if (active)
-            text = (g.engine.Paused() ? L"Paused | " : L"") + FormatTitle(g.fmtStatus, Lookup(g.playing, true));
-        else
+        else if (active) {
+            text = (g.engine.Paused() ? L"Paused | " : L"");
+            if (g.mixInfo && dur >= 3600.0) text += L"MIX | ";
+            text += FormatTitle(g.fmtStatus, Lookup(g.playing, true));
+        } else
             text = L"Stopped.";
-        if (g.stopAfterCurrent) text += L"  (stop after current)";
-        if (size_t yours = g.queue.size() - std::min(g.queuePicks, g.queue.size()))
-            text += L"  \x2022  " + std::to_wstring(yours) + L" queued";
-        if (active) {
-            const std::wstring rate = RateText();  // once: formatting it twice was wasted work
-            if (!rate.empty()) text += L"  \x2022  " + rate;
+        line.push_back({L"", std::move(text)});
+        // The chapter playing shows for any file that has chapters: an audiobook or an album in one
+        // file is no mix, and its chapter titles matter just as much.
+        if (active && !FoobarMode())
+            if (std::wstring ch = CurrentChapterText(); !ch.empty()) line.push_back(statusline::Chapter(kDot, ch));
+        if ((active || RadioPlaying()) && !FoobarMode() && atmosphere::TrackFeelConfig().EffectiveStrength() > 0) {
+            const auto& feel = TargetTrackFeel();
+            if (feel.Active()) {
+                std::wstring glyph = atmosphere::FeelGlyph(feel.kind);
+                line.push_back({kDot, glyph + L" " + atmosphere::FeelName(feel.kind), glyph});
+            }
         }
-        if (std::wstring end = active && !FoobarMode() ? EndsAtText(pos, dur) : L""; !end.empty()) text += L"  \x2022  " + end;
-        if (std::wstring power = BatteryText(); !power.empty()) text += L"  \x2022  " + power;
-        SetStatusPart(0, text);
+        if (g.stopAfterCurrent) line.push_back({L"  ", L"(stop after current)"});
+        if (size_t yours = g.queue.size() - std::min(g.queuePicks, g.queue.size()))
+            line.push_back({kDot, std::to_wstring(yours) + L" queued"});
+        if (active) {
+            std::wstring rate = RateText();  // once: formatting it twice was wasted work
+            if (!rate.empty()) line.push_back({kDot, std::move(rate)});
+        }
+        if (std::wstring end = active && !FoobarMode() ? EndsAtText(pos, dur) : L""; !end.empty())
+            line.push_back({kDot, std::move(end)});
+        // A headset's model name is long, so its short form is just the level.
+        std::wstring levels;
+        if (std::wstring power = BatteryText(levels); !power.empty()) line.push_back({kDot, std::move(power), std::move(levels)});
+        SetStatusLine(line);
     }
 
     std::wstring dsp;
@@ -1227,6 +1278,10 @@ void UpdateStatus() {
         SetStatusPart(2, text);
     }
     if (RadioActive()) SetStatusPart(2, std::to_wstring(RadioCount()) + L" stations");
+    else if (OnlineBrowseActive()) {
+        const size_t n = OnlineBrowseCount();
+        SetStatusPart(2, std::to_wstring(n) + (n == 1 ? L" online result" : L" online results"));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1475,6 +1530,147 @@ void ShowPlaybackTime(double pos, double duration) {
 }
 
 namespace {
+// Track atmosphere runtime state (UI thread only): fuses cover art and audio peaks (or live bands
+// while decoding / on radio) into the six feelings (atmosphere.h), breathing softly around the cover
+// art while music plays.
+constexpr UINT_PTR kFeelTimer = 150;  // on g.hwnd, beside kArtFadeTimer (149)
+atmosphere::ArtProfile s_artProfile;
+atmosphere::AudioProfile s_audioProfile;
+bool s_audioFromPeaks = false;
+atmosphere::FeelSmoother s_feelSmoother;
+GlowPulse s_feelPulse;
+bool s_feelTimerOn = false;
+ULONGLONG s_feelEpoch = 0;
+ULONGLONG s_feelLiveAt = 0;
+float s_feelBeat = 0;
+
+bool FeelAnimationsOn() {
+    BOOL on = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0);
+    return on != FALSE;
+}
+
+double FeelNowSeconds() {
+    ULONGLONG now = GetTickCount64();
+    if (!s_feelEpoch) s_feelEpoch = now;
+    return (double)(now - s_feelEpoch) / 1000.0;
+}
+
+// Safe aura region surrounding `g.artRect`: expands into the player panel's empty margin around the
+// cover art, clamping strictly inside `g.playerRect` and stopping shy of `g.npTitle` so no Win32
+// child control is overlapped.
+RECT CoverAuraRect() {
+    RECT r = g.artRect;
+    if (IsRectEmpty(&r)) return r;
+    const int pad = S(28);
+    r.left -= pad;
+    r.top -= pad;
+    r.right += pad;
+    r.bottom += pad;
+    if (!IsRectEmpty(&g.playerRect)) {
+        r.left = std::max(r.left, g.playerRect.left);
+        r.top = std::max(r.top, g.playerRect.top);
+        r.right = std::min(r.right, g.playerRect.right);
+        r.bottom = std::min(r.bottom, g.playerRect.bottom);
+    } else if (g.hwnd) {
+        RECT client{};
+        GetClientRect(g.hwnd, &client);
+        r.left = std::max(r.left, client.left);
+        r.top = std::max(r.top, client.top);
+        r.right = std::min(r.right, client.right);
+        r.bottom = std::min(r.bottom, client.bottom);
+    }
+    if (g.npTitle && IsWindowVisible(g.npTitle)) {
+        RECT tr{};
+        GetWindowRect(g.npTitle, &tr);
+        MapWindowPoints(nullptr, g.hwnd, (POINT*)&tr, 2);
+        if (tr.top >= g.artRect.bottom) r.bottom = std::min(r.bottom, tr.top);
+        else if (tr.left >= g.artRect.right) r.right = std::min(r.right, tr.left);
+    }
+    r.left = std::min(r.left, g.artRect.left);
+    r.top = std::min(r.top, g.artRect.top);
+    r.right = std::max(r.right, g.artRect.right);
+    r.bottom = std::max(r.bottom, g.artRect.bottom);
+    return r;
+}
+
+void StopFeelTimer() {
+    if (s_feelTimerOn && g.hwnd) KillTimer(g.hwnd, kFeelTimer);
+    s_feelTimerOn = false;
+}
+
+bool FeelWindowVisible() {
+    return g.hwnd && !g.closing && IsWindowVisible(g.hwnd) && !IsIconic(g.hwnd) && !IsRectEmpty(&g.artRect);
+}
+
+void SyncFeelTimer() {
+    const bool playing = (g.playing != kNone || RadioPlaying()) && !g.engine.Paused();
+    const bool active = atmosphere::TrackFeelConfig().EffectiveStrength() > 0 &&
+                        (s_feelSmoother.Current().Active() || s_feelSmoother.Target().Active());
+    const bool want = FeelWindowVisible() && active && FeelAnimationsOn() && (playing || s_feelSmoother.Transitioning());
+    if (want && !s_feelTimerOn) s_feelTimerOn = SetTimer(g.hwnd, kFeelTimer, 50, nullptr) != 0;
+    else if (!want && s_feelTimerOn) StopFeelTimer();
+}
+
+void UpdateTargetFeel() {
+    const bool active = atmosphere::TrackFeelConfig().EffectiveStrength() > 0 && (g.playing != kNone || RadioPlaying());
+    atmosphere::TrackFeel next = active ? atmosphere::Evaluate(s_audioProfile, s_artProfile) : atmosphere::TrackFeel{};
+    const bool changed = next != s_feelSmoother.Target();
+    s_feelSmoother.SetTarget(next, FeelNowSeconds(), FeelAnimationsOn() && FeelWindowVisible());
+    SyncFeelTimer();
+    if (changed && g.hwnd && !IsRectEmpty(&g.artRect)) {
+        RECT aura = CoverAuraRect();
+        InvalidateRect(g.hwnd, &aura, FALSE);
+    }
+}
+
+void FeelTick() {
+    const bool enabled = atmosphere::TrackFeelConfig().EffectiveStrength() > 0;
+    const bool active = g.playing != kNone || RadioPlaying();
+    if (!enabled) {
+        if (s_feelSmoother.Current().Active() || s_feelSmoother.Target().Active() || s_feelSmoother.Transitioning()) {
+            s_feelSmoother.Clear();
+            s_feelBeat = 0;
+        }
+        StopFeelTimer();
+        ListAtmosphereWake();
+        return;
+    }
+    if (s_feelSmoother.Transitioning()) s_feelSmoother.Step(FeelNowSeconds());
+    if (!active) {
+        if (s_audioProfile.valid || s_feelSmoother.Target().Active()) {
+            s_audioProfile = {};
+            s_audioFromPeaks = false;
+            s_feelBeat = 0;
+            UpdateTargetFeel();
+            RefreshPlayerTint();
+        }
+        SyncFeelTimer();
+        ListAtmosphereWake();
+        return;
+    }
+    // Live audio fallback for radio streams or tracks whose cached peaks are still decoding.
+    if (!s_audioFromPeaks && !g.engine.Paused()) {
+        const ULONGLONG now = GetTickCount64();
+        if (now - s_feelLiveAt >= 350) {
+            s_feelLiveAt = now;
+            std::array<float, 64 * kMoodBands> bands{};
+            std::array<uint8_t, 64> peaks{};
+            if (g.engine.WaveformBands(bands.data(), 64) && g.engine.WaveformPeaks(peaks.data(), 64)) {
+                auto live = atmosphere::AnalyzeLive(bands.data(), peaks.data(), 64);
+                if (live.valid) {
+                    const auto prev = s_feelSmoother.Target();
+                    s_audioProfile = live;
+                    UpdateTargetFeel();
+                    if (s_feelSmoother.Target() != prev) RefreshPlayerTint();
+                }
+            }
+        }
+    }
+    SyncFeelTimer();
+    ListAtmosphereWake();
+}
+
 // What names the now playing tile when there is no art: the album, or the title for a single.
 std::wstring CoverTileName() {
     TrackId id = g.playing != kNone ? g.playing : g.resumeOn ? g.resumeTrack : kNone;
@@ -1487,13 +1683,105 @@ std::wstring CoverTileName() {
 }
 }  // namespace
 
+const atmosphere::TrackFeel& ActiveTrackFeel() {
+    static const atmosphere::TrackFeel kEmpty{};
+    if (atmosphere::TrackFeelConfig().EffectiveStrength() <= 0) return kEmpty;
+    return s_feelSmoother.Current();
+}
+
+const atmosphere::TrackFeel& TargetTrackFeel() {
+    static const atmosphere::TrackFeel kEmpty{};
+    if (atmosphere::TrackFeelConfig().EffectiveStrength() <= 0) return kEmpty;
+    return s_feelSmoother.Target();
+}
+
+float FeelBreath() {
+    const auto& feel = ActiveTrackFeel();
+    if (!feel.Active()) return 0.0f;
+    return 0.5f + 0.5f * std::sin((float)FeelNowSeconds() * 1.15f);
+}
+
+float FeelBeat() { return s_feelBeat; }
+
+void RefreshAtmosphereAudio(const Peaks* peaks) {
+    if (atmosphere::TrackFeelConfig().EffectiveStrength() <= 0) {
+        s_audioProfile = {};
+        s_audioFromPeaks = false;
+        return;
+    }
+    if (peaks) {
+        s_audioProfile = atmosphere::AnalyzePeaks(*peaks);
+        s_audioFromPeaks = s_audioProfile.valid;
+    } else {
+        s_audioProfile = {};
+        s_audioFromPeaks = false;
+    }
+    const auto prev = s_feelSmoother.Target();
+    UpdateTargetFeel();
+    if (s_feelSmoother.Target() != prev) RefreshPlayerTint();
+}
+
+bool FeelTimer(WPARAM id) {
+    if (id != kFeelTimer) return false;
+    const double now = FeelNowSeconds();
+    s_feelSmoother.Step(now);
+    if ((g.playing != kNone || RadioPlaying()) && !g.engine.Paused()) {
+        std::array<uint8_t, 64> heard{};
+        if (g.engine.WaveformPeaks(heard.data(), heard.size()))
+            s_feelBeat = s_feelPulse.Step(heard.data(), (int)heard.size(), now);
+    } else {
+        s_feelBeat *= 0.85f;
+    }
+    SyncFeelTimer();
+    if (g.hwnd && !IsRectEmpty(&g.artRect)) {
+        RECT aura = CoverAuraRect();
+        InvalidateRect(g.hwnd, &aura, FALSE);
+    }
+    return true;
+}
+
+void FeelPreferenceChanged() {
+    if (atmosphere::TrackFeelConfig().EffectiveStrength() > 0) {
+        if (!g.art.Empty() && !s_artProfile.valid)
+            s_artProfile = atmosphere::AnalyzeArt((const uint8_t*)g.art.pixels.data(), g.art.pixels.size(), true);
+        RefreshAtmosphereFromWaveform();
+    } else {
+        s_artProfile = {};
+        s_audioProfile = {};
+        s_audioFromPeaks = false;
+        s_feelBeat = 0;
+        s_feelSmoother.Clear();
+    }
+    UpdateTargetFeel();
+    ApplyTheme();
+    UpdateStatus();
+    ListAtmosphereChanged();
+    if (g.seek) InvalidateRect(g.seek, nullptr, FALSE);
+    if (g.hwnd && !IsRectEmpty(&g.playerRect))
+        RedrawWindow(g.hwnd, &g.playerRect, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
 void RefreshPlayerTint() {
-    g.playerHue = !g.art.Empty() ? CoverHue((const uint8_t*)g.art.pixels.data(), g.art.pixels.size(), true)
-                                 : CoverTileHue(CoverTileName());
-    // With Album colours on the whole interface a new hue recolours everything; ApplyTheme then calls
-    // back here, with the palette current.
+    const int feelStrength = atmosphere::TrackFeelConfig().EffectiveStrength();
+    if (!g.art.Empty()) {
+        if (feelStrength > 0) {
+            s_artProfile = atmosphere::AnalyzeArt((const uint8_t*)g.art.pixels.data(), g.art.pixels.size(), true);
+            g.playerHue = s_artProfile.hue;
+        } else {
+            s_artProfile = {};
+            g.playerHue = CoverHue((const uint8_t*)g.art.pixels.data(), g.art.pixels.size(), true);
+        }
+    } else {
+        s_artProfile = {};
+        g.playerHue = CoverTileHue(CoverTileName());
+    }
+    if (feelStrength > 0) UpdateTargetFeel();
+    // With Album colours on the whole interface (or Track feel on Light/Dark), a new hue or feel
+    // recolours the palette; ApplyTheme then calls back here with the palette current.
     if (RefreshAlbumPalette()) return;
     Rgb surface = PlayerSurface(P(), g.playerHue);
+    if (feelStrength > 0 && !P().from)
+        surface = atmosphere::FeelPlayerSurface(P(), surface, TargetTrackFeel(), feelStrength);
     if (g.playerBrush && surface == g.playerSurface) return;
     if (g.playerBrush) DeleteObject(g.playerBrush);
     g.playerSurface = surface;
@@ -1503,9 +1791,54 @@ void RefreshPlayerTint() {
 }
 
 // The now playing cover, filling its square; without art, the album's own tile (the title's for a
-// single), or a plain note before anything has played.
+// single), or a plain note before anything has played. When Track feel is active, composes a
+// refined, whisper-soft halation into the margin around the cover in one flicker-free blit.
 void PaintArt(HDC dc) {
     RECT r = g.artRect;
+    const int feelStrength = atmosphere::TrackFeelConfig().EffectiveStrength();
+    const auto& feel = ActiveTrackFeel();
+    const RECT aura = feelStrength > 0 && feel.Active() ? CoverAuraRect() : r;
+    const bool drawAura = feelStrength > 0 && feel.Active() &&
+                          (aura.left < r.left || aura.top < r.top || aura.right > r.right || aura.bottom > r.bottom);
+    if (drawAura) {
+        const int w = aura.right - aura.left, h = aura.bottom - aura.top;
+        BITMAPINFO bi{};
+        bi.bmiHeader = {sizeof(bi.bmiHeader), w, -h, 1, 32};
+        void* bits = nullptr;
+        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (bmp && bits) {
+            const Rgb bgRgb = g.playerSurface ? g.playerSurface : P().surface;
+            const RECT local{r.left - aura.left, r.top - aura.top, r.right - aura.left, r.bottom - aura.top};
+            atmosphere::RenderCoverAura(static_cast<uint32_t*>(bits), w, h, local.left, local.top,
+                                        local.right - local.left, local.bottom - local.top, bgRgb, g.dark, feel,
+                                        feelStrength, (float)FeelNowSeconds(), s_feelBeat, true);
+            HDC mem = CreateCompatibleDC(dc);
+            HGDIOBJ old = SelectObject(mem, bmp);
+            RECT cr = local;
+            if (int cover = g.art.Empty() ? 0 : DiscCoverSide(cr.right - cr.left); cover && !g.disc.Empty()) {
+                int top = cr.top + (cr.bottom - cr.top - cover) / 2;
+                DrawDiscArt(mem, {cr.right - cover, top, cr.right, top + cover}, g.disc);
+                cr = {cr.left, top, cr.left + cover, top + cover};
+            }
+            if (PaintArtFade(mem, cr, CoverTileName())) {
+                // the change to the next cover is under way
+            } else if (!g.art.Empty()) {
+                DrawCoverArt(mem, cr, g.art);
+            } else {
+                DrawCoverPlaceholder(mem, cr, CoverTileName());
+            }
+            GdiFlush();
+            BitBlt(dc, aura.left, aura.top, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteDC(mem);
+            DeleteObject(bmp);
+            // Draw the 1 px rim on the target DC so an edge flush with `aura` is never clipped.
+            RECT frame{cr.left + aura.left, cr.top + aura.top, cr.right + aura.left, cr.bottom + aura.top};
+            DrawCoverFrame(dc, frame);
+            return;
+        }
+        if (bmp) DeleteObject(bmp);
+    }
     // Disc art peeks out from behind the cover, which moves left and shrinks to make room.
     if (int cover = g.art.Empty() ? 0 : DiscCoverSide(r.right - r.left); cover && !g.disc.Empty()) {
         FillRect(dc, &r, PlayerBrush());  // the player's background, under the disc's corners

@@ -4,6 +4,9 @@
 // sections. All of it runs on the UI thread; engine events arrive through OnEngineEvent.
 #pragma once
 #include "app_state.h"
+#include "atmosphere.h"
+
+struct Peaks;
 
 namespace app {
 
@@ -80,18 +83,32 @@ std::wstring RateText();  // "1.25x speed", empty at normal speed and tempo
 void RevealPlayingTrack();
 void PlaySfx(Sfx sound, int arg = 0, bool evenWhenOff = false);
 double CurrentDuration();
+std::wstring EndsAtText(double pos, double dur);
 void RequestSeek(double seconds);
 void SeekBy(double seconds);
 void UpdateNowPlaying();
+// The player's second line for the playing file: the subtitle format, then the chapter playing.
+std::wstring PlayingSubtitle(const std::wstring& chapter);
 void UpdateStatus();
 void ShowPlaybackTime(double pos, double duration);
 void PlayingRowTick();  // grows the playing row's underline (app_playlists.cpp)
-void ListWindWake();    // starts the track list's wind once music is heard (app_playlists.cpp)
-void ListWindChanged(); // the preference changed: start, or clear and repaint (app_playlists.cpp)
-void PaintListBlank(HDC dc);  // the list's space past its rows and columns, with the wind
+void DrawListAtmosphere(HDC dc, const RECT& clip, COLORREF background);
+void PaintListBlank(HDC dc);  // the list's space past its rows and columns, with the 2.5D circles
 LONG ListColumnsRight();      // the list's last column's right edge, in list client coordinates
-void StepListWindForTest(const float energy[3], float seconds);  // feeds the wind heard audio
 void PaintArt(HDC dc);
+// Track atmosphere (atmosphere.h): current smoothed feeling, target feeling for palette updates,
+// audio peak/live refresh hooks, subtle breathing timer, and preference-change refresh.
+const atmosphere::TrackFeel& ActiveTrackFeel();
+const atmosphere::TrackFeel& TargetTrackFeel();
+float FeelBreath();
+float FeelBeat();
+void RefreshAtmosphereAudio(const Peaks* peaks);
+void RefreshAtmosphereFromWaveform();
+bool FeelTimer(WPARAM id);
+void FeelPreferenceChanged();
+void ListAtmosphereWake();
+void ListAtmosphereChanged();
+void StepListAtmosphereForTest(const float energy[3], float beat, float seconds);
 void OnEngineEvent(EngineEvent e, unsigned long long token);
 void PrepareWaveform(TrackId id);
 void PrefetchWaveform(TrackId id);
@@ -101,7 +118,8 @@ bool WaveformShown();
 bool LiveWaveformShown();
 bool DrawWaveform(HDC dc, const RECT& rc, const RECT& channel, double frac);
 // The Mood column's cell for track `id` on a row filled with `bg`; empty until its peaks are known.
-void DrawMoodCell(HDC dc, const RECT& cell, TrackId id, COLORREF bg);
+// Inactive rows draw softer so the column stays calm; hoverX >= 0 marks the scrub cursor.
+void DrawMoodCell(HDC dc, const RECT& cell, TrackId id, COLORREF bg, bool active = false, int hoverX = -1);
 // The peaks service finished a Mood column track: repaint the rows that show one.
 void OnListPeaksReady();
 void WaveformTick();
@@ -153,6 +171,20 @@ void ToggleRoboticSounds();
 void MessageBlip();
 std::wstring CurrentChapterText();
 double ChapterStartAfter(double pos);
+const std::vector<Chapter>& PlayingChapters();
+void InvalidateWaveformChapters();
+bool HasUserChapters(TrackId id);
+bool PasteChaptersFromClipboard(TrackId id);
+void ClearUserChapters(TrackId id);
+std::wstring ChapterKeyOf(TrackId id);  // where a track's pasted or found chapters are kept in [Chapters]
+bool JumpChapter(int delta);
+// Chapters from YouTube (app_chapters_online.cpp, chapters_online.h): looks up the playing track when
+// Chapters from YouTube is on and it is long with none; `FindChaptersOnline` is the menu's ask by hand.
+void OnlineChaptersMaybe();
+void FindChaptersOnline(TrackId id);
+void OnOnlineChaptersMessage(LPARAM lp);
+void OnlineChaptersCleared(TrackId id);
+void OnlineChaptersShutdown();
 Region CurrentRegion();
 Region RegionOf(TrackId id);
 void RegionTrackChanged();

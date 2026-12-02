@@ -18,9 +18,20 @@ namespace app {
 
 namespace {
 
-constexpr int kWaveHeights[] = {26, 44, 72};     // the band's waveform height per size (96 DPI)
-constexpr int kColumnWidths[] = {184, 216, 260};  // the column's width per size
-constexpr int kGrip = ui::kGrip;                  // the handle's depth
+constexpr int kWaveHeights[] = {26, 44, 72};       // the band's waveform height per size (96 DPI)
+constexpr int kColumnWaveHeights[] = {30, 44, 60}; // the side column's horizontal waveform height per size
+constexpr int kColumnWidths[] = {200, 232, 268};   // the column's width per size
+constexpr int kGrip = ui::kGrip;                   // the handle's depth
+
+RECT colBodyRect{};  // reclaimed middle body of the horizontal side-docked player column
+int colBodyHover = -1;
+struct ColBodyItem {
+    RECT rect{};
+    double seekTo = -1;       // >= 0 for a chapter jump
+    bool resume = false;      // true for the stopped "Resume last track" card
+    TrackId track = kNone;    // upcoming track to play on click
+};
+std::vector<ColBodyItem> colBodyItems;
 
 struct Part {
     bool MainLayout::*on;
@@ -180,13 +191,23 @@ void Show(HWND h, bool on) { ShowWindow(h, on ? SW_SHOWNA : SW_HIDE); }
 
 }  // namespace
 
-// The times read toward the waveform in a band, and centered over and under it in the column.
+// Whether the normal window's side-docked player runs its waveform vertically down the column.
+bool SeekVertical() {
+    return g.size == ViewSize::Normal && Side() && g.sideVerticalWave && !ApolloMode() && !FoobarMode();
+}
+
+// The times read toward the waveform in a band, sit left/right under the horizontal waveform in a
+// column, and center above/below the vertical waveform in vertical side mode.
 void AlignTimes(bool column) {
-    const struct { HWND h; DWORD band; } times[] = {{g.elapsed, SS_RIGHT}, {g.time, SS_LEFT}};
+    const struct { HWND h; DWORD band; DWORD col; DWORD vert; } times[] = {
+        {g.elapsed, SS_RIGHT, SS_LEFT, SS_CENTER},
+        {g.time, SS_LEFT, SS_RIGHT, SS_CENTER},
+    };
     for (const auto& t : times) {
         if (!t.h) continue;
         LONG_PTR style = GetWindowLongPtrW(t.h, GWL_STYLE);
-        LONG_PTR want = (style & ~(LONG_PTR)SS_TYPEMASK) | (column ? SS_CENTER : t.band);
+        DWORD align = !column ? t.band : g.sideVerticalWave ? t.vert : t.col;
+        LONG_PTR want = (style & ~(LONG_PTR)SS_TYPEMASK) | align;
         if (want == style) continue;
         SetWindowLongPtrW(t.h, GWL_STYLE, want);
         InvalidateRect(t.h, nullptr, TRUE);
@@ -248,6 +269,8 @@ void PlaceBandRow(HDWP& dwp, const RECT& r, int y, int h) {
 
 // The player across the top or bottom of `r`; returns what is left for the Library.
 RECT LayoutBand(HDWP& dwp, RECT r) {
+    colBodyRect = {};
+    colBodyItems.clear();
     const MainLayout& l = g.layout;
     bool player = AnyPlayerPart(), ownRow = l.wave && l.waveOwnRow;
     int height = ui::kBandWaveHeights[std::clamp(g.bandWaveSize, 0, 5)];
@@ -298,7 +321,10 @@ RECT LayoutBand(HDWP& dwp, RECT r) {
 }
 
 // The player as a column down the left or right of `r`; returns what is left for the Library.
+// Supports both the horizontal waveform + contextual body layout and the classic full-height
+// vertical waveform layout (view.side_vertical_wave / Layout > Waveform > Vertical in side column).
 RECT LayoutColumn(HDWP& dwp, RECT r) {
+    colBodyRect = {};
     const MainLayout& l = g.layout;
     int colW = std::min(S(kColumnWidths[std::min<int>(l.waveSize, 2)]), (int)(r.right - r.left) / 2);
     bool left = l.player == Dock::Left;
@@ -310,29 +336,7 @@ RECT LayoutColumn(HDWP& dwp, RECT r) {
     int in = S(12), x0 = col.left + in, w = colW - 2 * in;
     g.gripRect = {col.left, col.top, col.right, col.top + S(kGrip)};
     int y = col.top + S(kGrip) + S(2);
-    // The head: a large cover, then the title and the artist line under it.
-    if (l.nowPlaying) {
-        // At most the size the cover is loaded at (app_art.cpp), and a third of the column, so a
-        // short window still leaves the waveform room to run.
-        int art = std::max(0, std::min({w, S(176), (int)(col.bottom - col.top) / 3}));
-        g.artRect = {col.left + (colW - art) / 2, y, col.left + (colW - art) / 2 + art, y + art};
-        y += art + S(8);
-        Place(dwp, g.npTitle, x0, y, w, S(18));
-        Place(dwp, g.npSub, x0, y + S(19), w, S(18));
-        y += S(19) + S(18) + S(10);
-    }
-    int count = (l.transport ? 3 : 0) + (l.order ? 3 : 0), gap = l.transport && l.order ? S(6) : 0;
-    if (count) {
-        int b = std::clamp((w - gap) / count, S(26), S(36));
-        int x = col.left + (colW - count * b - gap) / 2;
-        if (l.transport)
-            for (int i = 0; i < 3; ++i, x += b) Place(dwp, g.buttons[i], x, y, b, b);
-        x += gap;
-        if (l.order)
-            for (int i = 3; i < 6; ++i, x += b) Place(dwp, g.buttons[i], x, y, b, b);
-        y += b + S(10);
-    }
-    // The foot, from the bottom up: the level chip, then the volume.
+    // Reserve the foot first so short windows shrink the cover before anything overlaps.
     int bottom = col.bottom - S(6);
     bool chip = l.points && l.nowPlaying;
     Show(g.pointsChip, chip);
@@ -342,17 +346,104 @@ RECT LayoutColumn(HDWP& dwp, RECT r) {
     }
     if (l.volume) {
         Place(dwp, g.speaker, x0, bottom - S(22), S(20), S(18));
-        Place(dwp, g.volume, x0 + S(22), bottom - S(26), w - S(22), S(26));
+        Place(dwp, g.volume, x0 + S(22), bottom - S(26), std::max(0, w - S(22)), S(26));
         bottom -= S(26) + S(8);
     }
-    // The waveform runs down what is left, the elapsed time over it and the time left under it.
-    if (l.times) {
-        Place(dwp, g.elapsed, x0, y, w, S(18));
-        Place(dwp, g.time, x0, bottom - S(18), w, S(18));
-        y += S(18) + S(4);
-        bottom -= S(18) + S(4);
+    if (g.sideVerticalWave) {
+        const int controlsNeed = (l.transport ? S(42) : 0) + (l.order ? S(30) : 0) +
+                                 (l.times ? S(44) : 0) + (l.wave ? S(64) : 0);
+        if (l.nowPlaying) {
+            int artCap = std::max(0, bottom - y - controlsNeed - S(50));
+            int art = std::max(0, std::min({w, S(176), (int)(col.bottom - col.top) / 3, artCap}));
+            if (art >= S(32)) {
+                g.artRect = {col.left + (colW - art) / 2, y, col.left + (colW - art) / 2 + art, y + art};
+                y += art + S(8);
+            }
+            Place(dwp, g.npTitle, x0, y, w, S(18));
+            Place(dwp, g.npSub, x0, y + S(19), w, S(18));
+            y += S(19) + S(18) + S(10);
+        }
+        if (l.transport) {
+            int playB = S(36), sideB = S(28), gapT = S(8);
+            if (sideB * 2 + playB + gapT * 2 > w) {
+                gapT = S(4);
+                playB = std::max(S(32), w / 3);
+                sideB = std::max(S(24), (w - playB - gapT * 2) / 2);
+            }
+            int tx = col.left + (colW - (sideB * 2 + playB + gapT * 2)) / 2;
+            Place(dwp, g.buttons[0], tx, y + (playB - sideB) / 2, sideB, sideB);
+            Place(dwp, g.buttons[1], tx + sideB + gapT, y, playB, playB);
+            Place(dwp, g.buttons[2], tx + sideB + gapT + playB + gapT, y + (playB - sideB) / 2, sideB, sideB);
+            y += playB + S(6);
+        }
+        if (l.order) {
+            int ordB = S(24), gapO = S(8);
+            if (ordB * 3 + gapO * 2 > w) { gapO = S(4); ordB = std::max(S(20), (w - gapO * 2) / 3); }
+            int ox = col.left + (colW - (ordB * 3 + gapO * 2)) / 2;
+            for (int i = 0; i < 3; ++i) Place(dwp, g.buttons[3 + i], ox + i * (ordB + gapO), y, ordB, ordB);
+            y += ordB + S(8);
+        }
+        // No MIX strip above the vertical waveform: a mix's chapter and end time live in the status bar.
+        if (l.times) {
+            Place(dwp, g.elapsed, x0, y, w, S(18));
+            Place(dwp, g.time, x0, std::max(y, bottom - S(18)), w, S(18));
+            y += S(22);
+            bottom -= S(22);
+        }
+        if (l.wave) Place(dwp, g.seek, x0, y, w, std::max(0, bottom - y));
+        return r;
     }
-    if (l.wave) Place(dwp, g.seek, x0, y, w, bottom - y);
+    const int waveWant = l.wave ? S(kColumnWaveHeights[std::min<int>(l.waveSize, 2)]) : 0;
+    const int controlsNeed = (l.wave ? waveWant + S(4) : 0) + (l.times ? S(22) : 0) +
+                             (l.transport ? S(44) : 0) + (l.order ? S(32) : 0);
+    // The head: cover art, then title and artist under it.
+    if (l.nowPlaying) {
+        int artCap = std::max(0, bottom - y - controlsNeed - S(50));
+        int art = std::max(0, std::min({w, S(176), (int)(col.bottom - col.top) / 3, artCap}));
+        if (art >= S(32)) {
+            g.artRect = {col.left + (colW - art) / 2, y, col.left + (colW - art) / 2 + art, y + art};
+            y += art + S(8);
+        }
+        Place(dwp, g.npTitle, x0, y, w, S(18));
+        Place(dwp, g.npSub, x0, y + S(19), w, S(18));
+        y += S(19) + S(18) + S(10);
+    }
+    // Horizontal waveform seek bar with elapsed/remaining tucked directly underneath.
+    if (l.wave) {
+        int avail = bottom - y - (l.times ? S(22) : 0) - (l.transport ? S(44) : 0) - (l.order ? S(32) : 0);
+        int wh = std::clamp(waveWant, S(18), std::max(S(18), avail));
+        Place(dwp, g.seek, x0, y, w, wh);
+        y += wh + S(4);
+    }
+    if (l.times) {
+        int halfW = std::max(0, w / 2 - S(2));
+        Place(dwp, g.elapsed, x0, y, halfW, S(16));
+        Place(dwp, g.time, x0 + w - halfW, y, halfW, S(16));
+        y += S(16) + S(8);
+    }
+    // Row 1: Transport with a primary Play/Pause button.
+    if (l.transport) {
+        int playB = S(38), sideB = S(30), gapT = S(8);
+        if (sideB * 2 + playB + gapT * 2 > w) {
+            gapT = S(4);
+            playB = std::max(S(34), w / 3);
+            sideB = std::max(S(24), (w - playB - gapT * 2) / 2);
+        }
+        int tx = col.left + (colW - (sideB * 2 + playB + gapT * 2)) / 2;
+        Place(dwp, g.buttons[0], tx, y + (playB - sideB) / 2, sideB, sideB);
+        Place(dwp, g.buttons[1], tx + sideB + gapT, y, playB, playB);
+        Place(dwp, g.buttons[2], tx + sideB + gapT + playB + gapT, y + (playB - sideB) / 2, sideB, sideB);
+        y += playB + S(6);
+    }
+    // Row 2: Secondary order toggles (shuffle, repeat, resume) centered quietly beneath.
+    if (l.order) {
+        int ordB = S(26), gapO = S(8);
+        if (ordB * 3 + gapO * 2 > w) { gapO = S(4); ordB = std::max(S(22), (w - gapO * 2) / 3); }
+        int ox = col.left + (colW - (ordB * 3 + gapO * 2)) / 2;
+        for (int i = 0; i < 3; ++i) Place(dwp, g.buttons[3 + i], ox + i * (ordB + gapO), y, ordB, ordB);
+        y += ordB + S(8);
+    }
+    if (g.sideDetails && bottom - y >= S(54)) colBodyRect = {x0, y + S(2), x0 + w, bottom - S(4)};
     return r;
 }
 
@@ -416,8 +507,6 @@ std::wstring PartKey(const MainLayout& layout) {
 }
 
 }  // namespace
-
-bool SeekVertical() { return g.size == ViewSize::Normal && Side() && !ApolloMode() && !FoobarMode(); }
 
 // [Layout]: Player (Dock), Wave (size), WaveRow, PanelsLeft, and Parts: one 0/1 per kLayoutParts
 // entry, so a part added later keeps its default in an older file. Revision 1 made the level and
@@ -486,6 +575,13 @@ void ApplyMainLayout() {
 
 // The normal window, inside `r` (the client area above the status bar).
 void LayoutNormal(HDWP& dwp, RECT r) {
+    if (OnlineBrowseExpanded()) {
+        for (int i = 0; i < 6; ++i) Show(g.buttons[i], false);
+        for (HWND h : {g.seek, g.elapsed, g.time, g.speaker, g.volume, g.npTitle, g.npSub, g.pointsChip}) Show(h, false);
+        g.artRect = g.playerRect = g.gripRect = {};
+        LayoutLibrary(dwp, r, true);
+        return;
+    }
     const MainLayout& l = g.layout;
     for (int i = 0; i < 3; ++i) Show(g.buttons[i], l.transport);
     for (int i = 3; i < 6; ++i) Show(g.buttons[i], l.order);
@@ -600,7 +696,8 @@ std::vector<BarItem> BuildBarItems(int W, std::vector<BarItem>* overflowOut = nu
     const int effWave = !Side() && g.bandWaveSize >= 1 && g.bandWaveSize <= 3 ? g.bandWaveSize - 1
                         : (!Side() && g.bandWaveSize > 3 ? -1 : (int)l.waveSize);
     for (int i = 0; i < 3; ++i) add(kBarWave0 + i, waves[i], effWave == i && l.wave, false, false, 0, 2);
-    add(kBarWaveRow, L"Row", !Side() && l.wave && l.waveOwnRow, Side() || !l.wave, false, 0, 8);
+    add(kBarWaveRow, Side() ? L"Vert" : L"Row",
+        Side() ? (l.wave && g.sideVerticalWave) : (l.wave && l.waveOwnRow), !l.wave, false, 0, 8);
     add(kBarParts, L"Parts \x25BE", false, false, false, 0, 8);
     const bool lightActive = g.themeMode == ThemeMode::Light || (g.themeMode == ThemeMode::System && !g.dark);
     const bool darkActive = g.themeMode == ThemeMode::Dark || (g.themeMode == ThemeMode::System && g.dark);
@@ -700,7 +797,7 @@ void RunBarItem(const BarItem& item) {
             OnCommand(IDM_LAYOUT_WAVE_BASE + (item.id - kBarWave0), 0, nullptr);
             break;
         case kBarWaveRow:
-            if (!Side()) OnCommand(IDM_LAYOUT_WAVE_ROW, 0, nullptr);
+            OnCommand(Side() ? IDM_LAYOUT_SIDE_VERTICAL : IDM_LAYOUT_WAVE_ROW, 0, nullptr);
             break;
         case kBarParts: {
             HMENU m = PartsMenu();
@@ -1057,8 +1154,167 @@ void DrawChromeStrip(HDC dc, RECT r) {
 
 void SetQuickFilterRect(RECT r) { quickFilterRect = r; }
 
+void PaintColumnBody(HDC dc) {
+    colBodyItems.clear();
+    if (g.size != ViewSize::Normal || !Side() || FoobarMode() || ApolloMode()) return;
+    auto blendRgb = [](Rgb a, Rgb b, int pct) -> Rgb {
+        auto ch = [&](int s) -> Rgb {
+            int x = (int)((a >> s) & 0xFF), y = (int)((b >> s) & 0xFF);
+            return (Rgb)(x + (y - x) * pct / 100) << s;
+        };
+        return ch(16) | ch(8) | ch(0);
+    };
+    auto draw = [&](RECT rc, const wchar_t* txt, COLORREF col, bool bold = false, bool right = false, bool center = false) {
+        SelectObject(dc, bold ? g.fontBold : g.font);
+        SetTextColor(dc, col);
+        UINT align = center ? DT_CENTER : right ? DT_RIGHT : DT_LEFT;
+        DrawTextW(dc, txt, -1, &rc, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    };
+    auto drawMixPill = [&](int x, int y, int h) -> int {
+        SelectObject(dc, g.font);
+        SIZE ext{};
+        GetTextExtentPoint32W(dc, L"MIX", 3, &ext);
+        int pw = ext.cx + S(10), ph = std::min(h, S(16));
+        RECT pr{x, y + (h - ph) / 2, x + pw, y + (h - ph) / 2 + ph};
+        Rgb bg = g.playerSurface ? g.playerSurface : P().surface;
+        FillSolid(dc, pr, Ref(blendRgb(bg, P().accent, 22)));
+        SetTextColor(dc, Ref(blendRgb(P().accent, P().text, 35)));
+        DrawTextW(dc, L"MIX", 3, &pr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        return pw;
+    };
+    if (IsRectEmpty(&colBodyRect)) return;
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(dc, g.font);
+    const RECT& r = colBodyRect;
+    // The player column is invalidated without an erase, and the text here is transparent, so paint the
+    // body's own background first: otherwise a changed line ("ends at" after a seek) lands on the old one.
+    FillRect(dc, &r, PlayerBrush());
+    FillSolid(dc, {r.left, r.top, r.right, r.top + 1}, Ref(P().border));
+    int y = r.top + S(10), bottom = r.bottom;
+    if (y + S(32) > bottom) {
+        SelectObject(dc, oldFont);
+        return;
+    }
+    auto labelOf = [](TrackId id) {
+        if (!g_lib.Contains(id)) return std::wstring{};
+        const Track& t = g_lib[id];
+        return t.title ? g_lib.Str(t.title) : StemOf(g_lib.Str(t.file));
+    };
+    if (g.playing == kNone && !RadioPlaying()) {
+        if (g.resumeTrack != kNone && g_lib.Contains(g.resumeTrack)) {
+            draw({r.left, y, r.right, y + S(16)}, L"Resume last track", SubColor());
+            y += S(18);
+            RECT card{r.left, y, r.right, std::min<int>(bottom, y + S(44))};
+            if (colBodyHover == 0) FillSolid(dc, card, Ref(P().hover));
+            colBodyItems.push_back({card, -1, true, kNone});
+            std::wstring title = labelOf(g.resumeTrack);
+            std::wstring sub = g.resumePos > 0 ? L"Continue at " + FormatDuration(g.resumePos) : L"Click to play";
+            draw({card.left + S(4), card.top + S(4), card.right - S(4), card.top + S(22)}, title.c_str(), TextColor(), true);
+            draw({card.left + S(4), card.top + S(22), card.right - S(4), card.bottom - S(2)}, sub.c_str(), Ref(P().accent));
+        } else {
+            size_t count = 0;
+            double secs = 0;
+            for (TrackId id = 0; id < g_lib.Count(); ++id)
+                if (g_lib[id].InLibrary()) { ++count; secs += g_lib[id].Duration(); }
+            std::wstring sum = count ? std::to_wstring(count) + (count == 1 ? L" track" : L" tracks") + L" \x00B7 " + FormatDuration(secs)
+                                     : L"No tracks in library";
+            draw({r.left, y, r.right, y + S(18)}, sum.c_str(), SubColor());
+            draw({r.left, y + S(20), r.right, y + S(38)}, L"Space to play \x00B7 Ctrl+K", Ref(P().faint));
+        }
+        SelectObject(dc, oldFont);
+        return;
+    }
+    if (g.playing != kNone && !RadioPlaying() && g_lib.Contains(g.playing)) {
+        const Track& pt = g_lib[g.playing];
+        const double pos = g.engine.Position(), dur = CurrentDuration();
+        const bool isMix = g.mixInfo && dur >= 3600.0;
+        std::wstring spec = CodecBadgeText(g.playing);
+        if (pt.sampleRate) {
+            wchar_t rb[32] = {};
+            swprintf_s(rb, L"%.1f kHz", pt.sampleRate / 1000.0);
+            if (!spec.empty()) spec += L" \x00B7 ";
+            spec += rb;
+        }
+        if (isMix || !spec.empty()) {
+            int sx = r.left;
+            if (isMix) sx += drawMixPill(sx, y, S(18)) + S(6);
+            if (!spec.empty()) draw({sx, y, r.right, y + S(18)}, spec.c_str(), SubColor());
+            y += S(21);
+        }
+        const auto& chapters = PlayingChapters();
+        if (isMix && y + S(18) <= bottom) {
+            std::wstring info = EndsAtText(pos, dur);
+            if (!chapters.empty()) {
+                std::wstring chText = std::to_wstring(chapters.size()) + (chapters.size() == 1 ? L" chapter" : L" chapters");
+                info = info.empty() ? chText : info + L" \x00B7 " + chText;
+            } else if (info.empty()) {
+                info = FormatDuration(dur) + L" mix";
+            }
+            draw({r.left, y, r.right, y + S(16)}, info.c_str(), Ref(P().faint));
+            y += S(20);
+        }
+        const int rowH = S(20);
+        if (!chapters.empty() && y + S(18) + rowH <= bottom) {
+            draw({r.left, y, r.right, y + S(16)}, L"Chapters", SubColor());
+            y += S(18);
+            int cur = -1;
+            for (int i = 0; i < (int)chapters.size(); ++i)
+                if (chapters[i].start <= pos + 0.5) cur = i;
+            int visible = std::max(1, (bottom - y) / rowH);
+            int first = cur >= 0 ? std::clamp(cur - visible / 2, 0, std::max(0, (int)chapters.size() - visible)) : 0;
+            for (int i = first; i < (int)chapters.size() && y + rowH <= bottom; ++i) {
+                RECT row{r.left, y, r.right, y + rowH};
+                if (colBodyHover == (int)colBodyItems.size()) FillSolid(dc, row, Ref(P().hover));
+                colBodyItems.push_back({row, chapters[i].start, false, kNone});
+                std::wstring title = chapters[i].title.empty() ? L"Chapter " + std::to_wstring(i + 1) : FromUtf8(chapters[i].title);
+                std::wstring ts = FormatDuration(chapters[i].start);
+                int tsW = S(42);
+                draw({row.left + S(3), row.top, std::max<int>(row.left + S(3), row.right - tsW - S(4)), row.bottom},
+                     title.c_str(), i == cur ? Ref(P().accent) : TextColor(), i == cur);
+                draw({row.right - tsW, row.top, row.right - S(2), row.bottom}, ts.c_str(), SubColor(), false, true);
+                y += rowH;
+            }
+        } else if (!g.layout.upNext) {
+            // Only show the compact Up next preview when the dedicated Up next side panel is closed.
+            if (auto up = UpcomingTracks(); !up.empty() && y + S(18) + rowH <= bottom) {
+                draw({r.left, y, r.right, y + S(16)}, L"Up next", SubColor());
+                y += S(18);
+                for (size_t i = 0; i < up.size() && i < 6 && y + rowH <= bottom; ++i) {
+                    RECT row{r.left, y, r.right, y + rowH};
+                    if (colBodyHover == (int)colBodyItems.size()) FillSolid(dc, row, Ref(P().hover));
+                    colBodyItems.push_back({row, -1, false, up[i]});
+                    std::wstring title = labelOf(up[i]);
+                    draw({row.left + S(3), row.top, row.right - S(2), row.bottom}, title.c_str(), TextColor());
+                    y += rowH;
+                }
+            }
+        }
+    }
+    SelectObject(dc, oldFont);
+}
+
+// The details under a side-docked player say when a mix ends and which chapter is playing; both move
+// with playback and seeks while nothing else repaints the column, so redraw it when either changes.
+void ColumnBodyTick() {
+    static std::wstring shown;
+    std::wstring now;
+    if (!IsRectEmpty(&colBodyRect) && g.playing != kNone && !RadioPlaying() && g_lib.Contains(g.playing)) {
+        const double pos = g.engine.Position(), dur = CurrentDuration();
+        if (g.mixInfo && dur >= 3600.0) now = EndsAtText(pos, dur);
+        int cur = -1;
+        const auto& chapters = PlayingChapters();
+        for (int i = 0; i < (int)chapters.size(); ++i)
+            if (chapters[i].start <= pos + 0.5) cur = i;
+        now += L"|" + std::to_wstring(cur);
+    }
+    if (now == shown) return;
+    shown = std::move(now);
+    if (g.hwnd && !IsRectEmpty(&colBodyRect)) InvalidateRect(g.hwnd, &colBodyRect, FALSE);
+}
+
 // The window's own paint under the controls: the dividers, the Layout Top Bar and the player's handle.
 void PaintLayoutChrome(HDC dc) {
+    PaintColumnBody(dc);
     const bool anyStrip = g.size == ViewSize::Normal &&
                           (g.layoutBar || g.quickBar || !IsRectEmpty(&quickFilterRect));
     if (anyStrip) {
@@ -1111,10 +1367,11 @@ void PaintLayoutChrome(HDC dc) {
 bool LayoutMouse(UINT msg, LPARAM lp) {
     if (msg == WM_MOUSELEAVE) {
         barTracking = false;
-        if (barHover || quickHover != -2 || quickFilterHover >= 0) {
+        if (barHover || quickHover != -2 || quickFilterHover >= 0 || colBodyHover >= 0) {
             barHover = 0;
             quickHover = -2;
             quickFilterHover = -1;
+            colBodyHover = -1;
             InvalidateRect(g.hwnd, nullptr, FALSE);
         }
         return false;
@@ -1123,17 +1380,21 @@ bool LayoutMouse(UINT msg, LPARAM lp) {
     if (msg == WM_MOUSEMOVE && g.size == ViewSize::Normal && !drag.on) {
         RECT rc;
         GetClientRect(g.hwnd, &rc);
-        int nextF = -1, nextQuick = -2, nextBar = 0;
+        int nextF = -1, nextQuick = -2, nextBar = 0, nextCol = -1;
+        const bool inCol = !IsRectEmpty(&colBodyRect) && PtInRect(&colBodyRect, pt);
         const bool inFilter = !IsRectEmpty(&quickFilterRect) && PtInRect(&quickFilterRect, pt);
         const int qTop = QuickBarTop(), qBot = qTop + S(ui::kQuickBarHeight);
         const bool inQuick = g.quickBar && pt.y >= qTop && pt.y < qBot;
         const int barH = S(ui::kLayoutBarHeight);
         const bool inBar = g.layoutBar && pt.y >= 0 && pt.y < barH;
-        if ((inFilter || inQuick || inBar) && !barTracking) {
+        if ((inCol || inFilter || inQuick || inBar) && !barTracking) {
             TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, g.hwnd, 0};
             barTracking = TrackMouseEvent(&tme) != 0;
         }
-        if (inFilter) {
+        if (inCol) {
+            for (int i = 0; i < (int)colBodyItems.size(); ++i)
+                if (PtInRect(&colBodyItems[i].rect, pt)) { nextCol = i; break; }
+        } else if (inFilter) {
             for (const FilterPill& pill : BuildFilterPills())
                 if (PtInRect(&pill.rect, pt)) { nextF = pill.index; break; }
         } else if (inQuick) {
@@ -1146,6 +1407,10 @@ bool LayoutMouse(UINT msg, LPARAM lp) {
         } else if (inBar) {
             for (const BarItem& item : BuildBarItems(rc.right))
                 if (!item.disabled && PtInRect(&item.rect, pt)) { nextBar = item.id; break; }
+        }
+        if (nextCol != colBodyHover) {
+            colBodyHover = nextCol;
+            if (!IsRectEmpty(&colBodyRect)) InvalidateRect(g.hwnd, &colBodyRect, FALSE);
         }
         if (nextF != quickFilterHover) {
             quickFilterHover = nextF;
@@ -1161,7 +1426,30 @@ bool LayoutMouse(UINT msg, LPARAM lp) {
             RECT bar{0, 0, rc.right, barH};
             InvalidateRect(g.hwnd, &bar, FALSE);
         }
-        if (inFilter || inQuick || inBar) return true;
+        if (inCol || inFilter || inQuick || inBar) return true;
+    }
+    if (g.size == ViewSize::Normal && !IsRectEmpty(&colBodyRect) && !drag.on &&
+        msg == WM_LBUTTONDOWN && PtInRect(&colBodyRect, pt)) {
+        for (const ColBodyItem& item : colBodyItems) {
+            if (PtInRect(&item.rect, pt)) {
+                if (item.resume) Resume();
+                else if (item.seekTo >= 0) RequestSeek(item.seekTo);
+                else if (item.track != kNone) {
+                    std::vector<TrackId> now = UpcomingTracks();
+                    auto at = std::find(now.begin(), now.end(), item.track);
+                    if (at != now.end() && (size_t)(at - now.begin()) < g.queue.size() &&
+                        g.queue[at - now.begin()] == *at) {
+                        PlayQueued((int)(at - now.begin()));
+                    } else if (g.playingPl >= 0 && g.playingPl < (int)g.playlists.size()) {
+                        const auto& items = g.playlists[g.playingPl].items;
+                        auto in = std::find(items.begin(), items.end(), item.track);
+                        if (in != items.end()) PlayTrack(g.playingPl, (int)(in - items.begin()), true);
+                    }
+                }
+                return true;
+            }
+        }
+        return true;
     }
     if (g.size == ViewSize::Normal && !IsRectEmpty(&quickFilterRect) && !drag.on &&
         msg == WM_LBUTTONDOWN && PtInRect(&quickFilterRect, pt)) {
@@ -1277,6 +1565,14 @@ bool LayoutMouse(UINT msg, LPARAM lp) {
 }
 
 bool LayoutSetCursor(POINT pt) {
+    if (g.size == ViewSize::Normal && !IsRectEmpty(&colBodyRect) && !drag.on && PtInRect(&colBodyRect, pt)) {
+        for (const ColBodyItem& item : colBodyItems) {
+            if (PtInRect(&item.rect, pt)) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return true;
+            }
+        }
+    }
     if (g.size == ViewSize::Normal && !IsRectEmpty(&quickFilterRect) && !drag.on && PtInRect(&quickFilterRect, pt)) {
         for (const FilterPill& pill : BuildFilterPills()) {
             if (PtInRect(&pill.rect, pt)) {
@@ -1382,6 +1678,7 @@ void FillLayoutMenu(HMENU m) {
     } else AppendMenuW(wave, MF_STRING, IDM_LAYOUT_WAVE_SIZE, L"&Size...");
     AppendMenuW(wave, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(wave, MF_STRING, IDM_LAYOUT_WAVE_ROW, L"On a line of its &own");
+    AppendMenuW(wave, MF_STRING, IDM_LAYOUT_SIDE_VERTICAL, L"&Vertical in side column");
     AppendWaveLookMenu(wave);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)wave, L"Wave&form");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)PartsMenu(), L"&Show");
@@ -1432,12 +1729,14 @@ void UpdateLayoutMenu(HMENU m) {
     check(IDM_LAYOUT_BAR, g.layoutBar);
     check(IDM_QUICKBAR_TOGGLE, g.quickBar);
     check(IDM_LAYOUT_WAVE_ROW, l.waveOwnRow);
+    check(IDM_LAYOUT_SIDE_VERTICAL, g.sideVerticalWave);
     UpdateWaveLookMenu(m);
     check(IDM_LAYOUT_PANELS_LEFT, l.panelsLeft);
     check(IDC_VIEW4, g.browserVisible);
     for (int i = 0; i < kPartCount; ++i) check(IDM_LAYOUT_PART_BASE + i, l.*kLayoutParts[i].on);
     // Items that only mean something in some arrangements are grayed rather than hidden.
     enable(IDM_LAYOUT_WAVE_ROW, !Side() && l.wave);
+    enable(IDM_LAYOUT_SIDE_VERTICAL, Side() && l.wave);
     auto partId = [](bool MainLayout::*on) {
         int i = 0;
         while (i < kPartCount && kLayoutParts[i].on != on) ++i;
@@ -1480,6 +1779,13 @@ bool LayoutCommand(int id) {
         l.waveSize = (uint8_t)(id - IDM_LAYOUT_WAVE_BASE);
     } else if (id == IDM_LAYOUT_WAVE_ROW) {
         l.waveOwnRow = !l.waveOwnRow;
+    } else if (id == IDM_LAYOUT_SIDE_VERTICAL) {
+        g.sideVerticalWave = !g.sideVerticalWave;
+        IniWrite(L"Window", L"SideVerticalWave", g.sideVerticalWave ? L"1" : L"0");
+        ApplyMainLayout();
+        WaveformTrackChanged(true);
+        WaveformTick();
+        return true;
     } else if (id == IDM_LAYOUT_PANELS_LEFT) {
         l.panelsLeft = !l.panelsLeft;
     } else if (id >= IDM_LAYOUT_PART_BASE && id < IDM_LAYOUT_PART_BASE + kPartCount) {

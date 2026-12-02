@@ -128,6 +128,7 @@ LRESULT CALLBACK SearchSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR
         if (RadioActive() && wp == VK_RETURN) { RadioSearch(); return 0; }
         if (RadioActive() && wp == VK_DOWN) { RadioFocus(); return 0; }
         if (RadioActive() && wp == VK_ESCAPE) { SetWindowTextW(h, L""); RadioFocus(); return 0; }
+        if (OnlineBrowseActive() && wp == VK_ESCAPE) { SetWindowTextW(h, L""); OnlineBrowseFocus(); return 0; }
         if (wp == 'A' && GetKeyState(VK_CONTROL) < 0) {
             SendMessageW(h, EM_SETSEL, 0, -1);
             return 0;
@@ -147,6 +148,10 @@ LRESULT CALLBACK SearchSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR
             return 0;
         }
         if (wp == VK_RETURN) {
+            if (OnlineBrowseActive()) {
+                OnlineBrowseSearchNow();
+                return 0;
+            }
             if (g_suggest.hwnd && IsWindowVisible(g_suggest.hwnd) && g_suggest.selected >= 0) {
                 AcceptSuggestion(g_suggest.selected);
                 return 0;
@@ -165,6 +170,10 @@ LRESULT CALLBACK SearchSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR
             return 0;
         }
         if (wp == VK_DOWN) {
+            if (OnlineBrowseActive()) {
+                OnlineBrowseFocus();
+                return 0;
+            }
             if (g_suggest.hwnd && IsWindowVisible(g_suggest.hwnd) && !g_suggest.items.empty()) {
                 g_suggest.selected = (g_suggest.selected + 1) % (int)g_suggest.items.size();
                 InvalidateRect(g_suggest.hwnd, nullptr, FALSE);
@@ -261,7 +270,13 @@ LRESULT CALLBACK HeaderSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR
             DrawTextW(dc, text, -1, &tr, dt);
             if (sorted) {
                 bool up = (item.fmt & HDF_SORTUP) != 0;
-                int cx = r.right - S(12), cy = (r.top + r.bottom) / 2;
+                int cx = r.right - S(10);
+                if (fmt == HDF_LEFT) {
+                    RECT mr = tr;
+                    DrawTextW(dc, text, -1, &mr, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+                    cx = std::min<int>((int)mr.right + S(8), (int)r.right - S(8));
+                }
+                int cy = (r.top + r.bottom) / 2;
                 POINT tri[3];
                 if (up) {
                     tri[0] = {cx - S(4), cy + S(2)};
@@ -329,8 +344,43 @@ void DrawToolbarButton(const DRAWITEMSTRUCT* di) {
         DrawFoobarButton(di);
         return;
     }
-    FillSolid(di->hDC, r, pressed ? Ref(P().select) : hot ? Ref(P().hover) : ControlBg(di->hwndItem));
-    if (pressed || hot) {
+    int height = r.bottom - r.top;  // the glyph grows with the button (compact, side column and big sizes)
+    const bool primaryPlay = g.primaryPlay && id == IDC_PLAY && height >= S(34) && !(di->itemState & ODS_DISABLED);
+    COLORREF bgRef = ControlBg(di->hwndItem);
+    FillSolid(di->hDC, r, primaryPlay ? bgRef : pressed ? Ref(P().select) : hot ? Ref(P().hover) : bgRef);
+    if (primaryPlay) {
+        int pad = S(2);
+        int side = std::max(S(24), std::min<int>(r.right - r.left, r.bottom - r.top) - 2 * pad);
+        int left = (r.left + r.right - side) / 2, top = (r.top + r.bottom - side) / 2;
+        auto blend = [](Rgb a, Rgb b, int pct) -> Rgb {
+            auto ch = [&](int s) -> Rgb {
+                int x = (int)((a >> s) & 0xFF), y = (int)((b >> s) & 0xFF);
+                return (Rgb)(x + (y - x) * pct / 100) << s;
+            };
+            return ch(16) | ch(8) | ch(0);
+        };
+        Rgb fillRgb = pressed ? blend(P().accent, P().bg, 18) : hot ? blend(P().accent, P().text, 14) : P().accent;
+        // Antialiased circle in a small 32-bit DIB so the primary Play button has smooth edges at every DPI.
+        const int bgR = GetRValue(bgRef), bgG = GetGValue(bgRef), bgB = GetBValue(bgRef);
+        const int fgR = (int)((fillRgb >> 16) & 0xFF), fgG = (int)((fillRgb >> 8) & 0xFF), fgB = (int)(fillRgb & 0xFF);
+        const float center = (side - 1) * 0.5f, radius = side * 0.5f - 0.6f;
+        std::vector<uint32_t> px((size_t)side * (size_t)side);
+        for (int py = 0; py < side; ++py) {
+            float dy = py - center;
+            for (int pxX = 0; pxX < side; ++pxX) {
+                float dx = pxX - center;
+                float a = std::clamp(radius + 0.5f - std::sqrt(dx * dx + dy * dy), 0.0f, 1.0f);
+                int cr = bgR + (int)std::lround((fgR - bgR) * a);
+                int cg = bgG + (int)std::lround((fgG - bgG) * a);
+                int cb = bgB + (int)std::lround((fgB - bgB) * a);
+                px[(size_t)py * (size_t)side + (size_t)pxX] =
+                    ((uint32_t)cr << 16) | ((uint32_t)cg << 8) | (uint32_t)cb;
+            }
+        }
+        BITMAPINFO bi{};
+        bi.bmiHeader = {sizeof(BITMAPINFOHEADER), side, -side, 1, 32, BI_RGB};
+        StretchDIBits(di->hDC, left, top, side, side, 0, 0, side, side, px.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+    } else if (pressed || hot) {
         HGDIOBJ ob = SelectObject(di->hDC, GetStockObject(NULL_BRUSH));
         HGDIOBJ op = SelectObject(di->hDC, GetStockObject(DC_PEN));
         SetDCPenColor(di->hDC, Ref(P().border));
@@ -349,12 +399,13 @@ void DrawToolbarButton(const DRAWITEMSTRUCT* di) {
         case IDC_RESUME: glyph = L"\xE81C"; break;  // History
         case IDC_SAVE_SEARCH: glyph = L"\xE710"; break;  // Add (+)
     }
-    COLORREF color = (di->itemState & ODS_DISABLED) ? Ref(P().faint) : active ? Ref(P().accent) : TextColor();
+    COLORREF color = primaryPlay ? Ref(TextOn(P().accent))
+                     : (di->itemState & ODS_DISABLED) ? Ref(P().faint) : active ? Ref(P().accent) : TextColor();
     SetBkMode(di->hDC, TRANSPARENT);
     SetTextColor(di->hDC, color);
     RECT gr = r;
     if (active) OffsetRect(&gr, 0, -S(2));
-    int height = r.bottom - r.top;  // the glyph grows with the button (compact and big sizes)
+    if (primaryPlay && glyph[0] == L'\xE768') OffsetRect(&gr, S(1), 0);  // optically center Play triangle
     HGDIOBJ old = SelectObject(di->hDC, height >= S(46) ? g.fontIconsHuge : height >= S(34) ? g.fontIconsBig : g.fontIcons);
     DrawTextW(di->hDC, glyph, -1, &gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(di->hDC, old);

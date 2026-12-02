@@ -333,6 +333,15 @@ inline Group Lyrics() {
     online::LyricsFound timed{LyricsSource::LrcLib, "John Coltrane", "", "Blue Train", synced, true, 0};
     g.Add(online::BestLyrics(q, {plainOvh, timed}, best) && best.synced && best.source == LyricsSource::LrcLib,
           "synced lyrics win over plain ones");
+    // Edition tags match loosely, and duration proximity breaks ties / rejects mismatched live versions.
+    online::LyricsFound remaster{LyricsSource::LrcLib, "John Coltrane", "", "Blue Train (2012 Remaster)", synced, true, 0, 645};
+    online::LyricsFound liveLong{LyricsSource::LrcLib, "John Coltrane", "Blue Train", "Blue Train", synced, true, 0, 900};
+    g.Add(online::BestLyrics(q, {liveLong, remaster}, best) && best.duration == 645,
+          "loose edition title matches and wildly different synced durations are rejected");
+    online::LyricsFound closeDur{LyricsSource::LrcLib, "John Coltrane", "", "Blue Train", synced, true, 0, 642};
+    online::LyricsFound fartherDur{LyricsSource::LrcLib, "John Coltrane", "", "Blue Train", synced, true, 0, 654};
+    g.Add(online::BestLyrics(q, {fartherDur, closeDur}, best) && best.duration == 642,
+          "closer duration wins ties between synced LrcLib search results");
     return g;
 }
 
@@ -959,8 +968,54 @@ inline Group OnlineSearch() {
     auto r1 = online::SearchTracks("artist a song", owned, cancel, 15, fetchDz, {});
     auto r2 = online::SearchTracks("  Artist A  Song ", owned, cancel, 15, fetchDz, {});
     g.Add(r1.ok && !r1.fromCache && r1.tracks.size() == 1 && r1.tracks[0].id == "501" && r2.ok && r2.fromCache &&
-              r2.tracks.size() == 1 && fetches == 1,
+              r2.tracks.size() == 1 && fetches == 2,
           "SearchTracks filters owned songs and hits the LRU cache on repeated queries");
+
+    const auto dzAlb = online::ParseDeezerSearchAlbums(
+        R"({"data":[{"id":1035417912,"title":"Reality Awaits","nb_tracks":9,"record_type":"album","cover_big":"https://cdn.example/ra.jpg","artist":{"name":"The Strokes"}}]})");
+    g.Add(dzAlb.size() == 1 && dzAlb[0].isAlbum && dzAlb[0].albumId == 1035417912 &&
+              dzAlb[0].title == "Reality Awaits" && dzAlb[0].artist == "The Strokes" &&
+              dzAlb[0].trackCount == 9 && dzAlb[0].artworkUrl == "https://cdn.example/ra.jpg",
+          "ParseDeezerSearchAlbums parses album results with trackCount and artwork");
+
+    const auto itAlb = online::ParseItunesSearchAlbums(
+        R"({"results":[{"wrapperType":"collection","collectionId":626609911,"collectionName":"Reality Awaits","artistName":"Purple Fog Side","trackCount":9,"artworkUrl100":"https://is1.example/100x100bb.jpg"}]})");
+    g.Add(itAlb.size() == 1 && itAlb[0].isAlbum && itAlb[0].albumId == 626609911 &&
+              itAlb[0].title == "Reality Awaits" && itAlb[0].artist == "Purple Fog Side" &&
+              itAlb[0].artworkUrl == "https://is1.example/600x600bb.jpg",
+          "ParseItunesSearchAlbums parses iTunes album results");
+
+    std::vector<online::SearchTrack> albumAndSong{
+        {"deezer", "album:1", "Is This It", "The Strokes", "Is This It", "", 0, 1, 11, true},
+        {"deezer", "11", "Is This It", "The Strokes", "Is This It", "", 150, 1},
+    };
+    online::DedupeSearchTracks(albumAndSong, 10);
+    import::OwnedIndex ownedTitle;
+    ownedTitle.Add("The Strokes", "Is This It", L"C:\\Music\\isthisit.flac");
+    online::FilterUnownedTracks(albumAndSong, ownedTitle);
+    g.Add(albumAndSong.size() == 1 && albumAndSong[0].isAlbum,
+          "DedupeSearchTracks and FilterUnownedTracks keep albums distinct from same-named tracks");
+
+    online::ClearSearchCache();
+    auto fetchAlbumMatch = [](const std::string& url) {
+        online::Reply r;
+        if (url.find("api.deezer.com/search/track") != std::string::npos) {
+            r.status = 200;
+            r.body = R"({"data":[{"id":901,"title":"Reality Awaits","duration":180,"artist":{"name":"Other Artist"},"album":{"id":801,"title":"Other Album"}}]})";
+        } else if (url.find("api.deezer.com/search/album") != std::string::npos) {
+            r.status = 200;
+            r.body = R"({"data":[{"id":1035417912,"title":"Reality Awaits","nb_tracks":9,"record_type":"album","cover_big":"https://cdn.example/ra.jpg","artist":{"name":"The Strokes"}}]})";
+        } else if (url == "https://api.deezer.com/album/1035417912/tracks?limit=15") {
+            r.status = 200;
+            r.body = R"({"data":[{"id":4170333132,"title":"Psycho Shit","duration":160,"artist":{"name":"The Strokes"}},{"id":4170333142,"title":"Dine N'Dash","duration":185,"artist":{"name":"The Strokes"}}]})";
+        }
+        return r;
+    };
+    auto rAlb = online::SearchTracks("Reality Awaits", owned, cancel, 15, fetchAlbumMatch, {});
+    g.Add(rAlb.ok && rAlb.tracks.size() >= 4 && rAlb.tracks[1].isAlbum &&
+              rAlb.tracks[1].title == "Reality Awaits" && rAlb.tracks[1].artist == "The Strokes" &&
+              rAlb.tracks[2].title == "Psycho Shit" && rAlb.tracks[2].album == "Reality Awaits",
+          "SearchTracks surfaces matching albums and expands their tracks when track search missed them");
 
     online::ClearSearchCache();
     auto fetchItunes = [](const std::string& url) {
@@ -993,6 +1048,172 @@ inline Group OnlineSearch() {
     cancel.Stop();
     auto rCancel = online::SearchTracks("cancelled query", owned, cancel, 15, fetchItunes, {});
     g.Add(!rCancel.ok && rCancel.tracks.empty(), "cancelled SearchTracks stops immediately");
+    online::ClearSearchCache();
+
+    // Intent classification for Spotify-style discovery queries without false positives on real titles.
+    const auto qRap = online::AnalyzeSearchQuery("rap songs");
+    const auto q80s = online::AnalyzeSearchQuery("best rock music from 1980s");
+    const auto qChart = online::AnalyzeSearchQuery("top songs");
+    const auto qArtist = online::AnalyzeSearchQuery("best Queen songs");
+    const auto qSimilar = online::AnalyzeSearchQuery("songs like Daft Punk");
+    const auto qSimilar2 = online::AnalyzeSearchQuery("music similar to Radiohead");
+    const auto qActivity = online::AnalyzeSearchQuery("songs to cry to");
+    const auto qRealAlbum = online::AnalyzeSearchQuery("Songs About Jane");
+    const auto qRealTrack = online::AnalyzeSearchQuery("Rock With You");
+    const auto qDirect = online::AnalyzeSearchQuery("Bohemian Rhapsody");
+    g.Add(qRap.intent == online::SearchIntent::Browse && qRap.topic == "rap" && qRap.playlistQuery == "rap hits" &&
+              q80s.intent == online::SearchIntent::Browse && q80s.decade == 1980 && q80s.topic == "80s rock" &&
+              q80s.playlistQuery == "80s rock" && qChart.intent == online::SearchIntent::Chart &&
+              qArtist.intent == online::SearchIntent::ArtistTop && qArtist.topic == "queen" &&
+              qSimilar.intent == online::SearchIntent::Similar && qSimilar.topic == "daft punk" &&
+              qSimilar2.intent == online::SearchIntent::Similar && qSimilar2.topic == "radiohead" &&
+              qActivity.intent == online::SearchIntent::Browse && qActivity.topic == "cry" &&
+              qRealAlbum.intent == online::SearchIntent::Direct && qRealTrack.intent == online::SearchIntent::Direct &&
+              qDirect.intent == online::SearchIntent::Direct,
+          "AnalyzeSearchQuery classifies genre/decade/chart/artist/similar/activity queries without misclassifying real titles");
+
+    // Thumbnail URL downsizing keeps browsing lightweight while keeping full-res artworkUrl for tags.
+    online::SearchTrack thumbDz;
+    thumbDz.source = "deezer";
+    thumbDz.artworkUrl = "https://cdn-images.dzcdn.net/images/cover/abc/1000x1000-000000-80-0-0.jpg";
+    online::SearchTrack thumbIt;
+    thumbIt.source = "itunes";
+    thumbIt.artworkUrl = "https://is1-ssl.mzstatic.com/image/thumb/a/600x600bb.jpg";
+    g.Add(thumbDz.ThumbnailUrl().find("250x250") != std::string::npos &&
+              thumbIt.ThumbnailUrl().find("200x200") != std::string::npos,
+          "SearchTrack::ThumbnailUrl downsizes Deezer and iTunes cover URLs for grid browsing");
+
+    // Discovery search merges curated playlists by cross-playlist consensus, editorial rank, anti-junk and diversity.
+    online::Cancel activeCancel;
+    auto fetchDiscovery = [](const std::string& url) {
+        online::Reply r;
+        r.status = 200;
+        if (url.find("/search/playlist") != std::string::npos) {
+            r.body = R"({"data":[)"
+                     R"({"id":9001,"title":"80s Rock Classics","nb_tracks":60,"user":{"name":"Deezer Rock Editor"}},)"
+                     R"({"id":9002,"title":"Best 80s Rock Hits","nb_tracks":50,"user":{"name":"Music Fan"}},)"
+                     R"({"id":9003,"title":"80s Rock Karaoke","nb_tracks":40,"user":{"name":"Karaoke Co"}}]})";
+            return r;
+        }
+        if (url.find("/playlist/9001/tracks") != std::string::npos) {
+            r.body = R"({"data":[)"
+                     R"({"id":1,"title":"Deep Cut One","duration":210,"rank":300000,"artist":{"name":"Spam Band"},"album":{"id":10,"title":"A"}},)"
+                     R"({"id":2,"title":"Deep Cut Two","duration":200,"rank":290000,"artist":{"name":"Spam Band"},"album":{"id":10,"title":"A"}},)"
+                     R"({"id":3,"title":"Deep Cut Three","duration":205,"rank":280000,"artist":{"name":"Spam Band"},"album":{"id":10,"title":"A"}},)"
+                     R"({"id":4,"title":"Livin On A Prayer","duration":249,"rank":920000,"artist":{"name":"Bon Jovi"},"album":{"id":11,"title":"Slippery When Wet"}},)"
+                     R"({"id":5,"title":"Karaoke Rock Track","duration":200,"rank":950000,"artist":{"name":"Karaoke Band"},"album":{"id":12,"title":"K"}}]})";
+            return r;
+        }
+        if (url.find("/playlist/9002/tracks") != std::string::npos) {
+            r.body = R"({"data":[)"
+                     R"({"id":4,"title":"Livin On A Prayer","duration":249,"rank":920000,"artist":{"name":"Bon Jovi"},"album":{"id":11,"title":"Slippery When Wet"}},)"
+                     R"({"id":6,"title":"Sweet Child O Mine","duration":356,"rank":900000,"artist":{"name":"Guns N Roses"},"album":{"id":13,"title":"Appetite"}}]})";
+            return r;
+        }
+        r.body = R"({"data":[]})";
+        return r;
+    };
+    auto rDisc = online::SearchTracks("best rock music from 1980s", owned, activeCancel, 15, fetchDiscovery, {});
+    const bool consensusFirst = rDisc.ok && rDisc.intent == online::SearchIntent::Browse &&
+                                rDisc.modeLabel == "Picks for 80s rock" && rDisc.tracks.size() >= 4 &&
+                                rDisc.tracks[0].title == "Livin On A Prayer";
+    int spamInTop4 = 0;
+    for (size_t i = 0; i < std::min<size_t>(4, rDisc.tracks.size()); ++i)
+        if (rDisc.tracks[i].artist == "Spam Band") ++spamInTop4;
+    const bool junkDemoted = !rDisc.tracks.empty() && rDisc.tracks.back().title == "Karaoke Rock Track" ||
+                             (rDisc.tracks.size() >= 5 && rDisc.tracks[0].title != "Karaoke Rock Track" &&
+                              rDisc.tracks[1].title != "Karaoke Rock Track");
+    g.Add(consensusFirst && spamInTop4 <= 2 && junkDemoted,
+          "SearchTracks discovery ranks cross-playlist consensus first, caps per-artist repeats and demotes karaoke");
+
+    // Chart intent demotes unrequested holiday tracks and dedupes duplicate cover titles.
+    online::ClearSearchCache();
+    auto fetchChart = [](const std::string& url) {
+        online::Reply r;
+        r.status = 200;
+        if (url.find("/chart/0/tracks") != std::string::npos) {
+            r.body = R"({"data":[)"
+                     R"({"id":71,"title":"White Christmas","duration":185,"rank":995000,"artist":{"name":"Bing Crosby"},"album":{"id":1,"title":"Holiday"}},)"
+                     R"({"id":72,"title":"White Christmas","duration":175,"rank":985000,"artist":{"name":"Dean Martin"},"album":{"id":2,"title":"Holiday"}},)"
+                     R"({"id":77,"title":"Chart Topper","duration":195,"rank":920000,"artist":{"name":"Top Star"},"album":{"id":7,"title":"Hit"}}]})";
+            return r;
+        }
+        r.body = R"({"data":[]})";
+        return r;
+    };
+    auto rChart = online::SearchTracks("top songs", owned, activeCancel, 15, fetchChart, {});
+    g.Add(rChart.ok && rChart.intent == online::SearchIntent::Chart && rChart.tracks.size() == 2 &&
+              rChart.tracks[0].title == "Chart Topper" && rChart.tracks[1].title == "White Christmas",
+          "SearchTracks charts demote unrequested holiday songs and collapse duplicate cover titles");
+
+    // Similar artist radio ("songs like Daft Punk") resolves artist id -> radio and surfaces peer artists.
+    online::ClearSearchCache();
+    auto fetchSimilar = [](const std::string& url) {
+        online::Reply r;
+        r.status = 200;
+        if (url.find("/search/artist") != std::string::npos) {
+            r.body = R"({"data":[{"id":27,"name":"Daft Punk"}]})";
+            return r;
+        }
+        if (url.find("/artist/27/radio") != std::string::npos) {
+            r.body = R"({"data":[)"
+                     R"({"id":1,"title":"One More Time","duration":320,"rank":950000,"artist":{"name":"Daft Punk"},"album":{"id":10,"title":"Discovery"}},)"
+                     R"({"id":2,"title":"Harder Better Faster","duration":224,"rank":940000,"artist":{"name":"Daft Punk"},"album":{"id":10,"title":"Discovery"}},)"
+                     R"({"id":3,"title":"D.A.N.C.E.","duration":242,"rank":880000,"artist":{"name":"Justice"},"album":{"id":11,"title":"Cross"}},)"
+                     R"({"id":4,"title":"Nightcall","duration":258,"rank":870000,"artist":{"name":"Kavinsky"},"album":{"id":12,"title":"OutRun"}}]})";
+            return r;
+        }
+        r.body = R"({"data":[]})";
+        return r;
+    };
+    auto rSim = online::SearchTracks("songs like Daft Punk", owned, activeCancel, 15, fetchSimilar, {});
+    g.Add(rSim.ok && rSim.intent == online::SearchIntent::Similar && rSim.modeLabel == "Songs like Daft Punk" &&
+              rSim.tracks.size() >= 3 && rSim.tracks[0].artist != "Daft Punk",
+          "SearchTracks 'songs like <artist>' uses Deezer artist radio and leads with similar artists");
+
+    // ArtistTop ("best Queen songs") resolves artist id -> /top and /albums cleanly.
+    online::ClearSearchCache();
+    auto fetchArtistTop = [](const std::string& url) {
+        online::Reply r;
+        r.status = 200;
+        if (url.find("/search/artist") != std::string::npos) {
+            r.body = R"({"data":[{"id":412,"name":"Queen"}]})";
+            return r;
+        }
+        if (url.find("/artist/412/top") != std::string::npos) {
+            r.body = R"({"data":[{"id":501,"title":"Bohemian Rhapsody","duration":355,"rank":980000,"artist":{"name":"Queen"},"album":{"id":50,"title":"A Night at the Opera"}}]})";
+            return r;
+        }
+        if (url.find("/artist/412/albums") != std::string::npos) {
+            r.body = R"({"data":[{"id":50,"title":"A Night at the Opera","nb_tracks":12,"cover_big":"https://cdn.example/queen.jpg"}]})";
+            return r;
+        }
+        r.body = R"({"data":[]})";
+        return r;
+    };
+    auto rArtTop = online::SearchTracks("best Queen songs", owned, activeCancel, 15, fetchArtistTop, {});
+    g.Add(rArtTop.ok && rArtTop.intent == online::SearchIntent::ArtistTop &&
+              rArtTop.modeLabel == "Top tracks for Queen" && rArtTop.tracks.size() == 2 &&
+              rArtTop.tracks[0].title == "Bohemian Rhapsody" && rArtTop.tracks[1].isAlbum,
+          "SearchTracks 'best <artist> songs' fetches the artist's real top tracks and albums");
+
+    // iTunes discovery fallback boosts tracks released in the requested decade.
+    online::ClearSearchCache();
+    auto fetchItunesDecade = [](const std::string& url) {
+        online::Reply r;
+        if (url.find("api.deezer.com") != std::string::npos) return r;
+        if (url.find("itunes.apple.com") != std::string::npos) {
+            r.status = 200;
+            r.body = R"({"results":[)"
+                     R"({"kind":"song","trackId":1,"trackName":"Modern Track","artistName":"New Band","collectionName":"Now","releaseDate":"2023-05-01T07:00:00Z","trackTimeMillis":200000},)"
+                     R"({"kind":"song","trackId":2,"trackName":"Back In Black","artistName":"AC/DC","collectionName":"Back In Black","releaseDate":"1980-07-25T07:00:00Z","trackTimeMillis":255000}]})";
+        }
+        return r;
+    };
+    auto rDecIt = online::SearchTracks("best rock music from 1980s", owned, activeCancel, 15, fetchItunesDecade, {});
+    g.Add(rDecIt.ok && rDecIt.tracks.size() == 2 && rDecIt.tracks[0].title == "Back In Black" &&
+              rDecIt.tracks[0].year == 1980,
+          "SearchTracks iTunes discovery fallback boosts tracks from the requested decade");
     online::ClearSearchCache();
 
     // Full album lookup from a search result (Deezer / iTunes direct id and fallback search).
@@ -1062,9 +1283,33 @@ inline Group OnlineSearch() {
     return g;
 }
 
+inline Group AutoCoverMissCache(const std::wstring& scratch) {
+    Group g{"auto-cover miss cache: persists across restarts and clears when a cover is added"};
+    const wchar_t sep = kPathSep;
+    std::wstring data = scratch + sep + L"autocover-miss";
+    DeleteFileW((data + sep + L"online-cache.txt").c_str());
+    DeleteFileW((data + sep + L"online-cache.txt.tmp").c_str());
+    CreateDirectoryW(data.c_str(), nullptr);
+    online::Start(data);
+    std::string key = online::AutoCoverMissKey("C:\\Music\\Daft Punk\\Discovery", "Daft Punk", "Discovery");
+    g.Add(!online::HasAutoCoverMiss(key), "an unseen album has no recorded miss");
+    online::RememberAutoCoverMiss(key);
+    g.Add(online::HasAutoCoverMiss(key), "a missed album is remembered immediately");
+    online::Stop();
+    online::Start(data);
+    g.Add(online::HasAutoCoverMiss(key), "the miss survives a restart");
+    online::ClearAutoCoverMiss(key);
+    g.Add(!online::HasAutoCoverMiss(key), "clearing removes the miss");
+    online::Stop();
+    online::Start(data);
+    g.Add(!online::HasAutoCoverMiss(key), "the cleared miss stays gone after restart");
+    online::Start(L"");
+    return g;
+}
+
 inline std::vector<Group> All(const std::wstring& scratch) {
     return {Parsers(), Scoring(), Images(), TextImages(), FolderWrites(scratch), CustomCovers(scratch), CoverUpload(),
-            Review(scratch),
+            Review(scratch), AutoCoverMissCache(scratch),
             Generations(), Lyrics(), LrcWrite(scratch), Artist(), Discography(), CoverAddresses(), AlbumTagger(),
             ReleaseRadar(), Discovery(), OnlineSearch()};
 }

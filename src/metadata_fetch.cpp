@@ -29,7 +29,7 @@ namespace online {
 
 // The version is kept with the others in tools/check-updates.ps1.
 const char kRequestHeaders[] =
-    "User-Agent: cordinal/0.1.20 (https://github.com/imhavingasuperbadday/cordinal)\r\n"
+    "User-Agent: cordinal/0.1.21 (https://github.com/imhavingasuperbadday/cordinal)\r\n"
     "Accept: application/json\r\n";
 
 namespace {
@@ -62,7 +62,7 @@ int Int(const web::JsonValue& value) { return atoi(value.text.c_str()); }
 
 Cancel::Cancel() {
 #ifdef _WIN32
-    session_ = WinHttpOpen(L"cordinal/0.1.20 (https://github.com/imhavingasuperbadday/cordinal)",
+    session_ = WinHttpOpen(L"cordinal/0.1.21 (https://github.com/imhavingasuperbadday/cordinal)",
                            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 #endif
 }
@@ -501,7 +501,7 @@ constexpr size_t kCacheBudget = 6u << 20;
 struct Cache {
     std::mutex mutex;
     std::wstring path;
-    std::map<std::string, CacheEntry> entries;
+    std::map<std::string, CacheEntry, std::less<>> entries;
     size_t bytes = 0;  // key + value + one line's overhead; the estimate the budget trims to
     bool loaded = false, dirty = false;
 } g_cache;
@@ -611,7 +611,7 @@ void Stop() {
     std::string bytes = "1\n";
     long long now = Now(), keep = 24ll * 3600 * 180;
     for (const auto& [key, entry] : g_cache.entries)
-        if (now - entry.checked < keep)
+        if (key.starts_with("covermiss\x1f") || now - entry.checked < keep)
             bytes += Escape(key) + '\t' + std::to_string(entry.checked) + '\t' + (entry.found ? "1" : "0") + '\t' +
                      Escape(entry.value) + '\n';
     std::wstring temp = g_cache.path + L".tmp";
@@ -621,6 +621,32 @@ void Stop() {
         g_cache.dirty = false;
     else
         DeleteFileW(temp.c_str());
+}
+
+std::string AutoCoverMissKey(std::string_view dirUtf8, std::string_view artist, std::string_view album) {
+    return "covermiss\x1f" + Lower(dirUtf8) + '\x1f' + Lower(artist) + '\x1f' + Lower(album);
+}
+
+bool HasAutoCoverMiss(std::string_view key) {
+    if (key.empty()) return false;
+    std::lock_guard lock(g_cache.mutex);
+    LoadCacheLocked();
+    return g_cache.entries.find(key) != g_cache.entries.end();
+}
+
+void RememberAutoCoverMiss(std::string_view key) {
+    if (!key.empty()) CachePut(std::string(key), {}, false);
+}
+
+void ClearAutoCoverMiss(std::string_view key) {
+    if (key.empty()) return;
+    std::lock_guard lock(g_cache.mutex);
+    LoadCacheLocked();
+    auto it = g_cache.entries.find(key);
+    if (it == g_cache.entries.end()) return;
+    g_cache.bytes -= it->first.size() + it->second.value.size() + 40;
+    g_cache.entries.erase(it);
+    g_cache.dirty = true;
 }
 
 // --- covers: searching -----------------------------------------------------------------------------
@@ -639,7 +665,8 @@ unsigned Remaining(Clock::time_point deadline, unsigned limit) {
     return left <= 500 ? 0 : (unsigned)std::min<long long>(left, limit);
 }
 
-std::vector<CoverCandidate> Query(CoverSource source, const CoverQuery& q, Cancel& cancel, Clock::time_point deadline) {
+std::vector<CoverCandidate> Query(CoverSource source, const CoverQuery& q, Cancel& cancel, Clock::time_point deadline,
+                                  bool* reached = nullptr) {
     std::string url;
     switch (source) {
         case CoverSource::Deezer: {
@@ -664,6 +691,7 @@ std::vector<CoverCandidate> Query(CoverSource source, const CoverQuery& q, Cance
     unsigned timeout = Remaining(deadline, kApiTimeoutMs);
     if (!timeout) return {};
     Reply reply = Get(url, cancel, timeout);
+    if (reached && reply.status >= 200 && reply.status < 500) *reached = true;
     if (reply.status != 200) return {};
     switch (source) {
         case CoverSource::Deezer: return ParseDeezerAlbums(reply.body);
@@ -723,6 +751,7 @@ std::string CacheKey(const CoverSearch& search) {
 
 bool SearchCovers(const CoverSearch& search, Cancel& cancel, const ImageDecoder& decode,
                   const std::function<void(CoverFound&&)>& found) {
+    if (search.reached) *search.reached = false;
     if (search.sources.empty() || (search.query.artist.empty() && search.query.album.empty())) return false;
     const auto deadline = Clock::now() + kSearchTime;
     std::mutex mutex;
@@ -732,7 +761,12 @@ bool SearchCovers(const CoverSearch& search, Cancel& cancel, const ImageDecoder&
         std::vector<std::thread> threads;
         for (CoverSource source : search.sources)
             threads.emplace_back([&, source] {
-                auto candidates = Query(source, search.query, cancel, deadline);
+                bool providerReached = false;
+                auto candidates = Query(source, search.query, cancel, deadline, &providerReached);
+                if (providerReached && search.reached) {
+                    std::lock_guard lock(mutex);
+                    *search.reached = true;
+                }
                 RankCovers(search.query, candidates, search.sources);
                 if (candidates.size() > 8) candidates.resize(8);
                 for (auto& c : candidates) {
@@ -756,6 +790,7 @@ bool SearchCovers(const CoverSearch& search, Cancel& cancel, const ImageDecoder&
     std::string key = CacheKey(search), cached;
     bool cachedFound = false;
     if (CacheGet(key, cached, cachedFound)) {
+        if (search.reached) *search.reached = true;
         if (!cachedFound) return false;
         size_t tab = cached.find('\t');
         CoverCandidate c;
@@ -778,16 +813,20 @@ bool SearchCovers(const CoverSearch& search, Cancel& cancel, const ImageDecoder&
         if (cancel.Stopped()) return false;
     }
     std::vector<CoverCandidate> all;
+    bool anyReached = false;
     {
         std::vector<std::thread> threads;
         for (CoverSource source : search.sources)
             threads.emplace_back([&, source] {
-                auto candidates = Query(source, search.query, cancel, deadline);
+                bool providerReached = false;
+                auto candidates = Query(source, search.query, cancel, deadline, &providerReached);
                 std::lock_guard lock(mutex);
+                anyReached = anyReached || providerReached;
                 all.insert(all.end(), candidates.begin(), candidates.end());
             });
         for (auto& t : threads) t.join();
     }
+    if (search.reached) *search.reached = anyReached;
     if (cancel.Stopped()) return false;
     RankCovers(search.query, all, search.sources);
     CoverFound best;
@@ -1037,6 +1076,10 @@ void AddLrcLib(const web::JsonValue& item, std::vector<LyricsFound>& out) {
     found.synced = !found.text.empty();
     if (found.text.empty()) found.text = text("plainLyrics");
     if (found.text.find_first_not_of(" \t\r\n") == std::string::npos) return;
+    if (item["duration"].kind == web::JsonValue::Kind::Number) {
+        double dur = atof(item["duration"].text.c_str());
+        if (dur > 0.0 && dur < 86400.0) found.duration = (unsigned)(dur + 0.5);
+    }
     out.push_back(std::move(found));
 }
 
@@ -1084,12 +1127,29 @@ double LyricsScore(const LyricsQuery& query, const LyricsFound& found) {
 
 bool BestLyrics(const LyricsQuery& query, std::vector<LyricsFound> found, LyricsFound& best) {
     bool have = false;
+    const std::string qTitle = Lower(query.title), qArtist = Lower(query.artist);
+    const std::string looseTitle = LooseTitle(query.title), looseArtist = LooseTitle(query.artist);
+    unsigned bestDiff = 0;
     for (auto& f : found) {
         f.score = LyricsScore(query, f);
-        // Another song's lyrics are worse than none: the title has to be the one asked for.
-        if (f.score < 1.5 || Lower(f.title) != Lower(query.title)) continue;
-        if (!have || (f.synced && !best.synced) || (f.synced == best.synced && f.score > best.score)) {
+        const bool exactTitle = Lower(f.title) == qTitle;
+        const bool matchLoose = !exactTitle && !looseTitle.empty() && LooseTitle(f.title) == looseTitle;
+        if (!exactTitle && !matchLoose) continue;
+        double eff = f.score + (matchLoose ? 0.5 : 0.0);
+        if (eff < 1.5 && Lower(f.artist) != qArtist && !looseArtist.empty() && LooseTitle(f.artist) == looseArtist)
+            eff += 0.5;
+        if (eff < 1.5) continue;
+        const unsigned diff = (!query.seconds || !f.duration) ? 0u
+                                                              : (f.duration > query.seconds ? f.duration - query.seconds
+                                                                                            : query.seconds - f.duration);
+        if (f.synced && query.seconds && f.duration && diff > 15) continue;
+        const bool better = !have || (f.synced && !best.synced) ||
+                            (f.synced == best.synced &&
+                             (f.score > best.score ||
+                              (f.score == best.score && query.seconds && f.duration && (!best.duration || diff < bestDiff))));
+        if (better) {
             best = std::move(f);
+            bestDiff = diff;
             have = true;
         }
     }
@@ -1140,6 +1200,18 @@ bool FetchLyrics(const LyricsQuery& query, Cancel& cancel, LyricsFound& out) {
     }
     LyricsFound best;
     bool have = BestLyrics(query, found, best);
+    // /api/get requires an exact album/duration match; fall back to /api/search when it missed or returned plain only.
+    if (!(have && best.synced) && Config().lyrics[(int)LyricsSource::LrcLib] && !cancel.Stopped()) {
+        std::string url = "https://lrclib.net/api/search?artist_name=" + UrlEncode(query.artist) +
+                          "&track_name=" + UrlEncode(query.title);
+        if (unsigned timeout = Remaining(deadline, 6000)) {
+            Reply reply = Get(url, cancel, timeout);
+            reached = reached || reply.status == 200 || reply.status == 404;
+            if (reply.status == 200)
+                for (auto& f : ParseLrcLib(reply.body)) found.push_back(std::move(f));
+            have = BestLyrics(query, found, best);
+        }
+    }
     // Synced lyrics are the best there is; otherwise the next source may still do better.
     if (!(have && best.synced) && Config().lyrics[(int)LyricsSource::LyricsOvh] && !cancel.Stopped()) {
         std::string url = "https://api.lyrics.ovh/v1/" + UrlEncode(query.artist) + "/" + UrlEncode(query.title);

@@ -3,7 +3,8 @@
 // readable, leaves a written copy of a file exactly as it was, and a large texture costs nothing
 // until it is drawn into. The program's code sits in 16 KiB mappings, a cover decodes to the size
 // it is drawn at, and a texture can be read back instead of keeping a second copy of its pixels.
-// Runs with --check-layout on the offscreen window; nothing is saved.
+// A socket the main loop watches wakes it without a polling timer. Runs with --check-layout on the
+// offscreen window; nothing is saved.
 #ifndef _WIN32
 #include "../linux/cover.h"
 #include "../linux/ui.h"
@@ -11,6 +12,7 @@
 
 #include <fcntl.h>
 #include <malloc.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -290,6 +292,27 @@ int CheckLinuxMemory() {
             g_thumbs.erase(it);
         }
         check(shown && gone && g_thumbBytes <= before, "memory: a trim keeps the covers on screen and drops the rest");
+    }
+
+    // The main loop sleeps until something is due. A socket it watches (SDL_WatchFd: the shortcut
+    // portal's) ends its wait as soon as it is ready, where the portal was polled every 100 ms, and
+    // a watch cleared again ends nothing even with the socket still ready.
+    if (int ends[2]; pipe2(ends, O_CLOEXEC) == 0) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {}
+        SDL_WatchFd(ends[0], POLLIN);
+        const bool sent = write(ends[1], "x", 1) == 1;
+        const uint64_t start = SDL_GetTicks();
+        while (SDL_WaitEventTimeout(&e, 3000)) {}
+        const uint64_t woke = SDL_GetTicks() - start;
+        SDL_WatchFd(-1, 0);
+        const uint64_t quiet = SDL_GetTicks();
+        while (SDL_WaitEventTimeout(&e, 60)) {}
+        const uint64_t slept = SDL_GetTicks() - quiet;
+        close(ends[0]);
+        close(ends[1]);
+        check(sent && woke < 1000 && slept >= 60,
+              "battery: a watched socket ends the main loop's wait at once, and a cleared watch doesn't");
     }
     return failed;
 }

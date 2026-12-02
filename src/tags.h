@@ -59,8 +59,9 @@ bool ReadLyrics(const std::wstring& path, std::string& lyrics);
 // Plain searchable text from a sidecar .lrc file or embedded lyrics, with LRC timestamps/metadata stripped.
 std::string CleanSearchableLyrics(std::string_view raw);
 bool ReadSearchableLyrics(const std::wstring& path, std::string& out);
-// Chapter marks: ID3 CHAP frames (MP3) or CHAPTERnnn / CHAPTERnnnNAME comments (FLAC, Ogg, Opus),
-// as yt-dlp and mkvmerge write them. Sorted by start; empty if the file has none.
+// Chapter marks: ID3 CHAP frames (MP3), CHAPTERnnn / CHAPTERnnnNAME comments (FLAC, Ogg, Opus),
+// Matroska chapters, or MP4's QuickTime chapter track or Nero chpl box (M4A, M4B), as yt-dlp,
+// mkvmerge and Apple write them. Sorted by start; empty if the file has none.
 struct Chapter {
     double start = 0;   // seconds
     std::string title;  // UTF-8, may be empty

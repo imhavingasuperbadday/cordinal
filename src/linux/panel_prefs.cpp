@@ -1,7 +1,8 @@
 // Preferences on Linux (File > Preferences, Ctrl+,), as the Windows build's Tweaks registry and window
 // (app_tweaks.cpp) for the settings this build has: a page per area plus All settings, one search across
 // them, and each setting with its help, its default and a reset. A change applies at once through the same
-// function its menu item uses, and is saved. The command palette lists these settings too.
+// function its menu item uses, and is saved. The command palette lists these settings too. View > Preferences
+// window > Tree draws the Windows build's two-tree look instead ("Preferences window: Tree" below).
 #include "panels_internal.h"
 
 #include "coverupload.h"
@@ -14,7 +15,9 @@
 #include "waybar.h"
 
 #include <array>
+#include <climits>
 #include <cstring>
+#include <cwctype>
 
 namespace lx::panel {
 namespace {
@@ -57,16 +60,18 @@ const char* const kSeekBarNames[] = {"Progress bar", "Waveform", "Moodbar", "Moo
 const char* const kWaveShapeNames[] = {"Upper half", "Mirrored", "Full height"};
 const char* const kSeekShowsNames[] = {"Whole song", "Live audio", "Live audio with progress"};
 const char* const kMoodColorNames[] = {"Theme", "Vivid", "Spectrum", "Warm", "Cool", "Colour-blind friendly",
-                                       "Single colour"};
+                                       "Single colour", "Black", "White"};
 const char* const kMoodWaveColorNames[] = {"Same as moodbar", "Theme", "Vivid", "Spectrum", "Warm", "Cool",
-                                           "Colour-blind friendly", "Single colour"};
+                                           "Colour-blind friendly", "Single colour", "Black", "White"};
 const char* const kWaveColorNames[] = {"Theme", "Red", "Orange", "Yellow", "Green", "Teal", "Blue", "Purple", "Pink",
-                                       "Grey"};
+                                       "Grey", "Black", "White"};
 const char* const kWaveRestNames[] = {"Theme grey", "Faded waveform colour"};
 const char* const kAlbumColourNames[] = {"Off", "Player background", "Whole interface"};
 const char* const kAlbumStrengthNames[] = {"Subtle", "Normal", "Strong", "Bold"};
+const char* const kTrackFeelStrengthNames[] = {"Subtle", "Normal", "Rich"};
 static_assert(std::size(kAlbumColourNames) == (size_t)AlbumColours::Interface + 1 &&
-              std::size(kAlbumStrengthNames) == kAlbumStrengths);
+              std::size(kAlbumStrengthNames) == kAlbumStrengths &&
+              std::size(kTrackFeelStrengthNames) == atmosphere::kStrengthChoices);
 static_assert(std::size(kSeekBarNames) == kSeekStyles + 1 && std::size(kMoodColorNames) == kMoodColorSchemes &&
               std::size(kMoodWaveColorNames) == kMoodColorSchemes + 1 &&
               std::size(kWaveColorNames) == kWaveColorChoices && std::size(kWaveRestNames) == kWaveRestChoices);
@@ -238,10 +243,6 @@ const Pref kPrefs[] = {
      "In the DELTARUNE theme, Dark Fountain follows the audio being heard, including Radio. "
      "Song seeking still works.", PrefType::Bool, 0, 1, 0, 1,
      [] { return (double)Cfg().liveFountain; }, [](double v) { Cfg().liveFountain = v != 0; Saved(); }},
-    {"list_wind", "View", "Wind behind the track list",
-     "Soft ribbons drift across the right of the track list while music plays, curling, swelling and "
-     "gusting with it. Bass makes them wide and slow, treble short and quick.", PrefType::Bool, 0, 1, 0, 1,
-     [] { return (double)Cfg().listWind; }, [](double v) { Cfg().listWind = v != 0; Saved(); }},
     {"cover_fade", "View", "Cover change",
      "When the next song has a different cover, the cover crunches into a badly saved JPEG, all blocks and banding, and fades to an old black-and-white photograph (or a colour one), then the new cover opens out of the middle block by block. Songs from the same album keep their cover.",
      PrefType::Choice, 0, 2, 0, 1, [] { return (double)Cfg().coverFade; },
@@ -250,6 +251,16 @@ const Pref kPrefs[] = {
      "Sets the waveform's height in the normal player bar. Other player modes keep their own sizes.",
      PrefType::Choice, 0, 5, 0, 1, [] { return (double)Cfg().bandWaveSize; },
      [](double v) { Cfg().bandWaveSize = (int)v; Saved(); }, kBandWaveSizes},
+    {"side_vertical_wave", "View", "Vertical waveform in side column",
+     "When the player is docked on the left or right, runs the waveform full height down the column instead of "
+     "a horizontal bar with details below it.",
+     PrefType::Bool, 0, 1, 0, 1, [] { return (double)Cfg().sideVerticalWave; },
+     [](double v) { Cfg().sideVerticalWave = v != 0; DoLayout(); g.redraw = true; Saved(); }},
+    {"side_details", "View", "Side column details",
+     "Under a horizontal side-docked player, shows the audio format, mix info, chapters, or upcoming tracks "
+     "(hidden when the Up next panel is already open).",
+     PrefType::Bool, 0, 1, 1, 1, [] { return (double)Cfg().sideDetails; },
+     [](double v) { Cfg().sideDetails = v != 0; DoLayout(); g.redraw = true; Saved(); }},
     {"album_colors", "View", "Album colours",
      "How much of the window takes the playing album's colour: none, the player's background and an open "
      "album's panel, or the whole interface, its accent and selection too. Light and Dark only; text stays readable.",
@@ -262,6 +273,18 @@ const Pref kPrefs[] = {
      "is held back.", PrefType::Choice, 0, kAlbumStrengths - 1, 1, 1, [] { return (double)AlbumColourConfig().strength; },
      [](double v) { AlbumColourConfig().strength = std::clamp((int)v, 0, kAlbumStrengths - 1); g.redraw = true; Saved(); },
      kAlbumStrengthNames},
+    {"track_feel", "View", "Track feel",
+     "Senses whether the playing track feels warm, cool, dark, bright, dreamy or electric from its sound and "
+     "cover — shaping palette warmth, waveform glow, and depth-layered 2.5D circles pulsing with the beat "
+     "behind the track list. Text stays readable.",
+     PrefType::Bool, 0, 1, 0, 1, [] { return (double)atmosphere::TrackFeelConfig().enabled; },
+     [](double v) { atmosphere::TrackFeelConfig().enabled = v != 0; g.redraw = true; Saved(); }},
+    {"track_feel_strength", "View", "Track feel strength",
+     "How strongly Track feel shows across the palette, waveform glow and 2.5D beat-pulsing circles.",
+     PrefType::Choice, 0, atmosphere::kStrengthChoices - 1, 1, 1,
+     [] { return (double)atmosphere::TrackFeelConfig().strength; },
+     [](double v) { atmosphere::TrackFeelConfig().strength = std::clamp((int)v, 0, atmosphere::kStrengthChoices - 1);
+                    g.redraw = true; Saved(); }, kTrackFeelStrengthNames},
     {"wave_color", "View", "Waveform colour",
      "The waveform's played colour, kept bright enough to read on the player. The moodbar's Theme, Vivid and "
      "Single colour schemes turn from it too. Paused and warnings keep their own colours.",
@@ -274,7 +297,7 @@ const Pref kPrefs[] = {
     {"mood_colors", "View", "Moodbar colours",
      "The moodbar's colours: turned from the waveform colour, the whole colour wheel, red for bass, green "
      "for mids and blue for treble, warm or cool shades, blue to orange (easy to tell apart with colour "
-     "blindness), or one colour that stands out more for treble.",
+     "blindness), one colour that stands out more for treble, or monochrome black or white.",
      PrefType::Choice, 0, kMoodColorSchemes - 1, 0, 1, [] { return (double)Cfg().moodColors; },
      [](double v) { Cfg().moodColors = (int)v; Saved(); }, kMoodColorNames},
     {"mood_wave_colors", "View", "Mood waveform colours",
@@ -297,6 +320,29 @@ const Pref kPrefs[] = {
      "Draws the volume control as a classic rising wedge with a block handle instead of a flat bar.",
      PrefType::Bool, 0, 1, 0, 1, [] { return (double)Cfg().volumeWedge; },
      [](double v) { Cfg().volumeWedge = v != 0; g.redraw = true; Saved(); }},
+    {"primary_play", "View", "Accent play button",
+     "Highlights Play/Pause as a filled accent circle in the side column, compact, spotlight, and big views. "
+     "Off keeps a flat button.",
+     PrefType::Bool, 0, 1, 1, 1, [] { return (double)Cfg().primaryPlay; },
+     [](double v) { Cfg().primaryPlay = v != 0; g.redraw = true; Saved(); }},
+    {"calm_mood", "View", "Calm moodbar column",
+     "Draws the Mood column as a slimmer softened ribbon that brightens on hover, selection, or playback. "
+     "Off draws the classic full-height vivid stripe.",
+     PrefType::Bool, 0, 1, 1, 1, [] { return (double)Cfg().calmMood; },
+     [](double v) { Cfg().calmMood = v != 0; g.redraw = true; Saved(); }},
+    {"title_spill", "View", "Spill long titles over empty columns",
+     "Lets long titles run across blank adjacent text columns instead of clipping early.",
+     PrefType::Bool, 0, 1, 1, 1, [] { return (double)Cfg().titleSpill; },
+     [](double v) { Cfg().titleSpill = v != 0; g.redraw = true; Saved(); }},
+    {"fav_gutter", "View", "Favorite heart in row gutter",
+     "Draws favorite hearts in column 0's indicator gutter so every title keeps a straight left edge. "
+     "Off puts the heart inline before the title.",
+     PrefType::Bool, 0, 1, 1, 1, [] { return (double)Cfg().favGutter; },
+     [](double v) { Cfg().favGutter = v != 0; g.redraw = true; Saved(); }},
+    {"mix_info", "View", "Show MIX info for long tracks",
+     "Marks tracks an hour or longer with a MIX badge in the track list, the side column details, and the status bar.",
+     PrefType::Bool, 0, 1, 1, 1, [] { return (double)Cfg().mixInfo; },
+     [](double v) { Cfg().mixInfo = v != 0; g.redraw = true; Saved(); }},
     {"battery_status", "View", "Battery levels in the status bar",
      "Shows how much charge connected Bluetooth headphones and speakers have left, next to what's playing.",
      PrefType::Bool, 0, 1, 1, 1, [] { return (double)Cfg().batteryStatus; },
@@ -342,16 +388,18 @@ const Pref kPrefs[] = {
     {"online_covers_deezer", "Online", "Covers from Deezer",
      "Sends the album's artist and title to api.deezer.com "
      "when you look for a cover, or for an album cover in the Discord status.", PrefType::Bool, 0, 1, 0, 1,
-     [] { return (double)online::Config().covers[0]; }, [](double v) { online::Config().covers[0] = v != 0; Saved(); }},
+     [] { return (double)online::Config().covers[0]; },
+     [](double v) { online::Config().covers[0] = v != 0; Saved(); AutoCoverMaybe(); }},
     {"online_covers_itunes", "Online", "Covers from iTunes",
      "Sends the album's artist and title to itunes.apple.com "
      "when you look for a cover, or for an album cover in the Discord status.", PrefType::Bool, 0, 1, 0, 1,
-     [] { return (double)online::Config().covers[1]; }, [](double v) { online::Config().covers[1] = v != 0; Saved(); }},
+     [] { return (double)online::Config().covers[1]; },
+     [](double v) { online::Config().covers[1] = v != 0; Saved(); AutoCoverMaybe(); }},
     {"online_covers_musicbrainz", "Online", "Covers from MusicBrainz",
      "Sends the album's artist and title to musicbrainz.org, then the release it finds to coverartarchive.org, "
      "when you look for a cover or for one in the Discord status.",
      PrefType::Bool, 0, 1, 0, 1, [] { return (double)online::Config().covers[2]; },
-     [](double v) { online::Config().covers[2] = v != 0; Saved(); }},
+     [](double v) { online::Config().covers[2] = v != 0; Saved(); AutoCoverMaybe(); }},
     {"online_cover_first", "Online", "Preferred cover source",
      "Its covers are listed first, and it wins when two covers are about as good.", PrefType::Choice, 0, 2, 0, 1,
      [] { return (double)online::Config().coverFirst; }, [](double v) { online::Config().coverFirst = (int)v; Saved(); },
@@ -364,6 +412,12 @@ const Pref kPrefs[] = {
      "When off, an album folder that already has cover.jpg, folder.jpg or front.jpg keeps it.", PrefType::Bool, 0, 1, 0,
      1, [] { return (double)online::Config().coverOverwrite; },
      [](double v) { online::Config().coverOverwrite = v != 0; Saved(); }},
+    {"online_auto_covers", "Online", "Search for missing album covers automatically",
+     "When a track plays without a cover, asks the enabled cover sources for its album's cover and saves it "
+     "(or shows it in cordinal only when Save chosen covers is set to Embed). Albums with no cover found aren't "
+     "searched again unless you add a cover.",
+     PrefType::Bool, 0, 1, 0, 1, [] { return (double)online::Config().autoCovers; },
+     [](double v) { online::Config().autoCovers = v != 0; Saved(); AutoCoverMaybe(); }},
     {"online_lyrics_lrclib", "Online", "Lyrics from LrcLib",
      "Sends the song's artist, title, album and length to lrclib.net when it has no lyrics of its own.",
      PrefType::Bool, 0, 1, 0, 1, [] { return (double)online::Config().lyrics[0]; },
@@ -381,6 +435,12 @@ const Pref kPrefs[] = {
      "Sends the album's title and artist to musicbrainz.org when you choose Tag album from MusicBrainz, then the ids of the few releases that match, to read their tracks.",
      PrefType::Bool, 0, 1, 0, 1, [] { return (double)online::Config().albumTags; },
      [](double v) { online::Config().albumTags = v != 0; Saved(); }},
+    {"online_chapters", "Online", "Chapters from YouTube",
+     "For a track 20 minutes or longer with no chapters of its own, sends the video id in its file name, or else its "
+     "title, to youtube.com and reads the chapters from the video's description. They're kept in cordinal like pasted "
+     "chapters; the file isn't changed.",
+     PrefType::Bool, 0, 1, 0, 1, [] { return (double)online::Config().chapters; },
+     [](double v) { online::Config().chapters = v != 0; Saved(); OnlineChaptersMaybe(); }},
     {"online_accurate_rip", "Online", "Verify CD rips with AccurateRip",
      "Sends a disc's AccurateRip ids and track count to accuraterip.com during CD ripping and offset calibration to verify ripped tracks against other pressings.",
      PrefType::Bool, 0, 1, 0, 1, [] { return (double)online::Config().accurateRip; },
@@ -652,16 +712,6 @@ const PrefPlace& PlaceOf(int pref) {
     return places[pref];
 }
 
-// Each setting's label and help, wrapped to the sheet's text width as Windows wraps its static
-// controls (DT_WORDBREAK). Wrapping measures every word, which for All settings is thousands of
-// measurements, so the lines are kept until the width, the font or the search changes.
-struct WrapCache {
-    float width = -1, sample = -1;
-    bool searching = false;
-    std::vector<std::vector<std::string>> label, help;
-    std::vector<char> done;
-} g_wrap;
-
 // A typed value as it reads best: 16, 0.4, -2.5 (app_tweaks.cpp, NumberText).
 std::string NumberText(double value) {
     char text[32];
@@ -683,71 +733,22 @@ std::string HelpText(int pref, bool searching) {
     return help;
 }
 
-void Wrapped(int pref, float width, bool searching, const std::vector<std::string>** label, const std::vector<std::string>** help) {
-    const float sample = TextWidth(Font::Normal, "The quick brown fox jumps over the lazy dog");
-    if (g_wrap.width != width || g_wrap.sample != sample || g_wrap.searching != searching) {
-        g_wrap.width = width;
-        g_wrap.sample = sample;
-        g_wrap.searching = searching;
-        g_wrap.label.assign(std::size(kPrefs), {});
-        g_wrap.help.assign(std::size(kPrefs), {});
-        g_wrap.done.assign(std::size(kPrefs), 0);
-    }
-    if (!g_wrap.done[pref]) {
-        g_wrap.label[pref] = Wrap(Font::Bold, kPrefs[pref].label, width);
-        g_wrap.help[pref] = Wrap(Font::Normal, HelpText(pref, searching), width);
-        g_wrap.done[pref] = 1;
-    }
-    *label = &g_wrap.label[pref];
-    *help = &g_wrap.help[pref];
-}
-
-// One line of the sheet: a heading, or a setting with its label, help, control and reset
-// (app_tweaks.cpp, SheetRow).
-struct PrefRow {
-    int pref = -1;  // kPrefs index, or -1 for a heading
-    const char* heading = nullptr;
-    bool pageHeading = false;
-    float y = 0, h = 0;  // in the sheet's content, before scrolling
-    Rect control, reset;
-};
-// Which control has the keyboard, for the focus ring Windows draws around it.
-enum class PrefFocus { Sheet, Search, Filter, Number };
+// What the panel's controls share: the filter, an open drop-down list, a number being typed in place and
+// the settings tree's scrolling.
 struct PrefsPanel {
-    int page = 0;
-    int focus = -1;       // the current setting (an index into ShownPrefs): its row is lit, the keys change it
-    int linkFocus = -1;
-    bool reveal = false;  // scroll the current setting into view on the next draw
-    bool keyboard = false;  // the current setting was reached with the keys: its switch shows a focus ring
-    bool changedOnly = false;  // the scope list's "Changed from default"
-    int dropped = -1;     // the open drop-down list: a kPrefs index, kFilterList, or -1
+    bool reveal = false;  // scroll the chosen row into view on the next draw
+    int dropped = -1;     // the open drop-down list: a kPrefs index, or -1
     int dropHover = -1;
     int editing = -1;     // the number setting being typed into, or -1
     std::string editText;
     bool thumbDrag = false;
     float thumbGrab = 0;
-    std::wstring search;
-    float scroll = 0, contentH = 0, textW = 0;
-    Rect panel, caption, captionClose, client, searchBox, filter, title, about, sheet, scrollBar, thumb, resetAll, close, dropList;
-    std::vector<Rect> pages, links;
-    std::vector<PrefRow> rows;
+    std::wstring search;  // the filter
+    float scroll = 0, contentH = 0;
+    Rect panel, caption, captionClose, client, searchBox, scrollArea, scrollBar, thumb, dropList;  // scrollArea: inside the settings tree
 } g_prefs;
-constexpr int kFilterList = -2;
-const char* const kFilterNames[] = {"All settings", "Changed from default"};
-
-bool LinkShown(const PrefLink& link) {
-    return link.label && g_prefs.search.empty() && (!link.shown || link.shown());
-}
 
 bool LinkEnabled(const PrefLink& link) { return !link.enabled || link.enabled(); }
-
-void OpenPreferenceLink(size_t index) {
-    const auto& links = kPrefPages[g_prefs.page].links;
-    if (index >= std::size(links) || !LinkShown(links[index]) || !LinkEnabled(links[index])) return;
-    const PrefLink& link = links[index];
-    if (!link.action) ClosePanel();
-    link.open();
-}
 
 bool Changed(const Pref& t) { return std::fabs(t.get() - t.def) > 1e-4; }
 
@@ -772,26 +773,6 @@ bool PrefShown(const Pref& t) {
     return kExtraThemes || !t.key || (strcmp(t.key, "live_fountain") && strcmp(t.key, "robotic_sounds"));
 }
 
-// The settings shown: the open page's, or with a search, every one whose words match; with the scope
-// set to "Changed from default", only those that differ.
-std::vector<int> ShownPrefs() {
-    std::vector<int> shown;
-    std::wstring query = textcase::Fold(g_prefs.search);
-    for (int i = 0; i < (int)std::size(kPrefs); ++i) {
-        const Pref& t = kPrefs[i];
-        if (!PrefShown(t) || (g_prefs.changedOnly && !Changed(t))) continue;
-        if (!query.empty()) {
-            std::string text = std::string(t.label) + " " + t.page + " " + (t.key ? t.key : "") + " " + t.help;
-            if (textcase::Fold(compat::Widen(text.c_str())).find(query) == std::wstring::npos) continue;
-        } else if (g_prefs.page && strcmp(kPrefPages[g_prefs.page].name, t.page)) continue;
-        shown.push_back(i);
-    }
-    // All settings reads as every page in turn, each under its name.
-    if (query.empty() && !g_prefs.page)
-        std::stable_sort(shown.begin(), shown.end(), [](int a, int b) { return PlaceOf(a).page < PlaceOf(b).page; });
-    return shown;
-}
-
 // --- Windows' controls, light (the Explorer theme) or dark (DarkMode_Explorer, DarkMode_CFD) -----------
 
 constexpr uint32_t kFocusBlue = 0x0078D7;  // the system highlight: a focused field, a drop-down's pick
@@ -813,18 +794,6 @@ void PrefButton(const Rect& r, const std::string& label, const Palette& p, bool 
     DrawText(Font::Normal, label, r.x, TextY(r), enabled ? c.text : p.faint, r.w, 1);
 }
 
-// A drop-down list's closed box: the choice and a chevron.
-void PrefCombo(const Rect& r, const std::string& text, const Palette& p, bool open) {
-    const ControlColors c = Controls(p);
-    const bool hot = r.In(g_mx, g_my);
-    FillRound(r, S(4), open ? c.pressed : hot ? c.hot : c.fill);
-    FrameRound(r, S(4), open ? kFocusBlue : c.border);
-    DrawText(Font::Normal, text, r.x + S(8), TextY(r), c.text, r.w - S(32));
-    const float ax = r.R() - S(16), ay = std::round(r.y + r.h / 2) - S(1), d = S(4);
-    ThickLine(ax - d, ay - d / 2, ax, ay + d / 2, std::max(1.0f, S(1)), p.dark ? 0xD0D0D0 : 0x404040);
-    ThickLine(ax, ay + d / 2, ax + d, ay - d / 2, std::max(1.0f, S(1)), p.dark ? 0xD0D0D0 : 0x404040);
-}
-
 // An edit field: square, a one-pixel border that darkens on hover and turns blue with the keyboard.
 void PrefField(const Rect& r, const std::string& text, const char* cue, const Palette& p, bool focused) {
     const ControlColors c = Controls(p);
@@ -838,22 +807,7 @@ void PrefField(const Rect& r, const std::string& text, const char* cue, const Pa
     if (focused) DrawComposition(shown, text.size(), tx, ty, tx, r.R() - S(5), p.accent, c.text);
 }
 
-// An on/off setting as a switch: the track lit in the accent when on, the knob at that end, and the
-// word beside it (app_tweaks.cpp, DrawSwitch).
-void PrefSwitch(const Rect& r, bool on, bool focused, const Palette& p) {
-    const float trackH = S(20), trackW = S(38), top = r.y + std::round((r.h - trackH) / 2);
-    const Rect track{r.x + S(2), top, trackW, trackH};
-    FillRound(track, trackH / 2, on ? p.accent : p.border);
-    const float knob = trackH - S(6), kx = on ? track.R() - S(3) - knob : track.x + S(3);
-    Circle(kx + knob / 2, track.y + S(3) + knob / 2, knob / 2, on ? TextOn(p.accent) : p.text);
-    if (focused) {
-        for (float i = 0; i < std::max(1.0f, S(2)); ++i)
-            FrameRound({track.x - S(2) + i, track.y - S(2) + i, track.w + S(4) - 2 * i, track.h + S(4) - 2 * i}, trackH / 2 + S(2) - i, p.accent);
-    }
-    DrawText(Font::Normal, on ? "On" : "Off", track.R() + S(10), TextY(r), p.text);
-}
-
-// The sheet's scroll bar, as Windows' classic one: arrows at the ends and a thumb sized to the page.
+// The settings tree's scroll bar, as Windows' classic one: arrows at the ends and a thumb sized to the page.
 void PrefScrollBar(const Rect& r, float scroll, float content, const Palette& p) {
     const uint32_t track = p.dark ? 0x171717 : 0xF0F0F0, thumb = p.dark ? 0x4D4D4D : 0xCDCDCD,
                    thumbHot = p.dark ? 0x7A7A7A : 0xA6A6A6, arrow = p.dark ? 0x999999 : 0x606060;
@@ -870,194 +824,59 @@ void PrefScrollBar(const Rect& r, float scroll, float content, const Palette& p)
     Fill(g_prefs.thumb, g_prefs.thumbDrag || g_prefs.thumb.In(g_mx, g_my) ? thumbHot : thumb);
 }
 
-// --- the window ---------------------------------------------------------------------------------------
+// The window, as the Windows build's (app_tweaks.cpp): the pages as a tree on the left, under their group
+// captions with All settings and Changed settings, and on the right every setting of the page or group chosen
+// as one tree, under its page and heading, an on/off one as a check box and the rest as "Label : value". A
+// change applies at once through SetPref; Cancel, Escape and the close box put back what the panel changed
+// since it opened or since Apply, and OK keeps it.
+enum class TreeKind { Node, Setting, Link };
+struct TreeRow {
+    TreeKind kind = TreeKind::Node;
+    int index = -1;              // Setting: a kPrefs index; Link: page * kTreeLinks + link; Node: its page
+    const char* name = nullptr;  // Node: the page's or heading's name
+    int depth = 0;
+    bool operator==(const TreeRow& o) const { return kind == o.kind && index == o.index && name == o.name; }
+};
+constexpr int kTreeGroup = 1000;  // a page-tree group's id: this plus its first page
+constexpr int kTreeChanged = 2000;   // the page tree's Changed settings
+constexpr int kTreeLinks = (int)std::size(kPrefPages[0].links);
+const char* const kButtons[] = {"Reset all", "Reset page", "OK", "Cancel", "Apply"};
+struct TreePanel {
+    int choice = 0;           // the page-tree row chosen: a page, kTreeGroup plus a group's first page, or kTreeChanged
+    int first = 0, last = 0;  // the pages it shows; 0 is every page
+    bool changed = false;     // Changed settings: every page's settings that differ from their defaults
+    std::vector<int> changedList;  // what differed when Changed settings was chosen, so a reset stays listed
+    TreeRow selected;
+    bool hasSelection = false;
+    int focus = 0;            // which has the keys: 0 the settings, 1 the pages, 2 + n button n
+    bool reverting = false;
+    std::vector<std::pair<int, const char*>> closed;  // collapsed rows: page and name; a group is (its id, null)
+    std::vector<std::pair<int, double>> before;  // what the panel changed, oldest first, with its value before
+    std::vector<TreeRow> rows;                // as last drawn
+    std::vector<std::pair<Rect, int>> pageRows;  // as last drawn: a row of the page tree and its id
+    float rowH = 0;
+    Rect pageList, settings, help, button[std::size(kButtons)], dropBox;
+} g_tree;
 
-// The page list: a caption over each group's first page, the selected page lit with an accent bar and
-// in bold, and on the right how many settings there differ from their defaults (DrawPage).
-void DrawPageList(const Palette& p, const Rect& list) {
-    int changedOn[std::size(kPrefPages)] = {};  // [0] is All settings
-    for (int i = 0; i < (int)std::size(kPrefs); ++i)
-        if (PrefShown(kPrefs[i]) && Changed(kPrefs[i])) {
-            ++changedOn[0];
-            if (const int page = PlaceOf(i).page) ++changedOn[page];
-        }
-    g_prefs.pages.clear();
-    float y = list.y;
-    for (int i = 0; i < (int)std::size(kPrefPages); ++i) {
-        if (kPrefPages[i].group) {
-            const Rect caption{list.x, y, list.w, S(30)};
-            DrawText(Font::Bold, kPrefPages[i].group, caption.x + S(12), caption.B() - S(5) - LineHeight(Font::Bold), p.sub, caption.w - S(12));
-            y += S(30);
-        }
-        const Rect r{list.x, y, list.w, S(34)};
-        const bool on = i == g_prefs.page;
-        if (on) {
-            Fill(r, p.select);
-            Fill({r.x, r.y + S(7), S(3), r.h - S(14)}, p.accent);
-        }
-        const Rect text{r.x + S(14), r.y, r.w - S(24), r.h};
-        if (changedOn[i])
-            DrawText(Font::Normal, std::to_string(changedOn[i]), text.x, TextY(text), on ? p.selectText : p.sub, text.w, 2);
-        DrawText(on ? Font::Bold : Font::Normal, kPrefPages[i].name ? kPrefPages[i].name : "All settings", text.x, TextY(text),
-                 on ? p.selectText : p.text, text.w - (changedOn[i] ? S(24) : 0));
-        g_prefs.pages.push_back(r);
-        y += S(34);
-    }
-}
-
-// The rows' heights and places at the sheet's width (LayoutSheet): a setting is its bold label and its
-// help on the left, its control and Reset on the right; headings are a line with a rule under it.
-void LayoutRows(const std::vector<int>& shown, float width) {
-    const float pad = S(12), gap = S(20);
-    const float controlW = std::clamp(std::round(width * 2 / 5), S(150), S(280)), cx = width - pad - controlW;
-    const float textW = g_prefs.textW = std::max(S(120), cx - gap - pad);
-    const bool searching = !g_prefs.search.empty();
-    std::vector<PrefRow> rows;
-    int lastPage = -1;
-    const char* lastHeading = nullptr;
-    for (int i : shown) {
-        if (!searching) {
-            const int page = PlaceOf(i).page;
-            if (!g_prefs.page && page != lastPage) {
-                rows.push_back({-1, kPrefPages[page].name, true});
-                lastHeading = nullptr;
-            }
-            lastPage = page;
-            const char* heading = PlaceOf(i).heading;
-            if (heading && heading != lastHeading) rows.push_back({-1, heading});
-            lastHeading = heading;
-        }
-        PrefRow row;
-        row.pref = i;
-        rows.push_back(row);
-    }
-    float y = 0;
-    const float line = LineHeight(Font::Normal), boldLine = LineHeight(Font::Bold);
-    for (PrefRow& row : rows) {
-        row.y = y;
-        if (row.pref < 0) {
-            row.h = row.pageHeading ? S(52) : S(40);
-        } else {
-            const std::vector<std::string>*label, *help;
-            Wrapped(row.pref, textW, searching, &label, &help);
-            const float text = S(12) + label->size() * boldLine + S(3) + help->size() * line + S(14);
-            const float controls = S(12) + S(26) + S(6) + S(24) + S(12);
-            row.h = std::max(text, controls);
-            const Pref& t = kPrefs[row.pref];
-            row.control = {cx, S(12), t.type == PrefType::Bool ? S(120) : t.type == PrefType::Float ? S(90) : controlW, S(26)};
-            row.reset = {cx, S(44), S(84), S(24)};
-        }
-        y += row.h;
-    }
-    g_prefs.contentH = y;
-    g_prefs.rows = std::move(rows);
-}
-
-void DrawSheet(const Palette& p, const std::vector<int>& shown) {
-    Rect sheet = g_prefs.sheet;
-    const float pad = S(12);
-    // The scroll bar takes its width from the rows when they need it, as WS_VSCROLL does.
-    LayoutRows(shown, sheet.w);
-    g_prefs.scrollBar = {};
-    if (g_prefs.contentH > sheet.h) {
-        g_prefs.scrollBar = {sheet.R() - S(17), sheet.y, S(17), sheet.h};
-        LayoutRows(shown, sheet.w - S(17));
-    }
-    const float width = sheet.w - g_prefs.scrollBar.w;
-    g_prefs.scroll = std::clamp(g_prefs.scroll, 0.0f, std::max(0.0f, g_prefs.contentH - sheet.h));
-    const int current = g_prefs.focus >= 0 && g_prefs.focus < (int)shown.size() ? shown[g_prefs.focus] : -1;
-    if (g_prefs.reveal) {  // the current row wholly in view, with the heading above it when that fits too
-        for (size_t n = 0; n < g_prefs.rows.size(); ++n) {
-            const PrefRow& row = g_prefs.rows[n];
-            if (row.pref != current || current < 0) continue;
-            float top = row.y;
-            if (n > 0 && g_prefs.rows[n - 1].pref < 0) top = g_prefs.rows[n - 1].y;
-            if (row.y + row.h - top > sheet.h) top = row.y;
-            if (top < g_prefs.scroll) g_prefs.scroll = top;
-            else if (row.y + row.h > g_prefs.scroll + sheet.h) g_prefs.scroll = row.y + row.h - sheet.h;
-        }
-        g_prefs.reveal = false;
-    }
-    SDL_Rect clip{(int)sheet.x, (int)sheet.y, (int)width, (int)sheet.h};
-    SDL_SetRenderClipRect(g.renderer, &clip);
-    if (g_prefs.rows.empty()) {
-        const char* note = !g_prefs.search.empty() ? "No setting matches the search."
-                           : g_prefs.changedOnly   ? "Nothing has been changed here."
-                                                   : "These settings have windows of their own.";
-        float y = sheet.y + S(12);
-        for (const auto& line : Wrap(Font::Normal, note, width - 2 * pad)) {
-            DrawText(Font::Normal, line, sheet.x + pad, y, p.sub);
-            y += LineHeight(Font::Normal);
-        }
-    }
-    const bool searching = !g_prefs.search.empty();
-    for (size_t n = 0; n < g_prefs.rows.size(); ++n) {
-        PrefRow& row = g_prefs.rows[n];
-        const float top = sheet.y + row.y - g_prefs.scroll;
-        // Places on screen, for the clicks; a row outside the sheet is only measured.
-        row.control.x += sheet.x, row.control.y += top;
-        row.reset.x += sheet.x, row.reset.y += top;
-        if (top >= sheet.B() || top + row.h <= sheet.y) continue;
-        if (row.pref < 0) {
-            DrawText(row.pageHeading ? Font::Heading : Font::Bold, row.heading, sheet.x + pad, top + row.h - S(30),
-                     row.pageHeading ? p.text : p.sub, width - 2 * pad);
-            Fill({sheet.x + pad, top + row.h - S(6), width - 2 * pad, std::max(1.0f, S(1))}, p.border);
-            continue;
-        }
-        const Pref& t = kPrefs[row.pref];
-        if (row.pref == current) {
-            Fill({sheet.x, top, width, row.h}, p.hover);
-            Fill({sheet.x, top + S(8), S(3), row.h - S(16)}, p.accent);
-        }
-        const std::vector<std::string>*label, *help;
-        Wrapped(row.pref, g_prefs.textW, searching, &label, &help);
-        float ty = top + S(12);
-        for (const auto& line : *label) {
-            DrawText(Font::Bold, line, sheet.x + pad, ty, p.text);
-            ty += LineHeight(Font::Bold);
-        }
-        ty += S(3);
-        for (const auto& line : *help) {
-            DrawText(Font::Normal, line, sheet.x + pad, ty, p.sub);
-            ty += LineHeight(Font::Normal);
-        }
-        const double v = t.get();
-        if (t.type == PrefType::Bool) {
-            PrefSwitch(row.control, v != 0, row.pref == current && g_prefs.keyboard, p);
-        } else if (t.type == PrefType::Choice) {
-            PrefCombo(row.control, PrefText(t, v), p, g_prefs.dropped == row.pref);
-        } else {
-            const bool editing = g_prefs.editing == row.pref;
-            PrefField(row.control, editing ? g_prefs.editText : NumberText(v), nullptr, p, editing);
-            if (t.unit) DrawText(Font::Normal, t.unit, row.control.x + S(98), row.control.y + S(3), p.sub, S(60));
-        }
-        if (Changed(t)) PrefButton(row.reset, "Reset", p);
-        else row.reset = {};
-        if (n + 1 < g_prefs.rows.size() && g_prefs.rows[n + 1].pref >= 0)
-            Fill({sheet.x + pad, top + row.h - S(1), width - 2 * pad, S(1)}, p.border);
-    }
-    SDL_SetRenderClipRect(g.renderer, nullptr);
-    if (g_prefs.scrollBar.w > 0) PrefScrollBar(g_prefs.scrollBar, g_prefs.scroll, g_prefs.contentH, p);
+// Every change made while the panel is open comes through SetPref, which tells this the value it had before
+// the panel first changed it.
+void TreeRemember(int pref) {
+    if (g_kind != Kind::Prefs || g_tree.reverting) return;
+    for (const auto& b : g_tree.before)
+        if (b.first == pref) return;
+    g_tree.before.push_back({pref, kPrefs[pref].get()});
 }
 
 // An open drop-down's list under its box (or above it, where the window ends first), the current
 // choice and the one under the mouse in the system highlight.
 void DrawDropList(const Palette& p) {
     if (g_prefs.dropped == -1) return;
-    const bool filter = g_prefs.dropped == kFilterList;
-    Rect box = g_prefs.filter;
-    int count = (int)std::size(kFilterNames), selected = g_prefs.changedOnly;
-    if (!filter) {
-        const Pref& t = kPrefs[g_prefs.dropped];
-        count = (int)t.max + 1;
-        selected = (int)std::lround(t.get());
-        box = {};
-        for (const PrefRow& row : g_prefs.rows)
-            if (row.pref == g_prefs.dropped) box = row.control;
-        if (box.w <= 0 || box.B() <= g_prefs.sheet.y || box.y >= g_prefs.sheet.B()) {  // scrolled away
-            g_prefs.dropped = -1;
-            return;
-        }
+    const Pref& t = kPrefs[g_prefs.dropped];
+    const int count = (int)t.max + 1, selected = (int)std::lround(t.get());
+    const Rect box = g_tree.dropBox;
+    if (box.w <= 0 || box.B() <= g_prefs.scrollArea.y || box.y >= g_prefs.scrollArea.B()) {  // scrolled away
+        g_prefs.dropped = -1;
+        return;
     }
     const ControlColors c = Controls(p);
     const float itemH = LineHeight(Font::Normal) + S(4);
@@ -1070,87 +889,392 @@ void DrawDropList(const Palette& p) {
         const Rect r{list.x + S(1), list.y + S(1) + i * itemH, list.w - S(2), itemH};
         const bool lit = g_prefs.dropHover >= 0 ? i == g_prefs.dropHover : i == selected;
         if (lit) Fill(r, kFocusBlue);
-        const char* name = filter ? kFilterNames[i] : kPrefs[g_prefs.dropped].choices[i];
+        const char* name = t.choices[i];
         DrawText(Font::Normal, name, r.x + S(4), TextY(r), lit ? 0xFFFFFF : c.text, r.w - S(8));
     }
 }
 
+void ClampPrefsScroll();
+
+bool TreeListed(int page) {
+    return g_tree.first == 0 ? page > 0 : page >= g_tree.first && page <= g_tree.last;
+}
+
+// The last page of the group that starts at `first`.
+int TreeGroupEnd(int first) {
+    int last = first;
+    while (last + 1 < (int)std::size(kPrefPages) && !kPrefPages[last + 1].group) ++last;
+    return last;
+}
+
+void TreeChoose(int id) {
+    g_tree.choice = id;
+    g_tree.changed = id == kTreeChanged;
+    g_tree.first = g_tree.changed ? 0 : id >= kTreeGroup ? id - kTreeGroup : id;
+    g_tree.last = g_tree.changed ? 0 : id >= kTreeGroup ? TreeGroupEnd(g_tree.first) : id;
+    g_tree.changedList.clear();
+    for (int i = 0; i < (int)std::size(kPrefs) && g_tree.changed; ++i)
+        if (Changed(kPrefs[i])) g_tree.changedList.push_back(i);
+    g_prefs.search.clear();  // choosing a page ends the filter
+    g_prefs.scroll = 0;
+    g_tree.hasSelection = false;
+}
+
+bool TreeClosed(int page, const char* name) {
+    return std::find(g_tree.closed.begin(), g_tree.closed.end(), std::pair{page, name}) != g_tree.closed.end();
+}
+void TreeToggle(int page, const char* name) {
+    auto it = std::find(g_tree.closed.begin(), g_tree.closed.end(), std::pair{page, name});
+    if (it == g_tree.closed.end()) g_tree.closed.push_back({page, name});
+    else g_tree.closed.erase(it);
+}
+
+const PrefLink& TreeLink(int id) { return kPrefPages[id / kTreeLinks].links[id % kTreeLinks]; }
+bool TreeLinkUsable(int id) { return (!TreeLink(id).shown || TreeLink(id).shown()) && LinkEnabled(TreeLink(id)); }
+
+// The settings the tree lists, collapsed or not: the pages chosen in the registry's order, or with a filter
+// every matching one, best first as the Windows build's RankMatches ranks them: a label that starts with
+// the filter, then a word anywhere that does, then the rest.
+std::vector<int> TreePicks() {
+    std::vector<std::pair<int, int>> ranked;  // rank, kPrefs index
+    const std::wstring query = textcase::Fold(g_prefs.search);
+    for (int i = 0; i < (int)std::size(kPrefs); ++i) {
+        const Pref& t = kPrefs[i];
+        if (!PrefShown(t)) continue;
+        if (g_tree.changed && std::find(g_tree.changedList.begin(), g_tree.changedList.end(), i) == g_tree.changedList.end())
+            continue;
+        int rank = 0;
+        if (!query.empty()) {
+            const std::wstring text = textcase::Fold(compat::Widen(
+                (std::string(t.label) + " " + t.page + " " + (t.key ? t.key : "") + " " + t.help).c_str()));
+            const size_t at = text.find(query);
+            if (at == std::wstring::npos) continue;
+            rank = at == 0 ? 0 : 2;
+            for (size_t word = at; rank == 2 && word != std::wstring::npos; word = text.find(query, word + 1))
+                if (!std::iswalnum(text[word - 1])) rank = 1;
+        } else if (!TreeListed(PlaceOf(i).page)) continue;
+        ranked.push_back({rank, i});
+    }
+    std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<int> picks;
+    for (const auto& r : ranked) picks.push_back(r.second);
+    return picks;
+}
+
+// Each page under its name (one page alone needs none), its settings under their headings and its links
+// last, leaving out what a collapsed row holds. Changed settings has no links, and a setting reset there
+// stays listed until the view is chosen again, so the tree doesn't shift under the keyboard.
+std::vector<TreeRow> TreeRows() {
+    const bool searching = !g_prefs.search.empty();
+    const bool onePage = !searching && g_tree.first > 0 && g_tree.first == g_tree.last;
+    const bool linksShown = !searching && !g_tree.changed;
+    // Each page in turn: in their order, or filtered, the page of the best match first and each page's
+    // settings best first, so Down from the filter reaches the best match.
+    std::vector<int> picks = TreePicks(), pages, order(std::size(kPrefPages), INT_MAX);
+    for (int page = 1; page < (int)std::size(kPrefPages) && !searching; ++page) order[page] = (int)pages.size(), pages.push_back(page);
+    for (int i : picks)
+        if (const int page = PlaceOf(i).page; searching && page > 0 && order[page] == INT_MAX)
+            order[page] = (int)pages.size(), pages.push_back(page);
+    std::stable_sort(picks.begin(), picks.end(), [&](int a, int b) { return order[PlaceOf(a).page] < order[PlaceOf(b).page]; });
+    std::vector<TreeRow> rows;
+    size_t at = 0;
+    for (int page : pages) {
+        const size_t from = at;
+        while (at < picks.size() && PlaceOf(picks[at]).page == page) ++at;
+        if (!linksShown ? from == at : !TreeListed(page)) continue;
+        int links = 0;
+        for (const PrefLink& link : kPrefPages[page].links) links += linksShown && link.label;
+        if (from == at && !links) continue;
+        int depth = 0;
+        if (!onePage) {
+            rows.push_back({TreeKind::Node, page, kPrefPages[page].name, 0});
+            if (TreeClosed(page, kPrefPages[page].name)) continue;
+            depth = 1;
+        }
+        const char* lastHeading = nullptr;
+        int under = depth;
+        bool hidden = false;
+        for (size_t n = from; n < at; ++n) {
+            const int i = picks[n];
+            if (!searching) {
+                const char* heading = PlaceOf(i).heading;
+                if (heading && heading != lastHeading) {
+                    rows.push_back({TreeKind::Node, page, heading, depth});
+                    hidden = TreeClosed(page, heading);
+                    under = depth + 1;
+                }
+                lastHeading = heading;
+            }
+            if (!hidden) rows.push_back({TreeKind::Setting, i, nullptr, under});
+        }
+        for (int l = 0; l < kTreeLinks && linksShown; ++l)
+            if (kPrefPages[page].links[l].label) rows.push_back({TreeKind::Link, page * kTreeLinks + l, nullptr, depth});
+    }
+    return rows;
+}
+
+std::string TreeText(const TreeRow& row) {
+    if (row.kind == TreeKind::Node) return row.name;
+    if (row.kind == TreeKind::Link) return TreeLink(row.index).label;
+    const Pref& t = kPrefs[row.index];
+    if (t.type == PrefType::Bool) return t.label;
+    std::string value = t.type == PrefType::Float ? NumberText(t.get()) : PrefText(t, t.get());
+    if (t.type == PrefType::Float && t.unit) value += (t.unit[0] == ' ' ? "" : " ") + std::string(t.unit);
+    return std::string(t.label) + " : " + value;
+}
+
+int TreeSelectedRow() {
+    if (!g_tree.hasSelection) return -1;
+    for (size_t n = 0; n < g_tree.rows.size(); ++n)
+        if (g_tree.rows[n] == g_tree.selected) return (int)n;
+    return -1;
+}
+
+bool TreeButtonEnabled(int button) {
+    auto changed = [](int i) { return Changed(kPrefs[i]); };
+    switch (button) {
+        case 0:  // Reset all
+            for (int i = 0; i < (int)std::size(kPrefs); ++i)
+                if (PrefShown(kPrefs[i]) && changed(i)) return true;
+            return false;
+        case 1:  // Reset page
+            for (int i : TreePicks())
+                if (changed(i)) return true;
+            return false;
+        case 4: return !g_tree.before.empty();  // Apply
+        default: return true;
+    }
+}
+
+constexpr const char* kHelpHint =
+    " Double-click a setting or press Enter to change it, Delete to reset it, and Ctrl+Enter for OK.";
+constexpr const char* kChangedAbout = "Every setting that differs from its default, under its page.";
+
+// The line under the settings: the chosen setting's help and default, or what the chosen page holds.
+std::string TreeHelp() {
+    const bool searching = !g_prefs.search.empty();
+    if (g_tree.rows.empty())
+        return searching ? "No setting matches the filter."
+               : g_tree.changed ? "No setting differs from its default."
+                                   : "These settings have windows of their own.";
+    const int n = TreeSelectedRow();
+    if (n >= 0 && g_tree.rows[n].kind == TreeKind::Setting) return HelpText(g_tree.rows[n].index, searching);
+    if (n < 0 && g_tree.changed && !searching) return std::string(kChangedAbout) + kHelpHint;
+    // The chosen heading's or link's page, else the pages chosen: one, every one (0), or a group (-1).
+    int page = searching ? 0 : g_tree.choice >= kTreeGroup ? -1 : g_tree.first;
+    if (n >= 0)
+        page = g_tree.rows[n].kind == TreeKind::Link ? g_tree.rows[n].index / kTreeLinks : g_tree.rows[n].index;
+    std::string text;
+    if (page >= 0) {
+        text = kPrefPages[page].about;
+    } else {  // a group: the pages it holds
+        for (int p = g_tree.first; p <= g_tree.last; ++p)
+            text += std::string(p == g_tree.first ? "" : p == g_tree.last ? " and " : ", ") + kPrefPages[p].name;
+        text += ".";
+    }
+    if (n < 0) text += kHelpHint;
+    return text;
+}
+
+// The lines the help under the tree takes at `width`: the most of every setting's help (as a filter shows
+// it, the longer) and every page's line, so the tree keeps its size as the choice moves. Wrapping them all
+// measures thousands of words, so the count is kept for one width and font.
+int TreeHelpLines(float width) {
+    static float knownWidth = -1, knownSample = -1;
+    static int known = 0;
+    const float sample = TextWidth(Font::Normal, "The quick brown fox jumps over the lazy dog");
+    if (width != knownWidth || sample != knownSample) {
+        knownWidth = width;
+        knownSample = sample;
+        known = 0;
+        for (int i = 0; i < (int)std::size(kPrefs); ++i)
+            if (PrefShown(kPrefs[i])) known = std::max(known, (int)Wrap(Font::Normal, HelpText(i, true), width).size());
+        for (const PrefPage& page : kPrefPages)
+            known = std::max(known, (int)Wrap(Font::Normal, std::string(page.about) + kHelpHint, width).size());
+        known = std::max(known, (int)Wrap(Font::Normal, std::string(kChangedAbout) + kHelpHint, width).size());
+    }
+    return known;
+}
+
+// A tree's open or closed mark, in the space before the row's text.
+void TreeChevron(float x, const Rect& r, bool open, uint32_t rgb) {
+    const float cx = x + S(8), cy = std::round(r.y + r.h / 2), d = S(3.5f), w = std::max(1.0f, S(1));
+    if (open) {
+        ThickLine(cx - d, cy - d / 2, cx, cy + d / 2, w, rgb);
+        ThickLine(cx, cy + d / 2, cx + d, cy - d / 2, w, rgb);
+    } else {
+        ThickLine(cx - d / 2, cy - d, cx + d / 2, cy, w, rgb);
+        ThickLine(cx + d / 2, cy, cx - d / 2, cy + d, w, rgb);
+    }
+}
+
+// The page tree: each group's caption over its pages, then All settings and Changed settings, in bold
+// where settings differ from their defaults.
+void DrawPageTree(const Palette& p, const ControlColors& c) {
+    const Rect& list = g_tree.pageList;
+    Fill(list, c.field);
+    Frame(list, c.fieldBorder);
+    int changed[std::size(kPrefPages)] = {}, total = 0;
+    for (int i = 0; i < (int)std::size(kPrefs); ++i)
+        if (PrefShown(kPrefs[i]) && Changed(kPrefs[i])) ++changed[PlaceOf(i).page], ++total;
+    g_tree.pageRows.clear();
+    const float rh = g_tree.rowH;
+    float y = list.y + S(2);
+    SDL_Rect clip{(int)list.x + 1, (int)list.y + 1, (int)list.w - 2, (int)list.h - 2};
+    SDL_SetRenderClipRect(g.renderer, &clip);
+    auto row = [&](int id, const char* text, int depth, bool parent, bool bold) {
+        const Rect r{list.x + 1, y, list.w - 2, rh};
+        const bool on = id == g_tree.choice;
+        if (on) Fill(r, p.select);
+        const float x = r.x + S(4) + depth * S(16);
+        if (parent) TreeChevron(x, r, !TreeClosed(id, nullptr), on ? p.selectText : p.sub);
+        DrawText(bold ? Font::Bold : Font::Normal, text, x + S(16), TextY(r), on ? p.selectText : p.text, r.R() - x - S(20));
+        g_tree.pageRows.push_back({r, id});
+        y += rh;
+    };
+    bool open = true;
+    int depth = 0;
+    for (int page = 1; page < (int)std::size(kPrefPages); ++page) {
+        if (kPrefPages[page].group) {
+            int group = 0;
+            for (int q = page; q <= TreeGroupEnd(page); ++q) group += changed[q];
+            row(kTreeGroup + page, kPrefPages[page].group, 0, true, group > 0);
+            open = !TreeClosed(kTreeGroup + page, nullptr);
+            depth = 1;
+        }
+        if (open) row(page, kPrefPages[page].name, depth, false, changed[page] > 0);
+    }
+    row(0, "All settings", 0, false, total > 0);  // last, as the tree's widest view
+    row(kTreeChanged, "Changed settings", 0, false, total > 0);
+    SDL_SetRenderClipRect(g.renderer, nullptr);
+}
+
+void DrawSettingsTree(const Palette& p, const ControlColors& c) {
+    const Rect& box = g_tree.settings;
+    Fill(box, c.field);
+    Frame(box, c.fieldBorder);
+    const float rh = g_tree.rowH;
+    const Rect inner{box.x + 1, box.y + 1, box.w - 2, box.h - 2};
+    g_prefs.scrollArea = inner;
+    g_prefs.contentH = g_tree.rows.size() * rh + S(4);
+    g_prefs.scrollBar = {};
+    if (g_prefs.contentH > inner.h) g_prefs.scrollBar = {inner.R() - S(17), inner.y, S(17), inner.h};
+    const float width = inner.w - g_prefs.scrollBar.w;
+    const int current = TreeSelectedRow();
+    if (current < 0) g_tree.hasSelection = false;  // its row went with a filter or a collapse
+    if (g_prefs.reveal && current >= 0) {
+        const float top = S(2) + current * rh;
+        if (top < g_prefs.scroll) g_prefs.scroll = top;
+        else if (top + rh > g_prefs.scroll + inner.h) g_prefs.scroll = top + rh - inner.h;
+    }
+    g_prefs.reveal = false;
+    ClampPrefsScroll();
+    g_tree.dropBox = {};
+    SDL_Rect clip{(int)inner.x, (int)inner.y, (int)width, (int)inner.h};
+    SDL_SetRenderClipRect(g.renderer, &clip);
+    for (size_t n = 0; n < g_tree.rows.size(); ++n) {
+        const TreeRow& row = g_tree.rows[n];
+        const Rect r{inner.x, inner.y + S(2) + n * rh - g_prefs.scroll, width, rh};
+        if (r.B() <= inner.y || r.y >= inner.B()) continue;
+        const bool on = (int)n == current;
+        if (on) Fill(r, p.select);
+        const uint32_t ink = on ? p.selectText : row.kind == TreeKind::Link && !TreeLinkUsable(row.index) ? p.faint : p.text;
+        float x = r.x + S(4) + row.depth * S(16);
+        if (row.kind == TreeKind::Node) TreeChevron(x, r, !TreeClosed(row.index, row.name), on ? p.selectText : p.sub);
+        x += S(16);
+        Font font = Font::Normal;
+        if (row.kind == TreeKind::Setting) {
+            const Pref& t = kPrefs[row.index];
+            if (Changed(t)) font = Font::Bold;
+            if (t.type == PrefType::Bool) {
+                DrawCheck({x, r.y, S(14), r.h}, "", t.get() != 0 ? 1 : 0, p);
+                x += S(20);
+            }
+            if (g_prefs.editing == row.index) {  // the number typed in place
+                const std::string label = std::string(t.label) + " : ";
+                DrawText(font, label, x, TextY(r), ink);
+                const float fx = x + TextWidth(font, label);
+                PrefField({fx, r.y + S(1), std::min(S(120), r.R() - fx - S(4)), r.h - S(2)}, g_prefs.editText, nullptr, p, true);
+                continue;
+            }
+            if (g_prefs.dropped == row.index)
+                g_tree.dropBox = {x, r.y, std::clamp(TextWidth(font, TreeText(row)), S(200), std::max(S(200), r.R() - x)), r.h};
+        }
+        DrawText(font, TreeText(row), x, TextY(r), ink, r.R() - x - S(4));
+    }
+    SDL_SetRenderClipRect(g.renderer, nullptr);
+    if (g_prefs.scrollBar.w > 0) PrefScrollBar(g_prefs.scrollBar, g_prefs.scroll, g_prefs.contentH, p);
+}
+
 void DrawPrefs(const Palette& p) {
-    // A window over the player, as Windows' own Preferences window: a caption, then the 900 by 660
-    // client area laid out as LayoutPreferences lays it out.
+    // A value put back by hand, here or from a menu, leaves Cancel nothing to undo and Apply nothing to keep.
+    std::erase_if(g_tree.before, [](const std::pair<int, double>& b) { return std::fabs(kPrefs[b.first].get() - b.second) < 1e-9; });
+    if (g_tree.focus >= 2 && !TreeButtonEnabled(g_tree.focus - 2)) g_tree.focus = 0;
+    // A window over the player, as the Windows build's window: a caption, then a 760 by 560 client
+    // area laid out as TreeLayout lays it out.
     const Rect out = OutputRect();
     Fill(out, p.bg, 190);
     const float captionH = S(31);
-    const float cw = std::min(out.w - S(16) - 2, S(900)), ch = std::min(out.h - S(16) - captionH - 2, S(660));
+    const float cw = std::min(out.w - S(16) - 2, S(760)), ch = std::min(out.h - S(16) - captionH - 2, S(560));
     Rect& panel = g_prefs.panel = {std::round(out.x + (out.w - cw - 2) / 2), std::round(out.y + (out.h - ch - captionH - 2) / 2), cw + 2, ch + captionH + 2};
     Fill(panel, p.surface);
     Frame(panel, p.dark ? 0x505050 : 0xA0A0A0);
     const Rect caption = g_prefs.caption = {panel.x + 1, panel.y + 1, panel.w - 2, captionH};
     Fill(caption, p.dark ? p.surface : 0xFFFFFF);
-    DrawText(Font::Menu, "Preferences", caption.x + S(12), TextY(caption, Font::Menu), p.dark ? p.text : 0x000000);
+    const bool searching = !g_prefs.search.empty();
+    const char* name = g_tree.changed                    ? "Changed settings"
+                       : searching || g_tree.choice == 0 ? "All settings"
+                       : g_tree.choice >= kTreeGroup ? kPrefPages[g_tree.first].group
+                                                           : kPrefPages[g_tree.first].name;
+    DrawText(Font::Menu, std::string("Preferences: ") + name, caption.x + S(12), TextY(caption, Font::Menu), p.dark ? p.text : 0x000000);
     const Rect x = g_prefs.captionClose = {caption.R() - S(46), caption.y, S(46), caption.h};
     const bool closeHot = x.In(g_mx, g_my);
     if (closeHot) Fill(x, 0xC42B1C);
     DrawFluentIcon("dismiss", x.x + x.w / 2, x.y + x.h / 2, S(10), closeHot ? 0xFFFFFF : p.dark ? p.text : 0x000000);
     const Rect c = g_prefs.client = {panel.x + 1, caption.B(), panel.w - 2, ch};
 
-    const float pad = S(16), navW = S(188), buttonH = S(28), bottom = c.B() - pad - buttonH;
-    DrawPageList(p, {c.x + pad, c.y + pad, navW, std::max(c.h - pad * 2, S(80))});
-    Fill({c.x + pad + navW + S(10), c.y + pad, std::max(1.0f, S(1)), c.h - 2 * pad}, p.border);
-    const float x0 = c.x + pad + navW + S(22), width = c.R() - pad - x0, filterW = S(170);
-    float y = c.y + pad;
-    g_prefs.searchBox = {x0, y, width - filterW - S(8), S(26)};
-    PrefField(g_prefs.searchBox, Utf8(g_prefs.search), "Search every page", p, g_prefs.editing < 0 && g_prefs.dropped == -1);
-    g_prefs.filter = {x0 + width - filterW, y, filterW, S(26)};
-    PrefCombo(g_prefs.filter, kFilterNames[g_prefs.changedOnly], p, g_prefs.dropped == kFilterList);
-    y += S(42);
-    const auto shown = ShownPrefs();
-    const bool searching = !g_prefs.search.empty();
-    g_prefs.title = {x0, y, width, S(30)};
-    DrawText(Font::Heading, searching ? "Search" : kPrefPages[g_prefs.page].name ? kPrefPages[g_prefs.page].name : "All settings",
-             x0, y, p.text, width);
-    y += S(32);
-    g_prefs.about = {x0, y, width, S(20)};
-    const std::string about = !searching ? kPrefPages[g_prefs.page].about
-                              : shown.size() == 1 ? "1 setting matches, from every page."
-                                                  : std::to_string(shown.size()) + " settings match, from every page.";
-    DrawText(Font::Normal, about, x0, y, p.sub, width);
-    y += S(30);
-    // The page's links to the windows that hold the rest of its area's settings.
-    const auto& links = kPrefPages[g_prefs.page].links;
-    int linkCount = 0;
-    for (const PrefLink& link : links) linkCount += LinkShown(link);
-    if (g_prefs.linkFocus >= 0 && (!LinkShown(links[g_prefs.linkFocus]) || !LinkEnabled(links[g_prefs.linkFocus])))
-        g_prefs.linkFocus = -1;
-    const float linkW = std::min(S(190), (width - S(8) * std::max(0, linkCount - 1)) / std::max(1, linkCount));
-    g_prefs.links.assign(std::size(links), {});
-    float lx = x0;
-    for (size_t i = 0; i < std::size(links); ++i) {
-        if (!LinkShown(links[i])) continue;
-        g_prefs.links[i] = {lx, y, linkW, buttonH};
-        PrefButton(g_prefs.links[i], links[i].label, p, LinkEnabled(links[i]), (int)i == g_prefs.linkFocus);
-        lx += linkW + S(8);
-    }
-    if (linkCount) y += buttonH + S(10);
-    // The sheet reaches a row's padding left of the title, so labels line up under it.
-    g_prefs.sheet = {x0 - S(12), y, width + S(12), std::max(bottom - S(12) - y, S(80))};
-    DrawSheet(p, shown);
-    g_prefs.resetAll = {x0, bottom, S(190), buttonH};
-    g_prefs.close = {c.R() - pad - S(90), bottom, S(90), buttonH};
-    PrefButton(g_prefs.resetAll, "Reset all to defaults", p);
-    PrefButton(g_prefs.close, "Close", p);
+    const ControlColors colors = Controls(p);
+    g_tree.rowH = LineHeight(Font::Normal) + S(6);
+    const float pad = S(8), gap = S(6), buttonW = S(84), buttonH = S(26), fieldH = S(24);
+    const float navW = std::clamp(std::round(c.w / 4), S(170), S(230)), by = c.B() - pad - buttonH;
+    g_tree.pageList = {c.x + pad, c.y + pad, navW, std::max(S(60), c.h - 2 * pad)};
+    DrawPageTree(p, colors);
+    const float x0 = g_tree.pageList.R() + pad, width = std::max(S(120), c.R() - x0 - pad);
+    const float labelW = TextWidth(Font::Normal, "Filter:") + S(2), lineH = LineHeight(Font::Normal);
+    DrawText(Font::Normal, "Filter:", x0, c.y + pad + std::round((fieldH - lineH) / 2), p.text);
+    g_prefs.searchBox = {x0 + labelW + gap, c.y + pad, width - labelW - gap, fieldH};
+    PrefField(g_prefs.searchBox, Utf8(g_prefs.search), "Every page", p, g_prefs.editing < 0 && g_prefs.dropped == -1);
+    // The help's room: its tallest, or more for an extra it wasn't measured for, but at most eight lines,
+    // so a large font still leaves the tree room.
+    g_tree.rows = TreeRows();
+    const auto help = Wrap(Font::Normal, TreeHelp(), width);
+    const int lines = std::min(8, std::max(TreeHelpLines(width), (int)help.size()));
+    const float helpH = lineH * lines, helpY = by - pad - helpH, treeY = c.y + pad + fieldH + pad;
+    g_tree.settings = {x0, treeY, width, std::max(S(60), helpY - gap - treeY)};
+    DrawSettingsTree(p, colors);
+    g_tree.help = {x0, helpY, width, helpH};
+    for (int i = 0; i < std::min(lines, (int)help.size()); ++i) DrawText(Font::Normal, help[i], x0, helpY + i * lineH, p.sub, width);
+    // Reset all and Reset page under the settings; OK, Cancel and Apply at the right.
+    g_tree.button[0] = {x0, by, buttonW, buttonH};
+    g_tree.button[1] = {x0 + buttonW + gap, by, buttonW, buttonH};
+    for (int i = 4; i >= 2; --i) g_tree.button[i] = {c.R() - pad - buttonW - (4 - i) * (buttonW + gap), by, buttonW, buttonH};
+    for (int i = 0; i < (int)std::size(kButtons); ++i)
+        PrefButton(g_tree.button[i], kButtons[i], p, TreeButtonEnabled(i), g_tree.focus == i + 2);
     DrawDropList(p);
 }
 
 void SetPref(const Pref& t, double v) {
     v = std::clamp(v, (double)t.min, (double)t.max);
     if (t.type == PrefType::Float) v = std::round(v / t.step) * t.step;
-    if (std::fabs(v - t.get()) > 1e-6) t.set(v);
+    if (std::fabs(v - t.get()) > 1e-6) {
+        TreeRemember((int)(&t - kPrefs));
+        t.set(v);
+    }
     g.redraw = true;
 }
 
 void ClampPrefsScroll() {
-    g_prefs.scroll = std::clamp(g_prefs.scroll, 0.0f, std::max(0.0f, g_prefs.contentH - g_prefs.sheet.h));
+    g_prefs.scroll = std::clamp(g_prefs.scroll, 0.0f, std::max(0.0f, g_prefs.contentH - g_prefs.scrollArea.h));
 }
 
 // A typed number goes in when Enter is pressed or the field is left, clamped to its range
@@ -1166,23 +1290,210 @@ void CommitNumber() {
     g.redraw = true;
 }
 
-void FocusPref(int pref, bool keyboard) {
-    auto shown = ShownPrefs();
-    auto it = std::find(shown.begin(), shown.end(), pref);
-    g_prefs.focus = it == shown.end() ? -1 : (int)(it - shown.begin());
-    g_prefs.keyboard = keyboard;
-    g_prefs.linkFocus = -1;
+// A press on the settings tree's scroll bar: the thumb drags, the arrows step, the track pages.
+void ScrollBarDown(float x, float y) {
+    const Rect& sb = g_prefs.scrollBar;
+    if (g_prefs.thumb.In(x, y)) {
+        g_prefs.thumbDrag = true;
+        g_prefs.thumbGrab = y - g_prefs.thumb.y;
+    } else if (y < sb.y + sb.w) g_prefs.scroll -= S(24);
+    else if (y >= sb.B() - sb.w) g_prefs.scroll += S(24);
+    else g_prefs.scroll += y < g_prefs.thumb.y ? -g_prefs.scrollArea.h : g_prefs.scrollArea.h;
+    ClampPrefsScroll();
 }
 
-void ChoosePage(int page) {
-    g_prefs.page = page;
-    g_prefs.search.clear();  // choosing a page ends the search
-    g_prefs.scroll = 0;
-    g_prefs.focus = -1;
-    g_prefs.linkFocus = -1;
+// Cancel, Escape and the close box: what the panel changed goes back, latest first, and it closes.
+void TreeCancel() {
+    const auto before = std::move(g_tree.before);
+    g_tree.before.clear();
+    g_tree.reverting = true;
+    for (auto it = before.rbegin(); it != before.rend(); ++it) SetPref(kPrefs[it->first], it->second);
+    g_tree.reverting = false;
+    ClosePanel();
 }
 
-void PrefsMouseDown(float x, float y) {
+// Reset all covers every setting, Reset page those the tree lists.
+void TreeReset(bool all) {
+    std::vector<int> targets;
+    if (all) {
+        for (int i = 0; i < (int)std::size(kPrefs); ++i)
+            if (PrefShown(kPrefs[i]) && Changed(kPrefs[i])) targets.push_back(i);
+    } else {
+        for (int i : TreePicks())
+            if (Changed(kPrefs[i])) targets.push_back(i);
+    }
+    for (int i : targets) SetPref(kPrefs[i], kPrefs[i].def);
+    const int count = (int)targets.size();
+    ShowMessage(count == 1 ? L"Reset 1 setting to its default." : L"Reset " + std::to_wstring(count) + L" settings to their defaults.");
+}
+
+void TreePress(int button) {
+    if (!TreeButtonEnabled(button)) return;
+    switch (button) {
+        case 0: TreeReset(true); break;
+        case 1: TreeReset(false); break;
+        case 2:  // OK
+            g_tree.before.clear();
+            ClosePanel();
+            break;
+        case 3: TreeCancel(); break;
+        case 4: g_tree.before.clear(); break;  // Apply
+    }
+}
+
+// Double-click, Enter, Space or F2: an on/off setting flips, a choice opens its list, a number is typed in
+// place, and a link runs (one that opens another panel closes this one, keeping what was changed).
+void TreeActivate(const TreeRow& row) {
+    if (row.kind == TreeKind::Link) {
+        if (!TreeLinkUsable(row.index)) return;
+        const PrefLink& link = TreeLink(row.index);
+        if (!link.action) ClosePanel();
+        link.open();
+        return;
+    }
+    if (row.kind != TreeKind::Setting) return;
+    const Pref& t = kPrefs[row.index];
+    if (t.type == PrefType::Bool) {
+        SetPref(t, t.get() != 0 ? 0 : 1);
+    } else if (t.type == PrefType::Choice) {
+        g_prefs.dropped = row.index;
+        g_prefs.dropHover = -1;
+    } else {
+        g_prefs.editing = row.index;
+        g_prefs.editText = NumberText(t.get());
+    }
+}
+
+void TreeMouseDown(float x, float y, int clicks) {
+    if (!g_prefs.panel.In(x, y) || g_prefs.captionClose.In(x, y)) return TreeCancel();
+    for (const auto& [r, id] : g_tree.pageRows) {
+        if (!r.In(x, y)) continue;
+        g_tree.focus = 1;
+        // A group's mark, or a double-click on it, opens or closes it; a click on the row chooses it.
+        if (id >= kTreeGroup && (x < r.x + S(20) || clicks == 2)) TreeToggle(id, nullptr);
+        else if (id != g_tree.choice || !g_prefs.search.empty()) TreeChoose(id);
+        return;
+    }
+    for (int i = 0; i < (int)std::size(kButtons); ++i)
+        if (g_tree.button[i].In(x, y)) return TreePress(i);
+    if (g_prefs.scrollBar.w > 0 && g_prefs.scrollBar.In(x, y)) return ScrollBarDown(x, y);
+    const Rect& tree = g_prefs.scrollArea;
+    if (!tree.In(x, y)) return;
+    g_tree.focus = 0;
+    const int n = (int)std::floor((y - tree.y - S(2) + g_prefs.scroll) / g_tree.rowH);
+    if (n < 0 || n >= (int)g_tree.rows.size()) return;
+    const TreeRow row = g_tree.rows[n];
+    g_tree.selected = row;
+    g_tree.hasSelection = true;
+    const float rx = tree.x + S(4) + row.depth * S(16);  // where the row's mark sits; its text starts S(16) on
+    if (row.kind == TreeKind::Node) {
+        if (x < rx + S(16) || clicks == 2) TreeToggle(row.index, row.name);
+    } else if (row.kind == TreeKind::Setting && kPrefs[row.index].type == PrefType::Bool && x >= rx + S(16) &&
+               x < rx + S(36)) {
+        TreeActivate(row);  // the check box
+    } else if (clicks == 2) {
+        TreeActivate(row);
+    }
+}
+
+// Up and Down move through the tree that has the keys (from the filter, to the first or last setting), Left
+// and Right close and open a row (or go to the one over it), Enter, Space and F2 change the chosen setting,
+// Delete resets it, Ctrl+Enter is OK, and Tab goes from the settings to the pages and on through the
+// buttons. Escape clears the filter, then cancels.
+void TreeKey(const SDL_KeyboardEvent& e) {
+    auto& c = g_tree;
+    const int current = TreeSelectedRow();
+    const int count = (int)c.rows.size();
+    auto select = [&](int n) {
+        if (n < 0 || n >= count) return;
+        c.selected = c.rows[n];
+        c.hasSelection = true;
+        g_prefs.reveal = true;
+    };
+    int page = 0;  // the chosen row of the page tree
+    while (page < (int)c.pageRows.size() - 1 && c.pageRows[page].second != c.choice) ++page;
+    switch (e.key) {
+        case SDLK_TAB: {
+            const int step = e.mod & SDL_KMOD_SHIFT ? -1 : 1, stops = 2 + (int)std::size(kButtons);
+            int f = c.focus;
+            for (int n = 0; n < stops; ++n) {
+                f = (f + step + stops) % stops;
+                if (f < 2 || TreeButtonEnabled(f - 2)) break;
+            }
+            c.focus = f;
+            break;
+        }
+        case SDLK_ESCAPE:
+            if (!g_prefs.search.empty()) {
+                g_prefs.search.clear();
+                c.hasSelection = false;
+            } else {
+                TreeCancel();
+            }
+            break;
+        case SDLK_BACKSPACE:
+            if (e.mod & SDL_KMOD_CTRL) g_prefs.search.clear();
+            else if (!g_prefs.search.empty()) g_prefs.search.pop_back();
+            g_prefs.scroll = 0;
+            c.hasSelection = false;
+            break;
+        case SDLK_UP:
+        case SDLK_DOWN: {
+            const int d = e.key == SDLK_UP ? -1 : 1;
+            if (c.focus == 1) {
+                if (!c.pageRows.empty()) TreeChoose(c.pageRows[std::clamp(page + d, 0, (int)c.pageRows.size() - 1)].second);
+            } else {
+                c.focus = 0;
+                if (current >= 0) {
+                    select(std::clamp(current + d, 0, count - 1));
+                } else {  // from the filter: the first matching setting (going up, the last), not its page
+                    int n = d > 0 ? 0 : count - 1;
+                    while (n >= 0 && n < count && c.rows[n].kind != TreeKind::Setting) n += d;
+                    select(n >= 0 && n < count ? n : d > 0 ? 0 : count - 1);
+                }
+            }
+            break;
+        }
+        case SDLK_LEFT:
+        case SDLK_RIGHT: {
+            const bool right = e.key == SDLK_RIGHT;
+            if (c.focus == 1) {
+                if (c.choice >= kTreeGroup && right == TreeClosed(c.choice, nullptr)) TreeToggle(c.choice, nullptr);
+            } else if (current >= 0) {
+                const TreeRow& row = c.rows[current];
+                if (row.kind == TreeKind::Node && right == TreeClosed(row.index, row.name)) {
+                    TreeToggle(row.index, row.name);
+                } else if (!right && row.depth > 0) {
+                    for (int n = current - 1; n >= 0; --n)
+                        if (c.rows[n].kind == TreeKind::Node && c.rows[n].depth == row.depth - 1) {
+                            select(n);
+                            break;
+                        }
+                }
+            }
+            break;
+        }
+        case SDLK_RETURN:
+        case SDLK_SPACE:
+        case SDLK_F2:
+            if (e.key == SDLK_RETURN && (e.mod & SDL_KMOD_CTRL)) TreePress(2);  // OK, wherever the keys are
+            else if (c.focus >= 2) TreePress(c.focus - 2);
+            else if (c.focus == 1) c.focus = 0;
+            else if (current >= 0) TreeActivate(c.rows[current]);
+            break;
+        case SDLK_DELETE:
+            if (current >= 0 && c.rows[current].kind == TreeKind::Setting)
+                SetPref(kPrefs[c.rows[current].index], kPrefs[c.rows[current].index].def);
+            break;
+        case SDLK_PAGEUP: g_prefs.scroll -= g_prefs.scrollArea.h; break;
+        case SDLK_PAGEDOWN: g_prefs.scroll += g_prefs.scrollArea.h; break;
+        default: break;
+    }
+    ClampPrefsScroll();
+    g.redraw = true;
+}
+
+void PrefsMouseDown(float x, float y, int clicks) {
     g.redraw = true;  // a list opens, a page changes or a value flips: show it on this frame
     // An open drop-down takes the click: a choice picks, anywhere else closes it.
     if (g_prefs.dropped != -1) {
@@ -1191,85 +1502,19 @@ void PrefsMouseDown(float x, float y) {
         const Rect& list = g_prefs.dropList;
         if (list.In(x, y)) {
             const int i = (int)((y - list.y - S(1)) / (LineHeight(Font::Normal) + S(4)));
-            if (dropped == kFilterList) {
-                g_prefs.changedOnly = i == 1;
-                g_prefs.scroll = 0;
-                g_prefs.focus = -1;
-            } else {
-                SetPref(kPrefs[dropped], std::clamp(i, 0, (int)kPrefs[dropped].max));
-            }
+            SetPref(kPrefs[dropped], std::clamp(i, 0, (int)kPrefs[dropped].max));
         }
-        g.redraw = true;
         return;
     }
     CommitNumber();
-    if (!g_prefs.panel.In(x, y) || g_prefs.close.In(x, y) || g_prefs.captionClose.In(x, y)) {
-        ClosePanel();
-        return;
-    }
-    for (size_t i = 0; i < g_prefs.pages.size(); ++i)
-        if (g_prefs.pages[i].In(x, y)) return ChoosePage((int)i);
-    if (g_prefs.filter.In(x, y)) {
-        g_prefs.dropped = kFilterList;
-        g_prefs.dropHover = -1;
-        return;
-    }
-    if (g_prefs.resetAll.In(x, y)) {
-        int count = 0;
-        for (int i : ShownPrefs())
-            if (Changed(kPrefs[i])) {
-                SetPref(kPrefs[i], kPrefs[i].def);
-                ++count;
-            }
-        ShowMessage(count == 1 ? L"Reset 1 setting to its default." : L"Reset " + std::to_wstring(count) + L" settings to their defaults.");
-        return;
-    }
-    if (g_prefs.search.empty())
-        for (size_t i = 0; i < g_prefs.links.size(); ++i)
-            if (g_prefs.links[i].w > 0 && g_prefs.links[i].In(x, y)) {
-                g_prefs.linkFocus = (int)i;
-                OpenPreferenceLink(i);
-                return;
-            }
-    if (g_prefs.scrollBar.w > 0 && g_prefs.scrollBar.In(x, y)) {
-        const Rect& sb = g_prefs.scrollBar;
-        if (g_prefs.thumb.In(x, y)) {
-            g_prefs.thumbDrag = true;
-            g_prefs.thumbGrab = y - g_prefs.thumb.y;
-        } else if (y < sb.y + sb.w) g_prefs.scroll -= S(24);
-        else if (y >= sb.B() - sb.w) g_prefs.scroll += S(24);
-        else g_prefs.scroll += y < g_prefs.thumb.y ? -g_prefs.sheet.h : g_prefs.sheet.h;
-        ClampPrefsScroll();
-        return;
-    }
-    if (!g_prefs.sheet.In(x, y)) return;
-    for (const PrefRow& row : g_prefs.rows) {
-        if (row.pref < 0) continue;
-        const Pref& t = kPrefs[row.pref];
-        const float top = g_prefs.sheet.y + row.y - g_prefs.scroll;
-        if (y < top || y >= top + row.h) continue;
-        FocusPref(row.pref, false);  // a click on a row's words makes it current
-        if (row.control.In(x, y)) {
-            if (t.type == PrefType::Bool) SetPref(t, t.get() != 0 ? 0 : 1);
-            else if (t.type == PrefType::Choice) {
-                g_prefs.dropped = row.pref;
-                g_prefs.dropHover = -1;
-            } else {
-                g_prefs.editing = row.pref;
-                g_prefs.editText = NumberText(t.get());
-            }
-        } else if (row.reset.w > 0 && row.reset.In(x, y)) {
-            SetPref(t, t.def);
-        }
-        return;
-    }
+    TreeMouseDown(x, y, clicks);
 }
 
 void PrefsMouseMove(float x, float y) {
     if (g_prefs.thumbDrag) {
         const Rect& sb = g_prefs.scrollBar;
         const float travel = sb.h - 2 * sb.w - g_prefs.thumb.h;
-        if (travel > 0) g_prefs.scroll = (y - g_prefs.thumbGrab - sb.y - sb.w) / travel * (g_prefs.contentH - g_prefs.sheet.h);
+        if (travel > 0) g_prefs.scroll = (y - g_prefs.thumbGrab - sb.y - sb.w) / travel * (g_prefs.contentH - g_prefs.scrollArea.h);
         ClampPrefsScroll();
         g.redraw = true;
     }
@@ -1282,25 +1527,21 @@ void PrefsMouseMove(float x, float y) {
 
 void PrefsMouseUp() { g_prefs.thumbDrag = false; }
 
-// Typing searches (or goes into the number being typed); Up and Down pick a setting, Left and Right
-// step it (Space flips an on/off one), Delete resets it, Escape closes an open list, then clears the
-// search, then closes. Tab visits enabled actions; Enter or Space runs the focused action, and
-// Up/Down returns to the settings.
+// An open list takes Up, Down, Enter, Space and Escape, and a number being typed takes the keys; the rest
+// go to the trees (TreeKey).
 void PrefsKey(const SDL_KeyboardEvent& e) {
-    auto shown = ShownPrefs();
-    int& focus = g_prefs.focus;
-    const Pref* t = focus >= 0 && focus < (int)shown.size() ? &kPrefs[shown[focus]] : nullptr;
-    if (g_prefs.dropped != -1) {  // an open list: Up and Down move through it, Enter picks, Escape closes
-        const bool filter = g_prefs.dropped == kFilterList;
-        const int count = filter ? (int)std::size(kFilterNames) : (int)kPrefs[g_prefs.dropped].max + 1;
+    if (g_prefs.dropped != -1) {
+        const int count = (int)kPrefs[g_prefs.dropped].max + 1;
         int& at = g_prefs.dropHover;
-        if (at < 0) at = filter ? (int)g_prefs.changedOnly : (int)std::lround(kPrefs[g_prefs.dropped].get());
-        if (e.key == SDLK_UP || e.key == SDLK_DOWN) at = std::clamp(at + (e.key == SDLK_UP ? -1 : 1), 0, count - 1);
-        else if (e.key == SDLK_RETURN || e.key == SDLK_SPACE) {
-            if (filter) g_prefs.changedOnly = at == 1, g_prefs.focus = -1;
-            else SetPref(kPrefs[g_prefs.dropped], at);
+        if (at < 0) at = (int)std::lround(kPrefs[g_prefs.dropped].get());
+        if (e.key == SDLK_UP || e.key == SDLK_DOWN) {
+            at = std::clamp(at + (e.key == SDLK_UP ? -1 : 1), 0, count - 1);
+        } else if (e.key == SDLK_RETURN || e.key == SDLK_SPACE) {
+            SetPref(kPrefs[g_prefs.dropped], at);
             g_prefs.dropped = -1;
-        } else if (e.key == SDLK_ESCAPE) g_prefs.dropped = -1;
+        } else if (e.key == SDLK_ESCAPE) {
+            g_prefs.dropped = -1;
+        }
         g.redraw = true;
         return;
     }
@@ -1311,59 +1552,7 @@ void PrefsKey(const SDL_KeyboardEvent& e) {
         g.redraw = true;
         return;
     }
-    switch (e.key) {
-        case SDLK_TAB: {
-            const auto& links = kPrefPages[g_prefs.page].links;
-            const int step = e.mod & SDL_KMOD_SHIFT ? -1 : 1;
-            int at = g_prefs.linkFocus;
-            if (at < 0) at = step > 0 ? -1 : (int)std::size(links);
-            for (size_t n = 0; n < std::size(links); ++n) {
-                at = (at + step + (int)std::size(links)) % (int)std::size(links);
-                if (LinkShown(links[at]) && LinkEnabled(links[at])) { g_prefs.linkFocus = at; break; }
-            }
-            break;
-        }
-        case SDLK_RETURN:
-            if (g_prefs.linkFocus >= 0) OpenPreferenceLink((size_t)g_prefs.linkFocus);
-            else if (t && t->type == PrefType::Choice) g_prefs.dropped = shown[focus], g_prefs.dropHover = -1;
-            else if (t && t->type == PrefType::Float) g_prefs.editing = shown[focus], g_prefs.editText = NumberText(t->get());
-            break;
-        case SDLK_ESCAPE:
-            if (!g_prefs.search.empty()) {
-                g_prefs.search.clear();
-                focus = -1;
-            } else ClosePanel();
-            break;
-        case SDLK_BACKSPACE:
-            if (e.mod & SDL_KMOD_CTRL) g_prefs.search.clear();
-            else if (!g_prefs.search.empty()) g_prefs.search.pop_back();
-            g_prefs.scroll = 0;
-            focus = -1;
-            break;
-        case SDLK_UP:
-        case SDLK_DOWN:
-            g_prefs.linkFocus = -1;
-            if (!shown.empty()) focus = std::clamp(focus + (e.key == SDLK_UP ? -1 : 1), 0, (int)shown.size() - 1);
-            g_prefs.keyboard = true;
-            g_prefs.reveal = true;
-            break;
-        case SDLK_LEFT:
-        case SDLK_RIGHT:
-            if (t && g_prefs.linkFocus < 0) SetPref(*t, t->get() + (e.key == SDLK_RIGHT ? t->step : -t->step));
-            break;
-        case SDLK_SPACE:
-            if (g_prefs.linkFocus >= 0) OpenPreferenceLink((size_t)g_prefs.linkFocus);
-            else if (t && t->type == PrefType::Bool) SetPref(*t, t->get() != 0 ? 0 : 1);
-            break;
-        case SDLK_DELETE:
-            if (t && g_prefs.linkFocus < 0) SetPref(*t, t->def);
-            break;
-        case SDLK_PAGEUP: g_prefs.scroll -= g_prefs.sheet.h; break;
-        case SDLK_PAGEDOWN: g_prefs.scroll += g_prefs.sheet.h; break;
-        default: break;
-    }
-    ClampPrefsScroll();
-    g.redraw = true;
+    TreeKey(e);
 }
 
 void PrefsText(const char* text) {
@@ -1374,11 +1563,14 @@ void PrefsText(const char* text) {
         g.redraw = true;
         return;
     }
-    if (g_prefs.focus >= 0 && !strcmp(text, " ")) return;  // Space flips the current setting instead
+    // Typing filters every page (within Changed settings, when that is chosen); Space changes the chosen row.
+    // A filter never starts with a space: on the page tree, Space hands the keys to the settings (TreeKey)
+    // before its text arrives here, and as a filter it would match nearly every setting.
+    if (!strcmp(text, " ") && (g_tree.hasSelection || g_tree.focus >= 2 || g_prefs.search.empty())) return;
     g_prefs.search += compat::Widen(text);
-    g_prefs.page = 0;  // a search covers every page, so the page list says so
+    if (!g_tree.changed) g_tree.choice = g_tree.first = g_tree.last = 0;
+    g_tree.hasSelection = false;
     g_prefs.scroll = 0;
-    g_prefs.focus = -1;
     g.redraw = true;
 }
 
@@ -1416,7 +1608,7 @@ void RunPref(int i) {
 
 const Ops kPrefsOps{
     .draw = DrawPrefs,
-    .mouseDown = [](float x, float y, int) { PrefsMouseDown(x, y); },
+    .mouseDown = PrefsMouseDown,
     .mouseMove = PrefsMouseMove,
     .mouseUp = PrefsMouseUp,
     .wheel = PrefsWheel,
@@ -1434,55 +1626,184 @@ void OpenPreferences() {
     g_kind = Kind::Prefs;
     g_prefs.search.clear();
     g_prefs.scroll = 0;
-    g_prefs.focus = -1;
-    g_prefs.linkFocus = -1;
     g_prefs.dropped = g_prefs.editing = -1;
-    g_prefs.changedOnly = false;
-    SDL_StartTextInput(g.window);  // typing searches
+    // It opens on All settings with every row open, as a new Windows window does.
+    g_tree.choice = g_tree.first = g_tree.last = 0;
+    g_tree.changed = false;
+    g_tree.hasSelection = false;
+    g_tree.focus = 0;
+    g_tree.closed.clear();
+    g_tree.before.clear();
+    SDL_StartTextInput(g.window);  // typing filters
     g.redraw = true;
 }
 
+int CheckPreferenceTree();
+
+// ReplayGain's page lists its three scans and Cancel scan, each usable only when it can run, and Enter on
+// Cancel scan stops a scan without closing the panel.
 int CheckPreferences() {
     const auto saved = g_prefs;
+    const auto savedTree = g_tree;
     const auto kind = g_kind;
     const bool running = g.rgRunning, automatic = g.rgAuto, cancelled = g.rgCancel;
     OpenPreferences();
-    for (size_t i = 1; i < std::size(kPrefPages); ++i)
-        if (std::string_view(kPrefPages[i].name) == "ReplayGain") g_prefs.page = (int)i;
+    int rg = 1;
+    while (rg < (int)std::size(kPrefPages) - 1 && std::string_view(kPrefPages[rg].name) != "ReplayGain") ++rg;
+    TreeChoose(rg);
     g.rgRunning = false;
     g.rgAuto = false;
     DrawPrefs(CurrentPalette());
-    const auto& links = kPrefPages[g_prefs.page].links;
-    bool idle = g_prefs.links.size() == 4 && g_prefs.links[0].w > 0 && g_prefs.links[1].w > 0 &&
-                g_prefs.links[2].w > 0 && g_prefs.links[3].w == 0 &&
-                LinkEnabled(links[2]) == replaygain::HasLibraryTracks();
+    auto row = [&](int link) {
+        for (size_t n = 0; n < g_tree.rows.size(); ++n)
+            if (g_tree.rows[n].kind == TreeKind::Link && g_tree.rows[n].index == rg * kTreeLinks + link) return (int)n;
+        return -1;
+    };
+    bool idle = row(0) >= 0 && row(1) >= 0 && row(2) >= 0 && row(3) >= 0 && !TreeLinkUsable(rg * kTreeLinks + 3) &&
+                TreeLinkUsable(rg * kTreeLinks + 2) == replaygain::HasLibraryTracks();
     g.rgRunning = true;
     DrawPrefs(CurrentPalette());
-    bool active = !LinkEnabled(links[0]) && !LinkEnabled(links[1]) && !LinkEnabled(links[2]) &&
-                  LinkShown(links[3]) && LinkEnabled(links[3]);
-    float right = g_prefs.about.x;
-    for (const auto& button : g_prefs.links) {
-        active &= button.w > 0 && button.x >= right && button.R() <= g_prefs.client.R() &&
-                  button.y >= g_prefs.about.B() && button.B() <= g_prefs.sheet.y;
-        right = button.R();
+    const bool active = !TreeLinkUsable(rg * kTreeLinks) && !TreeLinkUsable(rg * kTreeLinks + 1) &&
+                        !TreeLinkUsable(rg * kTreeLinks + 2) && TreeLinkUsable(rg * kTreeLinks + 3);
+    if (row(3) >= 0) {
+        g_tree.selected = g_tree.rows[row(3)];
+        g_tree.hasSelection = true;
     }
     SDL_KeyboardEvent key{};
-    key.key = SDLK_TAB;
+    key.key = SDLK_RETURN;
     PrefsKey(key);
-    const bool tab = g_prefs.linkFocus == 3;
-    key.key = SDLK_SPACE;
-    PrefsKey(key);
-    const bool keyboard = tab && g.rgCancel && g_kind == Kind::Prefs;
+    const bool keyboard = g.rgCancel && g_kind == Kind::Prefs;
     g.rgRunning = running;
     g.rgAuto = automatic;
     g.rgCancel = cancelled;
     g_prefs = saved;
+    g_tree = savedTree;
     g_kind = kind;
     if (kind != Kind::Prefs) SDL_StopTextInput(g.window);
-    printf("%s ReplayGain Preferences exposes three scan scopes and live cancellation without overlap\n",
+    printf("%s ReplayGain Preferences lists three scans and Cancel scan, each usable only when it can run\n",
            idle && active ? "ok  " : "FAIL");
-    printf("%s ReplayGain Preferences supports Tab and Space without closing the panel\n", keyboard ? "ok  " : "FAIL");
-    return (!idle || !active) + !keyboard;
+    printf("%s ReplayGain Preferences cancels a scan from the keys without closing the panel\n", keyboard ? "ok  " : "FAIL");
+    return (!idle || !active) + !keyboard + CheckPreferenceTree();
+}
+
+// The page tree's groups over their pages, a layout that fits, a check box that Space flips at once, Escape
+// (Cancel) putting it back, Apply keeping it, a filter over every page, and Changed settings.
+int CheckPreferenceTree() {
+    const auto saved = g_prefs;
+    const auto savedTree = g_tree;
+    const auto kind = g_kind;
+    int pref = 0;
+    while (pref < (int)std::size(kPrefs) - 1 && !(kPrefs[pref].key && !strcmp(kPrefs[pref].key, "group_albums"))) ++pref;
+    const bool albumsBefore = Cfg().groupAlbums;
+    OpenPreferences();
+    DrawPrefs(CurrentPalette());
+    size_t groups = 0;
+    for (const PrefPage& page : kPrefPages) groups += page.group != nullptr;
+    const auto& rows = g_tree.pageRows;
+    // Each group's caption over its pages, then All settings and Changed settings.
+    bool fits = rows.size() == std::size(kPrefPages) + groups + 1 && rows.front().second == kTreeGroup + 1 &&
+                rows[rows.size() - 2].second == 0 && rows.back().second == kTreeChanged && !g_tree.rows.empty() &&
+                g_tree.rows.front().kind == TreeKind::Node && g_tree.settings.B() <= g_tree.help.y &&
+                g_tree.help.B() <= g_tree.button[0].y && g_tree.pageList.R() < g_tree.settings.x &&
+                g_tree.button[0].R() <= g_tree.button[1].x;
+    float right = g_tree.button[1].R();
+    for (int i = 2; i < (int)std::size(kButtons); ++i) {
+        fits &= g_tree.button[i].x >= right && g_tree.button[i].R() <= g_prefs.client.R();
+        right = g_tree.button[i].R();
+    }
+    printf("%s Preferences lays out its page tree, settings tree, help and five buttons without overlap\n",
+           fits ? "ok  " : "FAIL");
+    auto chooseAlbums = [&] {
+        OpenPreferences();
+        TreeChoose(PlaceOf(pref).page);
+        g_tree.selected = {TreeKind::Setting, pref};
+        g_tree.hasSelection = true;
+        DrawPrefs(CurrentPalette());
+    };
+    SDL_KeyboardEvent key{};
+    chooseAlbums();
+    const bool listed = TreeSelectedRow() >= 0 && TreeText(g_tree.rows[TreeSelectedRow()]) == kPrefs[pref].label;
+    key.key = SDLK_SPACE;
+    PrefsKey(key);
+    const bool flipped = Cfg().groupAlbums != albumsBefore && g_tree.before.size() == 1 && TreeButtonEnabled(4);
+    key.key = SDLK_ESCAPE;
+    PrefsKey(key);
+    const bool cancelled = Cfg().groupAlbums == albumsBefore && g_kind != Kind::Prefs;
+    chooseAlbums();
+    key.key = SDLK_SPACE;
+    PrefsKey(key);
+    TreePress(4);  // Apply
+    const bool applyOff = !TreeButtonEnabled(4);
+    key.key = SDLK_ESCAPE;
+    PrefsKey(key);
+    const bool applied = applyOff && Cfg().groupAlbums != albumsBefore && g_kind != Kind::Prefs;
+    chooseAlbums();
+    key.key = SDLK_SPACE;
+    PrefsKey(key);
+    key.key = SDLK_RETURN;
+    key.mod = SDL_KMOD_LCTRL;
+    PrefsKey(key);  // Ctrl+Enter: OK
+    key.mod = SDL_KMOD_NONE;
+    const bool okay = Cfg().groupAlbums == albumsBefore && g_kind != Kind::Prefs;
+    printf("%s Preferences flips a check box with Space, Escape puts it back, and Apply and Ctrl+Enter keep it\n",
+           listed && flipped && cancelled && applied && okay ? "ok  " : "FAIL");
+    OpenPreferences();
+    PrefsText("crossfade");
+    DrawPrefs(CurrentPalette());
+    bool filtered = g_tree.choice == 0 && !g_tree.rows.empty();
+    for (const TreeRow& row : g_tree.rows) filtered &= row.kind != TreeKind::Link && (row.kind != TreeKind::Node || row.depth == 0);
+    key.key = SDLK_DOWN;  // from the filter: the first match, not its page
+    PrefsKey(key);
+    filtered &= TreeSelectedRow() >= 0 && g_tree.rows[TreeSelectedRow()].kind == TreeKind::Setting;
+    // The best match leads even when other pages' help mentions the words: their pages come after its page.
+    OpenPreferences();
+    PrefsText("seek bar");
+    DrawPrefs(CurrentPalette());
+    PrefsKey(key);
+    const int seek = TreeSelectedRow();
+    filtered &= seek >= 0 && g_tree.rows[seek].kind == TreeKind::Setting && kPrefs[g_tree.rows[seek].index].key &&
+                !strcmp(kPrefs[g_tree.rows[seek].index].key, "seek_bar");
+    // Space on the page tree hands the keys to the settings, and its text event types no filter.
+    OpenPreferences();
+    TreeChoose(PlaceOf(pref).page);
+    g_tree.focus = 1;
+    key.key = SDLK_SPACE;
+    PrefsKey(key);
+    PrefsText(" ");
+    filtered &= g_tree.focus == 0 && g_prefs.search.empty() && g_tree.choice == PlaceOf(pref).page;
+    printf("%s Preferences filters every page, listing matches under their pages, and Down picks the best match\n",
+           filtered ? "ok  " : "FAIL");
+    // With Group tracks by album changed, Changed settings lists it with every other changed setting and no
+    // links, and Delete resets it while it stays listed.
+    OpenPreferences();
+    if (!Changed(kPrefs[pref])) SetPref(kPrefs[pref], kPrefs[pref].def != 0 ? 0 : 1);
+    TreeChoose(kTreeChanged);
+    DrawPrefs(CurrentPalette());
+    int differ = 0, settings = 0, links = 0, albums = -1;
+    for (int i = 0; i < (int)std::size(kPrefs); ++i) differ += PrefShown(kPrefs[i]) && Changed(kPrefs[i]);
+    for (size_t n = 0; n < g_tree.rows.size(); ++n) {
+        settings += g_tree.rows[n].kind == TreeKind::Setting;
+        links += g_tree.rows[n].kind == TreeKind::Link;
+        if (g_tree.rows[n] == TreeRow{TreeKind::Setting, pref}) albums = (int)n;
+    }
+    bool changedView = Changed(kPrefs[pref]) && albums >= 0 && settings == differ && !links;
+    if (albums >= 0) {
+        g_tree.selected = g_tree.rows[albums];
+        g_tree.hasSelection = true;
+        key.key = SDLK_DELETE;
+        PrefsKey(key);
+        DrawPrefs(CurrentPalette());
+        changedView &= !Changed(kPrefs[pref]) && TreeSelectedRow() >= 0;
+    }
+    printf("%s Preferences' Changed settings lists what differs from its default, and a reset stays listed\n",
+           changedView ? "ok  " : "FAIL");
+    g_prefs = saved;
+    g_tree = savedTree;
+    g_kind = kind;
+    if (kind != Kind::Prefs) SDL_StopTextInput(g.window);
+    if (Cfg().groupAlbums != albumsBefore) SetPref(kPrefs[pref], albumsBefore);
+    SaveSettings();
+    return !fits + !(listed && flipped && cancelled && applied && okay) + !filtered + !changedView;
 }
 
 }  // namespace lx

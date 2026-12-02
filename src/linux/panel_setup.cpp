@@ -1105,6 +1105,12 @@ void RunLayoutAction(int action, int arg) {
             if (l.dock < 2 && g.settings.bandWaveSize != 0) g.settings.bandWaveSize = 0;
             break;
         case kLayoutWaveRow: l.waveOwnRow = !l.waveOwnRow; break;
+        case kLayoutSideVertical:
+            g.settings.sideVerticalWave = !g.settings.sideVerticalWave;
+            SaveSettings();
+            DoLayout();
+            g.redraw = true;
+            return;
         case kColumnBrowser: ToggleBrowser(); return;
         case kLayoutPart: {
             if (arg < 0 || arg >= (int)std::size(kShowRows)) return;

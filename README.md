@@ -9,7 +9,7 @@ No installer, no runtime, no codec packs, no telemetry. Just drop it anywhere an
 
 <div align="center">
 
-Current release: **0.1.20** · `cordinal.exe`, 2,196,480 bytes<br>
+Current release: **0.1.21** · `cordinal.exe`, 2,196,480 bytes<br>
 **[Download](https://github.com/imhavingasuperbadday/cordinal/releases/latest)** ·
 [Quick start](#quick-start) · [Guide](#guide) · [Linux](#linux-preview) · [Building](#building) ·
 [Issues](https://github.com/imhavingasuperbadday/cordinal/issues)
@@ -51,7 +51,7 @@ leaves your music right where you keep it.
 - **Library & playlists:** Watched folders that track new and moved files without losing history. Track
   list, cover grid, albums, artists, and column browser. Album editions (remasters, deluxe releases, etc.)
   grouped under one cover. Playlists, rule-based auto-playlists, drag-to-reorder queue, M3U/M3U8/PLS,
-  Steam soundtrack import, device copying, and classic iPod sync. Search ignores accents and takes
+  Steam soundtrack import, device copying, and classic iPod / Rockbox sync. Search ignores accents and takes
   inline filters with autocomplete (`year:1990..1999 format:flac rating:>=4 played:never lyrics:...`),
   and **Playlist ▸ Save search as auto-playlist** keeps one.
 - **Tags, ripping & conversion:** Edit tags, covers, and lyrics for one song or hundreds with undo.
@@ -86,9 +86,11 @@ settings carry over automatically. Moving to another PC? Use **File ▸ Back up 
 
 Runs on 64-bit Windows 10 and 11. On Linux, see [Linux (preview)](#linux-preview).
 
-Every setting in **Preferences** (`Ctrl+,`) has an explanation right beside it, a **Reset** button when
-changed from default, and a search box that filters across all pages (**All settings** shows everything
-at once).
+**Preferences** (`Ctrl+,`) is two trees: the pages on the left, plus **All settings** and **Changed
+settings**, and on the right every setting under its heading, on/off ones as check boxes and the rest as
+`Label : value`, with the chosen one's explanation and default underneath. Double-click a setting or press
+Enter to change it, and Delete to put back its default; the **Filter** box searches every page. Changes apply
+as you make them: **Cancel** (`Esc`) puts back what you changed, **Apply** and **OK** (`Ctrl+Enter`) keep it.
 
 ## Keyboard shortcuts
 
@@ -172,8 +174,10 @@ on YouTube without breaking Spotify's encryption, with the source noted in the c
   occasionally slip in an unowned track by a related artist (picked via MusicBrainz, audio matched on
   YouTube) as a temporary preview. It isn't counted as a play and gets deleted after playing or skipping
   unless you press `Ctrl+Alt+K` (**Library ▸ Keep the discovered song**).
-- **Online song search** (**Preferences ▸ Online**, off by default) adds an **Online (not in your
-  library)** pane below local `Ctrl+F` matches (up to 15 results, and up to 5 in `Win+Alt+Space`). Play
+- **Online song search &amp; Online browse tab** (**Preferences ▸ Online**, off by default) adds an
+  **Online (not in your library)** pane below local `Ctrl+F` matches (up to 15 results, and up to 5 in
+  `Win+Alt+Space`), plus a dedicated **Online** tab with cover Grid/List view for intent-aware discovery
+  (tracks, albums, artists, charts, and curated playlists). Search stays active as you switch tabs. Play
   as a preview until you save, or switch **When playing a search result** to **Play and save
   automatically**. Right-click an album result to **Save full album to library...**.
 
@@ -221,6 +225,13 @@ Playlists always point at exact files, and `%edition%` works in title formats.
   sit in **Picked by taste** where you can keep, skip, or reroll them.
 - **Resume where you left off:** The toolbar clock remembers your spot in up to 12 tracks and suggests
   old favorites you haven't played lately. **Playback ▸ Play history** shows your recent full plays.
+- **Chapters:** Long mixes and audiobooks with chapters (MP3 `CHAP` frames, M4A/M4B chapter tracks,
+  Ogg, Opus, FLAC, and Matroska) show the playing chapter in the status bar and under the title.
+  `Alt+Left` / `Alt+Right` jump between them. A file with none can still get them: copy a tracklist
+  of timestamps, like a video description, and pick **Playback ▸ Jump to chapter ▸ Paste chapters
+  from clipboard**. Or turn on **Preferences ▸ Online ▸ Chapters from YouTube**: a track 20 minutes or
+  longer gets the chapters from its video's description, found by the id in a yt-dlp file name or by
+  a search that has to match the title and length. They're kept in cordinal; the file isn't changed.
 - Changing **Speed** or **Tempo** updates the Duration, BPM, and total time columns to match what you'll
   actually hear.
 
@@ -288,16 +299,19 @@ Playlists always point at exact files, and `%edition%` works in title formats.
 <details>
 <summary><strong>Covers, lyrics &amp; artist info</strong></summary>
 
-- **Covers:** Drag a JPEG/PNG onto any track, or right-click ▸ **Cover ▸ Choose image file / Paste image
-  from clipboard**. **Cover ▸ Search online...** lets you paste, drop from a browser, open a Google
-  Images tab (cordinal never contacts Google), or pull from Deezer, iTunes, and MusicBrainz when enabled.
-  By default, picked covers are stored in cordinal only without touching your audio files (or save as
-  `cover.jpg` / embed in tags). **Library ▸ Fetch missing covers...** batch-searches missing artwork for
-  review. Drop `cd.png`, `cd2.png`, `disc.png`, or `vinyl.png` in an album folder (or `Artwork`/`Scans`)
-  for peeking disc art.
-- **Lyrics (`Ctrl+L`):** Reads embedded tags and sidecar `.lrc` files. With online sources enabled,
-  checks LrcLib then lyrics.ovh (preferring synced lyrics). Nothing is written until you right-click and
-  save to tags or `.lrc`.
+- **Covers:** Drag a JPEG/PNG onto any track, or right-click a track, the playing cover, or an album
+  group header cover for **Cover ▸ Choose image file / Paste image from clipboard / Search online... /
+  Auto-find cover** (for one track or the whole album). **Search online...** lets you paste, drop from a
+  browser, open a Google Images tab (cordinal never contacts Google), or pull from Deezer, iTunes, and
+  MusicBrainz when enabled. By default, picked covers are stored in cordinal only without touching your
+  audio files (or save as `cover.jpg` / embed in tags). **Library ▸ Fetch missing covers...**
+  batch-searches missing artwork for review. Drop `cd.png`, `cd2.png`, `disc.png`, or `vinyl.png` in an
+  album folder (or `Artwork`/`Scans`) for peeking disc art.
+- **Lyrics (`Ctrl+L`):** Reads embedded tags (including ID3v2 `SYLT`), sidecar `.lrc`, and Enhanced LRC
+  files. Synced lyrics highlight in real time with word-by-word sweep, instrumental breaks, live timing
+  offset controls, and a Focus/Expand view. With online sources enabled, checks LrcLib (including search
+  fallback) then lyrics.ovh, preferring synced lyrics. Nothing is written until you right-click and save
+  to tags or `.lrc`.
 - **Artist info (`View ▸ Artist info...`):** Shows a Wikipedia intro, links, and the artist's
   MusicBrainz discography with your owned albums highlighted. Filter to missing albums, inspect
   tracklists, preview tracks, or save full missing albums straight to your library.
@@ -334,9 +348,10 @@ Playlists always point at exact files, and `%edition%` works in title formats.
 <details>
 <summary><strong>Devices, classic iPod sync &amp; network speakers</strong></summary>
 
-- **Devices &amp; iPod:** **Copy to folder or device** copies music to SD cards, DAPs, and phones.
-  **Library ▸ Sync to iPod...** syncs MP3, AAC, ALAC, WAV, AIFF, and audiobooks to classic iPods while
-  backing up the previous iPod database (no iPhones/iPads or DRM files).
+- **Devices, iPod &amp; Rockbox:** **Copy to folder or device** copies music to SD cards, DAPs, and
+  phones. **Library ▸ Sync to iPod...** syncs MP3, AAC, ALAC, WAV, AIFF, and audiobooks to classic iPods
+  while backing up the previous iPod database (no iPhones/iPads or DRM files). Rockbox players are
+  detected automatically for folder and `.m3u8` playlist sync plus `.scrobbler.log` play-history import.
 - **Network speakers:** **Preferences ▸ Output ▸ Network speaker...** (Linux: **Output device...**)
   streams to UPnP/DLNA speakers, TVs, and receivers with your EQ, ReplayGain, crossfade, and effects
   intact. Allow cordinal through the firewall on private networks if a speaker won't start.
@@ -352,10 +367,14 @@ Playlists always point at exact files, and `%edition%` works in title formats.
 
 - **Seek bar (`Preferences ▸ View`):** Progress bar, Waveform, Moodbar, or Mood waveform — showing the
   whole song or live audio (radio is always live). Optional beat glow, 60 fps motion, reflection,
-  pause-to-amber fade, drifting background wind ribbons, smooth scrolling, and a **Mood** track-list
-  column.
+  pause-to-amber fade, smooth scrolling, and a **Mood** track-list column.
 - **Album colours (`Preferences ▸ View`):** Tint the player background, the whole interface, or nothing
   from the playing cover, with Subtle-to-Bold strength and guaranteed text readability.
+- **Track feel (`Preferences ▸ View`):** Optional atmosphere (`Track feel`, off by default, with `Subtle` /
+  `Normal` / `Rich` strength) that senses whether the playing track feels **Warm**, **Cool**, **Dark**,
+  **Bright**, **Dreamy**, or **Electric** from its sound and cover art — shifting palette temperature,
+  playing-row underglow, waveform glow, and depth-layered 2.5D circles pulsing with the beat behind the
+  track list while keeping every surface readable.
 - **Lightweight mode (`Ctrl+Shift+L`):** Closes the main window and keeps memory/CPU trimmed while playback
   and effects keep running. Keep just the tray icon, the mini player, or the compact window. Control music
   from anywhere with `Win+Alt+Space` (song picker), the numpad with Num Lock off (`5` pause, `4`/`6`

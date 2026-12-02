@@ -82,7 +82,7 @@ int Detector::Bpm() const {
 
     const double frameRate = kAnalysisRate / kHop;
     const double minLag = 60 * frameRate / kMaxBpm, maxLag = 60 * frameRate / kMinBpm;
-    const int maxAcf = (int)std::min<double>(count - 1, std::ceil(3 * maxLag) + 2);
+    const int maxAcf = (int)std::min<double>((double)(count - 1), std::ceil(3 * maxLag) + 2);
     std::vector<double> acf((size_t)maxAcf + 1, 0);
     for (int lag = 1; lag <= maxAcf; ++lag) {
         double sum = 0;

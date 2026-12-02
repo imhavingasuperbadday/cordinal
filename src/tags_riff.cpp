@@ -486,6 +486,7 @@ static void ParseMatroskaTracks(sv b, TagData& t, MkvMeta& m) {
     Ebml e{b};
     uint32_t id;
     sv v;
+    Codec audioCodec = Codec::Unknown, videoCodec = Codec::Unknown;
     while (e.Next(id, v)) {
         if (id != 0xAE) continue;
         int trackType = 0;
@@ -522,17 +523,18 @@ static void ParseMatroskaTracks(sv b, TagData& t, MkvMeta& m) {
         if (trackType == 1 || codecId.starts_with("V_")) {
             t.video = true;
             const Codec vc = matchCodec(codecId);
-            if (vc != Codec::Unknown) t.codec = vc;
-            else if (t.codec == Codec::Unknown) t.codec = Codec::Video;
+            if (videoCodec == Codec::Unknown) videoCodec = vc != Codec::Unknown ? vc : Codec::Video;
         } else if (trackType == 2 || codecId.starts_with("A_")) {
             if (!t.sampleRate) t.sampleRate = outRate ? outRate : rate;
             if (!t.channels) t.channels = ch;
-            if (!t.video && t.codec == Codec::Unknown) {
-                t.codec = matchCodec(codecId);
-                if (t.codec == Codec::Opus && !t.sampleRate) t.sampleRate = 48000;
+            if (audioCodec == Codec::Unknown) {
+                audioCodec = matchCodec(codecId);
+                if (audioCodec == Codec::Opus && !t.sampleRate) t.sampleRate = 48000;
             }
         }
     }
+    if (audioCodec != Codec::Unknown) t.codec = audioCodec;
+    else if (t.codec == Codec::Unknown && videoCodec != Codec::Unknown) t.codec = videoCodec;
 }
 
 static void ParseMatroskaSeekHead(sv b, MkvMeta& m) {

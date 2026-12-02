@@ -142,6 +142,10 @@ bool ShowRegionMenu(POINT pt) {
     AppendMenuW(m, MF_STRING, IDM_REGION_END, (L"Section &ends here (" + ShortTime(pos) + L")").c_str());
     AppendMenuW(m, MF_STRING | (on ? MF_ENABLED : MF_GRAYED), IDM_REGION_CLEAR, L"&Clear section");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_PASTE_CHAPTERS, L"Paste c&hapters from clipboard");
+    if (HasUserChapters(g.playing))
+        AppendMenuW(m, MF_STRING, IDM_CLEAR_CHAPTERS, L"Clear pasted chap&ters");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     // The big views have no menu bar, so their own menu has to stay reachable from here; the normal
     // window's player is customized from here too (app_custom.cpp).
     if (g.size != ViewSize::Normal || !GetMenu(g.hwnd)) AppendMenuW(m, MF_STRING, IDM_REGION_PLAYER_MENU, L"&Player menu...");

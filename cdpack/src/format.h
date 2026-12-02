@@ -34,9 +34,14 @@ constexpr uint32_t lazy = 1;
 struct Extent {
     uint32_t offset, bytes, chunk;
 };
-constexpr uint32_t version = 4, max_chunks = 64, max_extents = 4096;
-// Per decoding thread: one model set in its own slot after the 4096-byte state page.
-constexpr uint32_t workspace_slot = 32768;
+constexpr uint32_t version = 5, max_chunks = 64, max_extents = 4096;
+// Per decoding thread: one CDX model set in its own 12 KiB slot after the 4096-byte state page.
+// There is one slot per eager chunk (at least one); cold chunks decode one at a time in the first.
+constexpr uint32_t workspace_slot = 12288;
+// Per-chunk transformed stream header flags (first byte of every chunk stream in format 5).
+constexpr uint8_t chunk_x64_split = 1;
+constexpr uint8_t chunk_jmp_varint = 2;
+constexpr uint8_t chunk_pdata_delta = 4;
 struct Anchor {
     uint8_t magic[16];
     uint32_t self, metadata, metadata_bytes, workspace, imports, pad;

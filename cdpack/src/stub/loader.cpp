@@ -141,34 +141,34 @@ uint32_t extent_owner(const cdp::Header *header, uint32_t offset) {
     return offset - extent.offset < extent.bytes ? extent.chunk : UINT32_MAX;
 }
 
-// Where `offset` (relative to memory_rva) lands in a decoding chunk's scratch buffer.
-uint32_t scratch_offset(const cdp::Header *header, uint32_t chunk, uint32_t offset) {
-    const cdp::Extent *extents = extent_table(header);
-    uint32_t at = 0;
-    for (uint32_t i = 0; i < header->extent_count; ++i) {
-        if (extents[i].chunk != chunk)
-            continue;
-        if (offset - extents[i].offset < extents[i].bytes)
-            return at + offset - extents[i].offset;
-        at += extents[i].bytes;
-    }
-    return UINT32_MAX;
-}
-
 bool code_section(const Native &old, uint32_t rva) {
     for (unsigned i = 0; i < old.count; ++i) {
         const Byte *section = old.sections + i * 40;
-        const uint32_t at = cdp::read32(section + 12), bytes = cdp::read32(section + 16);
-        if ((cdp::read32(section + 36) & 0x20000000) && at <= rva && rva < at + bytes)
+        const uint32_t at = cdp::read32(section + 12);
+        const uint32_t vs = cdp::read32(section + 8), rs = cdp::read32(section + 16);
+        const uint32_t span = ((vs > rs ? vs : rs) + 4095u) & ~4095u;
+        if ((cdp::read32(section + 36) & 0x20000000) && at <= rva && rva < at + span)
             return true;
     }
     return false;
 }
 
-void copy_bytes(Byte *to, const Byte *from, size_t bytes) {
-    for (size_t i = 0; i < bytes; ++i)
-        to[i] = from[i];
+bool pdata_section(const Native &old, uint32_t rva) {
+    const uint32_t pdata_rva = old.directory(3), pdata_bytes = old.directory_bytes(3);
+    if (!pdata_rva || !pdata_bytes)
+        return false;
+    for (unsigned i = 0; i < old.count; ++i) {
+        const Byte *section = old.sections + i * 40;
+        const uint32_t at = cdp::read32(section + 12);
+        const uint32_t vs = cdp::read32(section + 8), rs = cdp::read32(section + 16);
+        const uint32_t span = ((vs > rs ? vs : rs) + 4095u) & ~4095u;
+        if (at <= pdata_rva && pdata_rva < at + span)
+            return at <= rva && rva < at + span;
+    }
+    return false;
 }
+
+void copy_bytes(Byte *to, const Byte *from, size_t bytes) { cdp::copy_u8(to, from, bytes); }
 
 bool str_eq(const char *a, const char *b) {
     while (*a && *a == *b) {
@@ -185,8 +185,7 @@ const cdp::Header *metadata(Byte *base, const Api &calls) {
         fail(calls, 5);
     const auto *header = reinterpret_cast<const cdp::Header *>(base + cdp_anchor.metadata);
     if (!header->chunk_count || header->chunk_count > cdp::max_chunks || !header->extent_count ||
-        header->extent_count > cdp::max_extents ||
-        !extent(cdp_anchor.workspace, 4096 + header->chunk_count * cdp::workspace_slot, size))
+        header->extent_count > cdp::max_extents || !extent(cdp_anchor.workspace, 4096, size))
         fail(calls, 5);
     if (cdp::read64(header->magic) != UINT64_C(0x00314b4341504443) || header->version != cdp::version ||
         header->metadata_bytes != cdp_anchor.metadata_bytes ||
@@ -209,10 +208,10 @@ const cdp::Header *metadata(Byte *base, const Api &calls) {
     return header;
 }
 
-// Applies the image's DIR64 fixups. `selected` is a chunk index when its scratch is being decoded,
-// or UINT32_MAX at start-up, when every target in chunks [0, eager) is applied in the image.
+// Applies the image's DIR64 fixups. `selected` is a cold chunk index when it is being decoded into
+// RW pages (before RX), or UINT32_MAX at start-up, when every target in chunks [0, eager) applies.
 void relocate(Byte *image, const Api &calls, const cdp::Header *header, const Native &old,
-              uint32_t selected, Byte *scratch, uint32_t eager) {
+              uint32_t selected, uint32_t eager) {
     const uint64_t delta = uint64_t(reinterpret_cast<uintptr_t>(image)) - old.preferred;
     uint32_t at = old.directory(5), bytes = old.directory_bytes(5);
     if (!extent(at, bytes, old.size) || (delta && !bytes))
@@ -232,20 +231,17 @@ void relocate(Byte *image, const Api &calls, const cdp::Header *header, const Na
             if ((entry >> 12) != 10 || !extent(target, 8, old.size))
                 fail(calls, 11);
             const uint32_t offset = target - header->memory_rva;
-            if (scratch) {
-                const uint32_t place = scratch_offset(header, selected, offset);
-                if (place == UINT32_MAX)
+            const uint32_t owner = extent_owner(header, offset);
+            if (owner == UINT32_MAX)
+                fail(calls, 41);
+            if (selected != UINT32_MAX) {
+                if (owner != selected)
                     continue;
-                cdp::write64(scratch + place, cdp::read64(scratch + place) + delta);
-            } else {
-                const uint32_t owner = extent_owner(header, offset);
-                if (owner == UINT32_MAX)
-                    fail(calls, 41);
+            } else if (owner >= eager) {
                 // A cold chunk applies its own fixups when it is decoded.
-                if (owner >= eager)
-                    continue;
-                cdp::write64(image + target, cdp::read64(image + target) + delta);
+                continue;
             }
+            cdp::write64(image + target, cdp::read64(image + target) + delta);
         }
         at += block;
     }
@@ -568,10 +564,10 @@ void set_decoded(State *state, uint32_t index, bool on) {
     __atomic_store_n(&state->decoded[index >> 5], on ? word | bit : word & ~bit, __ATOMIC_RELEASE);
 }
 
-// One chunk of the image: decode it into a scratch buffer, check it, reverse the filter of each of
-// its extents and apply their relocations, then copy the extents into place. A cold chunk is
-// committed read-write (DEP/NX blocks any other thread from executing it until done) and made
-// execute-read before `is_decoded` is published.
+// One chunk of the image (format 5): decode its CDX substreams into a scratch buffer, verify its
+// Adler-32 checksum, then untransform directly into place (x64 unsplit + .pdata delta inverse). A
+// cold chunk is committed read-write (DEP/NX blocks any concurrent execution attempt), untransformed,
+// relocated, made execute-read and flushed before `is_decoded` is published.
 bool load_chunk(Byte *base, const Api &calls, const cdp::Header *header, const Native &old,
                 uint32_t index, uint32_t slot) {
     const cdp::Chunk &chunk = chunk_table(header)[index];
@@ -584,42 +580,95 @@ bool load_chunk(Byte *base, const Api &calls, const cdp::Header *header, const N
     if (!scratch)
         return false;
     auto *output = static_cast<Byte *>(scratch);
-    bool ok = cdp_decode(reinterpret_cast<const Byte *>(header) + header->compressed_offset + chunk.input,
-                         chunk.input_bytes, output, chunk.output_bytes, model,
-                         cdp::workspace_slot) == cdp::DecodeStatus::ok &&
-              cdp::adler32(output, chunk.output_bytes) == chunk.adler;
+    const Byte *p = reinterpret_cast<const Byte *>(header) + header->compressed_offset + chunk.input;
+    const Byte *const end = p + chunk.input_bytes;
+    bool ok = p < end;
+    uint8_t cflags = 0;
+    uint32_t u[5] = {0, 0, 0, 0, 0}, c[5] = {0, 0, 0, 0, 0};
+    size_t sum_u = 0;
     if (ok) {
-        uint32_t at = 0;
-        for (uint32_t i = 0; i < header->extent_count; ++i) {
-            const cdp::Extent &piece = extents[i];
-            if (piece.chunk != index)
-                continue;
-            const uint32_t rva = header->memory_rva + piece.offset;
-            if (code_section(old, rva))
-                cdp::filter_code(output + at, piece.bytes, rva, true);
-            at += piece.bytes;
+        cflags = *p++;
+        if (cflags & ~(cdp::chunk_x64_split | cdp::chunk_jmp_varint | cdp::chunk_pdata_delta))
+            ok = false;
+    }
+    if (ok) {
+        if (cflags & cdp::chunk_x64_split) {
+            for (unsigned i = 0; i < 5 && ok; ++i)
+                ok = cdp::read_varint(p, end, u[i]);
+            for (unsigned i = 0; i < 5 && ok; ++i)
+                ok = cdp::read_varint(p, end, c[i]);
+            for (unsigned i = 0; i < 5 && ok; ++i) {
+                if (u[i] > chunk.output_bytes - sum_u || c[i] > size_t(end - p)) {
+                    ok = false;
+                    break;
+                }
+                ok = cdp_decode(p, c[i], output + sum_u, u[i], model, cdp::workspace_slot) ==
+                     cdp::DecodeStatus::ok;
+                p += c[i];
+                sum_u += u[i];
+            }
+        } else {
+            ok = cdp::read_varint(p, end, u[4]) && cdp::read_varint(p, end, c[4]) &&
+                 u[4] <= chunk.output_bytes && c[4] == size_t(end - p) &&
+                 cdp_decode(p, c[4], output, u[4], model, cdp::workspace_slot) ==
+                     cdp::DecodeStatus::ok;
+            p += c[4];
+            sum_u = u[4];
         }
+        if (ok)
+            ok = (p == end && cdp::adler32(output, sum_u) == chunk.adler);
+    }
+    if (ok) {
         State *state = state_of(base);
         const bool cold = index >= state->eager;
         if (cold) {
-            relocate(image, calls, header, old, index, output, state->eager);
             for (uint32_t i = 0; i < header->extent_count; ++i)
                 if (extents[i].chunk == index &&
                     !commit(calls, image + header->memory_rva + extents[i].offset, extents[i].bytes))
                     fail(calls, 42);
         }
-        at = 0;
-        for (uint32_t i = 0; i < header->extent_count; ++i) {
+        const Byte *pb = output, *const eb = pb + u[0];
+        const Byte *pc = eb, *const ec = pc + u[1];
+        const Byte *pj = ec, *const ej = pj + u[2];
+        const Byte *pr = ej, *const er = pr + u[3];
+        const Byte *po = er, *const eo = po + u[4];
+        const bool jmp_var = (cflags & cdp::chunk_jmp_varint) != 0;
+        const bool pdata_delta = (cflags & cdp::chunk_pdata_delta) != 0;
+        for (uint32_t i = 0; i < header->extent_count && ok; ++i) {
             const cdp::Extent &piece = extents[i];
             if (piece.chunk != index)
                 continue;
-            copy_bytes(image + header->memory_rva + piece.offset, output + at, piece.bytes);
-            at += piece.bytes;
+            const uint32_t rva = header->memory_rva + piece.offset;
+            Byte *dst = image + rva;
+            if ((cflags & cdp::chunk_x64_split) && code_section(old, rva)) {
+                ok = cdp::x64_unsplit_extent(pb, eb, pc, ec, pj, ej, pr, er, jmp_var, dst, piece.bytes,
+                                             rva);
+            } else if (pdata_delta && pdata_section(old, rva)) {
+                if (size_t(eo - po) < 4) {
+                    ok = false;
+                } else {
+                    const uint32_t pdsz = cdp::read32(po);
+                    po += 4;
+                    ok = size_t(eo - po) >= pdsz && cdp::pdata_untransform(po, pdsz, dst, piece.bytes);
+                    po += pdsz;
+                }
+            } else {
+                if (size_t(eo - po) < piece.bytes) {
+                    ok = false;
+                } else {
+                    copy_bytes(dst, po, piece.bytes);
+                    po += piece.bytes;
+                }
+            }
         }
-        if (cold) {
+        if (ok)
+            ok = (pb == eb && pc == ec && pj == ej && pr == er && po == eo);
+        if (ok && cold) {
+            relocate(image, calls, header, old, index, state->eager);
             for (uint32_t i = 0; i < header->extent_count; ++i)
                 if (extents[i].chunk == index)
-                    permission(calls, image + header->memory_rva + extents[i].offset, extents[i].bytes, 0x20);
+                    permission(calls, image + header->memory_rva + extents[i].offset, extents[i].bytes,
+                               0x20);
             for (uint32_t i = 0; i < header->extent_count; ++i)
                 if (extents[i].chunk == index &&
                     (!calls.flush_icache ||
@@ -633,7 +682,19 @@ bool load_chunk(Byte *base, const Api &calls, const cdp::Header *header, const N
     return ok;
 }
 
-// Takes eager chunks until none is left. Any failure stops every thread at its next chunk.
+// Checks each chunk's compressed stream checksum before native code runs. When decoding eagerly on
+// worker threads, cold-chunk checks run in parallel with eager chunk decoding (overlapped startup):
+// workers check eager chunks before decoding them, and after eager chunks are claimed they check
+// the cold chunks too. If any chunk checksum fails, `state->failed` stops startup with exit code 38
+// before any native code runs.
+bool check_chunk_input(const cdp::Header *header, uint32_t index) {
+    const cdp::Chunk &chunk = chunk_table(header)[index];
+    const Byte *stream = reinterpret_cast<const Byte *>(header) + header->compressed_offset;
+    return cdp::adler32(stream + chunk.input, chunk.input_bytes) == chunk.input_adler;
+}
+
+// Takes eager chunks (checking input_adler + decoding) and cold chunks (checking input_adler only)
+// in parallel across worker threads so startup checksums overlap with decompression.
 void take_chunks(Byte *base, const Api &calls, const cdp::Header *header, const Native &old,
                  uint32_t slot) {
     State *state = state_of(base);
@@ -641,10 +702,16 @@ void take_chunks(Byte *base, const Api &calls, const cdp::Header *header, const 
         if (__atomic_load_n(&state->failed, __ATOMIC_RELAXED))
             return;
         const uint32_t index = __atomic_fetch_add(&state->next_chunk, 1, __ATOMIC_RELAXED);
-        if (index >= state->eager)
+        if (index >= header->chunk_count)
             return;
-        if (!load_chunk(base, calls, header, old, index, slot))
-            __atomic_store_n(&state->failed, 1, __ATOMIC_RELAXED);
+        if (!check_chunk_input(header, index)) {
+            __atomic_store_n(&state->failed, 38, __ATOMIC_RELAXED);
+            return;
+        }
+        if (index < state->eager && !load_chunk(base, calls, header, old, index, slot)) {
+            __atomic_store_n(&state->failed, 23, __ATOMIC_RELAXED);
+            return;
+        }
     }
 }
 
@@ -699,19 +766,10 @@ uint32_t validate_tables(const Api &calls, const cdp::Header *header, bool dll) 
     return eager;
 }
 
-// Damage in a cold chunk must stop the process before native code runs, so every stream is
-// checksummed up front; the decoded bytes are checked again when a chunk is decoded.
-void check_stream(const Api &calls, const cdp::Header *header) {
-    const cdp::Chunk *chunks = chunk_table(header);
-    const Byte *stream = reinterpret_cast<const Byte *>(header) + header->compressed_offset;
-    for (uint32_t i = 0; i < header->chunk_count; ++i)
-        if (cdp::adler32(stream + chunks[i].input, chunks[i].input_bytes) != chunks[i].input_adler)
-            fail(calls, 38);
-}
-
-// Decodes chunks [0, eager) on this thread and up to one worker per processor.
+// Decodes chunks [0, eager) and checks all chunks' input checksums on this thread and up to one
+// worker per processor, each thread with its own model slot of the `slots` after the state page.
 void decode_eager(Byte *base, const Api &calls, const cdp::Header *header, const Native &old,
-                  bool parallel, uint32_t eager) {
+                  bool parallel, uint32_t eager, uint32_t slots) {
     State *state = state_of(base);
     state->eager = eager;
     state->next_chunk = 0;
@@ -727,6 +785,7 @@ void decode_eager(Byte *base, const Api &calls, const cdp::Header *header, const
             processors = n;
     }
     uint32_t workers = eager < processors ? eager : processors;
+    workers = workers < slots ? workers : slots;
     workers = parallel && workers > 1 && calls.create_thread && calls.wait_single && calls.close_handle
                   ? workers - 1
                   : 0;
@@ -746,7 +805,9 @@ void decode_eager(Byte *base, const Api &calls, const cdp::Header *header, const
             fail(calls, 37);
         calls.close_handle(threads[i]);
     }
-    if (state->failed || state->next_chunk < eager)
+    if (state->failed)
+        fail(calls, state->failed);
+    if (state->next_chunk < header->chunk_count)
         fail(calls, 23);
 }
 
@@ -1064,7 +1125,11 @@ bool initialize(Byte *base, const Api &calls, const cdp::Header *header, const N
             fail(calls, 24);
     }
     const uint32_t eager = validate_tables(calls, header, old.dll);
-    check_stream(calls, header);
+    // One model slot per thread that decodes at start-up, at most one per eager chunk; cold chunks
+    // decode one at a time in the first (pack.py, workspace_bytes).
+    const uint32_t slots = eager ? eager : 1;
+    if (!extent(cdp_anchor.workspace, 4096 + slots * cdp::workspace_slot, image_size(base)))
+        fail(calls, 5);
     const bool cold = eager < header->chunk_count;
     const bool able = calls.virtual_alloc && calls.virtual_free && calls.add_handler &&
                       calls.create_event_w && calls.wait_single && calls.set_event && calls.reset_event &&
@@ -1080,7 +1145,7 @@ bool initialize(Byte *base, const Api &calls, const cdp::Header *header, const N
     }
     Byte *image = image_of(base);
     state->cap = header->cold_cap;
-    decode_eager(base, calls, header, old, parallel, cold && able ? eager : header->chunk_count);
+    decode_eager(base, calls, header, old, parallel, cold && able ? eager : header->chunk_count, slots);
     size_t cursor = sizeof(cdp::Header) + header->native_header_bytes;
     for (unsigned i = 0; i < header->gap_count; ++i) {
         if (cursor > header->metadata_bytes || header->metadata_bytes - cursor < 8)
@@ -1109,7 +1174,7 @@ bool initialize(Byte *base, const Api &calls, const cdp::Header *header, const N
         for (uint32_t j = 0; j < bytes; ++j)
             image[destination + j] = base[source + j];
     }
-    relocate(image, calls, header, old, UINT32_MAX, nullptr, state->eager);
+    relocate(image, calls, header, old, UINT32_MAX, state->eager);
     if (header->tls_index_rva)
         cdp::write32(image + header->tls_index_rva, tls_index);
     imports(image, state, calls, old, detached);
@@ -1158,7 +1223,7 @@ bool initialize(Byte *base, const Api &calls, const cdp::Header *header, const N
     state->phase = 2;
     // A cold chunk reuses the first model slot when it decodes, so the slots stay writable then.
     if (!cold || !able)
-        permission(calls, base + cdp_anchor.workspace + 4096, header->chunk_count * cdp::workspace_slot, 1);
+        permission(calls, base + cdp_anchor.workspace + 4096, slots * cdp::workspace_slot, 1);
     if (!calls.flush_icache || !calls.flush_icache(self_process, image, old.size))
         fail(calls, 30);
     return true;

@@ -1,8 +1,11 @@
 // The Linux window's menus: the menu bar, its popups and row menus, and the actions they run.
 #include "alternate_ui.h"
 #include "big_ui.h"
+#include "chapters_user.h"
 #include "headphones_ui.h"
+#include "peaks.h"
 #include "search_online_ui.h"
+#include "tag_parse.h"
 #include "ui_internal.h"
 #include "discover_ui.h"
 #include "playlog.h"
@@ -159,6 +162,7 @@ std::vector<MenuItem> FullBarMenu(int m) {
                     Item("Edit tags...", kEditTags, "Alt+Enter", false, g.focus >= 0 && any),
                     Item("Edit album tags...", kEditAlbumTags, {}, false, hasSelection),
                     Item("Make album...", kMakeAlbum, {}, false, hasSelection),
+                    Item("Guess tags from title / filename...", kParseTags, {}, false, hasSelection && !TagWriteBusy()),
                     Item("Tag album from MusicBrainz...", kTagAlbum, {}, false, hasSelection),
                     Item("Favorite", kFavorite, "Ctrl+D", allFavorites, hasSelection),
                     Item("Undo last tag edit", kUndoTags, {}, false, CanUndoTagEdit())};
@@ -190,9 +194,21 @@ std::vector<MenuItem> FullBarMenu(int m) {
                 mix.arg = i;
                 reverb.push_back(std::move(mix));
             }
+            bool hasCh = g.playing != kNone && !RadioPlaying() && !g.chapters.empty();
+            auto selCh = SelectedTracks();
+            TrackId chTarget = g.playing != kNone && !RadioPlaying() ? g.playing
+                             : (selCh.size() == 1 ? selCh[0] : kNone);
+            std::vector<MenuItem> chapters{
+                Item("Previous chapter", kChapterPrev, "Alt+Left", false, hasCh),
+                Item("Next chapter", kChapterNext, "Alt+Right", false, hasCh),
+                Separator(),
+                Item("Paste chapters from clipboard", kPasteChapters, {}, false, chTarget != kNone),
+                Item("Clear pasted chapters", kClearChapters, {}, false, chTarget != kNone && HasUserChapters(chTarget)),
+                Item("Find chapters on YouTube", kFindChapters, {}, false, chTarget != kNone),
+            };
             return {Item("Play / Pause", kPlayPause, "Space"), Item("Stop", kStopAction, {}, false, g.playing != kNone),
                     Item("Mute", kMute, "Ctrl+M", g.settings.volume <= 0), Item("Previous", kPrevAction, "Ctrl+Left"),
-                    Item("Next", kNextAction, "Ctrl+Right"), Separator(),
+                    Item("Next", kNextAction, "Ctrl+Right"), Submenu("Jump to chapter", std::move(chapters)), Separator(),
                     Item("Shuffle", kShuffleAction, "Ctrl+H", g.settings.shuffle == kShuffleTracks),
                     Item("Shuffle albums", kShuffleAlbumsAction, {}, g.settings.shuffle == kShuffleAlbums),
                     Item("Keep playing like this", kRadio, {}, g.settings.radio),
@@ -220,7 +236,7 @@ std::vector<MenuItem> FullBarMenu(int m) {
             std::vector<MenuItem> items{Item("New playlist", kNewPl, "Ctrl+N"),
                     Item("Rename playlist", kRenamePl, "F2", false, Active().kind != PlaylistKind::Library && Active().kind != PlaylistKind::Inbox),
                     Item("Close playlist", kClosePl, "Ctrl+W", false,
-                         InternetRadio().active || Active().kind == PlaylistKind::Static || Active().kind == PlaylistKind::Auto ||
+                         InternetRadio().active || OnlineBrowseActive() || Active().kind == PlaylistKind::Static || Active().kind == PlaylistKind::Auto ||
                              (Active().kind == PlaylistKind::NowPlaying && g.playing == kNone)),
                     Item("Duplicate playlist", kDuplicatePl, "Ctrl+Shift+D")};
             if (!destinations.empty()) items.push_back(Submenu("Add selection to playlist", std::move(destinations)));
@@ -315,7 +331,8 @@ std::vector<MenuItem> FullBarMenu(int m) {
             std::vector<MenuItem> albumSort;
             for (int i = 0; i < (int)ui::AlbumSort::Count; ++i)
                 albumSort.push_back(Radio(ui::kAlbumSortNames[i], kAlbumSort, i, (int)g.settings.albumSort == i));
-            std::vector<MenuItem> view = {Submenu("Theme", std::move(themes)), Item("Radio", kOpenRadio, "Ctrl+Shift+R"), Item("Artist info...", kArtistInfo),
+            std::vector<MenuItem> view = {Submenu("Theme", std::move(themes)), Item("Radio", kOpenRadio, "Ctrl+Shift+R"),
+                                          Item("Online browse", kOpenOnline, "Ctrl+Shift+B"), Item("Artist info...", kArtistInfo),
                     Item("Lightweight mode", kLightweight, "Ctrl+Shift+L", g.lightweight),
                     Item("Always on top", kAlwaysOnTop, {}, g.settings.alwaysOnTop),
                     Item("Packs...", kPacks), Item("Helpers...", kHelpers), Item("Command palette...", kPalette, "Ctrl+Shift+P"), Separator(),
@@ -347,7 +364,8 @@ std::vector<MenuItem> FullBarMenu(int m) {
             const bool wave = !(l.hiddenParts & kPartWave);
             std::vector<MenuItem> waveform{Radio("Slim", kLayoutWave, 0, l.waveSize == 0), Radio("Medium", kLayoutWave, 1, l.waveSize == 1),
                                            Radio("Tall", kLayoutWave, 2, l.waveSize == 2), Separator(),
-                                           Item("On a line of its own", kLayoutWaveRow, {}, l.waveOwnRow, l.dock < 2 && wave)};
+                                           Item("On a line of its own", kLayoutWaveRow, {}, l.waveOwnRow, l.dock < 2 && wave),
+                                           Item("Vertical in side column", kLayoutSideVertical, {}, g.settings.sideVerticalWave, l.dock >= 2 && wave)};
             if (auto appearance = WaveAppearanceMenu(); !appearance.empty())
                 waveform.push_back(Submenu("Waveform appearance", std::move(appearance)));
             items.push_back(Submenu("Waveform", std::move(waveform)));
@@ -446,11 +464,31 @@ void OpenBarMenu(int index) {  // index into L.barItems
     g.redraw = true;
 }
 
-// The lyrics panel's right-click menu: fetched lyrics are kept only when one of these is chosen.
+// The lyrics panel's right-click menu: copy, expand/collapse, live timing offset, and saving fetched lyrics.
 void OpenLyricsMenu(float x, float y) {
     g_barOpen = -1;
-    OpenPopup(x, y, {Item("Save lyrics to tags", kSaveLyricsTags, {}, false, CanSaveFetchedLyrics(true)),
-                     Item("Save as .lrc file", kSaveLyricsLrc, {}, false, CanSaveFetchedLyrics(false))});
+    std::vector<MenuItem> items;
+    int hitLine = LyricsLineAt(x, y);
+    if (hitLine >= 0) {
+        MenuItem copyLine = Item("Copy line", kCopyLyricsLine);
+        copyLine.arg = hitLine;
+        items.push_back(std::move(copyLine));
+    }
+    items.push_back(Item("Copy all lyrics", kCopyLyricsAll, {}, false, LyricsHasLines()));
+    items.push_back(Separator());
+    if (g.settings.size == ViewSize::Normal && !InternetRadio().active)
+        items.push_back(Item(LyricsExpanded() ? "Collapse lyrics" : "Expand lyrics", kLyricsExpand));
+    if (LyricsIsSynced()) {
+        items.push_back(Item("Timing earlier (+0.25 s)", kLyricsEarlier));
+        items.push_back(Item("Timing later (-0.25 s)", kLyricsLater));
+        if (LyricsHasOffset()) items.push_back(Item("Reset timing", kLyricsResetOffset));
+    }
+    items.push_back(Separator());
+    items.push_back(Item("Save lyrics to tags", kSaveLyricsTags, {}, false, CanSaveFetchedLyrics(true)));
+    items.push_back(Item("Save as .lrc file", kSaveLyricsLrc, {}, false, CanSaveFetchedLyrics(false)));
+    items.push_back(Separator());
+    items.push_back(Item("Online lyrics settings...", kPreferences));
+    OpenPopup(x, y, std::move(items));
 }
 
 void OpenRowMenu(float x, float y) {
@@ -492,6 +530,7 @@ void OpenRowMenu(float x, float y) {
     items.push_back(Item("Edit tags...", kEditTags, "Alt+Enter"));
     items.push_back(Item("Edit album tags...", kEditAlbumTags));
     items.push_back(Item("Make album...", kMakeAlbum));
+    items.push_back(Item("Guess tags from title / filename...", kParseTags, {}, false, !TagWriteBusy()));
     items.push_back(Item("Tag album from MusicBrainz...", kTagAlbum));
     // The cover as a submenu: a file or the clipboard's picture becomes the album's cover at once;
     // only an online search needs the picker. Dropping an image on a row does the same.
@@ -504,6 +543,25 @@ void OpenRowMenu(float x, float y) {
     }
     items.push_back(Submenu("Cover", std::move(cover)));
     items.push_back(Item("Artist info...", kArtistInfo));
+    g_barOpen = -1;
+    OpenPopup(x, y, std::move(items));
+}
+
+void OpenCoverMenu(float x, float y, TrackId id) {
+    if (id == kNone || !g_lib.Contains(id)) return;
+    auto withTrack = [id](MenuItem item) {
+        item.arg = (int)id + 1;
+        return item;
+    };
+    std::vector<MenuItem> items{
+        withTrack(Item("Find cover...", kFindCover)),
+        withTrack(Item("Choose image file...", kCoverFile)),
+        withTrack(Item("Paste image from clipboard", kCoverPaste, {}, false, ClipboardMayHoldCover())),
+    };
+    if (HasCustomCover(AlbumTracksOf({id}))) {
+        items.push_back(Separator());
+        items.push_back(withTrack(Item("Restore original cover", kRestoreCover)));
+    }
     g_barOpen = -1;
     OpenPopup(x, y, std::move(items));
 }
@@ -543,6 +601,8 @@ void OpenHeaderMenu(float x, float y) {
         it.arg = (int)i;
         items.push_back(std::move(it));
     }
+    items.push_back(Separator());
+    items.push_back(Item("Hide empty columns", kHideEmptyColumns, {}, false, !g.rows.empty()));
     g_barOpen = -1;
     OpenPopup(x, y, std::move(items));
 }
@@ -653,7 +713,11 @@ void RunAction(const MenuItem& item) {
         case kExclusive: SetExclusive(true); break;
         case kNewPl: NewPlaylist(); break;
         case kRenamePl: BeginRename(g.active); break;
-        case kClosePl: if (InternetRadio().active) CloseRadio(); else ClosePlaylist(g.active); break;
+        case kClosePl:
+            if (InternetRadio().active) CloseRadio();
+            else if (OnlineBrowseActive()) CloseOnlineBrowse();
+            else ClosePlaylist(g.active);
+            break;
         case kDuplicatePl: DuplicatePlaylist(); break;
         case kReopenPl: ReopenPlaylist(); break;
         case kMovePlLeft: ReorderPlaylist(-1); break;
@@ -688,10 +752,18 @@ void RunAction(const MenuItem& item) {
         case kFetchCovers: FetchMissingCovers(); break;
         case kRecentAdditions: OpenRecentAdditions(); break;
         case kCancelFetchCovers: CancelCoverFetch(); break;
-        case kFindCover: OpenCoverSearch(SelectedTracks()); break;
-        case kRestoreCover: RestoreOriginalCovers(SelectedTracks()); break;
-        case kCoverFile: ChooseCoverFile(SelectedTracks()); break;
-        case kCoverPaste: PasteCover(SelectedTracks()); break;
+        case kFindCover:
+            OpenCoverSearch(item.arg > 0 ? std::vector<TrackId>{(TrackId)(item.arg - 1)} : SelectedTracks());
+            break;
+        case kRestoreCover:
+            RestoreOriginalCovers(item.arg > 0 ? AlbumTracksOf({(TrackId)(item.arg - 1)}) : SelectedTracks());
+            break;
+        case kCoverFile:
+            ChooseCoverFile(item.arg > 0 ? std::vector<TrackId>{(TrackId)(item.arg - 1)} : SelectedTracks());
+            break;
+        case kCoverPaste:
+            PasteCover(item.arg > 0 ? std::vector<TrackId>{(TrackId)(item.arg - 1)} : SelectedTracks());
+            break;
         case kEditAlbumTags:
             if (auto sel = SelectedTracks(); !sel.empty()) OpenTagEditor(AlbumTracksOf(sel));
             break;
@@ -700,6 +772,12 @@ void RunAction(const MenuItem& item) {
         case kMissingInfo: ShowMissingInformation((size_t)std::max(0, item.arg)); break;
         case kSaveLyricsTags: SaveFetchedLyrics(true); break;
         case kSaveLyricsLrc: SaveFetchedLyrics(false); break;
+        case kCopyLyricsLine: LyricsCopyLine(item.arg); break;
+        case kCopyLyricsAll: LyricsCopyAll(); break;
+        case kLyricsExpand: ToggleLyricsExpanded(); break;
+        case kLyricsEarlier: LyricsAdjustOffset(+0.25); break;
+        case kLyricsLater: LyricsAdjustOffset(-0.25); break;
+        case kLyricsResetOffset: LyricsResetOffset(); break;
         case kCancelSteam: g_playlistFileCancel = true; break;
         case kWebServer: OpenWebServer(); break;
         case kConvert: OpenConvert(SelectedTracks()); break;
@@ -800,12 +878,13 @@ void RunAction(const MenuItem& item) {
         case kQueueEdit: QueueEdit(item.arg); break;
         case kArtistInfo: OpenArtistInfo(); break;
         case kOpenRadio: OpenRadio(); break;
+        case kOpenOnline: OpenOnlineBrowse(false); break;
         case kBigPanel: ToggleBigPanel(item.arg); break;
         case kBigReset: ResetBigPanels(); break;
         case kViewSize: SetViewSize((ViewSize)item.arg); break;
         case kLayout: OpenLayout(); break;
         case kLayoutPreset: case kLayoutBlank: case kLayoutSave: case kLayoutSaved: case kLayoutForget:
-        case kLayoutDock: case kLayoutWave: case kLayoutWaveRow: case kLayoutPart: case kLayoutBar:
+        case kLayoutDock: case kLayoutWave: case kLayoutWaveRow: case kLayoutSideVertical: case kLayoutPart: case kLayoutBar:
         case kQuickBarToggle: case kQuickBarEdit: case kQuickBarWidget: case kQuickBarTokenOp:
         case kLayoutKeepDefault: case kAccentPreset: case kResetCustomTheme: case kColumnBrowser:
             RunLayoutAction(item.action, item.arg);
@@ -926,8 +1005,118 @@ void RunAction(const MenuItem& item) {
             SaveSettings();
             break;
         }
+        case kHideEmptyColumns: HideEmptyColumns(); break;
+        case kChapterPrev: JumpChapter(-1); break;
+        case kChapterNext: JumpChapter(1); break;
+        case kPasteChapters: {
+            TrackId target = g.playing != kNone && !RadioPlaying() ? g.playing : kNone;
+            if (auto sel = SelectedTracks(); sel.size() == 1 && target == kNone) target = sel[0];
+            if (target != kNone) PasteChaptersFromClipboard(target);
+            break;
+        }
+        case kClearChapters: {
+            TrackId target = g.playing != kNone && !RadioPlaying() && HasUserChapters(g.playing) ? g.playing : kNone;
+            if (auto sel = SelectedTracks(); sel.size() == 1 && HasUserChapters(sel[0])) target = sel[0];
+            if (target != kNone) ClearUserChapters(target);
+            break;
+        }
+        case kFindChapters: {
+            TrackId target = g.playing != kNone && !RadioPlaying() ? g.playing : kNone;
+            if (auto sel = SelectedTracks(); sel.size() == 1 && target == kNone) target = sel[0];
+            if (target != kNone) FindChaptersOnline(target);
+            break;
+        }
+        case kParseTags: {
+            auto ids = SelectedTracks();
+            if (ids.empty()) break;
+            std::vector<std::string> labels;
+            for (const auto& p : tagparse::kPresets) {
+                auto rows = tagparse::Plan(g_lib, ids, p.pattern, tagparse::Source::Title, false);
+                size_t ready = 0;
+                for (const auto& r : rows) if (r.matched && r.writable) ++ready;
+                labels.push_back(Utf8(p.label) + " (" + std::to_string(ready) + " match" + (ready == 1 ? "" : "es") + ")");
+            }
+            OpenChoice(L.list.x + S(40), L.list.y + S(40), labels, -1, [ids](int pick) {
+                if (pick < 0 || pick >= (int)std::size(tagparse::kPresets)) return;
+                auto batch = tagparse::BuildEdits(g_lib, ids, tagparse::kPresets[pick].pattern, tagparse::Source::Title, false);
+                if (batch.empty()) ShowMessage(L"No tracks matched that pattern.");
+                else SubmitTagWrites(batch, true);
+            });
+            break;
+        }
     }
     g.redraw = true;
+}
+
+bool HasUserChapters(TrackId id) {
+    if (!g_lib.Contains(id)) return false;
+    const Track& t = g_lib[id];
+    auto it = g.settings.userChapters.find(PeaksKeyName(g_lib.Path(id), t.fileSize, t.fileTime));
+    return it != g.settings.userChapters.end() && !it->second.empty();
+}
+
+bool PasteChaptersFromClipboard(TrackId id) {
+    if (!g_lib.Contains(id)) return false;
+    char* raw = SDL_GetClipboardText();
+    std::wstring clip = raw ? FromUtf8(raw) : std::wstring{};
+    if (raw) SDL_free(raw);
+    if (clip.empty()) { ShowMessage(L"Clipboard has no text to parse as chapters."); return false; }
+    auto chapters = userchapters::ParseTracklist(clip, g_lib[id].Duration());
+    if (chapters.empty()) { ShowMessage(L"No timestamps found in clipboard text."); return false; }
+    const Track& t = g_lib[id];
+    g.settings.userChapters[PeaksKeyName(g_lib.Path(id), t.fileSize, t.fileTime)] = userchapters::Encode(chapters);
+    SaveSettings();
+    if (id == g.playing) { g.chapters = chapters; g.redraw = true; }
+    ShowMessage(L"Saved " + std::to_wstring(chapters.size()) + (chapters.size() == 1 ? L" chapter" : L" chapters") + L" from clipboard.");
+    return true;
+}
+
+void ClearUserChapters(TrackId id) {
+    if (!g_lib.Contains(id)) return;
+    const Track& t = g_lib[id];
+    g.settings.userChapters.erase(PeaksKeyName(g_lib.Path(id), t.fileSize, t.fileTime));
+    SaveSettings();
+    OnlineChaptersCleared(id);  // chapters found on YouTube stay cleared instead of coming back next play
+    if (id == g.playing) QueueChapters(id);
+    ShowMessage(L"Cleared pasted chapters.");
+}
+
+bool JumpChapter(int delta) {
+    if (g.playing == kNone || RadioPlaying() || delta == 0 || g.chapters.empty()) return false;
+    double pos = g.engine.Position();
+    int cur = -1;
+    for (int i = 0; i < (int)g.chapters.size(); ++i)
+        if (g.chapters[i].start <= pos + 0.5) cur = i;
+    int target = delta > 0 ? cur + 1 : (cur >= 0 && pos - g.chapters[cur].start > 3.0 ? cur : std::max(0, cur - 1));
+    if (target < 0 || target >= (int)g.chapters.size()) return false;
+    SeekTo(g.chapters[target].start);
+    std::wstring label = g.chapters[target].title.empty() ? FormatDuration(g.chapters[target].start) : FromUtf8(g.chapters[target].title);
+    ShowMessage(L"Chapter " + std::to_wstring(target + 1) + L"/" + std::to_wstring(g.chapters.size()) + L": " + label);
+    return true;
+}
+
+void HideEmptyColumns() {
+    if (g.rows.empty()) return;
+    auto& cols = ActiveColumnTypes();
+    std::vector<int> keep;
+    int hidden = 0;
+    size_t limit = std::min<size_t>(g.rows.size(), 5000);
+    for (int c : cols) {
+        if (c == 0 || c == 2 || c == ui::kColRating || c == ui::kColMood || c == ui::kColDuration ||
+            c == ui::kColFavorite || c == ui::kColCover || c == 7) {
+            keep.push_back(c);
+            continue;
+        }
+        bool any = false;
+        for (size_t i = 0; i < limit; ++i)
+            if (!Cell(g.rows[i], c).empty()) { any = true; break; }
+        if (any) keep.push_back(c);
+        else ++hidden;
+    }
+    if (!hidden) { ShowMessage(L"No empty columns to hide in this view."); return; }
+    cols = std::move(keep);
+    SaveSettings();
+    ShowMessage(L"Hid " + std::to_wstring(hidden) + (hidden == 1 ? L" empty column." : L" empty columns."));
 }
 
 void SectionAction(int action) {

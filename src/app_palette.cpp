@@ -263,8 +263,10 @@ void FindSongs(const std::wstring& query) {
             e.onlineTrack = t;
             e.label = FromUtf8(t.title);
             std::wstring artist = FromUtf8(t.artist);
-            e.path = artist.empty() ? L"Online" : L"Online \x203A " + artist;
-            if (t.durationSec > 0) e.shortcut = FormatDuration((double)t.durationSec);
+            e.path = t.isAlbum ? (artist.empty() ? L"Online \x203A Album" : L"Online \x203A Album \x203A " + artist)
+                               : (artist.empty() ? L"Online" : L"Online \x203A " + artist);
+            if (!t.isAlbum && t.durationSec > 0) e.shortcut = FormatDuration((double)t.durationSec);
+            else if (t.isAlbum && t.trackCount > 0) e.shortcut = std::to_wstring(t.trackCount) + L" tracks";
             p.entries.push_back(std::move(e));
         }
     }

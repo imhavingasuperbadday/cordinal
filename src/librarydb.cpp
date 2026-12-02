@@ -1223,7 +1223,7 @@ std::vector<std::wstring> LibrarySnapshots(const std::wstring& file) {
         } while (FindNextFileW(h, &found));
         FindClose(h);
     }
-    std::sort(names.rbegin(), names.rend());  // the dates sort as text: newest first
+    SortObjects(names.begin(), names.end(), [](const std::wstring& a, const std::wstring& b) { return a > b; });  // newest first
     for (auto& name : names) name = dir + kPathSep + name;
     return names;
 }

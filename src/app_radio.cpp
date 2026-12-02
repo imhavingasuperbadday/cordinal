@@ -330,6 +330,7 @@ size_t RadioCount() { return rows.size(); }
 void ActivateRadio() {
     tabOpen = true;
     if (g.size >= ViewSize::Spotlight) SetViewSize(ViewSize::Normal);
+    LeaveOnlineBrowse();
     if (open) { SetFocus(view); return; }
     CapturePlaylistPosition(); open = true;
     TabCtrl_SetCurSel(g.tabs, -1);
@@ -390,14 +391,19 @@ std::wstring RadioStationName() { return FromUtf8(playing.name); }
 std::wstring RadioSongTitle() { return stream ? FromUtf8(stream->Title()) : std::wstring(); }
 void DrawRadioTab(const DRAWITEMSTRUCT* di) {
     RECT r = di->rcItem;
-    FillSolid(di->hDC, r, Ref(P().surface));
+    FillSolid(di->hDC, r, Ref(open ? P().surface2 : P().surface));
     FillSolid(di->hDC, {r.left, r.bottom - S(1), r.right, r.bottom}, Ref(P().border));
-    if (open) FillSolid(di->hDC, {r.left + S(8), r.bottom - S(2), r.right - S(8), r.bottom}, Ref(P().accent));
-    SetBkMode(di->hDC, TRANSPARENT); SetTextColor(di->hDC, Ref(token ? P().playing : open ? P().text : P().sub));
+    FillSolid(di->hDC, {r.left, r.top + S(5), r.left + 1, r.bottom - S(5)}, Ref(P().border));
+    if (open) FillSolid(di->hDC, {r.left + S(6), r.bottom - S(2), r.right - S(6), r.bottom}, Ref(P().accent));
+    SetBkMode(di->hDC, TRANSPARENT);
     HGDIOBJ old = SelectObject(di->hDC, g.font);
     RECT close = CloseRect(di->hwndItem);
-    r.right -= S(22);
-    DrawTextW(di->hDC, L"Radio", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    // Small status dot on the left: accent/playing when live, muted hollow circle when idle.
+    int dot = std::max(4, S(5)), dy = (r.top + r.bottom - dot) / 2, dx = r.left + S(9);
+    FillSolid(di->hDC, {dx, dy, dx + dot, dy + dot}, Ref(token ? P().playing : open ? P().accent : P().faint));
+    SetTextColor(di->hDC, Ref(token ? P().playing : open ? P().text : P().sub));
+    RECT tr{dx + dot + S(5), r.top, r.right - S(18), r.bottom};
+    DrawTextW(di->hDC, L"Radio", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     // Like the playlist tabs' close boxes, the × shows only while the mouse is over the tab.
     POINT point{}; GetCursorPos(&point); ScreenToClient(di->hwndItem, &point);
     RECT all{}; GetClientRect(di->hwndItem, &all);

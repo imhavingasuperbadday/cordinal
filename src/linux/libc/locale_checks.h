@@ -688,12 +688,16 @@ inline void CheckLocale() {
                 const int mineSecondErrno = errno;
                 errno = 0;
                 const size_t theirSecond = glibcMbrtowc(&theirWide, "\xac", 1, &theirs);
+                const int theirSecondErrno = errno;
                 if (mineFirst != theirFirst || mineErrno != theirErrno || mineSecond != theirSecond ||
-                    mineSecondErrno != errno || mineWide != theirWide) {
+                    mineSecondErrno != theirSecondErrno || mineWide != theirWide) {
                     if (failures < 40)
-                        fprintf(stderr, "FAIL split mbrtowc: %zd/%zd then %zd/%zd, glibc %zd/%zd then %zd/%zd\n",
-                                mineFirst, mineSecond, mineWide, theirWide, theirFirst, theirSecond, theirWide,
-                                theirWide);
+                        fprintf(stderr,
+                                "FAIL split mbrtowc: %zd/%d then %zd/%d -> U+%04X, glibc %zd/%d then %zd/%d -> "
+                                "U+%04X\n",
+                                (ssize_t)mineFirst, mineErrno, (ssize_t)mineSecond, mineSecondErrno,
+                                (unsigned)mineWide, (ssize_t)theirFirst, theirErrno, (ssize_t)theirSecond,
+                                theirSecondErrno, (unsigned)theirWide);
                     ++failures;
                 }
             }

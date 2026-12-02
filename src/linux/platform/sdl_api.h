@@ -81,7 +81,7 @@ struct SDL_Window;
 using SDL_WindowID = Uint32;
 using SDL_DisplayID = Uint32;
 using SDL_WindowFlags = Uint64;
-constexpr SDL_WindowFlags SDL_WINDOW_FULLSCREEN = 0x1, SDL_WINDOW_HIDDEN = 0x8, SDL_WINDOW_BORDERLESS = 0x10,
+constexpr SDL_WindowFlags SDL_WINDOW_FULLSCREEN = 0x1, SDL_WINDOW_OCCLUDED = 0x4, SDL_WINDOW_HIDDEN = 0x8, SDL_WINDOW_BORDERLESS = 0x10,
                           SDL_WINDOW_RESIZABLE = 0x20, SDL_WINDOW_MINIMIZED = 0x40, SDL_WINDOW_MAXIMIZED = 0x80,
                           SDL_WINDOW_INPUT_FOCUS = 0x200, SDL_WINDOW_MOUSE_FOCUS = 0x400,
                           SDL_WINDOW_HIGH_PIXEL_DENSITY = 0x2000, SDL_WINDOW_ALWAYS_ON_TOP = 0x10000,
@@ -121,6 +121,9 @@ bool SDL_UpdateWindowSurfaceRects(SDL_Window* window, const SDL_Rect* rects, int
 // and update only part of the window. False once the platform layer gave the pixels back (a window
 // left alone keeps none on Wayland) or has none yet: draw the whole window then.
 bool SDL_WindowFrameKept(SDL_Window* window);
+// Not SDL's: SDL_WaitEventTimeout also wakes, returning false as on a timeout, when `fd` is ready
+// for `events`, so the caller can service a socket of its own without polling it. -1 watches none.
+void SDL_WatchFd(int fd, short events);
 // Not SDL's: draws the next frame into part of the window on its own (a Wayland subsurface; on X11
 // the window's own pixels, sent alone), so the window's pixels can be given back while only that
 // part changes. `slot` (0 to 3) names the part. True: `part`, inside `want`, is what to draw, every
@@ -199,12 +202,12 @@ constexpr SDL_Keymod SDL_KMOD_NONE = 0, SDL_KMOD_LSHIFT = 0x1, SDL_KMOD_RSHIFT =
 constexpr SDL_Keycode SDLK_UNKNOWN = 0, SDLK_RETURN = 0x0d, SDLK_ESCAPE = 0x1b, SDLK_BACKSPACE = 0x08, SDLK_TAB = 0x09,
                       SDLK_SPACE = 0x20, SDLK_COMMA = 0x2c, SDLK_MINUS = 0x2d, SDLK_PERIOD = 0x2e, SDLK_0 = 0x30,
                       SDLK_9 = 0x39, SDLK_EQUALS = 0x3d, SDLK_LEFTBRACKET = 0x5b, SDLK_RIGHTBRACKET = 0x5d,
-                      SDLK_A = 0x61, SDLK_C = 0x63, SDLK_D = 0x64, SDLK_E = 0x65, SDLK_F = 0x66, SDLK_H = 0x68,
+                      SDLK_A = 0x61, SDLK_B = 0x62, SDLK_C = 0x63, SDLK_D = 0x64, SDLK_E = 0x65, SDLK_F = 0x66, SDLK_H = 0x68,
                       SDLK_J = 0x6a, SDLK_L = 0x6c, SDLK_M = 0x6d, SDLK_N = 0x6e, SDLK_O = 0x6f, SDLK_P = 0x70,
                       SDLK_Q = 0x71, SDLK_R = 0x72, SDLK_S = 0x73, SDLK_T = 0x74, SDLK_V = 0x76, SDLK_W = 0x77,
                       SDLK_X = 0x78, SDLK_Y = 0x79, SDLK_Z = 0x7a, SDLK_DELETE = 0x7f,
                       SDLK_F1 = 0x4000003a, SDLK_F2 = 0x4000003b, SDLK_F5 = 0x4000003e, SDLK_F6 = 0x4000003f,
-                      SDLK_F10 = 0x40000043, SDLK_F12 = 0x40000045, SDLK_INSERT = 0x40000049, SDLK_HOME = 0x4000004a,
+                      SDLK_F10 = 0x40000043, SDLK_F11 = 0x40000044, SDLK_F12 = 0x40000045, SDLK_INSERT = 0x40000049, SDLK_HOME = 0x4000004a,
                       SDLK_PAGEUP = 0x4000004b, SDLK_END = 0x4000004d, SDLK_PAGEDOWN = 0x4000004e,
                       SDLK_RIGHT = 0x4000004f, SDLK_LEFT = 0x40000050, SDLK_DOWN = 0x40000051, SDLK_UP = 0x40000052,
                       SDLK_KP_ENTER = 0x40000058, SDLK_KP_9 = 0x40000061, SDLK_KP_0 = 0x40000062,

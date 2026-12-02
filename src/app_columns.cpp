@@ -282,6 +282,45 @@ void ResetColumns() {
     SaveColumns();
 }
 
+// Hides optional text/metadata columns that are completely empty across the current view,
+// leaving column 0 (indicator) and Title untouched.
+void HideEmptyColumns() {
+    if (g.view.empty() || FoobarMode() || ApolloMode()) return;
+    std::vector<int> keep;
+    int hidden = 0;
+    const size_t limit = std::min<size_t>(g.view.size(), 5000);
+    const auto& items = Active().items;
+    for (int type : g.columns) {
+        if (type == 0 || type == 2 || type == kColRating || type == kColMood || type == ui::kColDuration ||
+            type == ui::kColFavorite || type == kColCover || type == 7) {
+            keep.push_back(type);
+            continue;
+        }
+        bool any = false;
+        const wchar_t* fmt = ColumnAt(type).display;
+        for (size_t i = 0; i < limit; ++i) {
+            TrackId id = items[g.view[i]];
+            if (!g_lib.Contains(id)) continue;
+            if (!FormatTitle(fmt, Lookup(id, false)).empty()) {
+                any = true;
+                break;
+            }
+        }
+        if (any) keep.push_back(type);
+        else ++hidden;
+    }
+    if (!hidden) {
+        ShowMessage(L"No empty columns to hide in this view.");
+        return;
+    }
+    g.columns = std::move(keep);
+    if (g.sortColumn >= 0 && SubitemOf(g.sortColumn) < 0) g.sortColumn = -1;
+    CreateColumns();
+    SaveColumns();
+    ShowMessage(L"Hid " + std::to_wstring(hidden) + (hidden == 1 ? L" empty column." : L" empty columns.") +
+                L" Right-click a column header to restore.");
+}
+
 // The track list header's mouse, in place of the native header's. True when it handled `msg`.
 bool ColumnHeaderInput(HWND h, UINT msg, LPARAM lp, LRESULT& result) {
     result = 0;
@@ -419,6 +458,8 @@ void ShowColumnMenu(POINT pt) {
     }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendPackColumnSets(m);
+    if (!FoobarMode() && !ApolloMode())
+        AppendMenuW(m, MF_STRING | (g.view.empty() ? MF_GRAYED : 0), IDM_COLUMNS_HIDE_EMPTY, L"&Hide empty columns");
     AppendMenuW(m, MF_STRING, IDM_COLUMNS_RESET, L"&Reset columns");
     TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
     DestroyMenu(m);
@@ -434,6 +475,25 @@ int StarWidth(HDC dc) {
     GetTextExtentPoint32W(dc, mark, (int)wcslen(mark), &sz);
     SelectObject(dc, old);
     return sz.cx;
+}
+
+void HeartedMarkRects(HDC dc, const RECT& cell, const std::wstring& mark, HFONT markFont, RECT& markRect,
+                      RECT& heartRect) {
+    // DT_CALCRECT, not GetTextExtentPoint32W: Segoe UI has no play triangle, and only DrawTextW's own measure
+    // counts the font Windows borrows it from (7px against the 11 it draws at 96 DPI), which cut its tip off.
+    auto width = [dc](const wchar_t* text, HFONT font) {
+        HGDIOBJ old = SelectObject(dc, font);
+        RECT r{};
+        DrawTextW(dc, text, -1, &r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, old);
+        return (int)r.right;
+    };
+    const int markWidth = width(mark.c_str(), markFont), heartWidth = width(L"\x2665", g.fontSymbol);
+    markRect = heartRect = cell;
+    markRect.left = ui::HeartedMarkX(cell.left, cell.right, S(6), markWidth + S(3) + heartWidth);
+    markRect.right = markRect.left + markWidth;
+    heartRect.left = markRect.right + S(3);
+    heartRect.right = heartRect.left + heartWidth;
 }
 
 // Five stars from the left of `r`: filled ones in the accent color (or the selection text

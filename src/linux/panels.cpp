@@ -346,6 +346,7 @@ void OpenGames(int which) {
 }
 
 bool GamesOpen() { return g_kind == Kind::Games; }
+bool HeadphonesOpen() { return g_kind == Kind::Headphones; }
 
 void OpenAlbumEditions(uint32_t group) {
     if (!FindAlbumGroupConst(group)) return;

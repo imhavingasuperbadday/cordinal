@@ -509,19 +509,22 @@ inline void CheckGettext() {
     Expect(InProgram((const void*)&gettext) && InProgram((const void*)&dgettext) &&
                InProgram((const void*)&bindtextdomain) && InProgram((const void*)&bind_textdomain_codeset),
            "the gettext calls are cordinal's");
-    Expect(gettext("hello") == (const char*)"hello", "gettext answers its message unchanged");
+    // The same pointer back, not just equal text: comparing against a fresh literal would depend on the
+    // compiler merging identical literals.
+    static const char hello[] = "hello";
+    static const char directory[] = "/tmp/cordinal-check";
+    static const char codeset[] = "UTF-8";
+    Expect(gettext(hello) == hello, "gettext answers its message unchanged");
     Expect(gettext(nullptr) == nullptr, "gettext of nothing is nothing");
     Expect(!strcmp(dgettext("domain", "message"), "message"), "dgettext answers its message unchanged");
-    Expect(bindtextdomain("cordinal-check", "/tmp/cordinal-check") == (const char*)"/tmp/cordinal-check",
-           "bindtextdomain answers the directory");
-    Expect(bindtextdomain("cordinal-check", nullptr) == (const char*)"/tmp/cordinal-check",
-           "and the directory again when asked for it");
+    Expect(bindtextdomain("cordinal-check", directory) == directory, "bindtextdomain answers the directory");
+    Expect(bindtextdomain("cordinal-check", nullptr) == directory, "and the directory again when asked for it");
     Expect(!strcmp(bindtextdomain("cordinal-never", nullptr), "/usr/share/locale"),
            "a domain with no directory is the default one");
     Expect(bindtextdomain(nullptr, "/tmp/x") == nullptr && bindtextdomain("", "/tmp/x") == nullptr,
            "a null or empty domain is refused");
-    Expect(bind_textdomain_codeset("cordinal-check", "UTF-8") == (const char*)"UTF-8", "bind_textdomain_codeset");
-    Expect(bind_textdomain_codeset("cordinal-check", nullptr) == (const char*)"UTF-8", "the codeset again");
+    Expect(bind_textdomain_codeset("cordinal-check", codeset) == codeset, "bind_textdomain_codeset");
+    Expect(bind_textdomain_codeset("cordinal-check", nullptr) == codeset, "the codeset again");
     Expect(bind_textdomain_codeset(nullptr, "UTF-8") == nullptr, "a null domain is refused");
     // glibc's own answers for the pure calls, which must agree.
     auto theirText = (char* (*)(const char*))dlsym(RTLD_DEFAULT, "gettext");

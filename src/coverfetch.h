@@ -27,6 +27,8 @@ struct Album {
 // UI thread. The albums of `ids`, by folder and album name, in their order. An album without an
 // album tag takes its folder's name, so a manual search still has something to ask for.
 std::vector<Album> AlbumsOf(const std::vector<TrackId>& ids);
+// UI thread. Expands `ids` to all tracks of its album (including multi-disc folders).
+std::vector<Album> AlbumTargets(const std::vector<TrackId>& ids);
 // UI thread. Every album of the library with an album tag, for Fetch missing covers.
 std::vector<Album> LibraryAlbums();
 // Worker. True when the album already shows a cover: one chosen in cordinal, a folder file or a
@@ -74,5 +76,15 @@ FolderResult SaveCustom(const std::vector<CoverChoice>& choices);
 // UI thread. The tag edits that embed each cover in its album's files, for one undoable tag write.
 // Tracks whose format can't hold a picture are counted in `unsupported` and left alone.
 std::vector<std::pair<TrackId, TagEdit>> EmbedEdits(const std::vector<CoverChoice>& choices, size_t& unsupported);
+
+std::string AutoCoverMissKey(const Album& album);
+void ClearAutoCoverMiss(const std::vector<Album>& albums);
+// UI thread. Prepares the album targets and miss key for automatically fetching a cover for `id`.
+bool AutoCoverTarget(TrackId id, std::vector<Album>& outAlbums, std::string& outMissKey);
+// Worker. Checks the persistent miss cache, searches online if not cached, and saves a confident
+// cover to `albums` (folder cover if `saveToFolder`, otherwise custom cover for tracks without one).
+bool AutoFetchCover(const std::vector<Album>& albums, const std::string& missKey, online::Cancel& cancel,
+                    const online::ImageDecoder& decode, bool saveToFolder, bool overwrite, FolderResult& outResult,
+                    bool& outMissed);
 
 }  // namespace coverfetch

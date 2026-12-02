@@ -589,7 +589,7 @@ Rgb FromHsl(Hsl c) {
 // away from the background until it stands out as much as an accent must.
 Rgb StandOut(Hsl tone, Rgb background, bool darkBackground) {
     Rgb full = FromHsl(tone);
-    for (int step = 0; step < 25 && Contrast(full, background) < 3; ++step) {
+    for (int step = 0; step < 34 && Contrast(full, background) < 3; ++step) {
         tone.l = std::clamp(tone.l + (darkBackground ? 0.03 : -0.03), 0.0, 1.0);
         full = FromHsl(tone);
     }
@@ -599,11 +599,13 @@ Rgb StandOut(Hsl tone, Rgb background, bool darkBackground) {
 }  // namespace
 
 Rgb WaveColorOn(int choice, Rgb background) {
-    // Hues in WaveColors order from Red; Grey takes no saturation.
-    static constexpr double kHueOf[] = {0, 28, 50, 125, 175, 215, 270, 325, 0};
+    // Hues in WaveColors order from Red; Grey, Black and White take no saturation.
+    static constexpr double kHueOf[] = {0, 28, 50, 125, 175, 215, 270, 325, 0, 0, 0};
     static_assert(std::size(kHueOf) == kWaveColorChoices - 1);
     if (choice <= kWaveTheme || choice >= kWaveColorChoices) return kNoRgb;
     const bool darkBackground = ToHsl(background).l < 0.5;
+    if (choice == kWaveBlack) return StandOut({0, 0.0, 0.05}, background, darkBackground);
+    if (choice == kWaveWhite) return StandOut({0, 0.0, 1.0}, background, darkBackground);
     const Hsl tone{kHueOf[choice - 1], choice == kWaveGrey ? 0.0 : 0.85, darkBackground ? 0.62 : 0.42};
     return StandOut(tone, background, darkBackground);
 }
@@ -619,10 +621,11 @@ void MoodPalette::Make(Rgb accentColor, Rgb backgroundColor, int colors) {
     const bool darkBackground = ToHsl(background).l < 0.5;
     const Hsl base = ToHsl(accent);
     const double light = darkBackground ? 0.6 : 0.42, away = darkBackground ? 1 : -1;
-    // A grey base has no hue to turn: Theme then varies it as Single colour does.
+    // A grey, black or white base has no hue to turn: Theme then varies it as Single colour does.
     const int kind = scheme == kMoodTheme && base.s < 0.05 ? kMoodSingle : scheme;
     for (int h = 0; h < kHues; ++h) {
         const double side = 2.0 * h / (kHues - 1) - 1;  // -1 the bassiest hue, 1 the most treble
+        const double t = (side + 1) * 0.5;              // 0 bass .. 1 treble
         Hsl tone = base;
         switch (kind) {
             // Vivid runs most of the wheel either side of the base.
@@ -631,9 +634,32 @@ void MoodPalette::Make(Rgb accentColor, Rgb backgroundColor, int colors) {
             case kMoodCool: tone = {218 - 48 * side, 0.85, light}; break;                         // violet..teal
             // Blue and orange stay apart under protan, deutan and tritan vision; the middle is grey.
             case kMoodColorBlind: tone = {side < 0 ? 212.0 : 32.0, 0.12 + 0.83 * std::fabs(side), light}; break;
+            case kMoodBlack:
+                // Obsidian noir: deep onyx bass through gunmetal to crisp silver on dark, or charcoal to pitch ink on light.
+                tone = {228.0, 0.07 * (1.0 - t), darkBackground ? (0.34 + 0.46 * t) : (0.36 - 0.34 * t)};
+                break;
+            case kMoodWhite:
+                // Crystalline snow: pearl mist to blinding white on dark, or frost silver to cool slate on light.
+                tone = {215.0, 0.08 * (1.0 - t), darkBackground ? (0.62 + 0.38 * t) : (0.53 - 0.27 * t)};
+                break;
             case kMoodSingle:
-                tone.s = base.s < 0.05 ? 0 : std::max(base.s, 0.6);
-                tone.l = std::clamp(base.l + away * 0.12 * side, 0.0, 1.0);
+                if (base.s < 0.05) {
+                    // Achromatic bases span a full monochrome sweep tailored to obsidian, grey, or snow white.
+                    double lo = 0, hi = 0;
+                    if (darkBackground) {
+                        if (base.l > 0.82) lo = 0.58, hi = 1.0;
+                        else if (base.l < 0.58) lo = 0.34, hi = 0.80;
+                        else lo = 0.44, hi = 0.90;
+                    } else {
+                        if (base.l < 0.22) lo = 0.40, hi = 0.02;
+                        else if (base.l > 0.46) lo = 0.53, hi = 0.24;
+                        else lo = 0.50, hi = 0.14;
+                    }
+                    tone = {0, 0, lo + (hi - lo) * t};
+                } else {
+                    tone.s = std::max(base.s, 0.6);
+                    tone.l = std::clamp(base.l + away * 0.12 * side, 0.0, 1.0);
+                }
                 break;
             // Theme keeps the base's hue but always reads as a colour, turning 60 degrees either way.
             default: tone = {base.h + 60 * side, std::max(base.s, 0.85), base.l}; break;

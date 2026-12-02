@@ -32,6 +32,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace lx {
@@ -71,6 +72,7 @@ constexpr UINT WM_APP_WEBFETCH_NOTICE = WM_APP + 47;   // a line of progress for
 constexpr UINT WM_APP_WEBFETCH_DONE = WM_APP + 48;     // the run finished, carrying its summary
 constexpr UINT WM_APP_WEBFETCH_LISTS = WM_APP + 49;    // the run's list spans, before the summary
 constexpr UINT WM_APP_UNINSTALLED_GAMES = WM_APP + 56;  // ask about uninstalled Steam games' folders
+constexpr UINT WM_APP_CHAPTERS_ONLINE = WM_APP + 57;    // a YouTube chapter lookup's result (lParam owns it)
 constexpr UINT WM_APP_RADAR = WM_APP + 50;             // Release Radar: wParam 0 rows, 1 notice, 2 albums, 3 done
 constexpr UINT WM_APP_DISCOVER = WM_APP + 51;          // a preview found for Keep playing like this (lParam owns it)
 constexpr UINT WM_APP_ONLINE_SEARCH = WM_APP + 52;     // online search results (lParam owns them, search_online_ui.cpp)
@@ -86,7 +88,8 @@ constexpr unsigned kConvertMemoryDays[] = {1, 3, 7, 49};
 // a std::vector<std::wstring>* for Open).
 enum class Remote : WPARAM {
     PlayPause = 1, Play, Pause, Stop, Next, Previous, Raise, Quit, Seek, SetPosition, SetVolume, SetShuffle, SetRepeat, SetRate, Open,
-    ToggleStartOnLogin, ToggleLightweight, PickSong
+    ToggleStartOnLogin, ToggleLightweight, PickSong,
+    TestMenu, TestPopup  // the e2e test's menu walk by name (mpris.cpp); lParam owns a std::string
 };
 enum class Repeat : int { Off, All, One };
 // The Library tab's views and the column browser's fields, as the Windows build's (app_state.h).
@@ -166,6 +169,13 @@ struct Settings {
     uint32_t albumSortSeed = 1;
     bool quickFilters = false;   // optional one-click quick filter pills row in Library
     int activeQuickFilter = 0;   // index into ui::kQuickFilters
+    bool sideVerticalWave = false;  // side-docked player runs the waveform vertically down the column
+    bool sideDetails = true;        // horizontal side-docked player shows format / mix / chapters / up next
+    bool primaryPlay = true;        // highlight Play/Pause as a filled accent circle in larger views
+    bool calmMood = true;           // Mood column draws a slimmer softened ribbon until hovered or playing
+    bool titleSpill = true;         // let long titles spill across empty adjacent text columns
+    bool favGutter = true;          // draw favorite hearts in column 0's gutter instead of inline in Title
+    bool mixInfo = true;            // show MIX badge & info in list, side column details, and the status bar
     std::string savedLayouts[ui::kSavedLayouts];  // Layout > Save this layout, in LayoutText's words on one line
     ViewSize size = ViewSize::Normal, defaultSize = ViewSize::Normal;
     bool lyricsPanel = false;    // the lyrics panel beside the track list (lyrics.cpp)
@@ -173,7 +183,6 @@ struct Settings {
     bool waveform = true;       // off uses a regular seek bar, overriding the saved live display settings
     bool liveWaveform = false;   // animate the audio being heard instead of the whole-song overview
     bool liveFountain = false;   // the DELTARUNE fountain follows audible audio, including radio
-    bool listWind = false;       // wind ribbons behind the track list follow the heard audio (wind.h)
     bool fullLiveWaveform = true; // light the whole live display instead of splitting it at the song position
     bool wave60Fps = false;      // animate the live seek bar 60 times a second instead of 30
     int bandWaveSize = 0;        // normal top waveform height; 0 follows the layout size
@@ -231,6 +240,7 @@ struct Settings {
     std::vector<std::pair<std::wstring, double>> spots;           // songs left partway: path, place
     std::vector<std::pair<std::wstring, uint32_t>> snoozed;       // rediscoveries x'd out: path, last play
     std::map<std::wstring, PlaybackSection> sections;
+    std::map<std::wstring, std::wstring> userChapters;
     // Startup defaults (preferences_ui.cpp): theme, libraryMode and browserVisible are this session's choices;
     // the approved ones below are what settings.ini keeps and what cordinal opens with.
     ThemeMode defaultTheme = ThemeMode::System;
@@ -244,6 +254,7 @@ struct Settings {
     Repeat repeat = Repeat::Off;
     ThemeMode theme = ThemeMode::System;
     bool groupAlbums = true;  // album headers over each album's tracks, as View > Group tracks by album
+    std::unordered_set<uint64_t> collapsedGroups;
     bool npAlbumOnly = true;    // Now Playing lists only the playing song's album, as on Windows
     bool groupAutoTabs = true;  // the auto-playlists share one tab (TabSlots), as on Windows
     bool essentialMenus = false;  // Preferences > View > Menus: the menu bar keeps only ui::kEssentialMenuItems
@@ -427,6 +438,12 @@ void QueueTags(const std::vector<TrackId>& ids);
 void AcceptTags(std::vector<TagResult>* results);
 void QueueChapters(TrackId id);
 void AcceptChapters(ChapterResult* result);
+// Chapters from YouTube (chapters_online_ui.cpp): a long track without chapters may have them there.
+void OnlineChaptersMaybe();
+void FindChaptersOnline(TrackId id);
+void OnOnlineChaptersMessage(LPARAM lp);
+void OnlineChaptersCleared(TrackId id);
+void OnlineChaptersShutdown();
 void AddFolder(const std::wstring& folder);
 void RemoveFolder(size_t index);
 // The question queued when a startup scan finds a Steam game uninstalled (WM_APP_UNINSTALLED_GAMES).
@@ -738,6 +755,7 @@ WindowLayout LayoutOfValues(const IniSection& values);
 WindowLayout LayoutOfText(std::string text);  // ';' may stand for its line breaks
 std::wstring LayoutText(const WindowLayout& l);
 bool PackGlobalKeysActive();
+int PackGlobalKeysWaitMs();  // how long the main loop may wait for the shortcut portal; -1 for no limit
 void TickPackGlobalKeys();
 void StopPackGlobalKeys();
 void LoadPacks();  // reads the packs folder and applies the ones that are on
@@ -763,6 +781,8 @@ const PackGroups* PackGroupLook();  // the group headers of the last pack that i
 
 // The lyrics panel (lyrics.cpp).
 bool LyricsShown();
+bool LyricsExpanded();
+void ToggleLyricsExpanded();
 float LyricsWidth();
 void ToggleLyrics();
 void OnLyricsLoaded(LPARAM lp);
@@ -770,7 +790,15 @@ void StopLyrics();
 void LyricsTick();
 bool LyricsAnimating();
 void LyricsWheel(float dy);
-bool LyricsMouseDown(float x, float y);
+bool LyricsMouseDown(float x, float y, int clicks = 1);
+int LyricsLineAt(float x, float y);
+bool LyricsHasLines();
+bool LyricsIsSynced();
+bool LyricsHasOffset();
+void LyricsCopyLine(int idx);
+void LyricsCopyAll();
+void LyricsAdjustOffset(double delta);
+void LyricsResetOffset();
 // Fetched lyrics (Preferences > Online) are kept only when chosen from the panel's right-click menu:
 // in the song's tags (`tags`, one undoable edit) or as a .lrc file beside it.
 void OpenLyricsMenu(float x, float y);  // ui_menus.cpp

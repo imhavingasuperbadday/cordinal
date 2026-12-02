@@ -5,13 +5,15 @@
 // playlists (Library/Inbox/Auto) are computed from the library; static ones own their items.
 // Album grouping adds two header rows per album, so a list row is not a view position.
 #include "app.h"
+#include "app_mystery.h"
+#include "atmosphere.h"
 #include "sort.h"
 #include "archive.h"
 #include "column_layout.h"
 #include "peaks.h"
-#include "wind.h"
 
 #include <algorithm>
+#include <array>
 #include <deque>
 #include <unordered_map>
 
@@ -129,6 +131,7 @@ void FlushSearch() {
     KillTimer(g.hwnd, kSearchTimer);
     g.searchPending = false;
     RebuildView(true);
+    OnMysterySearchWhisper(g.filter);
 }
 
 // ---------------------------------------------------------------------------
@@ -704,6 +707,24 @@ void ShowMissingInformation(size_t field) {
 }
 
 void ShowListContextMenu(POINT pt) {
+    if (!CanvasActive() && g.list && !FoobarMode() && (pt.x != -1 || pt.y != -1) && !g.playlists.empty()) {
+        POINT client = pt;
+        ScreenToClient(g.list, &client);
+        LVHITTESTINFO hit{};
+        hit.pt = client;
+        ListView_SubItemHitTest(g.list, &hit);
+        if (int group = HeaderGroupOfRow(hit.iItem); group >= 0 && group < (int)g.groups.size()) {
+            RECT cover = GroupCoverRect(group);
+            if (PtInRect(&cover, client)) {
+                const auto& items = Active().items;
+                const uint32_t vp = g.groups[group].firstView;
+                if (vp < g.view.size() && g.view[vp] < items.size()) {
+                    ShowCoverMenuForTrack(items[g.view[vp]], pt);
+                    return;
+                }
+            }
+        }
+    }
     if (pt.x == -1 && pt.y == -1) {
         int row = ListView_GetNextItem(g.list, -1, LVNI_FOCUSED);
         RECT r{};
@@ -821,6 +842,7 @@ HMENU BuildListContextMenu() {
     AppendMenuW(m, MF_STRING | en, IDM_PROPERTIES, L"Edit &tags...\tAlt+Enter");
     AppendMenuW(m, MF_STRING | en, IDM_EDIT_ALBUM_TAGS, L"Edit al&bum tags...");
     AppendMenuW(m, MF_STRING | en, IDM_MAKE_ALBUM, L"&Make album...");
+    AppendMenuW(m, MF_STRING | en, IDM_PARSE_TAGS, L"G&uess tags from title / filename...");
     AppendMenuW(m, MF_STRING | en, IDM_TAG_ALBUM_MB, L"Tag album from MusicBrain&z...");
     // The cover as a submenu: a file or the clipboard's picture becomes the album's cover at once;
     // only an online search needs the picker window. Dropping an image on a row does the same.
@@ -917,30 +939,356 @@ void CellText(int row, int col, std::wstring& out) {
 // Where the playing row was last painted and how wide its underline was.
 RECT g_playedRow{};
 int g_playedWidth = -1;
+// Moodbar hover scrub cursor and transient status-bar hover cue (Jump to / Resume at).
+int g_moodHoverRow = -1, g_moodHoverX = -1, g_resumeHoverRow = -1;
+bool g_hoverCueShown = false;
+
+void RepaintListRow(int row) {
+    if (!g.list || row < 0) return;
+    RECT rr{};
+    if (ListView_GetItemRect(g.list, row, &rr, LVIR_BOUNDS)) InvalidateRect(g.list, &rr, FALSE);
+}
+
+void ClearListHoverCue() {
+    if (g_moodHoverRow >= 0) {
+        int old = g_moodHoverRow;
+        g_moodHoverRow = g_moodHoverX = -1;
+        RepaintListRow(old);
+    }
+    g_resumeHoverRow = -1;
+    if (g_hoverCueShown) {
+        g_hoverCueShown = false;
+        UpdateStatus();
+    }
+}
+
+// Inline single-cell tag editor (Shift+F2, F2 in Library/Inbox, or slow click on an editable cell).
+struct InlineEditState {
+    HWND hwnd = nullptr;
+    TrackId id = kNone;
+    int row = -1;
+    int sub = -1;
+    int colType = -1;
+    std::wstring original;
+    bool closing = false;
+} g_inlineEdit;
+
+bool IsEditableColumnType(int type) {
+    return type == 2 || type == 3 || type == 4 || type == 5 || type == 10 || type == 11 || type == 21;
+}
+
+std::wstring CurrentTagField(TrackId id, int type) {
+    if (!g_lib.Contains(id)) return {};
+    const Track& t = g_lib[id];
+    auto str = [&](StringPool::Handle h) { return h ? std::wstring(g_lib.Str(h)) : std::wstring{}; };
+    switch (type) {
+        case 2: return t.title ? str(t.title) : StemOf(g_lib.Str(t.file));
+        case 3: return str(t.artist);
+        case 4: return str(t.album);
+        case 5: return str(t.date);
+        case 10: return str(t.albumArtist);
+        case 11: return str(t.genre);
+        case 21: return str(t.comment);
+        default: return {};
+    }
+}
+
+void ApplyInlineField(TagEdit& edit, int type, const std::wstring& value) {
+    std::string u8 = ToUtf8(value);
+    switch (type) {
+        case 2: edit.title = u8; break;
+        case 3: edit.artist = u8; break;
+        case 4: edit.album = u8; break;
+        case 5: edit.date = u8; break;
+        case 10: edit.albumArtist = u8; break;
+        case 11: edit.genre = u8; break;
+        case 21: edit.comment = u8; break;
+    }
+}
+
+int NextEditableSub(int fromSub, int dir) {
+    int count = Header_GetItemCount(g.header);
+    for (int step = 1; step <= count; ++step) {
+        int s = (fromSub + dir * step + count) % count;
+        if (IsEditableColumnType(ColumnType(s))) return s;
+    }
+    return -1;
+}
+
+LRESULT CALLBACK InlineEditSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_RETURN) {
+            EndInlineCellEdit(true);
+            return 0;
+        }
+        if (wp == VK_ESCAPE) {
+            EndInlineCellEdit(false);
+            return 0;
+        }
+        if (wp == VK_TAB) {
+            int row = g_inlineEdit.row, nextSub = NextEditableSub(g_inlineEdit.sub, GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
+            EndInlineCellEdit(true);
+            if (nextSub >= 0) StartInlineCellEdit(row, nextSub);
+            return 0;
+        }
+    } else if (msg == WM_CHAR && (wp == VK_RETURN || wp == VK_ESCAPE || wp == VK_TAB)) {
+        return 0;
+    } else if (msg == WM_KILLFOCUS) {
+        EndInlineCellEdit(true);
+    } else if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(h, InlineEditSubclass, 0);
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
+int g_lastClickRow = -1, g_lastClickSub = -1;
+ULONGLONG g_lastClickTick = 0;
+
+bool MoodCellFrac(int row, int sub, int x, double& frac) {
+    RECT r{};
+    if (!ListView_GetSubItemRect(g.list, row, sub, LVIR_BOUNDS, &r)) return false;
+    int left = r.left + S(4), right = r.right - S(4);
+    if (right <= left || x < left || x >= right) return false;
+    frac = std::clamp((double)(x - left) / (double)(right - left), 0.0, 1.0);
+    return true;
+}
 
 // Paints a whole track row: its background (selection, hover or the list's own), then every
 // column. The visual style would otherwise paint its own blue hover and a line at each column
 // edge; the list keeps the style for its scroll bars.
-// Wind behind the track list (wind.h). A timer on the list steps the ribbons about 30 times a second
-// while the preference is on and music is heard, and repaints only the list's right part; the rows
-// draw the ribbons over their backgrounds and under their text (DrawListWind), each one's colour
-// mixed by hand from the row's own background toward the accent, since GDI fills have no alpha.
-// Apollo's Windows 2000 list has none, and turning off Windows' animations turns it off too.
-constexpr UINT_PTR kWindTimer = 0x57D1;
-constexpr UINT_PTR kFitTimer = 0x57D2;  // refits Apollo's columns after the list is resized
-Wind g_wind;
-bool g_windRunning = false;
-ULONGLONG g_windLast = 0;
+// Track feel 2.5D beat-pulsing circles behind the track list (atmosphere.h). A 60 fps timer steps
+// the depth-sorted orbs and a dedicated beat pulse while Track feel is on and music is heard,
+// repainting only the list's right part. Orbs draw under row text and into blank space, strictly
+// back-to-front by depth `z` so overlapping 2.5D discs never pop or flicker.
+constexpr UINT_PTR kFitTimer = 0x57D2;       // refits Apollo's columns after the list is resized
+constexpr UINT_PTR kFeelListTimer = 0x57D3;  // 2.5D beat-pulsing circles behind the track list
 
-bool WindAllowed() {
+std::unique_ptr<atmosphere::OrbField> g_listFeel;  // allocated lazily while Track feel is on
+GlowPulse g_listBeatPulse;
+bool g_listFeelRunning = false;
+LARGE_INTEGER g_listFeelQpcLast{};
+double g_listFeelQpcInv = 0.0;
+
+bool ListFeelActive() { return g_listFeel && g_listFeel->Active(); }
+atmosphere::OrbField& EnsureListFeel() {
+    if (!g_listFeel) g_listFeel = std::make_unique<atmosphere::OrbField>();
+    return *g_listFeel;
+}
+
+// Cached premultiplied 32-bit BGRA orb sprites (allocated lazily only while Track feel is on,
+// freed immediately when paused/disabled so idle RAM stays zero). Using GdiAlphaBlend gives true
+// anti-aliased translucent 2.5D overlap with zero popping and zero opaque cutouts.
+struct OrbSprite {
+    static constexpr int kSize = 96;
+    HDC dc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ prev = nullptr;
+    uint32_t* bits = nullptr;
+    Rgb tint = kNoRgb;
+    bool dark = true;
+
+    bool Ensure() {
+        if (dc && bmp && bits) return true;
+        dc = CreateCompatibleDC(nullptr);
+        if (!dc) return false;
+        BITMAPINFO bi{};
+        bi.bmiHeader = {sizeof(BITMAPINFOHEADER), kSize, -kSize, 1, 32, BI_RGB};
+        void* p = nullptr;
+        bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &p, nullptr, 0);
+        if (!bmp || !p) {
+            Release();
+            return false;
+        }
+        prev = SelectObject(dc, bmp);
+        bits = static_cast<uint32_t*>(p);
+        tint = kNoRgb;
+        return true;
+    }
+
+    void Release() {
+        if (dc && prev) SelectObject(dc, prev);
+        if (bmp) DeleteObject(bmp);
+        if (dc) DeleteDC(dc);
+        dc = nullptr;
+        bmp = nullptr;
+        prev = nullptr;
+        bits = nullptr;
+        tint = kNoRgb;
+    }
+};
+
+struct SpinPixel {
+    int offset;
+    float ux, uy, radial;
+};
+
+struct SpinSpriteSlot {
+    OrbSprite sprite;
+    uint32_t serial = 0;
+    float angle = -99.0f;
+    Rgb tint = kNoRgb;
+    bool dark = true;
+
+    void Release() {
+        sprite.Release();
+        serial = 0;
+        angle = -99.0f;
+        tint = kNoRgb;
+    }
+};
+
+OrbSprite g_orbSprite1, g_orbSprite2;
+SpinSpriteSlot g_spinSlots[2];  // OrbField caps active spinners at 2; two slots prevent per-row thrashing
+std::vector<SpinPixel> g_spinRing;
+
+void ReleaseListOrbSprites() {
+    g_orbSprite1.Release();
+    g_orbSprite2.Release();
+    for (auto& slot : g_spinSlots) slot.Release();
+    std::vector<SpinPixel>().swap(g_spinRing);
+}
+
+static float OrbSmooth(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static uint32_t PackPremulBgra(float pr, float pg, float pb, float pa) {
+    const int av = std::clamp((int)std::lround(pa * 255.0f), 0, 255);
+    const int rv = std::clamp((int)std::lround(pr * 255.0f), 0, av);
+    const int gv = std::clamp((int)std::lround(pg * 255.0f), 0, av);
+    const int bv = std::clamp((int)std::lround(pb * 255.0f), 0, av);
+    return (uint32_t)av << 24 | (uint32_t)rv << 16 | (uint32_t)gv << 8 | (uint32_t)bv;
+}
+
+void UpdateOrbSprite(OrbSprite& sp, Rgb tint, bool dark) {
+    if (!sp.Ensure()) return;
+    if (sp.tint == tint && sp.dark == dark) return;
+    sp.tint = tint;
+    sp.dark = dark;
+
+    const Rgb shadowCol = dark ? 0x030308 : 0x5C6275;
+    const Rgb outerCol = atmosphere::MixRgb(dark ? 0x080812 : 0x7A8094, tint, dark ? 0.16f : 0.22f);
+    const Rgb coreCol = atmosphere::MixRgb(tint, dark ? 0xFFFBF2 : 0xFFFFFF, 0.26f);
+
+    auto disc = [](float x, float y, float r, float feather) {
+        const float d = std::sqrt(x * x + y * y);
+        return 1.0f - OrbSmooth((d - (r - feather)) / (feather * 2.0f));
+    };
+    auto over = [](float& pr, float& pg, float& pb, float& pa, Rgb col, float la) {
+        if (la <= 1e-4f) return;
+        const float sr = (float)((col >> 16) & 255) / 255.0f;
+        const float sg = (float)((col >> 8) & 255) / 255.0f;
+        const float sb = (float)(col & 255) / 255.0f;
+        const float inv = 1.0f - la;
+        pr = sr * la + pr * inv;
+        pg = sg * la + pg * inv;
+        pb = sb * la + pb * inv;
+        pa = la + pa * inv;
+    };
+
+    constexpr int N = OrbSprite::kSize;
+    constexpr float invHalf = 2.0f / (float)(N - 1);
+    for (int y = 0; y < N; ++y) {
+        const float py = (float)y * invHalf - 1.0f;
+        for (int x = 0; x < N; ++x) {
+            const float px = (float)x * invHalf - 1.0f;
+            float pr = 0, pg = 0, pb = 0, pa = 0;
+
+            // 1. Subtle down-right 2.5D shadow rim for soft layered depth.
+            const float sMask = disc(px - 0.032f, py - 0.038f, 0.93f, 0.055f);
+            over(pr, pg, pb, pa, shadowCol, sMask * 0.34f);
+
+            // 2. Soft matte translucent outer disc.
+            const float oMask = disc(px, py, 0.89f, 0.038f);
+            over(pr, pg, pb, pa, outerCol, oMask * 0.42f);
+
+            // 3. Gently lit 2.5D middle concentric dome (subtle top-left light shift).
+            const float mMask = disc(px + 0.025f, py + 0.025f, 0.59f, 0.042f);
+            if (mMask > 1e-4f) {
+                const float light = std::clamp(-(px + py) * 0.55f, 0.0f, 1.0f);
+                const Rgb midCol = atmosphere::MixRgb(tint, dark ? 0xFFFBF2 : 0xFFFFFF, light * 0.14f);
+                over(pr, pg, pb, pa, midCol, mMask * 0.48f);
+            }
+
+            // 4. Soft inner core glow.
+            const float cMask = disc(px + 0.045f, py + 0.045f, 0.28f, 0.048f);
+            over(pr, pg, pb, pa, coreCol, cMask * 0.52f);
+
+            sp.bits[y * N + x] = PackPremulBgra(pr, pg, pb, pa);
+        }
+    }
+}
+
+OrbSprite* UpdateSpinnerSprite(uint32_t serial, float angle, Rgb tint, bool dark) {
+    SpinSpriteSlot* slot = nullptr;
+    for (auto& s : g_spinSlots)
+        if (s.serial == serial) { slot = &s; break; }
+    if (!slot) {
+        for (auto& s : g_spinSlots)
+            if (!s.serial) { slot = &s; break; }
+    }
+    if (!slot) slot = &g_spinSlots[serial & 1u];
+    const bool fresh = !slot->sprite.dc;
+    if (!slot->sprite.Ensure()) return nullptr;
+    if (fresh) std::memset(slot->sprite.bits, 0, (size_t)OrbSprite::kSize * OrbSprite::kSize * sizeof(uint32_t));
+    if (slot->serial == serial && std::abs(angle - slot->angle) < 0.008f && slot->tint == tint && slot->dark == dark)
+        return &slot->sprite;
+    slot->serial = serial;
+    slot->angle = angle;
+    slot->tint = tint;
+    slot->dark = dark;
+
+    constexpr int N = OrbSprite::kSize;
+    if (g_spinRing.empty()) {
+        g_spinRing.reserve(2600);
+        constexpr float invHalf = 2.0f / (float)(N - 1);
+        for (int y = 0; y < N; ++y) {
+            const float py = (float)y * invHalf - 1.0f;
+            for (int x = 0; x < N; ++x) {
+                const float px = (float)x * invHalf - 1.0f;
+                const float d = std::sqrt(px * px + py * py);
+                if (d < 0.61f || d > 0.85f) continue;
+                // Smooth feathered orbital ring centered at r = 0.73.
+                const float ring = 1.0f - OrbSmooth(std::abs(d - 0.73f) / 0.11f);
+                if (ring <= 0.01f) continue;
+                g_spinRing.push_back({y * N + x, px / d, py / d, ring});
+            }
+        }
+    }
+
+    const Rgb sheen = atmosphere::MixRgb(tint, dark ? 0xFFFDF6 : 0xFFFFFF, 0.40f);
+    const float sr = (float)((sheen >> 16) & 255) / 255.0f;
+    const float sg = (float)((sheen >> 8) & 255) / 255.0f;
+    const float sb = (float)(sheen & 255) / 255.0f;
+    const float ca = std::cos(angle), sa = std::sin(angle);
+
+    for (const auto& px : g_spinRing) {
+        const float dot = px.ux * ca + px.uy * sa;
+        float arc = 0.0f;
+        if (dot > 0.0f) {
+            const float c = dot * dot * dot;
+            arc = c * 0.72f;
+        } else {
+            const float c = dot * dot;
+            arc = c * c * 0.24f;
+        }
+        const float la = px.radial * arc;
+        slot->sprite.bits[px.offset] = PackPremulBgra(sr * la, sg * la, sb * la, la);
+    }
+    return &slot->sprite;
+}
+
+bool ListAtmosphereAllowed() {
     BOOL animations = TRUE;
     SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
-    return g.listWind && g.list && IsWindowVisible(g.list) && !ApolloMode() && animations;
+    return atmosphere::TrackFeelConfig().EffectiveStrength() > 0 && g.list && IsWindowVisible(g.list) &&
+           !IsIconic(g.hwnd) && !ApolloMode() && !FoobarMode() && animations;
 }
-bool WindHeard() { return (g.playing != kNone || RadioPlaying()) && !g.engine.Paused(); }
 
-// The right part of the list below its header, where the streaks live.
-RECT WindArea() {
+bool ListAudioHeard() { return (g.playing != kNone || RadioPlaying()) && !g.engine.Paused(); }
+
+RECT ListAtmosphereArea() {
     RECT r{};
     GetClientRect(g.list, &r);
     if (HWND header = ListView_GetHeader(g.list)) {
@@ -948,105 +1296,143 @@ RECT WindArea() {
         GetWindowRect(header, &hr);
         r.top = std::min(r.bottom, r.top + (int)(hr.bottom - hr.top));
     }
-    r.left += (r.right - r.left) * 55 / 100;
+    r.left += (r.right - r.left) * 30 / 100;
     return r;
 }
 
-void StopWind() {
-    if (g_windRunning && g.list) KillTimer(g.list, kWindTimer);
-    g_windRunning = false;
+void StopListAtmosphere() {
+    if (g_listFeelRunning && g.list) KillTimer(g.list, kFeelListTimer);
+    g_listFeelRunning = false;
+    g_listFeelQpcLast = {};
+    ReleaseListOrbSprites();
+    g_listFeel.reset();
 }
 
-void WindTimer() {
-    if (!WindAllowed()) {
-        StopWind();
-        if (g_wind.Active()) {
-            g_wind.Clear();
-            if (g.list) InvalidateRect(g.list, nullptr, FALSE);
-        }
+void ListAtmosphereTimer() {
+    if (!ListAtmosphereAllowed()) {
+        const bool wasActive = ListFeelActive();
+        StopListAtmosphere();
+        if (wasActive && g.list) InvalidateRect(g.list, nullptr, FALSE);
         return;
     }
-    ULONGLONG now = GetTickCount64();
-    float bands[2 * kMoodBands] = {};
-    bool heard = WindHeard() && g.engine.WaveformBands(bands, 2);
-    g_wind.Step(bands + kMoodBands, heard, (float)(now - g_windLast) / 1000);  // the newer half
-    g_windLast = now;
-    RECT area = WindArea();
-    InvalidateRect(g.list, &area, FALSE);
-    if (!heard && !g_wind.Active()) StopWind();
-}
-
-COLORREF WindColor(Rgb bg, float alpha) {
-    Rgb accent = P().accent, out = 0;
-    float t = std::clamp(alpha, 0.0f, 1.0f) * Wind::kBrightest;
-    for (int shift : {16, 8, 0}) {
-        float x = (float)(bg >> shift & 0xFF), y = (float)(accent >> shift & 0xFF);
-        out |= (Rgb)std::lround(x + (y - x) * t) << shift;
+    if (g_listFeelQpcInv == 0.0) {
+        LARGE_INTEGER freq{};
+        QueryPerformanceFrequency(&freq);
+        g_listFeelQpcInv = freq.QuadPart > 0 ? 1.0 / (double)freq.QuadPart : 1.0 / 1000.0;
     }
-    return Ref(out);
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    const float dt = g_listFeelQpcLast.QuadPart
+                         ? (float)((double)(now.QuadPart - g_listFeelQpcLast.QuadPart) * g_listFeelQpcInv)
+                         : 0.016f;
+    g_listFeelQpcLast = now;
+
+    const bool heard = ListAudioHeard();
+    float bands[2 * kMoodBands] = {};
+    float beat = 0.0f;
+    if (heard) {
+        g.engine.WaveformBands(bands, 2);
+        std::array<uint8_t, 64> peaks{};
+        if (g.engine.WaveformPeaks(peaks.data(), peaks.size()))
+            beat = g_listBeatPulse.Step(peaks.data(), (int)peaks.size(), (double)now.QuadPart * g_listFeelQpcInv);
+    }
+    EnsureListFeel().Step(ActiveTrackFeel(), bands + kMoodBands, beat, heard, dt);
+    RECT area = ListAtmosphereArea();
+    InvalidateRect(g.list, &area, FALSE);
+    if (!heard && !ListFeelActive()) StopListAtmosphere();
 }
 
-// The ribbons crossing `clip` (a row, or the empty space under the last one), over its background.
-// Each is a filled lens per pass, a few where it melts into an edge, so a row costs a shape or two
-// instead of a line per segment; the dim halos go down for every ribbon first, then the bright cores,
-// so a ribbon crossing another's glow stays bright instead of cutting into it.
-void DrawListWind(HDC dc, const RECT& clip, COLORREF background) {
-    if (!g_wind.Active() || !g.listWind) return;
-    RECT area = WindArea();
+}  // namespace
+
+// Draws the depth-sorted, anti-aliased 2.5D beat-pulsing circles over `background` and under row
+// text (clipped to `clip`). Uses true premultiplied GdiAlphaBlend with low opacity so overlapping
+// discs blend smoothly without popping or obscuring text, plus a rotating sheen on spinner orbs.
+void DrawListAtmosphere(HDC dc, const RECT& clip, COLORREF) {
+    const int strength = atmosphere::TrackFeelConfig().EffectiveStrength();
+    if (strength <= 0 || !ListFeelActive() || ApolloMode() || FoobarMode()) return;
+    const auto& field = *g_listFeel;
+    const Rgb p1 = field.Primary();
+    if (p1 == kNoRgb) return;
+    const Rgb p2 = field.Secondary() != kNoRgb ? field.Secondary() : p1;
+
+    RECT area = ListAtmosphereArea();
     RECT part;
     if (!IntersectRect(&part, &area, &clip)) return;
-    Rgb bg = (Rgb)GetRValue(background) << 16 | (Rgb)GetGValue(background) << 8 | GetBValue(background);
-    float width = (float)(area.right - area.left), height = (float)(area.bottom - area.top), scale = (float)S(100) / 100;
-    float swell = g_wind.Swell();  // the music widens every ribbon on a loud moment or a beat
-    constexpr int kPoints = Wind::kPoints;
-    float lx[kPoints], ly[kPoints], rx[kPoints], ry[kPoints];
-    POINT poly[2 * kPoints];
-    // Edge brightness in four steps: enough for a fade to look smooth, few enough that a ribbon away
-    // from the edges still fills as one polygon.
-    auto band = [](float a) { return (int)std::lround(std::clamp(a, 0.0f, 1.0f) * 4); };
+
+    const bool dark = P().dark;
+    UpdateOrbSprite(g_orbSprite1, p1, dark);
+    UpdateOrbSprite(g_orbSprite2, p2, dark);
+    if (!g_orbSprite1.dc) return;
+
+    const float w = (float)std::max(1L, area.right - area.left);
+    const float h = (float)std::max(1L, area.bottom - area.top);
+    const float minDim = std::min(w, h);
+    const float kStr = strength == 1 ? 0.62f : strength == 3 ? 1.38f : 1.0f;
+    const float gain = (dark ? 1.0f : 0.82f) * kStr * field.MasterFade();
+    if (gain <= 0.004f) return;
+
+    size_t order[atmosphere::OrbField::kMaxOrbs];
+    const size_t count = field.SortedOrder(order);
+    if (!count) return;
+
     int saved = SaveDC(dc);
     IntersectClipRect(dc, part.left, part.top, part.right, part.bottom);
-    SelectObject(dc, GetStockObject(NULL_PEN));
-    SelectObject(dc, GetStockObject(DC_BRUSH));
-    for (int pass = 0; pass < 2; ++pass) {
-        float pad = (pass ? 0.0f : 1.1f * scale + 0.5f) * swell;
-        for (const WindStreak& s : g_wind.Streaks()) {
-            float fade = Wind::Fade(s);
-            if (fade <= 0.02f) continue;
-            if (area.top + s.maxY * height + pad + 2 < part.top || area.top + s.minY * height - pad - 2 > part.bottom)
-                continue;
-            int n = Wind::Ribbon(s, width, height, scale * swell, pad, lx, ly, rx, ry);
-            if (n < 2) continue;
-            if (!pass) {
-                // The halo's extra width tapers away at the edges (Ribbon), so one fill always does.
-                POINT* p = poly;
-                for (int i = 0; i < n; ++i) *p++ = {area.left + std::lround(lx[i]), area.top + std::lround(ly[i])};
-                for (int i = n - 1; i >= 0; --i) *p++ = {area.left + std::lround(rx[i]), area.top + std::lround(ry[i])};
-                SetDCBrushColor(dc, WindColor(bg, fade * s.weight * Wind::kHalo));
-                Polygon(dc, poly, 2 * n);
-                continue;
-            }
-            // The core melts into an edge in runs of segments that share a brightness: a ribbon clear of
-            // the edges is one fill, and one leaving the right edge becomes a few fading steps.
-            for (int first = 0; first + 1 < n;) {
-                int last = first + 1;
-                int step = band(Wind::EdgeFade(s.x[first], s.y[first]));
-                while (last + 1 < n && band(Wind::EdgeFade(s.x[last], s.y[last])) == step) ++last;
-                float edge = (Wind::EdgeFade(s.x[first], s.y[first]) + Wind::EdgeFade(s.x[last], s.y[last])) / 2;
-                if (edge > 0.01f) {
-                    POINT* p = poly;
-                    for (int i = first; i <= last; ++i)
-                        *p++ = {area.left + std::lround(lx[i]), area.top + std::lround(ly[i])};
-                    for (int i = last; i >= first; --i)
-                        *p++ = {area.left + std::lround(rx[i]), area.top + std::lround(ry[i])};
-                    SetDCBrushColor(dc, WindColor(bg, fade * s.weight * edge));
-                    Polygon(dc, poly, 2 * (last - first + 1));
+
+    const auto& orbs = field.Orbs();
+    for (size_t idx = 0; idx < count; ++idx) {
+        const auto& o = orbs[order[idx]];
+        const float a = atmosphere::OrbField::OrbAlpha(o) * gain;
+        if (a <= 0.004f) continue;
+
+        const float cx = area.left + o.x * w;
+        const float cy = area.top + o.y * h;
+        const float pulseScale = 1.0f + o.pulse * (0.04f + 0.11f * o.z);
+        const float rad = std::max(7.0f, o.radius * minDim * pulseScale);
+        const int x0 = (int)std::lround(cx - rad);
+        const int y0 = (int)std::lround(cy - rad);
+        const int diam = std::max(2, (int)std::lround(rad * 2.0f));
+        if (y0 + diam < part.top || y0 > part.bottom || x0 + diam < part.left || x0 > part.right) continue;
+
+        const OrbSprite& sp = (o.useSecondary && g_orbSprite2.dc) ? g_orbSprite2 : g_orbSprite1;
+        const int sca = std::clamp((int)std::lround(a * (0.21f + 0.055f * o.pulse) * 255.0f), 0, 74);
+        if (sca <= 0) continue;
+
+        BLENDFUNCTION bf{AC_SRC_OVER, 0, (BYTE)sca, AC_SRC_ALPHA};
+        GdiAlphaBlend(dc, x0, y0, diam, diam, sp.dc, 0, 0, OrbSprite::kSize, OrbSprite::kSize, bf);
+
+        if (o.spinner) {
+            if (OrbSprite* ssp = UpdateSpinnerSprite(o.serial, o.angle, o.useSecondary ? p2 : p1, dark); ssp && ssp->dc) {
+                const int sSca = std::clamp((int)std::lround(a * (0.22f + 0.09f * o.pulse) * 255.0f), 0, 68);
+                if (sSca > 0) {
+                    BLENDFUNCTION sbf{AC_SRC_OVER, 0, (BYTE)sSca, AC_SRC_ALPHA};
+                    GdiAlphaBlend(dc, x0, y0, diam, diam, ssp->dc, 0, 0, OrbSprite::kSize, OrbSprite::kSize, sbf);
                 }
-                first = last;
             }
         }
     }
+
     RestoreDC(dc, saved);
+}
+
+namespace {
+
+// Subtle horizontal atmospheric underglow behind the currently playing row (under text & moodbar).
+void DrawPlayingRowGlow(HDC dc, const RECT& rc, const RECT& dirty, COLORREF background) {
+    const int strength = atmosphere::TrackFeelConfig().EffectiveStrength();
+    const auto& feel = ActiveTrackFeel();
+    if (strength <= 0 || !feel.Active() || ApolloMode() || FoobarMode()) return;
+    const int w = rc.right - rc.left;
+    if (w <= 0) return;
+    const Rgb bg = (Rgb)GetRValue(background) << 16 | (Rgb)GetGValue(background) << 8 | GetBValue(background);
+    const float beat = FeelBeat();
+    constexpr int kSteps = 10;
+    for (int i = 0; i < kSteps; ++i) {
+        RECT seg{rc.left + w * i / kSteps, rc.top, rc.left + w * (i + 1) / kSteps, rc.bottom};
+        RECT vis;
+        if (!IntersectRect(&vis, &seg, &dirty)) continue;
+        const float pos01 = ((float)i + 0.5f) / (float)kSteps;
+        FillSolid(dc, vis, Ref(atmosphere::FeelPlayingRowBg(bg, feel, strength, P().dark, pos01, beat)));
+    }
 }
 
 void DrawTrackRow(NMLVCUSTOMDRAW* cd, int row, TrackId id, bool playing) {
@@ -1067,8 +1453,8 @@ void DrawTrackRow(NMLVCUSTOMDRAW* cd, int row, TrackId id, bool playing) {
         text = Ref(TextOn(P().playing));
     }
     HFONT font = playing && !FoobarMode() ? g.fontBold : g.font;
-    // A wind frame repaints only the list's right part: fill just that part of the row and draw the
-    // ribbons, rather than filling the whole row to put the same background back.
+    // A Track feel frame repaints only the list's right part: fill just that part of the row and draw
+    // the 2.5D circles, rather than filling the whole row to put the same background back.
     RECT dirty{};
     bool clipped = GetClipBox(dc, &dirty) != ERROR;
     RECT fill = rc;
@@ -1077,7 +1463,8 @@ void DrawTrackRow(NMLVCUSTOMDRAW* cd, int row, TrackId id, bool playing) {
         if (fill.right <= fill.left || fill.bottom <= fill.top) return;
     }
     FillSolid(dc, fill, bg);
-    DrawListWind(dc, rc, bg);
+    if (playing) DrawPlayingRowGlow(dc, rc, fill, bg);
+    DrawListAtmosphere(dc, fill, bg);
     SetBkMode(dc, TRANSPARENT);
     int columns = Header_GetItemCount(g.header);
     // One buffer for every cell of every row: a scroll repaints hundreds of cells, and each one used
@@ -1098,11 +1485,30 @@ void DrawTrackRow(NMLVCUSTOMDRAW* cd, int row, TrackId id, bool playing) {
             continue;
         }
         if (type == kColMood) {
-            DrawMoodCell(dc, r, id, bg);
+            DrawMoodCell(dc, r, id, bg, hot || selected || playing, row == g_moodHoverRow ? g_moodHoverX : -1);
             continue;
         }
         CellText(row, sub, cell);
         const std::wstring& s = cell;
+        // Alone, a favorite's heart sits centred in the gutter. On the playing row it follows the play (or
+        // pause) mark, which would otherwise take the heart's place.
+        if (type == 0 && (s.empty() || playing) && g.favGutter && !apollo && !FoobarMode() &&
+            SubitemOf(ui::kColFavorite) < 0 && g_lib.Favorite(id)) {
+            RECT hr = r;
+            HGDIOBJ old = SelectObject(dc, g.fontSymbol);
+            if (!s.empty()) {
+                RECT mr{};
+                HeartedMarkRects(dc, r, s, font, mr, hr);
+                SelectObject(dc, font);
+                SetTextColor(dc, text);
+                DrawTextW(dc, s.c_str(), (int)s.size(), &mr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(dc, g.fontSymbol);
+            }
+            SetTextColor(dc, selected ? text : Ref(P().accent));
+            DrawTextW(dc, L"\x2665", 1, &hr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, old);
+            continue;
+        }
         if (apollo && type == kColApolloTitle) {
             ApolloDrawTrackIcon(dc, r);
             r.left += S(18);
@@ -1331,24 +1737,98 @@ void BeginTrackDrag(int row, POINT pt) {
 
 }  // namespace
 
-// Where a track's left-aligned text in `sub` (ending at `right`) may run to: on across the columns
-// after it, in header order, whose cells the album header already speaks for, so a long title uses
-// the blank Artist and Album cells beside it instead of ending in an ellipsis.
+// Where a track's left-aligned text in `sub` (ending at `right`) may run to: across adjacent
+// columns whose cells are hidden by the album header OR genuinely empty left-aligned text cells,
+// so long titles use blank Artist/Album/Year columns instead of clipping early.
 LONG CellTextRight(int row, int sub, LONG right) {
     int pos = ViewPosOfRow(row);
     TrackId id = RowTrack(row);
     int count = Header_GetItemCount(g.header);
     if (pos < 0 || id == kNone || count <= 0) return right;
+    static std::wstring probe;
     // Subitems run left to right (app_columns.cpp), so the next column is the next subitem.
     for (int at = sub + 1; at < count; ++at) {
         int type = ColumnType(at);
         RECT next{};
-        if (type <= 0 || !GroupHidesCell(pos, type, id) || HasBadge(type, id) ||
-            !ListView_GetSubItemRect(g.list, row, at, LVIR_BOUNDS, &next))
+        if (type <= 0 || type == kColRating || type == kColMood || type == ui::kColFavorite || type == kColCover ||
+            HasBadge(type, id) || !ListView_GetSubItemRect(g.list, row, at, LVIR_BOUNDS, &next))
             break;
+        bool blank = GroupHidesCell(pos, type, id);
+        if (!blank && g.titleSpill) {
+            if ((ColumnAt(type).align & LVCFMT_JUSTIFYMASK) != LVCFMT_LEFT) break;
+            CellText(row, at, probe);
+            blank = probe.empty();
+        }
+        if (!blank) break;
         right = next.right;
     }
     return right;
+}
+
+bool InlineCellEditing() { return g_inlineEdit.hwnd != nullptr; }
+
+void EndInlineCellEdit(bool commit) {
+    if (!g_inlineEdit.hwnd || g_inlineEdit.closing) return;
+    g_inlineEdit.closing = true;
+    HWND edit = g_inlineEdit.hwnd;
+    TrackId id = g_inlineEdit.id;
+    int colType = g_inlineEdit.colType;
+    std::wstring orig = g_inlineEdit.original;
+    std::wstring text;
+    if (commit) {
+        int n = GetWindowTextLengthW(edit);
+        text.resize(n);
+        if (n) GetWindowTextW(edit, text.data(), n + 1);
+    }
+    g_inlineEdit = {};
+    // Ended from its own keys (Enter, Escape, Tab) or a scroll, the list takes the keys back. Ended because
+    // the keys went elsewhere (a click on the search box), they stay there: taking them back here, inside
+    // WM_KILLFOCUS, would steal them from what was clicked.
+    const bool focused = GetFocus() == edit;
+    DestroyWindow(edit);
+    if (g.list && focused) SetFocus(g.list);
+    if (commit && text != orig && g_lib.Contains(id)) {
+        TagEdit te;
+        ApplyInlineField(te, colType, text);
+        WriteTagsInBackground({id}, te, true);
+    }
+}
+
+void StartInlineCellEdit(int row, int sub) {
+    if (!g.list || CanvasActive() || RadioActive()) return;
+    EndInlineCellEdit(true);
+    if (row < 0) row = ListView_GetNextItem(g.list, -1, LVNI_FOCUSED);
+    if (row < 0) row = ListView_GetNextItem(g.list, -1, LVNI_SELECTED);
+    TrackId id = row >= 0 ? RowTrack(row) : kNone;
+    if (id == kNone || !g_lib.Contains(id)) return;
+    if (!CanWriteTags(g_lib.Path(id))) {
+        ShowMessage(L"Cannot edit tags inline: cordinal cannot write tags to this file format.");
+        return;
+    }
+    if (sub < 0) sub = IsEditableColumnType(ColumnType(g_lastClickSub)) ? g_lastClickSub : SubitemOf(2);
+    if (sub < 0 || !IsEditableColumnType(ColumnType(sub))) sub = NextEditableSub(0, 1);
+    if (sub < 0) return;
+    ListView_EnsureVisible(g.list, row, FALSE);
+    RECT r{};
+    if (!ListView_GetSubItemRect(g.list, row, sub, LVIR_BOUNDS, &r)) return;
+    RECT client{};
+    GetClientRect(g.list, &client);
+    r.left = std::max<LONG>(r.left, client.left);
+    r.right = std::min<LONG>(std::max<LONG>(r.right, r.left + S(120)), client.right);
+    if (r.right - r.left < S(36) || r.bottom <= r.top) return;
+    int colType = ColumnType(sub);
+    std::wstring cur = CurrentTagField(id, colType);
+    HWND h = CreateWindowExW(WS_EX_CLIENTEDGE, WC_EDITW, cur.c_str(),
+                             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                             r.left, r.top - 1, r.right - r.left, r.bottom - r.top + 2,
+                             g.list, nullptr, g.inst, nullptr);
+    if (!h) return;
+    SendMessageW(h, WM_SETFONT, (WPARAM)g.font, TRUE);
+    SetWindowTheme(h, g.dark ? L"DarkMode_CFD" : L"Explorer", nullptr);
+    SetWindowSubclass(h, InlineEditSubclass, 0, 0);
+    g_inlineEdit = {h, id, row, sub, colType, cur, false};
+    SetFocus(h);
+    SendMessageW(h, EM_SETSEL, 0, -1);
 }
 
 // The drag/drop handler above and the self-test both need the same occurrence remapping.
@@ -1367,13 +1847,40 @@ void PlayingRowTick() {
     if (width < 0) g_playedWidth = -1;
 }
 
-void ListWindWake() {
-    if (g_windRunning || !WindAllowed() || !WindHeard()) return;
-    g_windRunning = SetTimer(g.list, kWindTimer, 33, nullptr) != 0;
-    g_windLast = GetTickCount64();
+void ListAtmosphereWake() {
+    if (!ListAtmosphereAllowed()) {
+        if (g_listFeelRunning || ListFeelActive()) {
+            StopListAtmosphere();
+            if (g.list) InvalidateRect(g.list, nullptr, FALSE);
+        }
+        return;
+    }
+    const bool want = (ListAudioHeard() && ActiveTrackFeel().Active()) || ListFeelActive();
+    if (want && !g_listFeelRunning) {
+        g_listFeelRunning = SetTimer(g.list, kFeelListTimer, 16, nullptr) != 0;
+        QueryPerformanceCounter(&g_listFeelQpcLast);
+    } else if (!want && g_listFeelRunning) {
+        StopListAtmosphere();
+    }
 }
 
-void StepListWindForTest(const float energy[3], float seconds) { g_wind.Step(energy, true, seconds); }
+void ListAtmosphereChanged() {
+    if (atmosphere::TrackFeelConfig().EffectiveStrength() <= 0) StopListAtmosphere();
+    ListAtmosphereWake();
+    if (g.list) InvalidateRect(g.list, nullptr, FALSE);
+}
+
+void StepListAtmosphereForTest(const float energy[3], float beat, float seconds) {
+    atmosphere::TrackFeel feel{};
+    feel.kind = atmosphere::FeelKind::Warm;
+    feel.intensity = 0.85f;
+    feel.warmth = 0.70f;
+    feel.luma = 0.10f;
+    feel.energy = 0.55f;
+    feel.primary = 0xFFA248;
+    feel.secondary = 0xDF6330;
+    EnsureListFeel().Step(feel, energy, beat, true, seconds);
+}
 
 LONG ListColumnsRight() {
     HWND header = ListView_GetHeader(g.list);
@@ -1387,7 +1894,7 @@ LONG ListColumnsRight() {
 
 // Past the last row and right of the last column the list is plain background: the list theme would
 // draw column lines down an empty or short playlist, and the rows' custom draw never reaches the
-// space beside the columns. The wind passes through both.
+// space beside the columns. The 2.5D circles pass through both.
 void PaintListBlank(HDC dc) {
     RECT client, last{};
     GetClientRect(g.list, &client);
@@ -1404,17 +1911,8 @@ void PaintListBlank(HDC dc) {
     for (const RECT& r : {side, below}) {
         if (r.right <= r.left || r.bottom <= r.top) continue;
         FillSolid(dc, r, WindowBg());
-        DrawListWind(dc, r, WindowBg());
+        DrawListAtmosphere(dc, r, WindowBg());
     }
-}
-
-void ListWindChanged() {
-    if (!g.listWind) {
-        StopWind();
-        g_wind.Clear();
-    }
-    ListWindWake();
-    if (g.list) InvalidateRect(g.list, nullptr, FALSE);
 }
 
 // Mouse tracking for the track drag begun by LVN_BEGINDRAG. The list would otherwise keep the
@@ -1454,12 +1952,94 @@ LRESULT CALLBACK ListSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
             BeginTrackDrag(g_pendingDrag.row, g_pendingDrag.at);
             if (g_trackDrag.active) UpdateTrackDrag(pt);
         }
+    } else if (msg == WM_MOUSEMOVE && !g_trackDrag.active) {
+        TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, h, 0};
+        TrackMouseEvent(&tme);
+        if (ListFeelActive()) {
+            RECT area = ListAtmosphereArea();
+            const float aw = (float)std::max(1L, area.right - area.left);
+            const float ah = (float)std::max(1L, area.bottom - area.top);
+            const bool inside = pt.x >= area.left && pt.x <= area.right && pt.y >= area.top && pt.y <= area.bottom;
+            g_listFeel->SetPointer((pt.x - area.left) / aw, (pt.y - area.top) / ah, inside);
+        }
+        LVHITTESTINFO hit{};
+        hit.pt = pt;
+        ListView_SubItemHitTest(h, &hit);
+        int hoverGroup = (!FoobarMode() && hit.iItem >= 0) ? HeaderGroupOfRow(hit.iItem) : -1;
+        RECT toggleBtn = hoverGroup >= 0 ? GroupToggleRect(hoverGroup) : RECT{};
+        SetGroupHover(hoverGroup, hoverGroup >= 0 && PtInRect(&toggleBtn, pt));
+        TrackId id = hit.iItem >= 0 ? RowTrack(hit.iItem) : kNone;
+        double frac = 0;
+        if (id != kNone && ColumnType(hit.iSubItem) == kColMood && MoodCellFrac(hit.iItem, hit.iSubItem, pt.x, frac)) {
+            int oldRow = g_moodHoverRow;
+            g_moodHoverRow = hit.iItem;
+            g_moodHoverX = pt.x;
+            g_resumeHoverRow = -1;
+            if (oldRow >= 0 && oldRow != hit.iItem) RepaintListRow(oldRow);
+            RepaintListRow(hit.iItem);
+            double dur = g_lib[id].Duration();
+            if (dur > 0) {
+                g_hoverCueShown = true;
+                SetStatusPart(0, L"Jump to " + FormatDuration(frac * dur));
+            }
+        } else {
+            if (g_moodHoverRow >= 0) {
+                int oldRow = g_moodHoverRow;
+                g_moodHoverRow = g_moodHoverX = -1;
+                RepaintListRow(oldRow);
+            }
+            double spotAt = -1;
+            if (id != kNone && g.resumeOn && id != g.playing) {
+                for (const auto& [spot, at] : g.spots)
+                    if (spot == id && at > 0) { spotAt = at; break; }
+            }
+            if (spotAt > 0) {
+                if (g_resumeHoverRow != hit.iItem || !g_hoverCueShown) {
+                    g_resumeHoverRow = hit.iItem;
+                    g_hoverCueShown = true;
+                    SetStatusPart(0, L"Resume at " + FormatDuration(spotAt));
+                }
+            } else if (g_hoverCueShown) {
+                ClearListHoverCue();
+            }
+        }
+    } else if (msg == WM_MOUSELEAVE) {
+        SetGroupHover(-1, false);
+        ClearListHoverCue();
+        if (g_listFeel) g_listFeel->SetPointer(0.5f, 0.5f, false);
+    } else if (msg == WM_MOUSEWHEEL && ListFeelActive()) {
+        const float steps = (float)GET_WHEEL_DELTA_WPARAM(wp) / (float)WHEEL_DELTA;
+        g_listFeel->NudgeScroll(steps * 0.045f);
+    } else if (msg == WM_SETCURSOR && !g_trackDrag.active && LOWORD(lp) == HTCLIENT) {
+        POINT cur{};
+        GetCursorPos(&cur);
+        ScreenToClient(h, &cur);
+        LVHITTESTINFO hit{};
+        hit.pt = cur;
+        ListView_SubItemHitTest(h, &hit);
+        if (int group = (!FoobarMode() && hit.iItem >= 0) ? HeaderGroupOfRow(hit.iItem) : -1; group >= 0) {
+            RECT toggleBtn = GroupToggleRect(group);
+            if (PtInRect(&toggleBtn, cur)) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+        }
+        double frac = 0;
+        if (hit.iItem >= 0 && RowTrack(hit.iItem) != kNone && ColumnType(hit.iSubItem) == kColMood &&
+            MoodCellFrac(hit.iItem, hit.iSubItem, cur.x, frac)) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
     } else if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) {
         g_pendingDrag.on = false;
     }
     // A Title cell's "MIX" sits at the list's right edge when the column runs past it, so a width
     // change moves it; the list itself repaints only the strip it just uncovered. Repaint the whole
     // list on every size message: a width cache here cost about 197 KB in the packed player.
+    if (msg == WM_CTLCOLOREDIT && g_inlineEdit.hwnd && (HWND)lp == g_inlineEdit.hwnd)
+        return FieldControlColor((HDC)wp);
+    if (g_inlineEdit.hwnd && (msg == WM_VSCROLL || msg == WM_HSCROLL || msg == WM_MOUSEWHEEL || msg == WM_SIZE))
+        EndInlineCellEdit(true);
     if (msg == WM_SIZE) {
         InvalidateRect(h, nullptr, FALSE);
         // Apollo's Title takes the room the other columns leave (app_columns.cpp), so its width follows
@@ -1474,12 +2054,13 @@ LRESULT CALLBACK ListSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
     }
     // Ctrl+Plus would size every column to its text, outside the layout the header keeps.
     if (msg == WM_KEYDOWN && wp == VK_ADD && GetKeyState(VK_CONTROL) < 0) return 0;
-    if (msg == WM_TIMER && wp == kWindTimer) {
-        WindTimer();
+    if (msg == WM_TIMER && wp == kFeelListTimer) {
+        ListAtmosphereTimer();
         return 0;
     }
     if (msg == WM_NCDESTROY) {
-        StopWind();
+        EndInlineCellEdit(false);
+        StopListAtmosphere();
         EndTrackDrag(false, {});
         RemoveWindowSubclass(h, ListSubclass, 0);
     }
@@ -1562,6 +2143,11 @@ LRESULT OnListNotify(NMHDR* hdr) {
             hit.pt = ia->ptAction;
             ListView_SubItemHitTest(g.list, &hit);
             if (int group = HeaderGroupOfRow(hit.iItem); group >= 0) {
+                RECT toggleBtn = GroupToggleRect(group);
+                if (!FoobarMode() && PtInRect(&toggleBtn, ia->ptAction)) {
+                    ToggleGroupCollapse(group);
+                    break;
+                }
                 SelectGroup(group, (ia->uKeyFlags & LVKF_CONTROL) != 0);  // a header selects its album
                 break;
             }
@@ -1571,11 +2157,38 @@ LRESULT OnListNotify(NMHDR* hdr) {
                 ListView_GetSubItemRect(g.list, hit.iItem, hit.iSubItem, LVIR_BOUNDS, &r);
                 TrackId id = RowTrack(hit.iItem);
                 SetRating({id}, RatingAt(ia->ptAction.x - r.left, g_lib[id].rating));
+            } else if (RowTrack(hit.iItem) != kNone && ColumnType(hit.iSubItem) == kColMood &&
+                       !(ia->uKeyFlags & (LVKF_CONTROL | LVKF_SHIFT))) {
+                double frac = 0;
+                TrackId id = RowTrack(hit.iItem);
+                double dur = g_lib[id].Duration();
+                if (dur > 0 && MoodCellFrac(hit.iItem, hit.iSubItem, ia->ptAction.x, frac)) {
+                    double target = frac * dur;
+                    if (id == g.playing && !RadioPlaying()) RequestSeek(target);
+                    else if (int pos = ViewPosNear(hit.iItem); pos >= 0) PlayTrack(g.active, (int)g.view[pos], true, target);
+                }
+            } else if (RowTrack(hit.iItem) != kNone && !(ia->uKeyFlags & (LVKF_CONTROL | LVKF_SHIFT))) {
+                ULONGLONG now = GetTickCount64();
+                const int type = ColumnType(hit.iSubItem);
+                if (IsEditableColumnType(type) && hit.iItem == g_lastClickRow && hit.iSubItem == g_lastClickSub &&
+                    ListView_GetSelectedCount(g.list) == 1 &&
+                    now - g_lastClickTick >= GetDoubleClickTime() && now - g_lastClickTick < 2500) {
+                    g_lastClickRow = g_lastClickSub = -1;
+                    StartInlineCellEdit(hit.iItem, hit.iSubItem);
+                } else {
+                    g_lastClickRow = hit.iItem;
+                    g_lastClickSub = hit.iSubItem;
+                    g_lastClickTick = now;
+                }
             }
             break;
         }
         case LVN_BEGINDRAG: {
             auto* lv = reinterpret_cast<NMLISTVIEW*>(hdr);
+            if (int group = HeaderGroupOfRow(lv->iItem); group >= 0 && !FoobarMode()) {
+                RECT toggleBtn = GroupToggleRect(group);
+                if (PtInRect(&toggleBtn, lv->ptAction)) break;
+            }
             BeginTrackDrag(lv->iItem, lv->ptAction);
             break;
         }
@@ -1584,7 +2197,16 @@ LRESULT OnListNotify(NMHDR* hdr) {
             // Resolve the actual cell even when the native notification has no item index.
             LVHITTESTINFO hit{};
             hit.pt = ia->ptAction;
-            if (ListView_SubItemHitTest(g.list, &hit) >= 0) PlayRow(hit.iItem);
+            if (ListView_SubItemHitTest(g.list, &hit) >= 0) {
+                if (int group = HeaderGroupOfRow(hit.iItem); group >= 0 && !FoobarMode()) {
+                    RECT toggleBtn = GroupToggleRect(group);
+                    if (PtInRect(&toggleBtn, ia->ptAction)) {
+                        ToggleGroupCollapse(group);
+                        break;
+                    }
+                }
+                PlayRow(hit.iItem);
+            }
             break;
         }
         case NM_RETURN:

@@ -100,6 +100,86 @@ void TestIpod(const std::wstring& scratch) {
           }),
           L"the explicit mount override is included in detection");
 
+    // Rockbox detection, FAT32-safe folder sync, .m3u8 playlist, and .scrobbler.log import.
+    batch.Next(L"Rockbox detection, sync, playlist export, and scrobbler log");
+    const std::wstring rbRoot = scratch + L"\\rockbox";
+    CreateDirectoryW(rbRoot.c_str(), nullptr);
+    CreateDirectoryW((rbRoot + L"\\.rockbox").c_str(), nullptr);
+    Ready(WriteTestBytes(rbRoot + L"\\.rockbox\\rockbox-info.txt",
+                         "Target: ipodvideo\nVersion: 3.15\n"),
+          L"rockbox-info.txt is written");
+    Ready(WriteTestBytes(rbRoot + L"\\.scrobbler.log",
+                         "#AUDIOSCROBBLER/1.1\n"
+                         "#TZ/UTC\n"
+                         "#CLIENT/Rockbox ipodvideo 3.15\n"
+                         "Boards of Canada\tGeogaddi\tMusic Is Math\t2\t321\tL\t1700000100\n"
+                         "Boards of Canada\tGeogaddi\tReady Lets Go\t1\t59\tS\t1700000200\n"
+                         "malformed line\n"),
+          L".scrobbler.log is written");
+
+    const auto rbDevice = ipod::Inspect(rbRoot);
+    Check(rbDevice.has_value() && rbDevice->rockbox && !rbDevice->classic &&
+              rbDevice->rockboxVersion == "3.15" && rbDevice->model == "Rockbox (ipodvideo)" &&
+              rbDevice->hasScrobblerLog,
+          L"a pure Rockbox player is detected with its version, target, and scrobbler log");
+
+    Check(ipod::IsRockboxAudio("track.FLAC") && ipod::IsRockboxAudio("track.opus") &&
+              ipod::IsRockboxAudio("track.ogg") && !ipod::IsRockboxAudio("notes.txt"),
+          L"Rockbox audio extensions include FLAC, Opus, and Ogg");
+
+    ipod::SourceTrack rbTrack = Source(unsupported, "What: A/Track?...");
+    rbTrack.artist = "Artist: One";
+    rbTrack.album = "Album*Name.";
+    rbTrack.trackNo = 3;
+    ipod::SyncOptions rbOpts;
+    rbOpts.rockbox = true;
+    rbOpts.playlistName = "Road: Trip";
+    const ipod::SyncResult rbFirst = ipod::Sync({rbTrack}, rbRoot, rbOpts, {});
+    const std::wstring expectedDest =
+        rbRoot + L"\\Music\\Artist_ One\\Album_Name\\03 - What_ A_Track_.flac";
+    Check(rbFirst.rockbox && rbFirst.added == 1 && rbFirst.playlistWritten &&
+              std::filesystem::exists(expectedDest),
+          L"Rockbox sync copies FLAC to a FAT32-safe Music/ path and writes the playlist");
+
+    std::string m3u;
+    Ready(ReadFileBytes(rbRoot + L"\\Playlists\\Road_ Trip.m3u8", m3u), L"the .m3u8 playlist can be read");
+    Check(m3u.find("#EXTM3U\n") == 0 &&
+              m3u.find("/Music/Artist_ One/Album_Name/03 - What_ A_Track_.flac\n") != std::string::npos,
+          L"the .m3u8 playlist uses Rockbox forward-slash root paths");
+
+    const ipod::SyncResult rbAgain = ipod::Sync({rbTrack}, rbRoot, rbOpts, {});
+    Check(rbAgain.added == 0 && rbAgain.skippedExisting == 1 && rbAgain.playlistWritten,
+          L"a repeated Rockbox sync skips the existing file and still updates the playlist");
+
+    const auto scrobbles = ipod::ReadScrobblerLog(rbRoot);
+    Check(scrobbles.size() == 2 && scrobbles[0].artist == "Boards of Canada" &&
+              scrobbles[0].title == "Music Is Math" && !scrobbles[0].skipped &&
+              scrobbles[0].timestamp == 1700000100u && scrobbles[1].skipped,
+          L".scrobbler.log entries are parsed with plays, skips, and timestamps");
+    Check(ipod::ArchiveScrobblerLog(rbRoot) &&
+              !std::filesystem::exists(rbRoot + L"\\.scrobbler.log") &&
+              std::filesystem::exists(rbRoot + L"\\.scrobbler.log.imported"),
+          L"archiving .scrobbler.log renames it to .scrobbler.log.imported");
+    // Rockbox itself heads the log #TZ/UNKNOWN: its stamps are the player's local wall clock, so the play
+    // comes back as the UTC moment that reads 1700000100 on this computer's clock.
+    Ready(WriteTestBytes(rbRoot + L"\\.scrobbler.log",
+                         "#AUDIOSCROBBLER/1.1\r\n#TZ/UNKNOWN\r\n"
+                         "Boards of Canada\tGeogaddi\tMusic Is Math\t2\t321\tL\t1700000100\r\n"),
+          L"a local-time .scrobbler.log is written");
+    const auto localScrobbles = ipod::ReadScrobblerLog(rbRoot);
+    std::tm wall{};
+    const std::time_t localStamp = localScrobbles.empty() ? 0 : (std::time_t)localScrobbles[0].timestamp;
+    Check(localScrobbles.size() == 1 && localtime_s(&wall, &localStamp) == 0 && _mkgmtime(&wall) == 1700000100,
+          L".scrobbler.log stamps under #TZ/UNKNOWN are read as local time (%u)",
+          localScrobbles.empty() ? 0u : localScrobbles[0].timestamp);
+
+    // Dual-boot classic iPod + Rockbox.
+    CreateDirectoryW((root + L"\\.rockbox").c_str(), nullptr);
+    const auto dualBoot = ipod::Inspect(root);
+    Check(dualBoot.has_value() && dualBoot->classic && dualBoot->rockbox,
+          L"a dual-boot iPod reports both classic and Rockbox support");
+
+    std::filesystem::remove_all(rbRoot);
     std::filesystem::remove_all(root);
     DeleteFileW(file.c_str());
     DeleteFileW(protectedFile.c_str());

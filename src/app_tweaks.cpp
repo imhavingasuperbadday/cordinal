@@ -1,9 +1,11 @@
 // The Tweaks registry (app_tweaks.h) and the Preferences window built from it (File ▸ Preferences,
-// Ctrl+,): a page per area of the registry, in captioned groups, plus All settings; one search across
-// every page; and each page a scrolling sheet of its settings under headings, each with its help, its
-// default, its own control and a reset. A change applies at once and goes through the same menu command
-// the setting already has, so the window and the menus can never disagree about what a change does.
-// Pages also link to the windows that hold the rest of their area's settings.
+// Ctrl+,): two native trees, the pages on the left under their group captions with All settings and
+// Changed settings, and on the right every setting of the page or group chosen under its page and
+// heading, an on/off one as a check box and the rest as "Label : value", with the chosen one's help below.
+// One filter searches every page. A change applies at once and goes through the same menu command the
+// setting already has, so the window and the menus can never disagree about what a change does; Cancel
+// puts back what the window changed, Apply and OK keep it. Pages also list the windows and actions that
+// hold the rest of their area's settings.
 #include "app.h"
 #include "sort.h"
 #include <commdlg.h>
@@ -55,16 +57,18 @@ const wchar_t* const kSeekBarNames[] = {L"Progress bar", L"Waveform", L"Moodbar"
 const wchar_t* const kWaveShapeNames[] = {L"Upper half", L"Mirrored", L"Full height"};
 const wchar_t* const kSeekShowsNames[] = {L"Whole song", L"Live audio", L"Live audio with progress"};
 const wchar_t* const kMoodColorNames[] = {L"Theme", L"Vivid", L"Spectrum", L"Warm", L"Cool",
-                                          L"Colour-blind friendly", L"Single colour"};
+                                          L"Colour-blind friendly", L"Single colour", L"Black", L"White"};
 const wchar_t* const kMoodWaveColorNames[] = {L"Same as moodbar", L"Theme", L"Vivid", L"Spectrum", L"Warm", L"Cool",
-                                              L"Colour-blind friendly", L"Single colour"};
+                                              L"Colour-blind friendly", L"Single colour", L"Black", L"White"};
 const wchar_t* const kWaveColorNames[] = {L"Theme", L"Red", L"Orange", L"Yellow", L"Green", L"Teal",
-                                          L"Blue", L"Purple", L"Pink", L"Grey"};
+                                          L"Blue", L"Purple", L"Pink", L"Grey", L"Black", L"White"};
 const wchar_t* const kWaveRestNames[] = {L"Theme grey", L"Faded waveform colour"};
 const wchar_t* const kAlbumColourNames[] = {L"Off", L"Player background", L"Whole interface"};
 const wchar_t* const kAlbumStrengthNames[] = {L"Subtle", L"Normal", L"Strong", L"Bold"};
+const wchar_t* const kTrackFeelStrengthNames[] = {L"Subtle", L"Normal", L"Rich"};
 static_assert(std::size(kAlbumColourNames) == (size_t)AlbumColours::Interface + 1 &&
-              std::size(kAlbumStrengthNames) == kAlbumStrengths);
+              std::size(kAlbumStrengthNames) == kAlbumStrengths &&
+              std::size(kTrackFeelStrengthNames) == atmosphere::kStrengthChoices);
 static_assert(std::size(kSeekBarNames) == kSeekStyles + 1 && std::size(kMoodColorNames) == kMoodColorSchemes &&
               std::size(kMoodWaveColorNames) == kMoodColorSchemes + 1 &&
               std::size(kWaveColorNames) == kWaveColorChoices && std::size(kWaveRestNames) == kWaveRestChoices);
@@ -288,12 +292,6 @@ const Tweak kTweaks[] = {
      L"Song seeking still works.", TweakType::Bool, 0, 1, 0,
      [] { return (double)g.liveFountain; }, [](double v) { g.liveFountain = v != 0; }, 0,
      [] { WaveformTrackChanged(true); WaveformTick(); }},
-    {"view.list_wind", L"Window", L"ListWind", L"Wind behind the track list",
-     L"Soft ribbons drift across the right of the track list while music plays, curling, swelling and "
-     L"gusting with it. Bass makes them wide and slow, treble short and quick. Off while Windows "
-     L"animations are turned off.",
-     TweakType::Bool, 0, 1, 0, [] { return (double)g.listWind; }, [](double v) { g.listWind = v != 0; }, 0,
-     [] { ListWindChanged(); }},
     {"view.cover_fade", L"Window", L"CoverFade", L"Cover change",
      L"When the next song has a different cover, the cover crunches into a badly saved JPEG, all blocks and banding, and fades to an old black-and-white photograph (or a colour one), then the new cover opens out of the middle block by block. Songs from the same album keep their cover. Off while Windows animations are turned off.",
      TweakType::Choice, 0, 2, 0, [] { return (double)g.coverFade; },
@@ -304,6 +302,16 @@ const Tweak kTweaks[] = {
      L"Big, compact and side players keep their own sizes.", TweakType::Choice, 0, 5, 0,
      [] { return (double)g.bandWaveSize; }, [](double v) { g.bandWaveSize = (int)v; }, 0,
      [] { Layout(); WaveformTrackChanged(true); WaveformTick(); }, kBandWaveSizes},
+    {"view.side_vertical_wave", L"Window", L"SideVerticalWave", L"Vertical waveform in side column",
+     L"When the player is docked on the left or right, runs the waveform full height down the column instead of "
+     L"a horizontal bar with details below it.", TweakType::Bool, 0, 1, 0,
+     [] { return (double)g.sideVerticalWave; }, [](double v) { g.sideVerticalWave = v != 0; }, IDM_LAYOUT_SIDE_VERTICAL,
+     [] { Layout(); WaveformTrackChanged(true); WaveformTick(); if (g.hwnd) InvalidateRect(g.hwnd, nullptr, TRUE); }},
+    {"view.side_details", L"Window", L"SideDetails", L"Side column details",
+     L"Under a horizontal side-docked player, shows the audio format, mix info, chapters, or upcoming tracks "
+     L"(hidden when the Up next panel is already open).", TweakType::Bool, 0, 1, 1,
+     [] { return (double)g.sideDetails; }, [](double v) { g.sideDetails = v != 0; }, 0,
+     [] { Layout(); if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE); }},
     {"view.album_colors", L"Window", L"AlbumColors", L"Album colours",
      L"How much of the window takes the playing album's colour: none, the player's background and an open "
      L"album's panel, or the whole interface, its accent and selection too. Light and Dark only; text stays readable.",
@@ -316,6 +324,18 @@ const Tweak kTweaks[] = {
      L"is held back.", TweakType::Choice, 0, kAlbumStrengths - 1, 1, [] { return (double)AlbumColourConfig().strength; },
      [](double v) { AlbumColourConfig().strength = std::clamp((int)v, 0, kAlbumStrengths - 1); }, 0, ApplyTheme,
      kAlbumStrengthNames},
+    {"view.track_feel", L"Window", L"TrackFeel", L"Track feel",
+     L"Senses whether the playing track feels warm, cool, dark, bright, dreamy or electric from its sound and "
+     L"cover — shaping palette warmth, waveform glow, and depth-layered 2.5D circles pulsing with the beat "
+     L"behind the track list. Text stays readable; motion stops while Windows animations are off.",
+     TweakType::Bool, 0, 1, 0, [] { return (double)atmosphere::TrackFeelConfig().enabled; },
+     [](double v) { atmosphere::TrackFeelConfig().enabled = v != 0; }, 0, FeelPreferenceChanged},
+    {"view.track_feel_strength", L"Window", L"TrackFeelStrength", L"Track feel strength",
+     L"How strongly Track feel shows across the palette, waveform glow and 2.5D beat-pulsing circles.",
+     TweakType::Choice, 0, atmosphere::kStrengthChoices - 1, 1,
+     [] { return (double)atmosphere::TrackFeelConfig().strength; },
+     [](double v) { atmosphere::TrackFeelConfig().strength = std::clamp((int)v, 0, atmosphere::kStrengthChoices - 1); },
+     0, FeelPreferenceChanged, kTrackFeelStrengthNames},
     {"view.wave_color", L"Window", L"WaveColor", L"Waveform colour",
      L"The waveform's played colour, kept bright enough to read on the player. The moodbar's Theme, Vivid and "
      L"Single colour schemes turn from it too. Paused and warnings keep their own colours.",
@@ -331,7 +351,7 @@ const Tweak kTweaks[] = {
     {"view.mood_colors", L"Window", L"MoodColors", L"Moodbar colours",
      L"The moodbar's colours: turned from the waveform colour, the whole colour wheel, red for bass, green "
      L"for mids and blue for treble, warm or cool shades, blue to orange (easy to tell apart with colour "
-     L"blindness), or one colour that stands out more for treble.",
+     L"blindness), one colour that stands out more for treble, or monochrome black or white.",
      TweakType::Choice, 0, kMoodColorSchemes - 1, 0, [] { return (double)g.moodColors; },
      [](double v) { g.moodColors = (int)v; }, 0,
      [] { if (g.seek) InvalidateRect(g.seek, nullptr, FALSE); if (g.list) InvalidateRect(g.list, nullptr, FALSE); },
@@ -356,6 +376,16 @@ const Tweak kTweaks[] = {
      L"Draws the volume control as a classic rising wedge with a block handle instead of a flat bar.",
      TweakType::Bool, 0, 1, 0, [] { return (double)g.volumeWedge; }, [](double v) { g.volumeWedge = v != 0; }, 0,
      [] { if (g.volume) InvalidateRect(g.volume, nullptr, FALSE); }},
+    {"view.primary_play", L"Window", L"PrimaryPlay", L"Accent play button",
+     L"Highlights Play/Pause as a filled accent circle in the side column, compact, spotlight, and big views. "
+     L"Off keeps a flat button.", TweakType::Bool, 0, 1, 1,
+     [] { return (double)g.primaryPlay; }, [](double v) { g.primaryPlay = v != 0; }, 0,
+     [] { if (g.buttons[1]) InvalidateRect(g.buttons[1], nullptr, FALSE); }},
+    {"view.calm_mood", L"Window", L"CalmMood", L"Calm moodbar column",
+     L"Draws the Mood column as a slimmer softened ribbon that brightens on hover, selection, or playback. "
+     L"Off draws the classic full-height vivid stripe.", TweakType::Bool, 0, 1, 1,
+     [] { return (double)g.calmMood; }, [](double v) { g.calmMood = v != 0; }, 0,
+     [] { if (g.list) InvalidateRect(g.list, nullptr, FALSE); }},
     {"view.battery_status", L"Window", L"BatteryStatus", L"Battery levels in the status bar",
      L"Shows how much charge connected Bluetooth headphones and speakers have left, next to what's playing.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.batteryStatus; }, [](double v) { g.batteryStatus = v != 0; }, 0,
@@ -363,6 +393,23 @@ const Tweak kTweaks[] = {
     {"view.group_albums", L"Window", L"GroupAlbums", L"Group tracks by album",
      L"The track list shows a header with the cover above each album's tracks.", TweakType::Bool, 0, 1, 1,
      [] { return (double)g.groupAlbums; }, [](double v) { g.groupAlbums = v != 0; }, IDM_GROUP_ALBUMS},
+    {"view.title_spill", L"Window", L"TitleSpill", L"Spill long titles over empty columns",
+     L"Lets long titles run across blank adjacent text columns instead of clipping early.", TweakType::Bool, 0, 1, 1,
+     [] { return (double)g.titleSpill; }, [](double v) { g.titleSpill = v != 0; }, 0,
+     [] { if (g.list) InvalidateRect(g.list, nullptr, FALSE); }},
+    {"view.fav_gutter", L"Window", L"FavGutter", L"Favorite heart in row gutter",
+     L"Draws favorite hearts in column 0's indicator gutter so every title keeps a straight left edge. "
+     L"Off puts the heart inline before the title.", TweakType::Bool, 0, 1, 1,
+     [] { return (double)g.favGutter; }, [](double v) { g.favGutter = v != 0; }, 0,
+     [] { if (g.list) InvalidateRect(g.list, nullptr, FALSE); }},
+    {"view.mix_info", L"Window", L"MixInfo", L"Show MIX info for long tracks",
+     L"Marks tracks an hour or longer with a MIX badge in the track list, the side column details, and the status bar.",
+     TweakType::Bool, 0, 1, 1, [] { return (double)g.mixInfo; }, [](double v) { g.mixInfo = v != 0; }, 0,
+     [] {
+         UpdateStatus();
+         if (g.list) InvalidateRect(g.list, nullptr, FALSE);
+         if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
+     }},
     {"view.menus", L"Window", L"EssentialMenus", L"Menus",
      L"Essentials keeps the everyday commands in the menu bar. The rest stay in the command palette "
      L"(Ctrl+Shift+P) and keep their shortcuts.", TweakType::Choice, 0, 1, 0,
@@ -552,6 +599,12 @@ const Tweak kTweaks[] = {
      L"When off, an album folder that already has cover.jpg, folder.jpg or front.jpg keeps it.", TweakType::Bool, 0, 1,
      0, [] { return (double)online::Config().coverOverwrite; },
      [](double v) { online::Config().coverOverwrite = v != 0; }, 0, OnlineSettingsChanged},
+    {"online.auto_covers", L"Online", L"AutoCovers", L"Search for missing album covers automatically",
+     L"When a track plays without a cover, asks the enabled cover sources for its album's cover and saves it "
+     L"(or shows it in cordinal only when Save chosen covers is set to Embed). Albums with no cover found aren't "
+     L"searched again unless you add a cover.",
+     TweakType::Bool, 0, 1, 0, [] { return (double)online::Config().autoCovers; },
+     [](double v) { online::Config().autoCovers = v != 0; }, 0, [] { AutoCoverMaybe(); }},
     {"online.lyrics_lrclib", L"Online", L"LyricsLrcLib", L"Lyrics from LrcLib",
      L"Sends the song's artist, title, album and length to lrclib.net when it has no lyrics of its own.",
      TweakType::Bool, 0, 1, 0, [] { return (double)online::Config().lyrics[0]; },
@@ -569,6 +622,12 @@ const Tweak kTweaks[] = {
      L"Sends the album's title and artist to musicbrainz.org when you choose Tag album from MusicBrainz, then the ids of the few releases that match, to read their tracks.",
      TweakType::Bool, 0, 1, 0, [] { return (double)online::Config().albumTags; },
      [](double v) { online::Config().albumTags = v != 0; }, 0, OnlineSettingsChanged},
+    {"online.chapters", L"Online", L"ChaptersYouTube", L"Chapters from YouTube",
+     L"For a track 20 minutes or longer with no chapters of its own, sends the video id in its file name, or "
+     L"else its title, to youtube.com and reads the chapters from the video's description. They're kept in "
+     L"cordinal like pasted chapters; the file isn't changed.",
+     TweakType::Bool, 0, 1, 0, [] { return (double)online::Config().chapters; },
+     [](double v) { online::Config().chapters = v != 0; }, 0, [] { OnlineChaptersMaybe(); }},
     {"online.accurate_rip", L"Online", L"AccurateRip", L"Verify CD rips with AccurateRip",
      L"Sends a disc's AccurateRip ids and track count to accuraterip.com during CD ripping and offset calibration to verify ripped tracks against other pressings.",
      TweakType::Bool, 0, 1, 0, [] { return (double)online::Config().accurateRip; },
@@ -946,52 +1005,43 @@ const wchar_t* HeadingOf(int tweak) {
     return heading;
 }
 
-constexpr int kIdSearch = 100, kIdFilter = 101, kIdSheet = 102, kIdResetAll = 106, kIdPages = 107, kIdLink0 = 110,
-              kIdRow0 = 1000, kIdReset0 = 3000;
-static_assert(kIdRow0 + (int)std::size(kTweaks) <= kIdReset0);
+// The window's controls; the settings tree's items are the window's own, below.
+constexpr int kIdHelp = 99, kIdFilter = 100, kIdPageTree = 103, kIdTree = 104, kIdResetPage = 105, kIdResetAll = 106,
+              kIdOk = 108, kIdApply = 109;  // Cancel is IDCANCEL
+constexpr UINT kMsgRetext = WM_APP + 2;  // posted after a number is typed in place: show the item's text again
+constexpr LPARAM kGroupParam = 1000;     // a page-tree group's lParam: this plus its first page
+constexpr LPARAM kChangedParam = 2000;   // the page tree's Changed settings
 
-// One line of the sheet: a heading, or a setting with its label, help, control and reset.
-struct SheetRow {
-    int tweak = -1;                    // kTweaks index, or -1 for a heading
-    const wchar_t* heading = nullptr;
-    bool pageHeading = false;          // All settings: a page's name, above its own headings
-    int y = 0, h = 0;                  // in the sheet's content, before scrolling
-    int labelH = 0, helpH = 0;
-    std::wstring labelText, helpText;  // measured before the row has windows
-    HWND label = nullptr, help = nullptr, control = nullptr, unit = nullptr, reset = nullptr;
+// One item of the settings tree: a page or heading over others, a setting, or a page's link.
+enum class TreeKind : uint8_t { Node, Setting, Link };
+struct TreeItem {
+    TreeKind kind = TreeKind::Node;
+    int index = -1;                 // Setting: a kTweaks index; Link: page * kLinks + link; Node: its page, or -1
+    const wchar_t* name = nullptr;  // Node: the page's or heading's name
+    HTREEITEM item = nullptr;
+    std::wstring text;              // what the tree was last given, so a refresh only touches what changed
+    int state = -1;
 };
-enum StaticKind { kLabel, kHelp, kSubHeading, kPageHeading };
-// All settings is some 150 rows and 600 windows, which took half a second to make. Rows get their
-// windows in order, those in view at once and the rest a few per tick of this timer.
-constexpr UINT_PTR kFillTimer = 2;
-constexpr size_t kRowsPerTick = 6;
 
 struct PreferencesWindow {
-    HWND hwnd = nullptr, pages = nullptr, search = nullptr, filter = nullptr, sheet = nullptr, title = nullptr;
-    HWND about = nullptr, resetAll = nullptr, close = nullptr;
-    HWND links[kLinks] = {};
-    HFONT titleFont = nullptr;
-    HBRUSH currentBrush = nullptr;  // the focused setting's row
-    Rgb currentBrushColor = 0;
-    std::vector<SheetRow> rows;
-    int page = 0;           // kPages index
-    int current = -1;       // the kTweaks index focused or asked for
-    int scroll = 0, contentH = 0, wheel = 0;
-    size_t realized = 0;    // rows[0, realized) have their windows
-    int width = 0, controlW = 0, cx = 0, textW = 0;  // LayoutSheet's columns
-    std::vector<HWND> retired;  // a previous page's windows, hidden, destroyed a few per tick
-    bool filling = false;   // the controls are being filled in, so their notifications are not changes
-    bool sizing = false;    // LayoutSheet is showing the scroll bar and lays the sheet out itself
+    HWND hwnd = nullptr, pageTree = nullptr, tree = nullptr, filterLabel = nullptr, search = nullptr, help = nullptr;
+    HWND resetAll = nullptr, resetPage = nullptr, ok = nullptr, close = nullptr, apply = nullptr;
+    HIMAGELIST checks = nullptr;    // the settings tree's check boxes, drawn in the palette
+    Rgb checksFor[3] = {};          // the colours they were drawn in
+    HTREEITEM pageItems[std::size(kPages)] = {}, groupItems[std::size(kPages)] = {};  // by page; groups by first page
+    HTREEITEM changedItem = nullptr;
+    int first = 0, last = 0;        // the pages shown, as kPages indices; 0 is every page
+    bool changed = false;           // Changed settings: every page's settings that differ from their defaults
+    std::vector<TreeItem> items;
+    std::vector<std::pair<int, double>> before;  // what this window changed, oldest first, with its value before
+    bool filling = false;           // the trees are being filled in, so their notifications are not choices
+    bool editing = false;           // EditNumber is opening the tree's edit box
+    std::optional<double> typed;    // the number typed there, set once the box has gone
 } w;
 
 bool Searching() { return GetWindowTextLengthW(w.search) > 0; }
-bool ChangedOnly() { return SendMessageW(w.filter, CB_GETCURSEL, 0, 0) == 1; }
 
-void LayoutPreferences();
-
-bool LinkShown(const Link& link) {
-    return link.label && !Searching() && (link.command != IDM_RG_CANCEL || (g.rgRunning && !g.rgAuto));
-}
+void RefreshValues();
 
 bool LinkEnabled(int command) {
     const bool manual = g.rgRunning && !g.rgAuto;
@@ -1005,17 +1055,16 @@ bool LinkEnabled(int command) {
     }
 }
 
-void RefreshLinks() {
-    bool layout = false;
-    for (int i = 0; i < kLinks; ++i) {
-        const Link& link = kPages[w.page].links[i];
-        const bool visible = LinkShown(link);
-        layout |= ((GetWindowLongPtrW(w.links[i], GWL_STYLE) & WS_VISIBLE) != 0) != visible;
-        if (link.label) SetTextIfChanged(w.links[i], link.label);
-        ShowWindow(w.links[i], visible ? SW_SHOWNA : SW_HIDE);
-        EnableWindow(w.links[i], LinkEnabled(link.command));
+// A page's link runs its menu command: the ones that change settings shown here at once, so the window
+// shows the result, and the rest (windows, scans) after this message, as from the menu.
+void RunLink(int command) {
+    if (command == IDM_THEME_RESET_LIGHT || command == IDM_THEME_RESET_DARK || command == IDM_LAYOUT_BAR ||
+        command == IDM_LAYOUT_SAVE || command == IDM_LAYOUT_PRESET_BASE) {
+        SendMessageW(g.hwnd, WM_COMMAND, MAKEWPARAM(command, 0), 0);
+        RefreshValues();
+    } else {
+        PostMessageW(g.hwnd, WM_COMMAND, MAKEWPARAM(command, 0), 0);
     }
-    if (layout) LayoutPreferences();
 }
 
 // A typed value as it reads best: 16, 0.4, -2.5.
@@ -1026,503 +1075,6 @@ std::wstring NumberText(double value) {
     while (s.size() > 1 && s.back() == L'0') s.pop_back();
     if (!s.empty() && s.back() == L'.') s.pop_back();
     return s == L"-0" ? L"0" : s;
-}
-
-int RowOf(int tweak) {
-    for (size_t i = 0; i < w.rows.size(); ++i)
-        if (w.rows[i].tweak == tweak && tweak >= 0) return (int)i;
-    return -1;
-}
-
-int SheetHeight() {
-    RECT rc;
-    GetClientRect(w.sheet, &rc);
-    return rc.bottom;
-}
-
-// A row's windows at their places for the current scroll, by LayoutSheet's columns.
-template <class Place>
-void PlaceRow(const SheetRow& row, Place place) {
-    const int top = row.y - w.scroll, pad = S(12), cx = w.cx;
-    if (row.tweak < 0) {
-        place(row.label, pad, top + row.h - S(30), w.width - pad * 2, S(22));
-        return;
-    }
-    const Tweak& t = kTweaks[row.tweak];
-    place(row.label, pad, top + S(12), w.textW, row.labelH);
-    place(row.help, pad, top + S(12) + row.labelH + S(3), w.textW, row.helpH);
-    if (t.type == TweakType::Float) {
-        place(row.control, cx, top + S(12), S(90), S(26));
-        place(row.unit, cx + S(98), top + S(15), S(60), S(20));
-    } else {
-        place(row.control, cx, top + S(12), t.type == TweakType::Bool ? S(120) : w.controlW,
-              t.type == TweakType::Choice ? S(300) : S(26));
-    }
-    place(row.reset, cx, top + S(44), S(84), S(24));
-}
-
-void MakeRowWindows(size_t index);
-
-// Gives rows up to `upTo` their windows, in row order so the tab order stays the order on screen.
-void RealizeRows(size_t upTo) {
-    upTo = std::min(upTo, w.rows.size());
-    for (; w.realized < upTo; ++w.realized) {
-        MakeRowWindows(w.realized);
-        PlaceRow(w.rows[w.realized], [](HWND h, int x, int y, int cw, int ch) {
-            if (h) SetWindowPos(h, nullptr, x, y, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
-        });
-    }
-}
-
-// The rows in view at `scroll` and a little below, so a little scrolling never meets an empty row.
-size_t RowsInView(int scroll) {
-    const int bottom = scroll + std::max(SheetHeight(), S(200)) + S(200);
-    size_t n = 0;
-    while (n < w.rows.size() && w.rows[n].y < bottom) ++n;
-    return n;
-}
-
-// Makes the rows in view now and the rest a few per tick, and destroys a previous page's windows.
-void FillSheet() {
-    RealizeRows(RowsInView(w.scroll));
-    if (w.hwnd && (w.realized < w.rows.size() || !w.retired.empty())) SetTimer(w.hwnd, kFillTimer, 1, nullptr);
-}
-
-void FillSheetTick() {
-    for (size_t n = 0; n < kRowsPerTick * 5 && !w.retired.empty(); ++n) {
-        DestroyWindow(w.retired.back());
-        w.retired.pop_back();
-    }
-    RealizeRows(w.realized + kRowsPerTick);
-    if (w.realized >= w.rows.size() && w.retired.empty()) KillTimer(w.hwnd, kFillTimer);
-}
-
-// Heights and places for every row at the sheet's width, then the scroll range. Heights come from the
-// rows' texts, so rows without windows yet still take their room.
-void LayoutSheet() {
-    if (!w.sheet) return;
-    RECT rc;
-    GetClientRect(w.sheet, &rc);
-    // A sheet sure to overflow gets its scroll bar before the texts are measured, so they are measured
-    // once, at the width they keep, rather than again when the scroll range brings the bar in.
-    int least = 0;
-    for (const SheetRow& row : w.rows) least += row.tweak < 0 ? S(40) : S(80);
-    if (least > rc.bottom && !(GetWindowLongPtrW(w.sheet, GWL_STYLE) & WS_VSCROLL)) {
-        w.sizing = true;
-        ShowScrollBar(w.sheet, SB_VERT, TRUE);
-        w.sizing = false;
-        GetClientRect(w.sheet, &rc);
-    }
-    const int width = rc.right, pad = S(12), gap = S(20);
-    w.width = width;
-    w.controlW = std::clamp(width * 2 / 5, S(150), S(280));
-    w.cx = width - pad - w.controlW;
-    w.textW = std::max(S(120), w.cx - gap - pad);
-    // Measuring every help text takes some 30 ms and opening lays the sheet out several times, so heights
-    // are kept per setting (and with or without a search's page note) for one width and pair of fonts.
-    static struct {
-        int textW = -1, dpi = 0;
-        HFONT font = nullptr, bold = nullptr;
-        std::vector<std::pair<int, int>> heights;  // label, help; -1 when not measured
-    } cache;
-    if (cache.textW != w.textW || cache.dpi != (int)g.dpi || cache.font != g.font || cache.bold != g.fontBold) {
-        cache.textW = w.textW;
-        cache.dpi = (int)g.dpi;
-        cache.font = g.font;
-        cache.bold = g.fontBold;
-        cache.heights.assign(std::size(kTweaks) * 2, {-1, -1});
-    }
-    const bool searching = Searching();
-    HDC dc = GetDC(w.sheet);
-    int y = 0;
-    for (SheetRow& row : w.rows) {
-        row.y = y;
-        if (row.tweak < 0) {
-            row.h = row.pageHeading ? S(52) : S(40);
-        } else {
-            auto measure = [&](HFONT font, const std::wstring& s) {
-                RECT r{0, 0, w.textW, 0};
-                HGDIOBJ old = SelectObject(dc, font);
-                DrawTextW(dc, s.c_str(), -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-                SelectObject(dc, old);
-                return (int)r.bottom;
-            };
-            auto& known = cache.heights[row.tweak * 2 + searching];
-            if (known.first < 0) known = {measure(g.fontBold, row.labelText), measure(g.font, row.helpText)};
-            row.labelH = known.first;
-            row.helpH = known.second;
-            const int text = S(12) + row.labelH + S(3) + row.helpH + S(14);
-            const int controls = S(12) + S(26) + S(6) + S(24) + S(12);
-            row.h = std::max(text, controls);
-        }
-        y += row.h;
-    }
-    ReleaseDC(w.sheet, dc);
-    w.contentH = y;
-    w.scroll = std::clamp(w.scroll, 0, std::max(0, w.contentH - (int)rc.bottom));
-    HDWP dwp = BeginDeferWindowPos((int)w.realized * 5 + 1);
-    for (size_t i = 0; i < w.realized; ++i)
-        PlaceRow(w.rows[i], [&](HWND h, int x, int top, int cw, int ch) {
-            if (h && dwp) dwp = DeferWindowPos(dwp, h, nullptr, x, top, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
-        });
-    if (dwp) EndDeferWindowPos(dwp);
-    SCROLLINFO si{sizeof(si), SIF_RANGE | SIF_PAGE | SIF_POS, 0, std::max(0, w.contentH - 1), (UINT)rc.bottom, w.scroll};
-    SetScrollInfo(w.sheet, SB_VERT, &si, TRUE);
-    FillSheet();
-    InvalidateRect(w.sheet, nullptr, FALSE);
-}
-
-void ScrollSheetTo(int y) {
-    const int top = std::clamp(y, 0, std::max(0, w.contentH - SheetHeight()));
-    if (top == w.scroll) return;
-    RealizeRows(RowsInView(top));  // placed for the old scroll; the scroll below moves them with the rest
-    const int dy = w.scroll - top;
-    w.scroll = top;
-    ScrollWindowEx(w.sheet, 0, dy, nullptr, nullptr, nullptr, nullptr, SW_SCROLLCHILDREN | SW_INVALIDATE);
-    SetScrollPos(w.sheet, SB_VERT, w.scroll, TRUE);
-}
-
-// Brings a row wholly into view, with the heading above it when that fits too.
-void RevealRow(int index) {
-    if (index < 0 || index >= (int)w.rows.size()) return;
-    const SheetRow& row = w.rows[index];
-    int top = row.y;
-    if (index > 0 && w.rows[index - 1].tweak < 0) top = w.rows[index - 1].y;
-    const int height = SheetHeight();
-    if (top < w.scroll) ScrollSheetTo(top);
-    else if (row.y + row.h > w.scroll + height) ScrollSheetTo(std::min(top, row.y + row.h - height));
-}
-
-void RedrawRow(int tweak) {
-    int index = RowOf(tweak);
-    if (index < 0) return;
-    RECT rc;
-    GetClientRect(w.sheet, &rc);
-    RECT r{0, w.rows[index].y - w.scroll, rc.right, w.rows[index].y - w.scroll + w.rows[index].h};
-    RedrawWindow(w.sheet, &r, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
-}
-
-void SetCurrent(int tweak) {
-    if (tweak == w.current) return;
-    const int old = w.current;
-    w.current = tweak;
-    RedrawRow(old);
-    RedrawRow(tweak);
-    RevealRow(RowOf(tweak));
-}
-
-// The controls follow the values, which may have changed from the menus or the palette.
-void RefreshValues() {
-    if (!w.hwnd) return;
-    w.filling = true;
-    for (size_t i = 0; i < w.realized; ++i) {  // rows still to come read their values when they are made
-        const SheetRow& row = w.rows[i];
-        if (row.tweak < 0) continue;
-        const Tweak& t = kTweaks[row.tweak];
-        if (t.type == TweakType::Bool || t.type == TweakType::Color) InvalidateRect(row.control, nullptr, FALSE);
-        else if (t.type == TweakType::Choice) {
-            const int value = std::clamp((int)t.get(), 0, (int)t.max);
-            if (SendMessageW(row.control, CB_GETCURSEL, 0, 0) != value) SendMessageW(row.control, CB_SETCURSEL, value, 0);
-        } else if (GetFocus() != row.control) SetTextIfChanged(row.control, NumberText(t.get()));
-        const bool changed = TweakChanged(t);
-        if (((GetWindowLongPtrW(row.reset, GWL_STYLE) & WS_VISIBLE) != 0) != changed) {
-            if (!changed && GetFocus() == row.reset) SetFocus(row.control);
-            ShowWindow(row.reset, changed ? SW_SHOWNA : SW_HIDE);
-        }
-    }
-    w.filling = false;
-    // The bottom reset covers what the sheet shows: everything, this page, or the search results.
-    bool any = false;
-    for (const SheetRow& row : w.rows) any = any || (row.tweak >= 0 && TweakChanged(kTweaks[row.tweak]));
-    SetTextIfChanged(w.resetAll, Searching() ? L"&Reset these to defaults" : w.page ? L"&Reset page to defaults"
-                                                                                  : L"&Reset all to defaults");
-    EnableWindow(w.resetAll, any);
-    InvalidateRect(w.pages, nullptr, FALSE);  // the changed counts
-    if (!Searching()) {
-        std::wstring about = kPages[w.page].about;
-        if (kPages[w.page].prefix && !strcmp(kPages[w.page].prefix, "theme.")) {
-            std::wstring badLight = PaletteLegibility(CustomPalette(false));
-            std::wstring badDark = PaletteLegibility(CustomPalette(true));
-            if (!badLight.empty()) about = L"Contrast warning (Light): " + badLight + L".";
-            else if (!badDark.empty()) about = L"Contrast warning (Dark): " + badDark + L".";
-        } else if (kPages[w.page].prefix && !strcmp(kPages[w.page].prefix, "window.") && g.layout != g.defaultLayout) {
-            about = L"Layout edits apply to this session. Click Keep as default or Startup defaults to keep them next time.";
-        }
-        SetTextIfChanged(w.about, about);
-    }
-    RefreshLinks();
-}
-
-LRESULT CALLBACK WheelToSheet(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
-    // A closed choice list never takes the wheel: scrolling the page must not change settings on the way.
-    if (msg == WM_MOUSEWHEEL && !SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0)) return SendMessageW(w.sheet, msg, wp, lp);
-    if (msg == WM_NCDESTROY) RemoveWindowSubclass(h, WheelToSheet, 0);
-    return DefSubclassProc(h, msg, wp, lp);
-}
-
-// One row's windows, with the values as they are now.
-void MakeRowWindows(size_t i) {
-    auto make = [&](DWORD ex, const wchar_t* cls, const std::wstring& text, DWORD style, int id, HFONT font) {
-        HWND c = CreateWindowExW(ex, cls, text.c_str(), WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, w.sheet,
-                                 (HMENU)(INT_PTR)id, g.inst, nullptr);
-        SendMessageW(c, WM_SETFONT, (WPARAM)font, FALSE);
-        return c;
-    };
-    SheetRow& row = w.rows[i];
-    auto tag = [&](HWND h, StaticKind kind) { SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)(i * 4 + kind)); };
-    if (row.tweak < 0) {
-        row.label = make(0, WC_STATICW, row.labelText, SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 0,
-                         row.pageHeading ? w.titleFont : g.fontBold);
-        tag(row.label, row.pageHeading ? kPageHeading : kSubHeading);
-        return;
-    }
-    const Tweak& t = kTweaks[row.tweak];
-    row.label = make(0, WC_STATICW, row.labelText, SS_LEFT | SS_NOPREFIX, 0, g.fontBold);
-    tag(row.label, kLabel);
-    row.help = make(0, WC_STATICW, row.helpText, SS_LEFT | SS_NOPREFIX, 0, g.font);
-    tag(row.help, kHelp);
-    const int id = kIdRow0 + row.tweak;
-    if (t.type == TweakType::Bool) {
-        // An owner-drawn switch named for its setting, so a screen reader says what it turns on.
-        row.control = make(0, WC_BUTTONW, t.label, BS_OWNERDRAW | BS_NOTIFY | WS_TABSTOP, id, g.font);
-    } else if (t.type == TweakType::Color) {
-        row.control = make(0, WC_BUTTONW, t.label, BS_OWNERDRAW | BS_NOTIFY | WS_TABSTOP, id, g.font);
-    } else if (t.type == TweakType::Choice) {
-        row.control = make(0, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, id, g.font);
-        for (int c = 0; c <= (int)t.max; ++c)
-            SendMessageW(row.control, CB_ADDSTRING, 0, (LPARAM)(t.choices ? t.choices[c] : kOffOn[c]));
-        SendMessageW(row.control, CB_SETCURSEL, (WPARAM)std::clamp((int)t.get(), 0, (int)t.max), 0);
-        SetWindowTheme(row.control, g.dark ? L"DarkMode_CFD" : L"Explorer", nullptr);
-        SetWindowSubclass(row.control, WheelToSheet, 0, 0);
-    } else {
-        row.control = make(WS_EX_CLIENTEDGE, WC_EDITW, NumberText(t.get()), ES_AUTOHSCROLL | WS_TABSTOP, id, g.font);
-        SetWindowTheme(row.control, g.dark ? L"DarkMode_CFD" : L"Explorer", nullptr);
-        row.unit = make(0, WC_STATICW, t.unit ? t.unit : L"", SS_LEFT | SS_NOPREFIX, 0, g.font);
-        tag(row.unit, kHelp);
-    }
-    row.reset = make(0, WC_BUTTONW, L"Reset", BS_PUSHBUTTON | BS_NOTIFY | WS_TABSTOP, kIdReset0 + row.tweak, g.font);
-    ApplyControlTheme(row.reset, g.dark);
-    ShowWindow(row.reset, TweakChanged(t) ? SW_SHOWNA : SW_HIDE);
-}
-
-// The texts a row shows, known before it has windows so LayoutSheet can measure it.
-void SetRowTexts(SheetRow& row, bool searching) {
-    if (row.tweak < 0) {
-        row.labelText = row.heading;
-        return;
-    }
-    const Tweak& t = kTweaks[row.tweak];
-    row.labelText = t.label;
-    row.helpText = std::wstring(t.help) + L" Default: " +
-                   (t.type == TweakType::Float ? NumberText(t.def) + (t.unit ? std::wstring(L" ") + t.unit : L"")
-                                               : TweakText(t, t.def)) + L".";
-    if (searching) row.helpText += std::wstring(L" (") + kPages[PageOf(t)].name + L")";
-}
-
-// Hides the rows' windows at once and leaves destroying them to FillSheetTick: a full page's
-// windows took a tenth of a second to destroy. Their ids go, so a new row's id finds the new window.
-void RetireRows() {
-    HWND focus = GetFocus();
-    HDWP dwp = BeginDeferWindowPos((int)w.realized * 5 + 1);
-    for (size_t i = 0; i < w.realized; ++i) {
-        const SheetRow& row = w.rows[i];
-        for (HWND h : {row.label, row.help, row.control, row.unit, row.reset}) {
-            if (!h) continue;
-            if (h == focus) SetFocus(w.pages);
-            SetWindowLongPtrW(h, GWLP_ID, 0);
-            if (dwp)
-                dwp = DeferWindowPos(dwp, h, nullptr, 0, 0, 0, 0,
-                                     SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
-                                         SWP_NOREDRAW);
-            else
-                ShowWindow(h, SW_HIDE);
-            w.retired.push_back(h);
-        }
-    }
-    if (dwp) EndDeferWindowPos(dwp);
-    w.realized = 0;
-}
-
-void Rebuild(int keep) {
-    std::wstring query = WindowText(w.search);
-    const bool changedOnly = ChangedOnly();
-    // A search covers every page, so the page list says so.
-    if (!query.empty() && w.page != 0) {
-        w.page = 0;
-        SendMessageW(w.pages, LB_SETCURSEL, 0, 0);
-    }
-    auto wanted = [&](int i) { return TweakShown(kTweaks[i]) && (!changedOnly || TweakChanged(kTweaks[i])); };
-    std::vector<int> picks;
-    if (!query.empty()) {
-        std::vector<std::wstring> texts;
-        for (const Tweak& t : kTweaks)
-            texts.push_back(std::wstring(t.label) + L" " + kPages[PageOf(t)].name + L" " + KeyText(t) + L" " + t.help);
-        for (int i : RankMatches(texts, query))
-            if (wanted(i)) picks.push_back(i);
-    } else {
-        for (int i = 0; i < (int)std::size(kTweaks); ++i)
-            if (wanted(i) && OnPage(kTweaks[i], w.page)) picks.push_back(i);
-        // All settings reads as every page in turn, each under its name.
-        SortObjects(picks.begin(), picks.end(), [](int a, int b) { return PageOf(kTweaks[a]) < PageOf(kTweaks[b]); });
-    }
-    std::vector<SheetRow> rows;
-    int lastPage = -1;
-    const wchar_t* lastHeading = nullptr;
-    for (int i : picks) {
-        if (query.empty()) {
-            const int page = PageOf(kTweaks[i]);
-            if (w.page == 0 && page != lastPage) {
-                rows.push_back({-1, kPages[page].name, true});
-                lastHeading = nullptr;
-            }
-            lastPage = page;
-            const wchar_t* heading = HeadingOf(i);
-            if (heading && heading != lastHeading) rows.push_back({-1, heading});
-            lastHeading = heading;
-        }
-        SheetRow row;
-        row.tweak = i;
-        rows.push_back(row);
-    }
-    for (SheetRow& row : rows) SetRowTexts(row, !query.empty());
-    SetWindowRedraw(w.sheet, FALSE);
-    RetireRows();
-    w.rows = std::move(rows);
-    w.scroll = 0;
-    w.current = RowOf(keep) >= 0 ? keep : -1;
-    SetTextIfChanged(w.title, !query.empty() ? std::wstring(L"Search") : std::wstring(kPages[w.page].name));
-    const int found = (int)picks.size();
-    SetTextIfChanged(w.about, !query.empty() ? (found == 1 ? std::wstring(L"1 setting matches, from every page.")
-                                                           : std::to_wstring(found) + L" settings match, from every page.")
-                                             : std::wstring(kPages[w.page].about));
-    // Redraw comes back before the layout: the sheet moves when a page has links, and a window
-    // moved with redraw off leaves its old place unpainted, showing the last page's text.
-    SetWindowRedraw(w.sheet, TRUE);
-    LayoutPreferences();
-    RevealRow(RowOf(w.current));
-    RedrawWindow(w.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
-    RefreshValues();
-}
-
-void CommitNumber(int tweak) {
-    int index = RowOf(tweak);
-    if (index < 0 || kTweaks[tweak].type != TweakType::Float) return;
-    HWND edit = w.rows[index].control;
-    std::wstring text = WindowText(edit);
-    wchar_t* end = nullptr;
-    double v = wcstod(text.c_str(), &end);
-    if (end != text.c_str()) SetTweak(kTweaks[tweak], v);
-    SetWindowTextW(edit, NumberText(kTweaks[tweak].get()).c_str());  // a value out of range shows where it was clamped to
-    RefreshValues();
-}
-
-void LayoutPreferences() {
-    if (!w.hwnd) return;
-    RECT rc;
-    GetClientRect(w.hwnd, &rc);
-    const int pad = S(16), navW = S(188), buttonH = S(28), bottom = rc.bottom - pad - buttonH;
-    MoveWindow(w.pages, pad, pad, navW, std::max((int)rc.bottom - pad * 2, S(80)), TRUE);
-    const int x = pad + navW + S(22), width = rc.right - x - pad, filterW = S(170);
-    int y = pad;
-    MoveWindow(w.search, x, y, width - filterW - S(8), S(26), TRUE);
-    MoveWindow(w.filter, x + width - filterW, y, filterW, S(200), TRUE);
-    y += S(42);
-    MoveWindow(w.title, x, y, width, S(30), TRUE);
-    y += S(32);
-    MoveWindow(w.about, x, y, width, S(20), TRUE);
-    y += S(30);
-    int linkCount = 0;
-    for (const Link& link : kPages[w.page].links) linkCount += LinkShown(link);
-    const int linkW = std::min(S(190), (width - S(8) * std::max(0, linkCount - 1)) / std::max(1, linkCount));
-    for (int i = 0, lx = x; i < kLinks; ++i) {
-        if (!LinkShown(kPages[w.page].links[i])) continue;
-        MoveWindow(w.links[i], lx, y, linkW, buttonH, TRUE);
-        lx += linkW + S(8);
-    }
-    if (linkCount) y += buttonH + S(10);
-    // The sheet reaches a row's padding left of the title, so labels line up under it.
-    MoveWindow(w.sheet, x - S(12), y, width + S(12), std::max(bottom - S(12) - y, S(80)), TRUE);
-    MoveWindow(w.resetAll, x, bottom, S(190), buttonH, TRUE);
-    MoveWindow(w.close, rc.right - pad - S(90), bottom, S(90), buttonH, TRUE);
-    LayoutSheet();
-}
-
-void DrawPage(const DRAWITEMSTRUCT* di) {
-    if (di->itemID == (UINT)-1) return;
-    const Page& page = kPages[di->itemID];
-    const bool selected = di->itemState & ODS_SELECTED;
-    RECT r = di->rcItem;
-    SetBkMode(di->hDC, TRANSPARENT);
-    if (page.group) {  // the group's caption, above its first page
-        RECT caption = r;
-        caption.bottom = r.top + S(30);
-        FillSolid(di->hDC, caption, Ref(P().surface));
-        caption.left += S(12);
-        caption.bottom -= S(5);
-        HGDIOBJ old = SelectObject(di->hDC, g.fontBold);
-        SetTextColor(di->hDC, Ref(P().sub));
-        DrawTextW(di->hDC, page.group, -1, &caption, DT_SINGLELINE | DT_BOTTOM | DT_NOPREFIX);
-        SelectObject(di->hDC, old);
-        r.top += S(30);
-    }
-    FillSolid(di->hDC, r, Ref(selected ? P().select : P().surface));
-    if (selected) FillSolid(di->hDC, {r.left, r.top + S(7), r.left + S(3), r.bottom - S(7)}, Ref(P().accent));
-    HGDIOBJ old = SelectObject(di->hDC, selected ? g.fontBold : g.font);
-    r.left += S(14);
-    r.right -= S(10);
-    int changed = 0;
-    for (const Tweak& t : kTweaks) changed += TweakShown(t) && OnPage(t, (int)di->itemID) && TweakChanged(t);
-    if (changed) {  // how many settings here differ from their defaults
-        SetTextColor(di->hDC, Ref(selected ? P().selectText : P().sub));
-        std::wstring count = std::to_wstring(changed);
-        DrawTextW(di->hDC, count.c_str(), -1, &r, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
-    }
-    SetTextColor(di->hDC, Ref(selected ? P().selectText : P().text));
-    DrawTextW(di->hDC, page.name, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-    SelectObject(di->hDC, old);
-}
-
-// An on/off setting as a switch: the track lit in the accent when on, with the knob at that end.
-void DrawSwitch(const DRAWITEMSTRUCT* di) {
-    const int tweak = (int)di->CtlID - kIdRow0;
-    if (tweak < 0 || tweak >= (int)std::size(kTweaks)) return;
-    const bool on = kTweaks[tweak].get() != 0, enabled = !(di->itemState & ODS_DISABLED);
-    RECT r = di->rcItem;
-    FillSolid(di->hDC, r, Ref(tweak == w.current ? P().hover : P().surface));
-    const int trackH = S(20), trackW = S(38), top = r.top + (r.bottom - r.top - trackH) / 2;
-    RECT track{r.left + S(2), top, r.left + S(2) + trackW, top + trackH};
-    const Rgb fill = on && enabled ? P().accent : P().border;
-    HBRUSH brush = CreateSolidBrush(Ref(fill));
-    HPEN pen = CreatePen(PS_SOLID, 1, Ref(fill));
-    HGDIOBJ oldBrush = SelectObject(di->hDC, brush), oldPen = SelectObject(di->hDC, pen);
-    RoundRect(di->hDC, track.left, track.top, track.right, track.bottom, trackH, trackH);
-    const int knob = trackH - S(6), kx = on ? track.right - S(3) - knob : track.left + S(3);
-    HBRUSH knobBrush = CreateSolidBrush(Ref(on && enabled ? TextOn(P().accent) : P().text));
-    HPEN knobPen = CreatePen(PS_SOLID, 1, Ref(on && enabled ? TextOn(P().accent) : P().text));
-    SelectObject(di->hDC, knobBrush);
-    SelectObject(di->hDC, knobPen);
-    Ellipse(di->hDC, kx, track.top + S(3), kx + knob, track.top + S(3) + knob);
-    if ((di->itemState & ODS_FOCUS) && !(di->itemState & ODS_NOFOCUSRECT)) {
-        HPEN ring = CreatePen(PS_SOLID, std::max(1, S(2)), Ref(P().accent));
-        SelectObject(di->hDC, ring);
-        SelectObject(di->hDC, GetStockObject(HOLLOW_BRUSH));
-        RoundRect(di->hDC, track.left - S(2), track.top - S(2), track.right + S(2), track.bottom + S(2), trackH + S(4),
-                  trackH + S(4));
-        SelectObject(di->hDC, knobPen);
-        DeleteObject(ring);
-    }
-    SelectObject(di->hDC, oldBrush);
-    SelectObject(di->hDC, oldPen);
-    DeleteObject(brush);
-    DeleteObject(pen);
-    DeleteObject(knobBrush);
-    DeleteObject(knobPen);
-    RECT text{track.right + S(10), r.top, r.right, r.bottom};
-    SetBkMode(di->hDC, TRANSPARENT);
-    SetTextColor(di->hDC, Ref(enabled ? P().text : P().faint));
-    HGDIOBJ oldFont = SelectObject(di->hDC, g.font);
-    DrawTextW(di->hDC, on ? L"On" : L"Off", -1, &text, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-    SelectObject(di->hDC, oldFont);
 }
 
 Rgb DefaultColorForTweak(const Tweak& t) {
@@ -1539,198 +1091,742 @@ Rgb DefaultColorForTweak(const Tweak& t) {
     return base.playing;
 }
 
-void DrawColorButton(DRAWITEMSTRUCT* di, const Tweak& t) {
-    const RECT r = di->rcItem;
-    const bool current = t.get() >= 0;
-    const Rgb shown = current ? (Rgb)t.get() : DefaultColorForTweak(t);
-    FillSolid(di->hDC, r, Ref(P().surface2));
-    HPEN border = CreatePen(PS_SOLID, 1, Ref((di->itemState & ODS_FOCUS) ? P().accent : P().border));
-    HGDIOBJ oldPen = SelectObject(di->hDC, border);
-    HGDIOBJ oldBrush = SelectObject(di->hDC, GetStockObject(HOLLOW_BRUSH));
-    Rectangle(di->hDC, r.left, r.top, r.right, r.bottom);
-    const int sw = std::max(S(18), (int)(r.bottom - r.top) - S(8));
-    RECT swatch{r.left + S(5), r.top + (r.bottom - r.top - sw) / 2, r.left + S(5) + sw,
-                r.top + (r.bottom - r.top - sw) / 2 + sw};
-    FillSolid(di->hDC, swatch, Ref(shown));
-    Rectangle(di->hDC, swatch.left, swatch.top, swatch.right, swatch.bottom);
-    SelectObject(di->hDC, oldBrush);
-    SelectObject(di->hDC, oldPen);
-    DeleteObject(border);
-    wchar_t label[32];
-    if (current) swprintf_s(label, L"#%06X", (unsigned)shown);
-    else swprintf_s(label, L"Default (#%06X)", (unsigned)shown);
-    RECT text{swatch.right + S(8), r.top, r.right - S(6), r.bottom};
-    SetBkMode(di->hDC, TRANSPARENT);
-    SetTextColor(di->hDC, Ref(P().text));
-    HGDIOBJ oldFont = SelectObject(di->hDC, g.font);
-    DrawTextW(di->hDC, label, -1, &text, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-    SelectObject(di->hDC, oldFont);
+// The colour dialog for a colour setting, opening on its colour now; false when it is cancelled.
+bool PickColor(const Tweak& t, double& picked) {
+    static COLORREF custom[16]{};
+    const Rgb current = t.get() >= 0 ? (Rgb)t.get() : DefaultColorForTweak(t);
+    CHOOSECOLORW cc{sizeof(cc), w.hwnd, nullptr, Ref(current), custom, CC_RGBINIT | CC_FULLOPEN, 0, nullptr, nullptr};
+    if (!ChooseColorW(&cc)) return false;
+    picked = (double)(((Rgb)GetRValue(cc.rgbResult) << 16) | ((Rgb)GetGValue(cc.rgbResult) << 8) |
+                      (Rgb)GetBValue(cc.rgbResult));
+    return true;
 }
 
-// The sheet's own paint: row backgrounds, the focused row's accent, the rules between rows and a
-// note when nothing is shown. Labels, help and headings are static controls on top.
-void PaintSheet(HDC dc, const RECT& rc) {
-    FillSolid(dc, rc, Ref(P().surface));
-    const int pad = S(12);
-    for (size_t i = 0; i < w.rows.size(); ++i) {
-        const SheetRow& row = w.rows[i];
-        const int top = row.y - w.scroll;
-        if (top >= rc.bottom || top + row.h <= 0) continue;
-        if (row.tweak < 0) {  // a rule under the heading's words
-            FillSolid(dc, {pad, top + row.h - S(6), rc.right - pad, top + row.h - S(6) + std::max(1, S(1))},
-                      Ref(P().border));
-            continue;
-        }
-        if (row.tweak == w.current) {
-            FillSolid(dc, {0, top, rc.right, top + row.h}, Ref(P().hover));
-            FillSolid(dc, {0, top + S(8), S(3), top + row.h - S(8)}, Ref(P().accent));
-        }
-        if (i + 1 < w.rows.size() && w.rows[i + 1].tweak >= 0)
-            FillSolid(dc, {pad, top + row.h - 1, rc.right - pad, top + row.h}, Ref(P().border));
+// The window is a dozen controls whatever it shows: the settings are items of one tree, where a sheet of
+// their own controls made some 700 windows, took two seconds to fill and held four times the memory.
+// Cancel, Escape and the close box put back what this window changed since it opened or since Apply.
+
+constexpr const wchar_t* kChangedAbout = L"Every setting that differs from its default, under its page.";
+
+bool Listed(int page) { return w.first == 0 ? page > 0 : page >= w.first && page <= w.last; }
+
+// The last page of the group that starts at `first`.
+int GroupEnd(int first) {
+    int last = first;
+    while (last + 1 < (int)std::size(kPages) && !kPages[last + 1].group) ++last;
+    return last;
+}
+
+// A label as plain text, without its '&' mnemonic, and the other way for a menu item.
+std::wstring PlainLabel(const wchar_t* label) {
+    std::wstring s;
+    for (const wchar_t* p = label; *p; ++p) {
+        if (*p == L'&' && !*++p) break;
+        s += *p;
     }
-    if (w.rows.empty()) {
-        RECT r{pad, S(12), rc.right - pad, S(60)};
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, Ref(P().sub));
+    return s;
+}
+std::wstring MenuLabel(const wchar_t* text) {
+    std::wstring s;
+    for (const wchar_t* p = text; *p; ++p) s += *p == L'&' ? std::wstring(L"&&") : std::wstring(1, *p);
+    return s;
+}
+
+const Link& LinkOf(const TreeItem& item) { return kPages[item.index / kLinks].links[item.index % kLinks]; }
+
+std::wstring ValueText(const Tweak& t) {
+    const double v = t.get();
+    if (t.type == TweakType::Float) return NumberText(v) + (t.unit ? std::wstring(L" ") + t.unit : L"");
+    if (t.type == TweakType::Color) {
+        wchar_t text[32];
+        const Rgb shown = v >= 0 ? (Rgb)std::clamp((int)std::lround(v), 0, 0xFFFFFF) : DefaultColorForTweak(t);
+        swprintf_s(text, v >= 0 ? L"#%06X" : L"Default (#%06X)", (unsigned)shown);
+        return text;
+    }
+    return TweakText(t, v);
+}
+
+std::wstring ItemText(const TreeItem& item) {
+    if (item.kind == TreeKind::Node) return item.name;
+    if (item.kind == TreeKind::Link) return PlainLabel(LinkOf(item).label);
+    const Tweak& t = kTweaks[item.index];
+    return t.type == TweakType::Bool ? std::wstring(t.label) : std::wstring(t.label) + L" : " + ValueText(t);
+}
+
+// The check box (1 off, 2 on, 0 none), plus 4 for bold, a setting changed from its default, and 8 for a
+// link that can't run now, which custom draw shows faint.
+int ItemState(const TreeItem& item) {
+    if (item.kind == TreeKind::Link) return LinkEnabled(LinkOf(item).command) ? 0 : 8;
+    if (item.kind != TreeKind::Setting) return 0;
+    const Tweak& t = kTweaks[item.index];
+    return (t.type == TweakType::Bool ? (t.get() != 0 ? 2 : 1) : 0) | (TweakChanged(t) ? 4 : 0);
+}
+
+void ShowItem(TreeItem& item) {
+    std::wstring text = ItemText(item);
+    const int state = ItemState(item);
+    if (text == item.text && state == item.state) return;
+    TVITEMW it{};
+    it.mask = TVIF_HANDLE | TVIF_TEXT | TVIF_STATE;
+    it.hItem = item.item;
+    it.pszText = text.data();
+    it.stateMask = TVIS_STATEIMAGEMASK | TVIS_BOLD;
+    it.state = INDEXTOSTATEIMAGEMASK(state & 3) | (state & 4 ? TVIS_BOLD : 0);
+    TreeView_SetItem(w.tree, &it);
+    if ((state ^ item.state) & 8) {
+        RECT r;
+        if (TreeView_GetItemRect(w.tree, item.item, &r, FALSE)) InvalidateRect(w.tree, &r, FALSE);
+    }
+    item.text = std::move(text);
+    item.state = state;
+}
+
+HTREEITEM InsertItem(HTREEITEM parent, TreeKind kind, int index, const wchar_t* name = nullptr) {
+    TreeItem item{kind, index, name};
+    item.text = ItemText(item);
+    item.state = ItemState(item);
+    TVINSERTSTRUCTW ins{};
+    ins.hParent = parent;
+    ins.hInsertAfter = TVI_LAST;
+    ins.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_STATE;
+    ins.item.pszText = item.text.data();
+    ins.item.lParam = (LPARAM)w.items.size();
+    ins.item.stateMask = TVIS_STATEIMAGEMASK | TVIS_BOLD;
+    ins.item.state = INDEXTOSTATEIMAGEMASK(item.state & 3) | (item.state & 4 ? TVIS_BOLD : 0);
+    item.item = TreeView_InsertItem(w.tree, &ins);
+    w.items.push_back(std::move(item));
+    return w.items.back().item;
+}
+
+// The w.items index of a settings-tree item, or -1.
+int ItemIndex(HTREEITEM item) {
+    if (!item) return -1;
+    TVITEMW it{};
+    it.mask = TVIF_HANDLE | TVIF_PARAM;
+    it.hItem = item;
+    if (!TreeView_GetItem(w.tree, &it) || it.lParam < 0 || (size_t)it.lParam >= w.items.size()) return -1;
+    return (int)it.lParam;
+}
+int SelectedItem() { return ItemIndex(TreeView_GetSelection(w.tree)); }
+int SelectedTweak() {
+    const int i = SelectedItem();
+    return i >= 0 && w.items[i].kind == TreeKind::Setting ? w.items[i].index : -1;
+}
+
+// The check boxes in the palette, as the state images: none, off, on. GDI leaves the alpha byte clear,
+// which the image list would take for see-through, so every pixel is made opaque afterwards.
+HIMAGELIST MakeChecks() {
+    const int box = std::max(11, S(13)), cw = box + S(5), ch = box + S(3);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = cw * 3;
+    bi.bmiHeader.biHeight = -ch;  // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        if (dc) DeleteDC(dc);
+        return nullptr;
+    }
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    FillSolid(dc, {0, 0, cw * 3, ch}, Ref(P().surface2));
+    const int round = std::max(3, S(4));
+    for (int i = 1; i <= 2; ++i) {
+        const bool on = i == 2;
+        const int x = i * cw + S(1), y = (ch - box) / 2;
+        HBRUSH brush = CreateSolidBrush(Ref(on ? P().accent : P().surface2));
+        HPEN pen = CreatePen(PS_SOLID, 1, Ref(on ? P().accent : P().sub));
+        HGDIOBJ oldBrush = SelectObject(dc, brush), oldPen = SelectObject(dc, pen);
+        RoundRect(dc, x, y, x + box, y + box, round, round);
+        if (on) {
+            HPEN tick = CreatePen(PS_SOLID, std::max(1, S(2)), Ref(TextOn(P().accent)));
+            SelectObject(dc, tick);
+            const POINT mark[3] = {{x + box * 5 / 22, y + box * 11 / 22}, {x + box * 9 / 22, y + box * 15 / 22},
+                                   {x + box * 17 / 22, y + box * 7 / 22}};
+            Polyline(dc, mark, 3);
+            SelectObject(dc, pen);
+            DeleteObject(tick);
+        }
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(brush);
+        DeleteObject(pen);
+    }
+    GdiFlush();
+    for (uint32_t *p = (uint32_t*)bits, *end = p + (size_t)cw * 3 * ch; p < end; ++p) *p |= 0xFF000000u;
+    SelectObject(dc, oldBmp);
+    DeleteDC(dc);
+    HIMAGELIST list = ImageList_Create(cw, ch, ILC_COLOR32, 3, 0);
+    if (list && ImageList_Add(list, bmp, nullptr) < 0) {
+        ImageList_Destroy(list);
+        list = nullptr;
+    }
+    DeleteObject(bmp);
+    return list;
+}
+
+// The trees take the palette's colours, again whenever they change (the Theme page edits them here).
+void ThemeTrees() {
+    const Rgb colors[3] = {P().surface2, P().accent, P().text};
+    if (w.checks && std::equal(colors, colors + 3, w.checksFor)) return;
+    const bool first = !w.checks;
+    std::copy(colors, colors + 3, w.checksFor);
+    for (HWND tree : {w.pageTree, w.tree}) {
+        ApplyControlTheme(tree, g.dark);
+        TreeView_SetBkColor(tree, Ref(P().surface2));
+        TreeView_SetTextColor(tree, TextColor());
+    }
+    HIMAGELIST old = w.checks;
+    w.checks = MakeChecks();
+    TreeView_SetImageList(w.tree, w.checks, TVSIL_STATE);
+    if (old) ImageList_Destroy(old);
+    if (!first) {  // a theme chosen while the window is open: the rest of it follows too
+        for (HWND c : {w.resetAll, w.resetPage, w.ok, w.close, w.apply}) ApplyControlTheme(c, g.dark);
+        SetWindowTheme(w.search, g.dark ? L"DarkMode_CFD" : L"Explorer", nullptr);
+        ApplyWindowTheme(w.hwnd, P());
+        RedrawWindow(w.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+    } else {
+        InvalidateRect(w.tree, nullptr, TRUE);
+    }
+}
+
+constexpr const wchar_t* kHelpHint =
+    L" Double-click a setting or press Enter to change it, Delete to reset it, and Ctrl+Enter for OK.";
+
+std::wstring SettingHelp(const Tweak& t) {
+    return std::wstring(t.help) + L" Default: " +
+           (t.type == TweakType::Float ? NumberText(t.def) + (t.unit ? std::wstring(L" ") + t.unit : L"")
+                                       : TweakText(t, t.def)) + L".";
+}
+
+int TextHeight(HDC dc, const std::wstring& text, int width) {
+    RECT r{0, 0, width, 0};
+    DrawTextW(dc, text.c_str(), -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    return (int)r.bottom;
+}
+
+// The room the help under the tree takes at `width`: the tallest of every setting's help and every page's
+// line, so the tree keeps its size as the choice moves, or `now` when that is taller still (a contrast
+// warning). Measuring them all takes a few milliseconds, so the tallest is kept for one width and font.
+int HelpRoom(int width, const std::wstring& now) {
+    static struct {
+        int width = -1;
+        HFONT font = nullptr;
+        int height = 0;
+    } known;
+    HDC dc = GetDC(w.hwnd);
+    HGDIOBJ old = SelectObject(dc, g.font);
+    if (known.width != width || known.font != g.font) {
+        known = {width, g.font, 0};
+        for (const Tweak& t : kTweaks)
+            if (TweakShown(t)) known.height = std::max(known.height, TextHeight(dc, SettingHelp(t), width));
+        for (const Page& page : kPages)
+            known.height = std::max(known.height, TextHeight(dc, page.about + std::wstring(kHelpHint), width));
+        known.height = std::max(known.height, TextHeight(dc, kChangedAbout + std::wstring(kHelpHint), width));
+    }
+    const int height = std::max(known.height, TextHeight(dc, now, width));
+    SelectObject(dc, old);
+    ReleaseDC(w.hwnd, dc);
+    return height;
+}
+
+void LayoutPreferences();
+
+// The line under the settings: the chosen setting's help and default, or what the chosen page holds.
+void ShowHelp() {
+    const int index = SelectedItem();
+    std::wstring text;
+    if (w.items.empty()) {
+        text = Searching()  ? L"No setting matches the filter."
+               : w.changed ? L"No setting differs from its default."
+                           : L"These settings have windows of their own.";
+    } else if (index >= 0 && w.items[index].kind == TreeKind::Setting) {
+        const Tweak& t = kTweaks[w.items[index].index];
+        text = SettingHelp(t);
+        if (!strncmp(t.key, "theme.", 6)) {
+            const std::wstring light = PaletteLegibility(CustomPalette(false)), dark = PaletteLegibility(CustomPalette(true));
+            if (!light.empty()) text += L" Contrast warning (Light): " + light + L".";
+            else if (!dark.empty()) text += L" Contrast warning (Dark): " + dark + L".";
+        } else if (!strncmp(t.key, "window.", 7) && g.layout != g.defaultLayout) {
+            text += L" Layout edits apply to this session. Keep as default or Startup defaults keeps them.";
+        }
+    } else if (index < 0 && w.changed && !Searching()) {
+        text = std::wstring(kChangedAbout) + kHelpHint;
+    } else {
+        // The page of the chosen heading or link, else the pages chosen: one, every one (0), or a group (-1).
+        int page = Searching() ? 0 : w.first == w.last ? w.first : -1;
+        if (index >= 0)
+            page = w.items[index].kind == TreeKind::Link ? w.items[index].index / kLinks : w.items[index].index;
+        if (page >= 0) {
+            text = kPages[page].about;
+        } else {  // a group: the pages it holds
+            for (int p = w.first; p <= w.last; ++p)
+                text += (p == w.first ? L"" : p == w.last ? L" and " : L", ") + std::wstring(kPages[p].name);
+            text += L".";
+        }
+        if (index < 0) text += kHelpHint;
+    }
+    SetTextIfChanged(w.help, text);
+    RECT room;
+    GetClientRect(w.help, &room);
+    if (HDC dc = GetDC(w.help)) {  // an extra the room wasn't measured for makes room for itself
         HGDIOBJ old = SelectObject(dc, g.font);
-        DrawTextW(dc, Searching() ? L"No setting matches the search." : ChangedOnly() ? L"Nothing has been changed here."
-                                                                                        : L"These settings have windows of their own.",
-                  -1, &r, DT_WORDBREAK | DT_NOPREFIX);
+        const bool over = TextHeight(dc, text, room.right) > room.bottom;
         SelectObject(dc, old);
+        ReleaseDC(w.help, dc);
+        if (over) LayoutPreferences();
     }
 }
 
-LRESULT CALLBACK SheetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+// A button that turns off while it has the keyboard would leave the window with none.
+void EnableButton(HWND button, bool enabled) {
+    if (!enabled && GetFocus() == button) SetFocus(w.tree);
+    EnableWindow(button, enabled);
+}
+
+void RefreshValues() {
+    if (!w.hwnd || !w.tree) return;
+    ThemeTrees();
+    // A value put back by hand, here or from a menu, leaves Cancel nothing to undo and Apply nothing to keep.
+    std::erase_if(w.before, [](const std::pair<int, double>& b) { return kTweaks[b.first].get() == b.second; });
+    w.filling = true;
+    bool here = false;
+    for (TreeItem& item : w.items) {
+        ShowItem(item);
+        here = here || (item.kind == TreeKind::Setting && TweakChanged(kTweaks[item.index]));
+    }
+    // The page tree shows in bold where settings differ from their defaults.
+    int changed[std::size(kPages)] = {};
+    for (const Tweak& t : kTweaks) changed[PageOf(t)] += TweakShown(t) && TweakChanged(t);
+    auto bold = [](HTREEITEM item, bool on) {
+        if (item && ((TreeView_GetItemState(w.pageTree, item, TVIS_BOLD) & TVIS_BOLD) != 0) != on)
+            TreeView_SetItemState(w.pageTree, item, on ? TVIS_BOLD : 0, TVIS_BOLD);
+    };
+    int total = 0, group = 0;
+    for (int page = (int)std::size(kPages) - 1; page >= 1; --page) {  // backwards: a group's first page ends it
+        total += changed[page];
+        group += changed[page];
+        bold(w.pageItems[page], changed[page] > 0);
+        if (kPages[page].group) {
+            bold(w.groupItems[page], group > 0);
+            group = 0;
+        }
+    }
+    bold(w.pageItems[0], total > 0);
+    bold(w.changedItem, total > 0);
+    w.filling = false;
+    EnableButton(w.resetAll, total > 0);
+    EnableButton(w.resetPage, here);
+    EnableButton(w.apply, !w.before.empty());
+    ShowHelp();
+}
+
+// Every change goes through here, so Cancel knows the value it had before this window first changed it.
+void Change(int tweak, double value) {
+    const bool known = std::any_of(w.before.begin(), w.before.end(), [&](const auto& b) { return b.first == tweak; });
+    if (!known) w.before.push_back({tweak, kTweaks[tweak].get()});
+    SetTweak(kTweaks[tweak], value);
+    if (w.hwnd) RefreshValues();  // SetTweak refreshes only on a change
+}
+
+// Cancel: what this window changed goes back, latest first.
+void Revert() {
+    const auto before = std::move(w.before);
+    w.before.clear();
+    for (auto it = before.rbegin(); it != before.rend(); ++it) SetTweak(kTweaks[it->first], it->second);
+}
+
+// Reset all covers every setting, Reset page those the tree lists.
+void ResetSettings(bool all) {
+    std::vector<int> targets;
+    if (all) {
+        for (int i = 0; i < (int)std::size(kTweaks); ++i)
+            if (TweakShown(kTweaks[i]) && TweakChanged(kTweaks[i])) targets.push_back(i);
+    } else {
+        for (const TreeItem& item : w.items)
+            if (item.kind == TreeKind::Setting && TweakChanged(kTweaks[item.index])) targets.push_back(item.index);
+    }
+    for (int i : targets) Change(i, kTweaks[i].def);
+    const int count = (int)targets.size();
+    ShowMessage(count == 1 ? L"Reset 1 setting to its default."
+                           : L"Reset " + std::to_wstring(count) + L" settings to their defaults.");
+}
+
+POINT ItemPoint(HTREEITEM item) {
+    RECT r{};
+    TreeView_GetItemRect(w.tree, item, &r, TRUE);
+    POINT p{r.left, r.bottom};
+    ClientToScreen(w.tree, &p);
+    return p;
+}
+
+void ItemMenu(int index, POINT at);
+
+// A number typed in place: the item shows the number alone while its edit box is open.
+void EditNumber(int index) {
+    TreeItem& item = w.items[index];
+    TVITEMW it{};
+    std::wstring number = NumberText(kTweaks[item.index].get());
+    it.mask = TVIF_HANDLE | TVIF_TEXT;
+    it.hItem = item.item;
+    it.pszText = number.data();
+    TreeView_SetItem(w.tree, &it);
+    item.text = number;
+    SetFocus(w.tree);
+    w.editing = true;
+    HWND edit = TreeView_EditLabel(w.tree, item.item);
+    w.editing = false;
+    if (edit) {
+        SendMessageW(edit, EM_LIMITTEXT, 24, 0);
+    } else {
+        item.text.clear();
+        ShowItem(item);
+    }
+}
+
+// Double-click, Enter or F2: an on/off setting flips, a choice opens its list, a number is typed in place,
+// a colour opens the colour dialog, and a link runs.
+void Activate(int index) {
+    if (index < 0) return;
+    const TreeItem item = w.items[index];
+    if (item.kind == TreeKind::Link) {
+        if (LinkEnabled(LinkOf(item).command)) RunLink(LinkOf(item).command);
+        return;
+    }
+    if (item.kind != TreeKind::Setting) return;
+    const Tweak& t = kTweaks[item.index];
+    if (t.type == TweakType::Bool) {
+        Change(item.index, t.get() == 0);
+    } else if (t.type == TweakType::Float) {
+        EditNumber(index);
+    } else if (t.type == TweakType::Color) {
+        if (double picked; PickColor(t, picked)) Change(item.index, picked);
+    } else {
+        ItemMenu(index, ItemPoint(item.item));
+    }
+}
+
+// A setting's menu: a choice's (or on/off's) values with the current one ticked, or the way to change it,
+// then Reset to default. A link's is Open.
+void ItemMenu(int index, POINT at) {
+    if (index < 0 || w.items[index].kind == TreeKind::Node) return;
+    const TreeItem item = w.items[index];
+    constexpr int kChange = 1000, kReset = 1001;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    if (item.kind == TreeKind::Link) {
+        AppendMenuW(menu, MF_STRING | (LinkEnabled(LinkOf(item).command) ? 0 : MF_GRAYED), kChange, L"&Open");
+    } else {
+        const Tweak& t = kTweaks[item.index];
+        if (t.type == TweakType::Bool || t.type == TweakType::Choice) {
+            for (int c = 0; c <= (int)t.max; ++c)
+                AppendMenuW(menu, MF_STRING, c + 1, MenuLabel(t.choices ? t.choices[c] : kOffOn[c]).c_str());
+            CheckMenuRadioItem(menu, 1, (UINT)t.max + 1, (UINT)std::clamp((int)t.get(), 0, (int)t.max) + 1, MF_BYCOMMAND);
+        } else {
+            AppendMenuW(menu, MF_STRING, kChange, t.type == TweakType::Float ? L"&Edit value" : L"&Choose colour...");
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | (TweakChanged(t) ? 0 : MF_GRAYED), kReset, L"&Reset to default");
+    }
+    const int command = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, 0,
+                                            w.hwnd, nullptr);
+    DestroyMenu(menu);
+    if (!w.hwnd || command <= 0) return;
+    if (command == kChange) {
+        if (item.kind == TreeKind::Link) Activate(index);
+        else if (kTweaks[item.index].type == TweakType::Float) {
+            EditNumber(index);
+        } else if (double picked; PickColor(kTweaks[item.index], picked)) {
+            Change(item.index, picked);
+        }
+    } else if (command == kReset) {
+        Change(item.index, kTweaks[item.index].def);
+    } else {
+        Change(item.index, command - 1);
+    }
+}
+
+// The settings of the pages chosen, or with a filter every matching one: each page under its name (one page
+// alone needs none), its settings under their headings, and its links last. Changed settings lists only the
+// settings that differ from their defaults (filtered too, when there is a filter) and no links; one reset
+// there stays listed until the view is chosen again, so the tree doesn't shift under the keyboard.
+void Rebuild(int keep) {
+    const std::wstring query = WindowText(w.search);
+    auto wanted = [](int i) { return TweakShown(kTweaks[i]) && (!w.changed || TweakChanged(kTweaks[i])); };
+    std::vector<int> picks;
+    if (!query.empty()) {
+        std::vector<std::wstring> texts;
+        for (const Tweak& t : kTweaks)
+            texts.push_back(std::wstring(t.label) + L" " + kPages[PageOf(t)].name + L" " + KeyText(t) + L" " + t.help);
+        for (int i : RankMatches(texts, query))
+            if (wanted(i)) picks.push_back(i);
+    } else {
+        for (int i = 0; i < (int)std::size(kTweaks); ++i)
+            if (wanted(i) && Listed(PageOf(kTweaks[i]))) picks.push_back(i);
+    }
+    // Each page in turn: in their order, or filtered, the page of the best match first and each page's settings
+    // best first (RankMatches' order), so Down from the filter reaches the best match.
+    std::vector<int> pages, order(std::size(kPages), INT_MAX);
+    for (int page = 1; page < (int)std::size(kPages) && query.empty(); ++page) order[page] = (int)pages.size(), pages.push_back(page);
+    for (int i : picks)
+        if (const int page = PageOf(kTweaks[i]); !query.empty() && page > 0 && order[page] == INT_MAX)
+            order[page] = (int)pages.size(), pages.push_back(page);
+    std::stable_sort(picks.begin(), picks.end(),
+                     [&](int a, int b) { return order[PageOf(kTweaks[a])] < order[PageOf(kTweaks[b])]; });
+    w.filling = true;
+    SetWindowRedraw(w.tree, FALSE);
+    TreeView_DeleteAllItems(w.tree);
+    w.items.clear();
+    const bool onePage = query.empty() && w.first > 0 && w.first == w.last;
+    const bool links = query.empty() && !w.changed;
+    HTREEITEM select = nullptr;
+    size_t at = 0;
+    for (int page : pages) {
+        const size_t from = at;
+        while (at < picks.size() && PageOf(kTweaks[picks[at]]) == page) ++at;
+        if (!links ? from == at : !Listed(page)) continue;
+        int linked = 0;
+        for (const Link& link : kPages[page].links) linked += links && link.label;
+        if (from == at && !linked) continue;
+        const HTREEITEM pageNode = onePage ? TVI_ROOT : InsertItem(TVI_ROOT, TreeKind::Node, page, kPages[page].name);
+        HTREEITEM under = pageNode;
+        const wchar_t* lastHeading = nullptr;
+        for (size_t n = from; n < at; ++n) {
+            const int i = picks[n];
+            if (query.empty()) {
+                const wchar_t* heading = HeadingOf(i);
+                if (heading && heading != lastHeading) under = InsertItem(pageNode, TreeKind::Node, page, heading);
+                lastHeading = heading;
+            }
+            const HTREEITEM item = InsertItem(under, TreeKind::Setting, i);
+            if (i == keep) select = item;
+        }
+        for (int l = 0; l < kLinks && links; ++l)
+            if (kPages[page].links[l].label) InsertItem(pageNode, TreeKind::Link, page * kLinks + l);
+    }
+    for (const TreeItem& item : w.items)
+        if (item.kind == TreeKind::Node) TreeView_Expand(w.tree, item.item, TVE_EXPAND);
+    SetWindowRedraw(w.tree, TRUE);
+    if (select) TreeView_SelectItem(w.tree, select);
+    if (!w.items.empty()) TreeView_EnsureVisible(w.tree, select ? select : w.items[0].item);
+    w.filling = false;
+    InvalidateRect(w.tree, nullptr, TRUE);
+    const wchar_t* name = w.changed                         ? L"Changed settings"
+                          : !query.empty() || w.first == 0 ? kPages[0].name
+                          : w.first == w.last              ? kPages[w.first].name
+                                                           : kPages[w.first].group;
+    SetTextIfChanged(w.hwnd, std::wstring(L"Preferences: ") + name);
+    RefreshValues();
+}
+
+void SelectPage(HTREEITEM item) {
+    w.filling = true;
+    TreeView_SelectItem(w.pageTree, item);
+    w.filling = false;
+}
+
+void FillPages() {
+    auto insert = [](HTREEITEM parent, const wchar_t* text, LPARAM param) {
+        TVINSERTSTRUCTW ins{};
+        ins.hParent = parent;
+        ins.hInsertAfter = TVI_LAST;
+        ins.item.mask = TVIF_TEXT | TVIF_PARAM;
+        ins.item.pszText = const_cast<wchar_t*>(text);
+        ins.item.lParam = param;
+        return TreeView_InsertItem(w.pageTree, &ins);
+    };
+    HTREEITEM group = TVI_ROOT;
+    for (int page = 1; page < (int)std::size(kPages); ++page) {
+        if (kPages[page].group) group = w.groupItems[page] = insert(TVI_ROOT, kPages[page].group, kGroupParam + page);
+        w.pageItems[page] = insert(group, kPages[page].name, page);
+    }
+    w.pageItems[0] = insert(TVI_ROOT, kPages[0].name, 0);  // All settings, last, as the tree's widest view
+    w.changedItem = insert(TVI_ROOT, L"Changed settings", kChangedParam);
+    for (HTREEITEM item : w.groupItems)
+        if (item) TreeView_Expand(w.pageTree, item, TVE_EXPAND);
+}
+
+void LayoutPreferences() {
+    if (!w.hwnd || !w.tree) return;
+    RECT rc;
+    GetClientRect(w.hwnd, &rc);
+    const int pad = S(8), gap = S(6), buttonW = S(84), buttonH = S(26), fieldH = S(24);
+    const int navW = std::clamp((int)rc.right / 4, S(170), S(230)), by = rc.bottom - pad - buttonH;
+    MoveWindow(w.pageTree, pad, pad, navW, std::max(S(60), (int)rc.bottom - 2 * pad), TRUE);
+    const int x = pad + navW + pad, width = std::max(S(120), (int)rc.right - x - pad);
+    HDC dc = GetDC(w.hwnd);
+    HGDIOBJ old = SelectObject(dc, g.font);
+    SIZE label{};
+    GetTextExtentPoint32W(dc, L"Filter:", 7, &label);
+    TEXTMETRICW tm{};
+    GetTextMetricsW(dc, &tm);
+    SelectObject(dc, old);
+    ReleaseDC(w.hwnd, dc);
+    const int labelW = (int)label.cx + S(2);
+    MoveWindow(w.filterLabel, x, pad + (fieldH - (int)tm.tmHeight) / 2, labelW, tm.tmHeight, TRUE);
+    MoveWindow(w.search, x + labelW + gap, pad, width - labelW - gap, fieldH, TRUE);
+    // At most eight lines of help, so a large font still leaves the tree room.
+    const int helpH = std::min(HelpRoom(width, WindowText(w.help)), (int)tm.tmHeight * 8);
+    const int helpY = by - pad - helpH, treeY = pad + fieldH + pad;
+    MoveWindow(w.tree, x, treeY, width, std::max(S(60), helpY - gap - treeY), TRUE);
+    MoveWindow(w.help, x, helpY, width, helpH, TRUE);
+    MoveWindow(w.resetAll, x, by, buttonW, buttonH, TRUE);
+    MoveWindow(w.resetPage, x + buttonW + gap, by, buttonW, buttonH, TRUE);
+    int bx = rc.right - pad - buttonW;
+    for (HWND button : {w.apply, w.close, w.ok}) {
+        MoveWindow(button, bx, by, buttonW, buttonH, TRUE);
+        bx -= buttonW + gap;
+    }
+}
+
+void OpenOn(const Tweak* wanted) {
+    int keep = SelectedTweak();
+    if (wanted) {  // on the setting's own page, with no filter hiding it
+        keep = (int)(wanted - kTweaks);
+        w.filling = true;
+        SetWindowTextW(w.search, L"");
+        w.filling = false;
+        w.first = w.last = PageOf(*wanted);
+        w.changed = false;
+        SelectPage(w.pageItems[w.first]);
+    }
+    Rebuild(keep);
+    ShowWindow(w.hwnd, SW_SHOW);
+    SetForegroundWindow(w.hwnd);
+    SetFocus(wanted && SelectedTweak() == keep ? w.tree : w.pageTree);
+}
+
+// From the filter (Down or Enter) or the page tree (Enter) to the settings, on the first matching setting
+// rather than its page when none is chosen yet.
+// (The choice is made before the tree has the keys: taking them, a tree with none chooses its first row.)
+void EnterTree() {
+    if (!TreeView_GetSelection(w.tree))
+        for (const TreeItem& item : w.items)
+            if (item.kind == TreeKind::Setting) {
+                TreeView_SelectItem(w.tree, item.item);
+                TreeView_EnsureVisible(w.tree, item.item);
+                break;
+            }
+    SetFocus(w.tree);
+}
+
+// The filter's own keys: Down goes to the settings, and Escape clears a filter before it can cancel the
+// window, as on Linux. The edit box doesn't ask for Escape, so it says it wants it while there is text.
+// (The text's length is asked only for those keys: asking sends this window a message of its own.)
+LRESULT CALLBACK FilterKeys(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
     switch (msg) {
-        case WM_ERASEBKGND:
-            return 1;
-        case WM_PAINT: {
-            PAINTSTRUCT ps;
-            HDC dc = BeginPaint(h, &ps);
-            RECT rc;
-            GetClientRect(h, &rc);
-            HDC mem = CreateCompatibleDC(dc);
-            HBITMAP bmp = CreateCompatibleBitmap(dc, std::max(1L, rc.right), std::max(1L, rc.bottom));
-            HGDIOBJ old = SelectObject(mem, bmp);
-            PaintSheet(mem, rc);
-            BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
-                   ps.rcPaint.bottom - ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
-            SelectObject(mem, old);
-            DeleteObject(bmp);
-            DeleteDC(mem);
-            EndPaint(h, &ps);
-            return 0;
+        case WM_GETDLGCODE: {
+            const MSG* m = reinterpret_cast<const MSG*>(lp);
+            const LRESULT code = DefSubclassProc(h, msg, wp, lp);
+            const bool escape = m && m->message == WM_KEYDOWN && m->wParam == VK_ESCAPE;
+            return escape && GetWindowTextLengthW(h) > 0 ? code | DLGC_WANTALLKEYS : code;
         }
-        case WM_SIZE:
-            if (w.hwnd && !w.sizing) LayoutSheet();
-            return 0;
-        case WM_MOUSEWHEEL: {
-            w.wheel += GET_WHEEL_DELTA_WPARAM(wp);
-            const int step = w.wheel * S(60) / WHEEL_DELTA;
-            if (step) {
-                w.wheel -= step * WHEEL_DELTA / S(60);
-                ScrollSheetTo(w.scroll - step);
-            }
-            return 0;
-        }
-        case WM_VSCROLL: {
-            SCROLLINFO si{sizeof(si), SIF_ALL};
-            GetScrollInfo(h, SB_VERT, &si);
-            int y = w.scroll;
-            switch (LOWORD(wp)) {
-                case SB_LINEUP: y -= S(24); break;
-                case SB_LINEDOWN: y += S(24); break;
-                case SB_PAGEUP: y -= (int)si.nPage; break;
-                case SB_PAGEDOWN: y += (int)si.nPage; break;
-                case SB_TOP: y = 0; break;
-                case SB_BOTTOM: y = w.contentH; break;
-                case SB_THUMBTRACK:
-                case SB_THUMBPOSITION: y = si.nTrackPos; break;
-            }
-            ScrollSheetTo(y);
-            return 0;
-        }
-        case WM_LBUTTONDOWN: {  // a click on a row's words focuses its control
-            const int y = GET_Y_LPARAM(lp) + w.scroll;
-            for (const SheetRow& row : w.rows)
-                if (row.tweak >= 0 && row.control && y >= row.y && y < row.y + row.h) SetFocus(row.control);
-            return 0;
-        }
-        case WM_CTLCOLORSTATIC: {
-            HDC dc = (HDC)wp;
-            const LONG_PTR tag = GetWindowLongPtrW((HWND)lp, GWLP_USERDATA);
-            const size_t index = (size_t)tag / 4;
-            const int kind = (int)(tag % 4);
-            const bool current = index < w.rows.size() && w.rows[index].tweak >= 0 && w.rows[index].tweak == w.current;
-            SetTextColor(dc, Ref(kind == kHelp || kind == kSubHeading ? P().sub : P().text));
-            SetBkColor(dc, Ref(current ? P().hover : P().surface));
-            if (!current) return (LRESULT)g.surfaceBrush;
-            if (!w.currentBrush || w.currentBrushColor != P().hover) {
-                if (w.currentBrush) DeleteObject(w.currentBrush);
-                w.currentBrush = CreateSolidBrush(Ref(P().hover));
-                w.currentBrushColor = P().hover;
-            }
-            return (LRESULT)w.currentBrush;
-        }
-        case WM_CTLCOLORBTN:  // the Reset buttons' corners
-            return (LRESULT)g.surfaceBrush;
-        case WM_CTLCOLOREDIT:
-        case WM_CTLCOLORLISTBOX:
-            return FieldControlColor((HDC)wp);
-        case WM_DRAWITEM: {
-            DRAWITEMSTRUCT* di = reinterpret_cast<DRAWITEMSTRUCT*>(lp);
-            int id = (int)di->CtlID;
-            if (id >= kIdRow0 && id < kIdRow0 + (int)std::size(kTweaks) &&
-                kTweaks[id - kIdRow0].type == TweakType::Color)
-                DrawColorButton(di, kTweaks[id - kIdRow0]);
-            else
-                DrawSwitch(di);
-            return TRUE;
-        }
-        case WM_COMMAND: {
-            const int id = LOWORD(wp), code = HIWORD(wp);
-            if (id >= kIdReset0 && id < kIdReset0 + (int)std::size(kTweaks)) {
-                const int tweak = id - kIdReset0;
-                if (code == BN_SETFOCUS) SetCurrent(tweak);
-                if (code == BN_CLICKED) {
-                    if (int index = RowOf(tweak); index >= 0) SetFocus(w.rows[index].control);
-                    SetTweak(kTweaks[tweak], kTweaks[tweak].def);
-                    RefreshValues();
-                }
-                return 0;
-            }
-            if (id < kIdRow0 || id >= kIdRow0 + (int)std::size(kTweaks)) return 0;
-            const int tweak = id - kIdRow0;
-            const Tweak& t = kTweaks[tweak];
-            if (code == BN_SETFOCUS || code == CBN_SETFOCUS || code == EN_SETFOCUS) {
-                SetCurrent(tweak);
-            } else if (t.type == TweakType::Bool && (code == BN_CLICKED || code == BN_DOUBLECLICKED)) {
-                SetTweak(t, t.get() == 0);
-                RefreshValues();
-            } else if (t.type == TweakType::Color && (code == BN_CLICKED || code == BN_DOUBLECLICKED)) {
-                static COLORREF custom[16]{};
-                Rgb cur = t.get() >= 0 ? (Rgb)t.get() : DefaultColorForTweak(t);
-                CHOOSECOLORW cc{sizeof(cc), w.hwnd, nullptr, Ref(cur), custom, CC_RGBINIT | CC_FULLOPEN, 0, nullptr, nullptr};
-                if (ChooseColorW(&cc)) {
-                    Rgb picked = ((Rgb)GetRValue(cc.rgbResult) << 16) | ((Rgb)GetGValue(cc.rgbResult) << 8) |
-                                 (Rgb)GetBValue(cc.rgbResult);
-                    SetTweak(t, (double)picked);
-                    RefreshValues();
-                }
-            } else if (t.type == TweakType::Choice && code == CBN_SELCHANGE && !w.filling) {
-                SetTweak(t, (double)SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0));
-                RefreshValues();
-            } else if (t.type == TweakType::Float && code == EN_KILLFOCUS && !w.filling) {
-                CommitNumber(tweak);
-            }
-            return 0;
-        }
+        case WM_KEYDOWN:
+            if (wp == VK_DOWN) return EnterTree(), 0;
+            if (wp == VK_ESCAPE && GetWindowTextLengthW(h) > 0) return SetWindowTextW(h, L""), 0;
+            break;
+        case WM_CHAR:
+            if (wp == 0x1B) return 0;  // the Escape above, which the edit box would beep at
+            break;
         case WM_NCDESTROY:
-            if (w.currentBrush) DeleteObject(w.currentBrush);
-            w.currentBrush = nullptr;
+            RemoveWindowSubclass(h, FilterKeys, 0);
             break;
     }
-    return DefWindowProcW(h, msg, wp, lp);
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
+LRESULT OnNotify(const NMHDR* hdr, LPARAM lp) {
+    if (hdr->hwndFrom == w.pageTree) {
+        if (hdr->code == TVN_SELCHANGEDW && !w.filling) {
+            const LPARAM param = reinterpret_cast<const NMTREEVIEWW*>(lp)->itemNew.lParam;
+            w.changed = param == kChangedParam;
+            if (w.changed) {
+                w.first = w.last = 0;
+            } else if (param >= kGroupParam) {
+                w.first = (int)(param - kGroupParam);
+                w.last = GroupEnd(w.first);
+            } else {
+                w.first = w.last = (int)param;
+            }
+            w.filling = true;  // choosing a page ends the filter
+            SetWindowTextW(w.search, L"");
+            w.filling = false;
+            Rebuild(SelectedTweak());
+        }
+        return 0;
+    }
+    if (hdr->hwndFrom != w.tree) return 0;
+    switch (hdr->code) {
+        case TVN_SELCHANGEDW:
+            if (!w.filling) ShowHelp();
+            return 0;
+        case NM_CLICK: {  // a click on a check box flips it; the tree has no check boxes of its own
+            const DWORD pos = GetMessagePos();
+            TVHITTESTINFO hit{{GET_X_LPARAM(pos), GET_Y_LPARAM(pos)}};
+            ScreenToClient(w.tree, &hit.pt);
+            const int index = ItemIndex(TreeView_HitTest(w.tree, &hit));
+            if (index < 0 || !(hit.flags & TVHT_ONITEMSTATEICON) || w.items[index].kind != TreeKind::Setting)
+                return 0;
+            TreeView_SelectItem(w.tree, w.items[index].item);
+            Activate(index);
+            return TRUE;
+        }
+        case NM_DBLCLK: {
+            const DWORD pos = GetMessagePos();
+            TVHITTESTINFO hit{{GET_X_LPARAM(pos), GET_Y_LPARAM(pos)}};
+            ScreenToClient(w.tree, &hit.pt);
+            const int index = ItemIndex(TreeView_HitTest(w.tree, &hit));
+            if (index < 0 || !(hit.flags & TVHT_ONITEM) || w.items[index].kind == TreeKind::Node) return 0;
+            Activate(index);
+            return TRUE;
+        }
+        case TVN_KEYDOWN: {
+            const int index = SelectedItem();
+            switch (reinterpret_cast<const NMTVKEYDOWN*>(lp)->wVKey) {
+                case VK_SPACE: Activate(index); return TRUE;  // TRUE: not an incremental search
+                case VK_F2: Activate(index); return 0;
+                case VK_DELETE:
+                    if (index >= 0 && w.items[index].kind == TreeKind::Setting)
+                        Change(w.items[index].index, kTweaks[w.items[index].index].def);
+                    return 0;
+            }
+            return 0;
+        }
+        case TVN_BEGINLABELEDITW:  // only EditNumber's, never a slow second click on the item
+            return !w.editing;
+        case TVN_ENDLABELEDITW: {
+            // The tree is still taking its edit box down, so the value is set, and the item's
+            // "Label : value" put back, once it has gone.
+            // The setting goes along with its row: a click on the page tree ends the edit and rebuilds the
+            // tree before the message arrives, when that row may be another setting's.
+            const auto* di = reinterpret_cast<const NMTVDISPINFOW*>(lp);
+            const int index = ItemIndex(di->item.hItem);
+            const int tweak = index >= 0 && w.items[index].kind == TreeKind::Setting ? w.items[index].index : -1;
+            w.typed = std::nullopt;
+            if (tweak >= 0 && di->item.pszText) {
+                wchar_t* end = nullptr;
+                const double v = wcstod(di->item.pszText, &end);
+                if (end != di->item.pszText) w.typed = v;  // text that is no number changes nothing
+            }
+            PostMessageW(w.hwnd, kMsgRetext, (WPARAM)index, (LPARAM)tweak);
+            return FALSE;
+        }
+        case NM_CUSTOMDRAW: {  // a link that can't run now is faint
+            auto* cd = reinterpret_cast<NMTVCUSTOMDRAW*>(lp);
+            if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+            if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                const size_t i = (size_t)cd->nmcd.lItemlParam;
+                if (i < w.items.size() && (w.items[i].state & 8) && !(cd->nmcd.uItemState & CDIS_SELECTED))
+                    cd->clrText = Ref(P().faint);
+            }
+            return CDRF_DODEFAULT;
+        }
+    }
+    return 0;
 }
 
 LRESULT CALLBACK PreferencesProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1743,48 +1839,45 @@ LRESULT CALLBACK PreferencesProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
                 return c;
             };
-            LOGFONTW lf{};
-            GetObjectW(g.fontBold, sizeof(lf), &lf);
-            lf.lfHeight = lf.lfHeight * 4 / 3;
-            w.titleFont = CreateFontIndirectW(&lf);
-            w.pages = make(0, WC_LISTBOXW, L"Pages", LBS_NOTIFY | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS |
-                           LBS_NOINTEGRALHEIGHT | WS_TABSTOP, kIdPages);
-            for (const Page& page : kPages) SendMessageW(w.pages, LB_ADDSTRING, 0, (LPARAM)page.name);
-            SendMessageW(w.pages, LB_SETCURSEL, 0, 0);
-            w.search = make(WS_EX_CLIENTEDGE, WC_EDITW, L"", ES_AUTOHSCROLL | WS_TABSTOP, kIdSearch);
-            SendMessageW(w.search, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search every page");
-            w.filter = make(0, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, kIdFilter);
-            SendMessageW(w.filter, CB_ADDSTRING, 0, (LPARAM)L"All settings");
-            SendMessageW(w.filter, CB_ADDSTRING, 0, (LPARAM)L"Changed from default");
-            SendMessageW(w.filter, CB_SETCURSEL, 0, 0);
-            w.title = make(0, WC_STATICW, L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 0);
-            SendMessageW(w.title, WM_SETFONT, (WPARAM)w.titleFont, TRUE);
-            w.about = make(0, WC_STATICW, L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 0);
-            for (int i = 0; i < kLinks; ++i)
-                w.links[i] = make(0, WC_BUTTONW, L"", BS_PUSHBUTTON | WS_TABSTOP, kIdLink0 + i);
-            RegisterAppClass(L"CordinalPrefSheet", SheetProc, 0, false);
-            w.sheet = make(WS_EX_CONTROLPARENT, L"CordinalPrefSheet", L"Settings", WS_VSCROLL | WS_CLIPCHILDREN,
-                           kIdSheet);
-            ApplyControlTheme(w.sheet, g.dark);  // its scroll bar
-            w.resetAll = make(0, WC_BUTTONW, L"&Reset all to defaults", BS_PUSHBUTTON | WS_TABSTOP, kIdResetAll);
-            w.close = make(0, WC_BUTTONW, L"Close", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
-            for (HWND c : {w.search, w.filter}) SetWindowTheme(c, g.dark ? L"DarkMode_CFD" : L"Explorer", nullptr);
-            for (HWND c : {w.resetAll, w.close, w.pages}) ApplyControlTheme(c, g.dark);
-            for (HWND c : w.links) ApplyControlTheme(c, g.dark);
+            // Created in tab order: pages, filter, settings, then the buttons.
+            w.pageTree = make(WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"Pages",
+                              TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_NOHSCROLL | WS_TABSTOP,
+                              kIdPageTree);
+            w.filterLabel = make(0, WC_STATICW, L"&Filter:", SS_LEFT, 0);
+            w.search = make(WS_EX_CLIENTEDGE, WC_EDITW, L"", ES_AUTOHSCROLL | WS_TABSTOP, kIdFilter);
+            SendMessageW(w.search, EM_SETCUEBANNER, TRUE, (LPARAM)L"Every page");
+            SetWindowTheme(w.search, g.dark ? L"DarkMode_CFD" : L"Explorer", nullptr);
+            SetWindowSubclass(w.search, FilterKeys, 0, 0);
+            w.tree = make(WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"Settings",
+                          TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_EDITLABELS | WS_TABSTOP, kIdTree);
+            for (HWND tree : {w.pageTree, w.tree})
+                TreeView_SetExtendedStyle(tree, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
+            w.help = make(0, WC_STATICW, L"", SS_LEFT | SS_NOPREFIX, kIdHelp);
+            w.resetAll = make(0, WC_BUTTONW, L"Reset &all", BS_PUSHBUTTON | WS_TABSTOP, kIdResetAll);
+            w.resetPage = make(0, WC_BUTTONW, L"Reset &page", BS_PUSHBUTTON | WS_TABSTOP, kIdResetPage);
+            w.ok = make(0, WC_BUTTONW, L"OK", BS_PUSHBUTTON | WS_TABSTOP, kIdOk);
+            w.close = make(0, WC_BUTTONW, L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
+            w.apply = make(0, WC_BUTTONW, L"&Apply", BS_PUSHBUTTON | WS_TABSTOP, kIdApply);
+            for (HWND c : {w.resetAll, w.resetPage, w.ok, w.close, w.apply}) ApplyControlTheme(c, g.dark);
             ApplyWindowTheme(h, P());
+            ThemeTrees();  // before any item, so the check boxes count in the rows' height
+            FillPages();
+            SelectPage(w.pageItems[0]);
             LayoutPreferences();
-            SetTimer(h, 1, 250, nullptr);  // scan state can change while this modeless window stays open
+            SetTimer(h, 1, 250, nullptr);  // a link's state can change while this modeless window stays open
             return 0;
         }
         case WM_TIMER:
-            if (wp == kFillTimer) FillSheetTick();
-            else RefreshLinks();
+            w.filling = true;
+            for (TreeItem& item : w.items)
+                if (item.kind == TreeKind::Link) ShowItem(item);
+            w.filling = false;
             return 0;
         case WM_SIZE:
             LayoutPreferences();
             return 0;
         case WM_GETMINMAXINFO:
-            reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize = {S(700), S(520)};
+            reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize = {S(660), S(440)};
             return 0;
         case WM_ACTIVATE:
             if (LOWORD(wp) != WA_INACTIVE) RefreshValues();
@@ -1793,81 +1886,92 @@ LRESULT CALLBACK PreferencesProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             RECT rc;
             GetClientRect(h, &rc);
             FillRect((HDC)wp, &rc, g.surfaceBrush);
-            // The rule between the page list and the page.
-            const int x = S(16) + S(188) + S(10);
-            FillSolid((HDC)wp, {x, S(16), x + std::max(1, S(1)), rc.bottom - S(16)}, Ref(P().border));
             return 1;
         }
-        case WM_MEASUREITEM: {
-            auto* mi = reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
-            mi->itemHeight = S(34) + (mi->itemID < std::size(kPages) && kPages[mi->itemID].group ? S(30) : 0);
-            return TRUE;
-        }
-        case WM_DRAWITEM:
-            DrawPage(reinterpret_cast<DRAWITEMSTRUCT*>(lp));
-            return TRUE;
         case WM_CTLCOLORSTATIC:
-            return SurfaceControlColor((HDC)wp, (HWND)lp == w.about ? SubColor() : TextColor());
+            return SurfaceControlColor((HDC)wp, (HWND)lp == w.help ? SubColor() : TextColor());
         case WM_CTLCOLOREDIT:
-        case WM_CTLCOLORLISTBOX:
-            if ((HWND)lp == w.pages) return SurfaceControlColor((HDC)wp, TextColor());
             return FieldControlColor((HDC)wp);
+        case WM_NOTIFY:
+            return OnNotify(reinterpret_cast<const NMHDR*>(lp), lp);
+        case WM_CONTEXTMENU: {
+            if ((HWND)wp != w.tree) break;
+            POINT at{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            int index = SelectedItem();
+            if (at.x == -1 && at.y == -1) {  // Shift+F10 or the menu key: the chosen setting's
+                if (index >= 0) at = ItemPoint(w.items[index].item);
+            } else {
+                TVHITTESTINFO hit{at};
+                ScreenToClient(w.tree, &hit.pt);
+                index = ItemIndex(TreeView_HitTest(w.tree, &hit));
+                if (index >= 0) TreeView_SelectItem(w.tree, w.items[index].item);
+            }
+            ItemMenu(index, at);
+            return 0;
+        }
+        case kMsgRetext: {  // after a number was typed in place: clamped to its range, as a typed value is
+            const size_t index = (size_t)wp;
+            const int tweak = (int)lp;
+            if (w.typed && tweak >= 0 && tweak < (int)std::size(kTweaks)) Change(tweak, *w.typed);
+            // A rebuilt tree has given every row its "Label : value" already.
+            if (index < w.items.size() && w.items[index].kind == TreeKind::Setting && w.items[index].index == tweak) {
+                w.items[index].text.clear();
+                ShowItem(w.items[index]);
+            }
+            w.typed = std::nullopt;
+            return 0;
+        }
         case WM_COMMAND: {
-            int id = LOWORD(wp), code = HIWORD(wp);
-            if (id == kIdPages && code == LBN_SELCHANGE) {
-                int page = (int)SendMessageW(w.pages, LB_GETCURSEL, 0, 0);
-                if (page >= 0 && page != w.page) {
-                    w.page = page;
-                    if (Searching()) SetWindowTextW(w.search, L"");  // choosing a page ends the search
-                    Rebuild(w.current);
+            const int id = LOWORD(wp), code = HIWORD(wp);
+            if (id == kIdFilter && code == EN_CHANGE && !w.filling) {
+                // A filter covers every page, so the page tree says so.
+                if (Searching() && w.first != 0) {
+                    w.first = w.last = 0;
+                    SelectPage(w.pageItems[0]);
                 }
-            } else if (id == kIdSearch && code == EN_CHANGE) {
-                Rebuild(w.current);
-            } else if (id == kIdFilter && code == CBN_SELCHANGE) {
-                Rebuild(w.current);
-            } else if (id >= kIdLink0 && id < kIdLink0 + kLinks) {
-                const Link& link = kPages[w.page].links[id - kIdLink0];
-                if (int command = link.command; command && LinkShown(link) && LinkEnabled(command)) {
-                    if (command == IDM_THEME_RESET_LIGHT || command == IDM_THEME_RESET_DARK ||
-                        command == IDM_LAYOUT_BAR || command == IDM_LAYOUT_SAVE || command == IDM_LAYOUT_PRESET_BASE) {
-                        SendMessageW(g.hwnd, WM_COMMAND, MAKEWPARAM(command, 0), 0);
+                Rebuild(SelectedTweak());
+            } else if (id == IDOK) {  // Enter from the dialog keys: change the chosen setting, or go to the settings
+                HWND focus = GetFocus();
+                if (GetKeyState(VK_CONTROL) < 0) {  // Ctrl+Enter is OK, wherever the keys are
+                    w.before.clear();
+                    DestroyWindow(h);
+                } else if (focus == w.tree) Activate(SelectedItem());
+                else if (focus == w.search || focus == w.pageTree) EnterTree();
+                else if (focus && GetParent(focus) == h && GetDlgCtrlID(focus) != kIdTree) SendMessageW(focus, BM_CLICK, 0, 0);
+            } else if (code == BN_CLICKED || id == IDCANCEL) {
+                switch (id) {
+                    case kIdResetAll: ResetSettings(true); break;
+                    case kIdResetPage: ResetSettings(false); break;
+                    case kIdApply:
+                        w.before.clear();
                         RefreshValues();
-                    } else {
-                        PostMessageW(g.hwnd, WM_COMMAND, MAKEWPARAM(command, 0), 0);
-                    }
+                        break;
+                    case kIdOk:
+                        w.before.clear();
+                        DestroyWindow(h);
+                        break;
+                    case IDCANCEL:
+                        Revert();
+                        DestroyWindow(h);
+                        break;
                 }
-            } else if (id == kIdResetAll) {
-                int count = 0;
-                std::vector<int> shown;
-                for (const SheetRow& row : w.rows)
-                    if (row.tweak >= 0) shown.push_back(row.tweak);
-                for (int i : shown)  // SetTweak refreshes the window as it goes
-                    if (TweakChanged(kTweaks[i])) {
-                        SetTweak(kTweaks[i], kTweaks[i].def);
-                        ++count;
-                    }
-                ShowMessage(count == 1 ? L"Reset 1 setting to its default." :
-                            L"Reset " + std::to_wstring(count) + L" settings to their defaults.");
-                Rebuild(w.current);
-            } else if (id == IDOK) {  // Enter: commit a typed value
-                if (w.current >= 0 && RowOf(w.current) >= 0 && GetFocus() == w.rows[RowOf(w.current)].control)
-                    CommitNumber(w.current);
-            } else if (id == IDCANCEL) {
-                DestroyWindow(h);
             }
             return 0;
         }
         case WM_CLOSE:
+            Revert();
             DestroyWindow(h);
             return 0;
+        case WM_DESTROY:  // the trees empty as they go, which must not read as a page or setting chosen
+            w.filling = true;
+            break;
         case WM_NCDESTROY:
-            if (w.titleFont) DeleteObject(w.titleFont);
+            if (w.checks) ImageList_Destroy(w.checks);
             w = PreferencesWindow{};
             return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
-
 
 }  // namespace
 
@@ -2069,10 +2173,9 @@ std::vector<PreferenceLink> PreferenceLinks() {
 }
 
 void ShowPreferences(const char* key) {
-    const Tweak* wanted = key ? FindTweak(key) : nullptr;
     if (!w.hwnd) {
         RegisterAppClass(L"CordinalPreferences", PreferencesProc);
-        RECT r{0, 0, S(900), S(660)};
+        RECT r{0, 0, S(760), S(560)};
         AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
         RECT owner;
         GetWindowRect(g.hwnd, &owner);
@@ -2083,21 +2186,7 @@ void ShowPreferences(const char* key) {
                         nullptr, g.inst, nullptr);
         if (!w.hwnd) return;
     }
-    int keep = w.current;
-    if (wanted) {  // open on the setting's own page, with nothing hiding it
-        keep = (int)(wanted - kTweaks);
-        SetWindowTextW(w.search, L"");
-        SendMessageW(w.filter, CB_SETCURSEL, 0, 0);
-        w.page = PageOf(*wanted);
-        SendMessageW(w.pages, LB_SETCURSEL, w.page, 0);
-    }
-    Rebuild(keep);
-    ShowWindow(w.hwnd, SW_SHOW);
-    SetForegroundWindow(w.hwnd);
-    // The asked-for setting's own control, else the page list to choose from.
-    const int row = wanted ? RowOf(keep) : -1;
-    if (row >= 0) RealizeRows(row + 1);  // in view already, unless the window is too short to show it
-    SetFocus(row >= 0 && w.rows[row].control ? w.rows[row].control : w.pages);
+    OpenOn(key ? FindTweak(key) : nullptr);
 }
 
 }  // namespace app

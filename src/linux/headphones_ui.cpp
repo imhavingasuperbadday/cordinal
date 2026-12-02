@@ -140,6 +140,11 @@ int HeadsetBattery(std::wstring& name) {
 }
 void HeadphonesTick() {
     if (!g_started) return;
+    // Each pass connects to the sound server and lists every output. Profiles follow a change of
+    // output within two seconds, and the page shows the headset live; with neither, the battery
+    // level (read once a minute, HeadsetBattery) is all that's left, so a pass a minute does. Two
+    // seconds kept a laptop with only battery status on waking the sound server all day.
+    g_controller.SetInterval(g_profiles.Any() || HeadphonesOpen() ? 2 : 60);
     g_controller.SelectOutput(g.settings.outputDevice);
     auto next = g_controller.Snapshot();
     if (next.id != g_headset.id) {

@@ -98,6 +98,7 @@ constexpr UINT WM_APP_ONLINE_SEARCH = WM_APP + 76;  // lParam owns online search
 constexpr UINT WM_APP_ONLINE_RESOLVE = WM_APP + 77; // lParam owns a resolved online song (app_search_online.cpp)
 constexpr UINT WM_APP_ARTIST_PLAY = WM_APP + 78;    // lParam owns a resolved album track (app_artistinfo.cpp)
 constexpr UINT WM_APP_UNINSTALLED_GAMES = WM_APP + 79;  // ask about uninstalled Steam games' folders (app_library.cpp)
+constexpr UINT WM_APP_CHAPTERS_ONLINE = WM_APP + 80;    // lParam owns a YouTube chapter lookup's result (app_chapters_online.cpp)
 constexpr UINT_PTR kSearchTimer = 3;
 constexpr UINT_PTR kOnlineSearchTimer = 7;
 constexpr UINT_PTR kUiTimer = 1;
@@ -136,7 +137,7 @@ enum : int {
     IDC_ELAPSED = 2910, IDC_LYRICS,
     IDC_FB_TREE = 2920, IDC_FB_VIEW, IDC_FB_FILTER, IDC_FB_PROPS,  // the foobar2000 theme's Album List panel
     IDC_FOLDERS_MUSIC,
-    IDC_RADIO_TAB = 2930, IDC_SAVE_SEARCH,
+    IDC_RADIO_TAB = 2930, IDC_SAVE_SEARCH, IDC_ONLINE_TAB,
 };
 
 // Menu/command ids. The trailing ranges (IDM_*_BASE) reserve contiguous blocks so
@@ -161,7 +162,7 @@ enum : int {
     IDM_REGION_PLAY, IDM_REGION_START, IDM_REGION_END,  // the seek bar's right-click menu (app_region.cpp)
     IDM_WEB_SERVER, IDM_PREFERENCES, IDM_COMMAND_PALETTE,
     IDM_BACKUP, IDM_RESTORE_BACKUP, IDM_IMPORT_STATISTICS,
-    IDM_CANCEL_BACKUP, IDM_OPEN_RADIO, IDM_WRITE_STATISTICS, IDM_RG_SCAN_ALL, IDM_SYNC, IDM_SAVE_SEARCH_AUTO,
+    IDM_CANCEL_BACKUP, IDM_OPEN_RADIO, IDM_WRITE_STATISTICS, IDM_RG_SCAN_ALL, IDM_SYNC, IDM_SAVE_SEARCH_AUTO, IDM_OPEN_ONLINE,
     IDM_DUPLICATE_PL = 4000, IDM_REOPEN_PL, IDM_MOVE_PL_LEFT, IDM_MOVE_PL_RIGHT, IDM_PLAYING_PL,
     IDM_RELOAD_TAGS, IDM_CANCEL_IMPORT, IDM_WATCH_IMPORTED, IDM_CANCEL_STEAM, IDM_UNDO, IDM_REDO, IDM_QUEUE_SHOW,
     IDM_LIGHTWEIGHT, IDM_QUICK_PICK,  // Lightweight mode and its song picker (app_lightweight.cpp)
@@ -241,7 +242,7 @@ enum : int {
     IDM_SPEAKERS = 4350, IDM_SPEAKER_HERE, IDM_SPEAKER_SEARCH,
     IDM_SPEAKER_BASE = 4360,  // + found speaker index, up to kMaxSpeakers
     // The Layout menu's own starts (app_custom.cpp): a blank canvas, and the layouts you saved.
-    IDM_LAYOUT_BLANK = 4400, IDM_LAYOUT_SAVE, IDM_LAYOUT_BAR, IDM_LAYOUT_KEEP_DEFAULT,
+    IDM_LAYOUT_BLANK = 4400, IDM_LAYOUT_SAVE, IDM_LAYOUT_BAR, IDM_LAYOUT_KEEP_DEFAULT, IDM_LAYOUT_SIDE_VERTICAL,
     IDM_LAYOUT_SAVED_BASE = 4410,   // + saved layout, up to ui::kSavedLayouts
     IDM_LAYOUT_FORGET_BASE = 4420,  // + saved layout
     IDM_THEME_RESET_LIGHT = 4430, IDM_THEME_RESET_DARK,
@@ -256,6 +257,12 @@ enum : int {
     IDM_QUICK_FILTER_BASE = 4511,   // + index in ui::kQuickFilters
     IDM_QUEUE_SAVE_PLAYLIST = 4520,
     IDM_PLAYING_SHOW_ARTIST, IDM_PLAYING_SHOW_ALBUM,
+    IDM_PARSE_TAGS = 4530,
+    IDM_PASTE_CHAPTERS, IDM_CLEAR_CHAPTERS,
+    IDM_CHAPTER_PREV, IDM_CHAPTER_NEXT,
+    IDM_INLINE_EDIT,
+    IDM_COLUMNS_HIDE_EMPTY,
+    IDM_FIND_CHAPTERS,  // Playback > Jump to chapter > Find chapters on YouTube (app_chapters_online.cpp)
 };
 constexpr int kMaxPacks = 64, kMaxPackThemes = 64, kMaxPackAutoPlaylists = 64, kMaxPackColumnSets = 30;
 constexpr int kMaxHelpers = 32, kMaxHelperVisualizers = 16, kMaxHelperTools = 40;
@@ -346,6 +353,8 @@ struct TrackGroup {
     uint32_t pad = 0;           // empty rows after its tracks (the foobar2000 theme fits its cover)
     StringPool::Handle album, artist, date;  // artist: the album artist, or the one artist of all its tracks, or 0
     double seconds;
+    uint64_t collapseKey = 0;
+    bool collapsed = false;
 };
 
 struct TokenInfo {
@@ -395,7 +404,6 @@ struct App {
     bool waveform = true;      // off uses a regular seek bar, overriding live waveform and fountain settings
     bool liveWaveform = false;  // animate the audio being heard instead of the whole-song overview
     bool liveFountain = false;  // let the DELTARUNE fountain follow audible audio, including radio
-    bool listWind = false;      // wind ribbons behind the track list follow the heard audio (wind.h)
     bool fullLiveWaveform = true;  // light the whole live display instead of splitting it at the song position
     bool wave60Fps = false;     // animate the live seek bar 60 times a second instead of 30
     int bandWaveSize = 0;       // normal top/bottom waveform height; 0 follows the layout preset
@@ -441,6 +449,7 @@ struct App {
     bool startupPaths = false;  // the command line named files: they play instead of reopening the last track
     std::vector<uint32_t> view;  // the visible item indices of the active playlist, in order
     std::vector<TrackGroup> groups;  // album headers among them; list rows = view + header and pad rows per group
+    std::unordered_set<uint64_t> collapsedGroups;
     bool groupAlbums = true;
     // Now Playing lists only the playing track's album (when it has one), until a search is typed.
     bool npAlbumOnly = true;
@@ -518,6 +527,13 @@ struct App {
     uint32_t albumSortSeed = 1;
     bool quickFilters = false;     // optional one-click quick filter pills row in Library
     int activeQuickFilter = 0;     // index into ui::kQuickFilters
+    bool sideVerticalWave = false; // side-docked player runs the waveform vertically down the column
+    bool sideDetails = true;       // horizontal side-docked player shows format / mix / chapters / up next
+    bool primaryPlay = true;       // highlight Play/Pause as a filled accent circle in larger views
+    bool calmMood = true;          // Mood column draws a slimmer softened ribbon until hovered or playing
+    bool titleSpill = true;        // let long titles spill across empty adjacent text columns
+    bool favGutter = true;         // draw favorite hearts in column 0's gutter instead of inline in Title
+    bool mixInfo = true;           // show MIX badge & info in list, side column details, and the status bar
     RECT gripRect{};               // the normal window's player handle: drag to dock, click for the layout menu
     std::vector<RECT> dividers;    // lines between the docked player and the rest, painted by the window
     RECT playerRect{};             // the docked player's column or band, on its own background

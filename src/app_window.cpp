@@ -1,5 +1,6 @@
 // Route native window messages to the application features.
 #include "app.h"
+#include "app_mystery.h"
 #include "memory_report.h"
 
 namespace app {
@@ -62,6 +63,7 @@ void MainScroll(WPARAM wp, LPARAM lp) {
 bool DrawMainItem(LPARAM lp) {
     auto* di = reinterpret_cast<DRAWITEMSTRUCT*>(lp);
     if (di->hwndItem == RadioTab()) { DrawRadioTab(di); return TRUE; }
+    if (di->hwndItem == OnlineBrowseTab()) { DrawOnlineBrowseTab(di); return TRUE; }
     if (di->CtlType == ODT_BUTTON && di->CtlID >= IDC_VIEW0 && di->CtlID < IDC_VIEW0 + kViewButtons) {
         DrawViewButton(di);
         return TRUE;
@@ -89,7 +91,7 @@ bool DrawMainItem(LPARAM lp) {
         RECT r = di->rcItem;
         r.left += S(6);
         r.right -= S(4);
-        const std::wstring& text = part >= 0 && part < 3 ? g.statusParts[part] : std::wstring();
+        const std::wstring& text = StatusPartText(part, di->hDC, r.right - r.left);
         if (part == 1 && !g.statusItems.empty()) {
             DrawStatusItems(di->hDC, r);
             return TRUE;
@@ -135,6 +137,7 @@ bool MainContextMenu(WPARAM wp, LPARAM lp) {
     // The seek bar's section menu while a track plays. A mouse right-click is sent here rather than
     // posted, so the message loop's RegionMouse never sees it.
     else if ((HWND)wp == g.seek && ShowRegionMenu(pt)) return true;
+    else if (CoverContextMenu((HWND)wp, pt)) return true;
     else if (OpensPlayerMenu((HWND)wp))
         ShowCompactMenu(pt);
     else if (g.size == ViewSize::Normal && IsPlayerPart((HWND)wp))
@@ -166,8 +169,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         case WM_SHOWWINDOW:
-            if (!wp) ReleaseGroupArt();
-            else {
+            if (!wp) {
+                ReleaseGroupArt();
+                OnlineBrowseUnloadVisuals();
+            } else {
                 // Showing again after the tick stopped rebuilding a hidden window: catch up first,
                 // so the first frame the user sees is already the new view.
                 if (g.viewRevision != g_lib.Revision() && Active().IsView()) RefreshViewKeepingSelection();
@@ -181,6 +186,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             Layout();
+            ResizeMysteryOverlay();
             // The other way back to a window the tick stopped rebuilding: restored from minimize.
             if (g.viewRevision != g_lib.Revision() && Active().IsView()) RefreshViewKeepingSelection();
             return 0;
@@ -284,7 +290,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_HSCROLL: MainScroll(wp, lp); return 0;
         case WM_TIMER:
             if (wp == kWebTimer) { WebTick(); return 0; }
-            if (HelperTimer(wp) || ArtFadeTimer(wp)) return 0;
+            if (HelperTimer(wp) || ArtFadeTimer(wp) || FeelTimer(wp)) return 0;
             if (wp == kSearchTimer) { FlushSearch(); return 0; }
             if (wp == kOnlineSearchTimer) { OnlineSearchTimer(); return 0; }
             if (wp == kUiTimer) MainTick();
@@ -307,6 +313,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_ONLINE_RESOLVE: OnOnlineResolveMessage(wp, lp); return 0;
         case WM_APP_ARTIST_PLAY: OnArtistPlayMessage(wp, lp); return 0;
         case WM_APP_UNINSTALLED_GAMES: AskRemoveUninstalledGames(); return 0;
+        case WM_APP_CHAPTERS_ONLINE: OnOnlineChaptersMessage(lp); return 0;
         case WM_APP_WEB: if (wp == 1) OpenWebPlayer(); else WebTick(); return 0;
         case WM_APP_IMPORT: OnImportResult(lp); return 0;
         case WM_APP_ART: OnArtResult(lp); return 0;
@@ -545,6 +552,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // reflects the settled library and files. A failed save is kept or asked about
             // before the window goes. Credits the listen in progress before the engine stops.
             LeaveLightweight(false);  // the size it chose goes back, so it is not saved as the startup size
+            CloseMysteryOverlay();
             EndRename(true);
             FlushSearch();
             if (g.foldersWnd) DestroyWindow(g.foldersWnd);  // applies pending folder changes first

@@ -273,7 +273,11 @@ bool Floor::Setup(PacketBits& b, unsigned bookCount) {
         for (unsigned part : partitions) for (unsigned j = 0; j < classes[part].dimensions; ++j) x.push_back(b.Read(range));
         if (x.size() > 65) return false;
         sorted.resize(x.size()); std::iota(sorted.begin(), sorted.end(), 0);
-        std::sort(sorted.begin(), sorted.end(), [&](unsigned a, unsigned c) { return x[a] < x[c]; });
+        for (size_t i = 1; i < sorted.size(); ++i) {
+            unsigned v = sorted[i]; size_t j = i;
+            while (j > 0 && x[sorted[j - 1]] > x[v]) { sorted[j] = sorted[j - 1]; --j; }
+            sorted[j] = v;
+        }
         for (size_t i = 1; i < sorted.size(); ++i) if (x[sorted[i]] == x[sorted[i-1]]) return false;
         low.resize(x.size()); high.resize(x.size());
         for (unsigned i = 2; i < x.size(); ++i) {

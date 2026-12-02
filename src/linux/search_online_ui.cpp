@@ -1,9 +1,9 @@
-// Unified online song search pane on Linux (search_online_ui.h). Runs debounced track search on
-// a cancellable worker, keeps an owned snapshot per library revision, resolves playback through
-// RunWebFetch into preview storage (or straight into the library folder when auto-save is on),
-// and renders with the active theme palette inside L.online.
+// Unified online song search pane and dedicated Online browse tab on Linux (search_online_ui.h).
+// Runs debounced intent-aware search on a cancellable worker, renders album-cover Grid/List browse
+// with fullscreen expand, and frees every decoded cover texture whenever you leave or hide the tab.
 #include "search_online_ui.h"
 
+#include "cover.h"
 #include "discover_ui.h"
 #include "panels.h"
 #include "radio_ui.h"
@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <filesystem>
 #include <memory>
 #include <thread>
@@ -21,7 +22,13 @@
 namespace lx {
 namespace {
 
+constexpr size_t kMaxInlineRows = 15;
+constexpr size_t kMaxSearchResults = 48;
+constexpr size_t kMaxCachedCovers = 48;
+constexpr size_t kCoverWorkers = 4;
+
 enum class ResolveAction { PlayNow, PlayNext, AddToQueue, SaveToLibrary };
+enum class BrowseFilter { All, Songs, Albums };
 
 struct OnlineRow {
     online::SearchTrack track;
@@ -32,6 +39,28 @@ struct OnlineRow {
 struct SearchPost {
     uint64_t generation = 0;
     online::SearchReply reply;
+};
+
+struct CoverPost {
+    uint64_t generation = 0;
+    size_t slot = 0;
+    std::string url;
+    CoverImage image;
+    bool ok = false;
+};
+
+struct CoverSlot {
+    std::shared_ptr<online::Cancel> cancel;
+    std::atomic<bool> busy{false};
+    std::string inFlightUrl;
+    std::thread worker;
+};
+
+struct CoverTex {
+    std::string url;
+    SDL_Texture* tex = nullptr;
+    uint64_t used = 0;
+    bool failed = false;
 };
 
 struct ResolvePost {
@@ -54,6 +83,7 @@ struct AlbumPost {
 struct State {
     std::wstring query;
     std::vector<OnlineRow> rows;
+    std::string modeLabel;
     int selected = -1;
     int scroll = 0;
     bool focused = false;
@@ -61,6 +91,25 @@ struct State {
     bool resolving = false;
     std::string statusSource;
     std::string statusNote;
+
+    // Dedicated Online browse tab state (unloaded whenever inactive).
+    bool browseOpen = false;
+    bool browseTabOpen = false;
+    bool browseExpanded = false;
+    bool browseGrid = true;
+    BrowseFilter filter = BrowseFilter::All;
+    std::wstring browseQuery;
+    std::wstring oldSearch;
+    int browseSelected = -1;
+    float browseScroll = 0;
+    Rect lastBrowseRect{};
+
+    // Bounded cover texture cache (freed immediately on Leave/Close/Trim).
+    std::vector<CoverTex> covers;
+    std::vector<std::string> coverQueued;
+    uint64_t coverTick = 0;
+    online::Generation coverGen;
+    CoverSlot coverSlots[kCoverWorkers];
 
     online::Generation searchGen;
     std::shared_ptr<online::Cancel> searchCancel;
@@ -91,7 +140,7 @@ struct State {
 } s;
 
 bool LocalSearchActive() {
-    if (g.playlists.empty() || InternetRadio().active) return false;
+    if (g.playlists.empty() || InternetRadio().active || s.browseOpen) return false;
     return online::SearchableQuery(s.query);
 }
 
@@ -99,8 +148,15 @@ bool PromptMode() {
     return !online::Config().searchMusic && LocalSearchActive() && g.rows.empty();
 }
 
+size_t InlineVisibleCount() { return std::min(s.rows.size(), kMaxInlineRows); }
+
 float HeaderHeight() { return LineHeight(Font::Normal) + S(8); }
 float RowHeight() { return std::max(S(ui::kRow), LineHeight(Font::Normal) + S(6)); }
+float BrowseHeaderHeight() { return std::max(S(34), LineHeight(Font::Bold) + S(16)); }
+float BrowseChipBarHeight() { return online::Config().searchMusic ? S(32) : 0; }
+float BrowseBodyTopOffset() { return BrowseHeaderHeight() + BrowseChipBarHeight(); }
+float BrowseListRowHeight() { return S(48); }
+float BrowseScrollbarWidth() { return S(10); }
 
 void RemoveTree(const std::wstring& dir) {
     if (dir.empty()) return;
@@ -129,8 +185,21 @@ void CancelSearchWorker() {
     s.searching = false;
 }
 
+void CancelCoverWorker() {
+    s.coverGen.Next();
+    for (CoverSlot& slot : s.coverSlots) {
+        if (slot.cancel) {
+            slot.cancel->Stop();
+            slot.cancel.reset();
+        }
+        slot.inFlightUrl.clear();
+    }
+    s.coverQueued.clear();
+}
+
 void StartSearchWorker() {
-    if (s.shuttingDown || !online::Config().searchMusic || !LocalSearchActive()) return;
+    const bool active = s.browseOpen ? online::SearchableQuery(s.query) : LocalSearchActive();
+    if (s.shuttingDown || !online::Config().searchMusic || !active) return;
     if (s.searchWorkerBusy.load()) {
         s.debounceUntil = SDL_GetTicks() + 60;
         return;
@@ -146,7 +215,7 @@ void StartSearchWorker() {
     import::OwnedIndex owned = OnlineSearchOwnedSnapshot();
     s.searchWorker = std::thread([gen, qUtf8, owned = std::move(owned), cancel] {
         auto* post = new SearchPost{gen, {}};
-        post->reply = online::SearchTracks(qUtf8, owned, *cancel, 15);
+        post->reply = online::SearchTracks(qUtf8, owned, *cancel, kMaxSearchResults);
         s.searchWorkerBusy = false;
         if (!PostMessageW(nullptr, WM_APP_ONLINE_SEARCH, 0, (LPARAM)post)) delete post;
     });
@@ -155,13 +224,14 @@ void StartSearchWorker() {
 
 void ClampPaneScroll() {
     const float bodyH = std::max(0.0f, L.online.h - HeaderHeight());
-    const int contentH = (int)s.rows.size() * (int)RowHeight();
+    const int contentH = (int)InlineVisibleCount() * (int)RowHeight();
     const int maxScroll = std::max(0, contentH - (int)bodyH);
     s.scroll = std::clamp(s.scroll, 0, maxScroll);
 }
 
 void EnsureRowVisible(int row) {
-    if (row < 0 || row >= (int)s.rows.size()) return;
+    const int count = (int)InlineVisibleCount();
+    if (row < 0 || row >= count) return;
     const int rh = (int)RowHeight();
     const int bodyH = std::max(rh, (int)(L.online.h - HeaderHeight()));
     const int top = row * rh;
@@ -333,14 +403,304 @@ void StartAlbumSave(const online::SearchTrack& track) {
     });
 }
 
+void OpenRowContextMenu(int rowIdx, float x, float y) {
+    if (rowIdx < 0 || rowIdx >= (int)s.rows.size()) return;
+    s.menuTrack = s.rows[rowIdx].track;
+    auto item = [](const char* label, int arg, bool enabled = true) {
+        MenuItem m;
+        m.label = label;
+        m.action = kOnlineAction;
+        m.arg = arg;
+        m.enabled = enabled;
+        return m;
+    };
+    std::vector<MenuItem> items;
+    if (s.menuTrack.isAlbum) {
+        items.push_back(item("Open album...", 5));
+    } else {
+        items = {
+            item("Play now", 0),
+            item("Play next", 1),
+            item("Add to queue", 2),
+            item("Save to library", 3, !s.rows[rowIdx].saved),
+            item("Save full album to library...", 5, !s.menuTrack.album.empty()),
+        };
+    }
+    if (!s.menuTrack.artist.empty()) {
+        MenuItem sep;
+        sep.separator = true;
+        items.push_back(sep);
+        items.push_back(item("Go to artist", 4));
+    }
+    g_barOpen = -1;
+    OpenPopup(x, y, std::move(items));
+}
+
 Rect PromptButtonRect(const Rect& r) {
     const float w = std::min(S(136), std::max(S(90), r.w - S(24)));
     return {r.R() - w - S(12), r.y + (r.h - S(26)) / 2, w, S(26)};
 }
 
+Rect InlineFullBtnRect(const Rect& r) {
+    const float w = S(72), h = std::max(S(16), HeaderHeight() - S(6));
+    return {r.R() - S(8) - w, r.y + S(3), w, h};
+}
+
+Rect InlineBrowseBtnRect(const Rect& r) {
+    const Rect f = InlineFullBtnRect(r);
+    const float w = S(62);
+    return {f.x - S(4) - w, f.y, w, f.h};
+}
+
 Rect SaveButtonRect(const Rect& rowRc) {
     const float w = S(58);
     return {rowRc.R() - w - S(10), rowRc.y + S(3), w, std::max(S(16), rowRc.h - S(6))};
+}
+
+// ---------------------------------------------------------------------------
+// Browse tab helpers, filtering and lightweight background cover loader.
+
+std::vector<int> BrowseFilteredIndices() {
+    std::vector<int> out;
+    out.reserve(s.rows.size());
+    for (int i = 0; i < (int)s.rows.size(); ++i) {
+        const bool album = s.rows[i].track.isAlbum;
+        if (s.filter == BrowseFilter::Songs && album) continue;
+        if (s.filter == BrowseFilter::Albums && !album) continue;
+        out.push_back(i);
+    }
+    return out;
+}
+
+bool BrowseHasBothKinds() {
+    bool song = false, album = false;
+    for (const OnlineRow& r : s.rows) {
+        if (r.track.isAlbum) album = true;
+        else song = true;
+        if (song && album) return true;
+    }
+    return false;
+}
+
+int BrowseColumns(float width) { return std::clamp((int)((width - S(24)) / S(172)), 1, 8); }
+
+float BrowseCardWidth(float width, int cols) {
+    const float pad = S(12), gap = S(10);
+    return std::max(S(116), (width - pad * 2 - gap * (cols - 1)) / std::max(1, cols));
+}
+
+float BrowseCardHeight(float cw) {
+    const float art = std::max(S(72), cw - S(16));
+    return S(8) + art + S(6) + S(18) + S(16) + S(24) + S(8);
+}
+
+float BrowseMaxScroll(const Rect& r, int count) {
+    const float bodyH = std::max(0.0f, r.h - BrowseBodyTopOffset());
+    if (count <= 0) return 0;
+    const float cwAvail = std::max(S(120), r.w - BrowseScrollbarWidth() - S(2));
+    if (!s.browseGrid) return std::max(0.0f, count * BrowseListRowHeight() + S(8) - bodyH);
+    const int cols = BrowseColumns(cwAvail);
+    const float cw = BrowseCardWidth(cwAvail, cols);
+    const float stride = BrowseCardHeight(cw) + S(10);
+    const int lines = (count + cols - 1) / cols;
+    return std::max(0.0f, S(12) + lines * stride - bodyH);
+}
+
+float BrowseContentWidth(const Rect& r, int count) {
+    return BrowseMaxScroll(r, count) > 0 ? std::max(S(120), r.w - BrowseScrollbarWidth() - S(2)) : r.w;
+}
+
+Rect BrowseCardRect(const Rect& area, float contentW, int vi) {
+    const int cols = BrowseColumns(contentW);
+    const float pad = S(12), gap = S(10);
+    const float cw = BrowseCardWidth(contentW, cols);
+    const float ch = BrowseCardHeight(cw);
+    const float x = area.x + pad + (vi % cols) * (cw + gap);
+    const float y = area.y + BrowseBodyTopOffset() + S(10) + (vi / cols) * (ch + gap) - s.browseScroll;
+    return {x, y, cw, ch};
+}
+
+Rect BrowseCardArtRect(const Rect& card) {
+    const float side = std::max(S(72), card.w - S(16));
+    return {card.x + S(8), card.y + S(8), side, side};
+}
+
+Rect BrowseCardPlayRect(const Rect& art) {
+    const float sz = S(30);
+    return {art.R() - sz - S(6), art.B() - sz - S(6), sz, sz};
+}
+
+Rect BrowseCardSaveRect(const Rect& card) {
+    return {card.R() - S(54), card.B() - S(26), S(46), S(20)};
+}
+
+Rect BrowseListRowRect(const Rect& area, float contentW, int vi) {
+    const float rh = BrowseListRowHeight();
+    return {area.x, area.y + BrowseBodyTopOffset() + S(4) + vi * rh - s.browseScroll, contentW, rh};
+}
+
+Rect BrowseListSaveRect(const Rect& rr) {
+    return {rr.R() - S(68), rr.y + S(11), S(56), std::max(S(18), rr.h - S(22))};
+}
+
+struct BrowseHeaderLayout {
+    Rect filterAll{}, filterSongs{}, filterAlbums{};
+    Rect viewToggle{}, fullToggle{};
+    float titleRight = 0;
+};
+
+BrowseHeaderLayout LayoutBrowseHeader(const Rect& r) {
+    BrowseHeaderLayout h;
+    const float hdrH = BrowseHeaderHeight();
+    const float y = r.y + S(5), bh = hdrH - S(10);
+    float rx = r.R() - S(10);
+    const float fullW = s.browseExpanded ? S(92) : S(76);
+    h.fullToggle = {rx - fullW, y, fullW, bh};
+    rx = h.fullToggle.x - S(6);
+    const float viewW = S(56);
+    h.viewToggle = {rx - viewW, y, viewW, bh};
+    rx = h.viewToggle.x - S(10);
+    if (BrowseHasBothKinds()) {
+        const float wAlb = S(58), wSong = S(54), wAll = S(38);
+        h.filterAlbums = {rx - wAlb, y, wAlb, bh};
+        rx = h.filterAlbums.x - S(4);
+        h.filterSongs = {rx - wSong, y, wSong, bh};
+        rx = h.filterSongs.x - S(4);
+        h.filterAll = {rx - wAll, y, wAll, bh};
+        rx = h.filterAll.x - S(10);
+    }
+    h.titleRight = std::max(r.x + S(80), rx);
+    return h;
+}
+
+std::vector<Rect> LayoutBrowseChipBar(const Rect& r) {
+    std::vector<Rect> rects;
+    if (!online::Config().searchMusic) return rects;
+    const float barY = r.y + BrowseHeaderHeight();
+    const float chipH = S(22), gapX = S(6);
+    const float y = barY + (BrowseChipBarHeight() - chipH) / 2;
+    const float maxX = r.R() - S(10);
+    float x = r.x + S(12);
+    for (const auto& chip : ui::kOnlineBrowseChips) {
+        const float w = std::max(S(46), TextWidth(Font::Normal, chip.label) + S(18));
+        if (x + w > maxX) break;
+        rects.push_back({x, y, w, chipH});
+        x += w + gapX;
+    }
+    return rects;
+}
+
+void DrawPill(const Rect& r, const char* label, const Palette& p, bool active, bool hot) {
+    const uint32_t bg = active ? p.accent : hot ? p.hover : p.surface2;
+    Fill(r, bg);
+    Frame(r, active ? p.accent : p.border);
+    const float tw = TextWidth(Font::Normal, label);
+    DrawText(Font::Normal, label, r.x + std::max(S(4), (r.w - tw) / 2), TextY(r),
+             active ? TextOn(p.accent) : p.text, r.w - S(6));
+}
+
+void KickNextCoverWorker() {
+    if (s.shuttingDown || !s.browseOpen) return;
+    for (size_t si = 0; si < kCoverWorkers && !s.coverQueued.empty(); ++si) {
+        CoverSlot& slot = s.coverSlots[si];
+        if (slot.busy.load()) continue;
+        if (slot.worker.joinable()) slot.worker.join();
+
+        std::string url;
+        while (!s.coverQueued.empty()) {
+            std::string cand = std::move(s.coverQueued.front());
+            s.coverQueued.erase(s.coverQueued.begin());
+            bool dup = false;
+            for (const CoverTex& c : s.covers)
+                if (c.url == cand) { dup = true; break; }
+            for (const CoverSlot& other : s.coverSlots)
+                if (other.busy.load() && other.inFlightUrl == cand) { dup = true; break; }
+            if (!dup) {
+                url = std::move(cand);
+                break;
+            }
+        }
+        if (url.empty()) break;
+
+        const uint64_t gen = s.coverGen.Current();
+        auto cancel = std::make_shared<online::Cancel>();
+        slot.cancel = cancel;
+        slot.inFlightUrl = url;
+        slot.busy = true;
+        const int decodePx = std::clamp((int)S(180), 112, 256);
+        CoverSlot* slotPtr = &slot;
+        slot.worker = std::thread([gen, si, url = std::move(url), decodePx, cancel, slotPtr] {
+            auto* post = new CoverPost{gen, si, url, {}, false};
+            if (!cancel->Stopped()) {
+                const online::Reply r = online::Get(url, *cancel, 8000);
+                if (!cancel->Stopped() && r.status == 200 && !r.body.empty()) {
+                    post->ok = DecodeCover(r.body, decodePx, post->image) && post->image.width > 0 &&
+                               post->image.height > 0 && !post->image.rgba.empty();
+                }
+            }
+            slotPtr->busy = false;
+            if (!PostMessageW(nullptr, WM_APP_ONLINE_SEARCH, 1, (LPARAM)post)) delete post;
+        });
+    }
+}
+
+SDL_Texture* LookupOrRequestCover(const online::SearchTrack& track) {
+    if (!s.browseOpen) return nullptr;
+    const std::string url = track.ThumbnailUrl();
+    if (url.empty()) return nullptr;
+    ++s.coverTick;
+    for (CoverTex& c : s.covers) {
+        if (c.url == url) {
+            c.used = s.coverTick;
+            return (!c.failed) ? c.tex : nullptr;
+        }
+    }
+    for (const CoverSlot& slot : s.coverSlots)
+        if (slot.busy.load() && slot.inFlightUrl == url) return nullptr;
+    if (std::find(s.coverQueued.begin(), s.coverQueued.end(), url) == s.coverQueued.end() &&
+        s.coverQueued.size() < 48) {
+        s.coverQueued.push_back(url);
+        KickNextCoverWorker();
+    }
+    return nullptr;
+}
+
+void DrawCoverPlaceholderRect(const Rect& art, const std::string& label, const Palette& p) {
+    Fill(art, p.surface2);
+    std::wstring name = FromUtf8(label), initial;
+    for (wchar_t c : name) {
+        if (iswalnum(c)) {
+            initial.assign(1, (wchar_t)towupper(c));
+            break;
+        }
+    }
+    if (initial.empty()) initial = L"\x266B";
+    DrawText(Font::Bold, Utf8(initial), art.x, TextY(art, Font::Bold), p.sub, art.w, 1);
+    Frame(art, p.border);
+}
+
+void RunBrowseChip(int idx) {
+    if (idx < 0 || idx >= (int)std::size(ui::kOnlineBrowseChips)) return;
+    if (!EnsureOnlineSearchEnabled()) return;
+    std::wstring q = FromUtf8(ui::kOnlineBrowseChips[idx].query);
+    s.browseQuery = q;
+    g.search = q;
+    s.query = q;
+    CancelSearchWorker();
+    StartSearchWorker();
+    g.redraw = true;
+}
+
+void EnsureBrowseVisible(int vi) {
+    if (vi < 0 || s.lastBrowseRect.h <= 0) return;
+    const auto filtered = BrowseFilteredIndices();
+    const float cw = BrowseContentWidth(s.lastBrowseRect, (int)filtered.size());
+    const Rect item = s.browseGrid ? BrowseCardRect(s.lastBrowseRect, cw, vi)
+                                   : BrowseListRowRect(s.lastBrowseRect, cw, vi);
+    const float topBound = s.lastBrowseRect.y + BrowseBodyTopOffset();
+    if (item.y < topBound) s.browseScroll -= (topBound - item.y) + S(6);
+    else if (item.B() > s.lastBrowseRect.B()) s.browseScroll += (item.B() - s.lastBrowseRect.B()) + S(6);
+    s.browseScroll = std::clamp(s.browseScroll, 0.0f, BrowseMaxScroll(s.lastBrowseRect, (int)filtered.size()));
 }
 
 }  // namespace
@@ -360,6 +720,121 @@ const import::OwnedIndex& OnlineSearchOwnedSnapshot() {
     return s.owned;
 }
 
+bool OnlineBrowseActive() { return s.browseOpen; }
+bool OnlineBrowseTabOpen() { return s.browseTabOpen; }
+bool OnlineBrowseExpanded() { return s.browseOpen && s.browseExpanded; }
+size_t OnlineBrowseCount() { return BrowseFilteredIndices().size(); }
+
+void OnlineBrowseUnloadVisuals() {
+    CancelCoverWorker();
+    for (CoverTex& c : s.covers) {
+        if (c.tex) SDL_DestroyTexture(c.tex);
+    }
+    s.covers.clear();
+    s.covers.shrink_to_fit();
+    s.coverQueued.clear();
+    s.coverQueued.shrink_to_fit();
+}
+
+void OpenOnlineBrowse(bool expand) {
+    LeaveRadio();
+    s.browseTabOpen = true;
+    if (expand) s.browseExpanded = true;
+    if (s.browseOpen) {
+        g.redraw = true;
+        return;
+    }
+    s.oldSearch = g.search;
+    if (!g.search.empty()) s.browseQuery = g.search;
+    g.search = s.browseQuery;
+    s.browseOpen = true;
+    s.focused = false;
+    if (!s.browseQuery.empty() && online::Config().searchMusic && s.query != s.browseQuery) {
+        s.query = s.browseQuery;
+        CancelSearchWorker();
+        StartSearchWorker();
+    } else if (!s.rows.empty() && s.browseSelected < 0) {
+        s.browseSelected = 0;
+    }
+    g.redraw = true;
+}
+
+void LeaveOnlineBrowse() {
+    if (!s.browseOpen) return;
+    s.browseQuery = g.search;
+    g.search = s.oldSearch;
+    s.browseOpen = false;
+    s.browseExpanded = false;
+    OnlineBrowseUnloadVisuals();
+    g.searchFocused = false;
+    SDL_StopTextInput(g.window);
+    g.redraw = true;
+}
+
+void CloseOnlineBrowse() {
+    const bool wasOpen = s.browseOpen;
+    s.browseTabOpen = false;
+    s.browseExpanded = false;
+    OnlineBrowseUnloadVisuals();
+    s.browseQuery.clear();
+    s.browseScroll = 0;
+    s.browseSelected = -1;
+    s.filter = BrowseFilter::All;
+    if (wasOpen) {
+        if (s.oldSearch.empty()) {
+            CancelSearchWorker();
+            s.rows.clear();
+            s.modeLabel.clear();
+            s.statusSource.clear();
+            s.statusNote.clear();
+            s.query.clear();
+            s.owned = import::OwnedIndex{};
+            s.ownedRevision = UINT64_MAX;
+        }
+        SetActiveTab(g.active);
+    }
+    g.redraw = true;
+    ShowMessage(L"Online tab closed. Ctrl+Shift+B reopens it.");
+}
+
+void ToggleOnlineBrowseExpanded() {
+    if (!s.browseOpen) {
+        OpenOnlineBrowse(true);
+        return;
+    }
+    s.browseExpanded = !s.browseExpanded;
+    g.redraw = true;
+}
+
+void OnlineBrowseSearchChanged() {
+    if (!s.browseOpen) return;
+    s.browseQuery = g.search;
+    OnlineSearchQueryChanged(s.browseQuery);
+}
+
+void OnlineBrowseSearchNow() {
+    if (!s.browseOpen) return;
+    s.browseQuery = g.search;
+    if (!online::SearchableQuery(s.browseQuery)) {
+        OnlineSearchQueryChanged(s.browseQuery);
+        return;
+    }
+    if (!EnsureOnlineSearchEnabled()) return;
+    if (s.query == s.browseQuery && !s.searching && !s.rows.empty()) {
+        const auto filtered = BrowseFilteredIndices();
+        if (!filtered.empty()) {
+            const int idx = std::clamp(s.browseSelected, 0, (int)filtered.size() - 1);
+            const online::SearchTrack& tr = s.rows[filtered[idx]].track;
+            if (tr.isAlbum) StartAlbumSave(tr);
+            else StartResolve(tr, ResolveAction::PlayNow);
+            return;
+        }
+    }
+    s.query = s.browseQuery;
+    CancelSearchWorker();
+    StartSearchWorker();
+}
+
 bool OnlineSearchVisible() {
     if (!LocalSearchActive()) return false;
     return online::Config().searchMusic || PromptMode();
@@ -368,7 +843,7 @@ bool OnlineSearchVisible() {
 float OnlineSearchWantedHeight(float availH) {
     if (!OnlineSearchVisible() || availH < S(48)) return 0;
     if (PromptMode()) return std::min(availH, S(42));
-    const int wantRows = s.rows.empty() ? 2 : std::clamp((int)s.rows.size(), 2, 6);
+    const int wantRows = s.rows.empty() ? 2 : std::clamp((int)InlineVisibleCount(), 2, 6);
     const float wanted = HeaderHeight() + wantRows * RowHeight() + S(4);
     const float cap = std::max(HeaderHeight() + RowHeight() * 2, availH * 0.45f);
     return std::clamp(wanted, HeaderHeight() + RowHeight() * 2, std::min(availH, cap));
@@ -378,15 +853,22 @@ void OnlineSearchQueryChanged(const std::wstring& query) {
     if (query == s.query) return;
     s.query = query;
     s.selected = -1;
+    s.browseSelected = -1;
     s.scroll = 0;
+    s.browseScroll = 0;
     s.focused = false;
     CancelSearchWorker();
-    if (!online::Config().searchMusic || !LocalSearchActive()) {
+    const bool valid = s.browseOpen ? online::SearchableQuery(query) : LocalSearchActive();
+    if (!online::Config().searchMusic || !valid) {
         s.rows.clear();
+        s.modeLabel.clear();
         s.statusSource.clear();
         s.statusNote.clear();
-        s.owned = import::OwnedIndex{};
-        s.ownedRevision = UINT64_MAX;
+        OnlineBrowseUnloadVisuals();
+        if (query.empty()) {
+            s.owned = import::OwnedIndex{};
+            s.ownedRevision = UINT64_MAX;
+        }
         g.redraw = true;
         return;
     }
@@ -404,22 +886,25 @@ void OnlineSearchViewUpdated() {
     raw.reserve(s.rows.size());
     for (const OnlineRow& r : s.rows) raw.push_back(r.track);
     online::FilterUnownedTracks(raw, owned);
-    if (raw.size() > 15) raw.resize(15);
+    if (raw.size() > kMaxSearchResults) raw.resize(kMaxSearchResults);
     s.rows.clear();
     for (const online::SearchTrack& t : raw) s.rows.push_back({t, false, kNone});
-    if (s.selected >= (int)s.rows.size()) s.selected = (int)s.rows.size() - 1;
+    if (s.selected >= (int)InlineVisibleCount()) s.selected = (int)InlineVisibleCount() - 1;
     ClampPaneScroll();
 }
 
 void OnlineSearchSettingChanged() {
     if (!online::Config().searchMusic) {
         CancelSearchWorker();
+        OnlineBrowseUnloadVisuals();
         s.rows.clear();
+        s.modeLabel.clear();
         s.statusSource.clear();
         s.statusNote.clear();
         s.selected = -1;
+        s.browseSelected = -1;
         s.focused = false;
-    } else if (LocalSearchActive()) {
+    } else if (s.browseOpen ? online::SearchableQuery(s.browseQuery) : LocalSearchActive()) {
         s.debounceUntil = SDL_GetTicks() + 50;
         s.searching = true;
     }
@@ -427,6 +912,7 @@ void OnlineSearchSettingChanged() {
 }
 
 void OnlineSearchTrimMemory() {
+    OnlineBrowseUnloadVisuals();
     if (s.rows.empty()) {
         s.owned = import::OwnedIndex{};
         s.ownedRevision = UINT64_MAX;
@@ -443,20 +929,37 @@ void OnlineSearchBlur() {
 }
 
 bool OnlineSearchActivateDefault() {
+    if (s.browseOpen) {
+        OnlineBrowseSearchNow();
+        return true;
+    }
     if (!OnlineSearchVisible() || s.rows.empty()) return false;
-    if (s.selected < 0 || s.selected >= (int)s.rows.size()) s.selected = 0;
+    const int count = (int)InlineVisibleCount();
+    if (s.selected < 0 || s.selected >= count) s.selected = 0;
     s.focused = true;
     EnsureRowVisible(s.selected);
-    StartResolve(s.rows[s.selected].track, ResolveAction::PlayNow);
+    const online::SearchTrack& track = s.rows[s.selected].track;
+    if (track.isAlbum) StartAlbumSave(track);
+    else StartResolve(track, ResolveAction::PlayNow);
     g.redraw = true;
     return true;
 }
 
 void OnlineSearchPlay(const online::SearchTrack& track, bool next, bool queueEnd) {
+    if (track.isAlbum) {
+        StartAlbumSave(track);
+        return;
+    }
     StartResolve(track, queueEnd ? ResolveAction::AddToQueue : next ? ResolveAction::PlayNext : ResolveAction::PlayNow);
 }
 
-void OnlineSearchSave(const online::SearchTrack& track) { StartResolve(track, ResolveAction::SaveToLibrary); }
+void OnlineSearchSave(const online::SearchTrack& track) {
+    if (track.isAlbum) {
+        StartAlbumSave(track);
+        return;
+    }
+    StartResolve(track, ResolveAction::SaveToLibrary);
+}
 
 void OnlineSearchSaveAlbum(const online::SearchTrack& track) { StartAlbumSave(track); }
 
@@ -493,18 +996,25 @@ void DrawOnlineSearch(const Rect& r, const Palette& p, float mx, float my) {
     Fill(hdr, p.surface2);
     Fill({r.x, r.y + hdrH - S(1), r.w, S(1)}, p.border);
 
+    const Rect fullBtn = InlineFullBtnRect(r);
+    const Rect browseBtn = InlineBrowseBtnRect(r);
+    DrawPill(browseBtn, "Browse", p, false, browseBtn.In(mx, my));
+    DrawPill(fullBtn, "Fullscreen", p, false, fullBtn.In(mx, my));
+
     std::string rightStatus;
     if (s.searching) rightStatus = "Searching online...";
     else if (!s.statusNote.empty()) rightStatus = s.statusNote;
-    else if (!s.statusSource.empty() && !s.rows.empty()) rightStatus = "via " + s.statusSource;
+    else if (!s.rows.empty()) rightStatus = std::to_string(s.rows.size()) + (s.rows.size() == 1 ? " result" : " results");
 
-    float rightW = rightStatus.empty() ? 0 : std::min(r.w * 0.45f, TextWidth(Font::Normal, rightStatus) + S(16));
-    DrawText(Font::Bold, "Online (not in your library)", r.x + S(12), TextY(hdr, Font::Bold), p.text,
-             std::max(0.0f, r.w - rightW - S(24)));
-    if (!rightStatus.empty()) {
+    const float statusRight = browseBtn.x - S(10);
+    const std::string titleStr = s.modeLabel.empty() ? "Online (not in your library)"
+                                                     : ("Online \xC2\xB7 " + s.modeLabel);
+    const float rightW = rightStatus.empty() ? 0 : std::min((statusRight - r.x) * 0.4f, TextWidth(Font::Normal, rightStatus) + S(12));
+    DrawText(Font::Bold, titleStr, r.x + S(12), TextY(hdr, Font::Bold), p.text,
+             std::max(0.0f, statusRight - r.x - rightW - S(20)));
+    if (!rightStatus.empty() && rightW > S(20)) {
         float rw = TextWidth(Font::Normal, rightStatus);
-        DrawText(Font::Normal, rightStatus, std::max(r.x + S(12), r.R() - S(12) - rw), TextY(hdr), p.sub,
-                 rightW - S(8));
+        DrawText(Font::Normal, rightStatus, std::max(r.x + S(12), statusRight - rw), TextY(hdr), p.sub, rightW);
     }
 
     const Rect body{r.x, r.y + hdrH, r.w, std::max(0.0f, r.h - hdrH)};
@@ -521,8 +1031,9 @@ void DrawOnlineSearch(const Rect& r, const Palette& p, float mx, float my) {
     SDL_SetRenderClipRect(g.renderer, &clipRect);
 
     const float rh = RowHeight();
+    const int count = (int)InlineVisibleCount();
     const int first = std::max(0, s.scroll / (int)rh);
-    const int last = std::min<int>((int)s.rows.size(), (s.scroll + (int)body.h) / (int)rh + 2);
+    const int last = std::min<int>(count, (s.scroll + (int)body.h) / (int)rh + 2);
     for (int i = first; i < last; ++i) {
         const OnlineRow& row = s.rows[i];
         const Rect rr{body.x, body.y + i * rh - (float)s.scroll, body.w, rh};
@@ -542,23 +1053,29 @@ void DrawOnlineSearch(const Rect& r, const Palette& p, float mx, float my) {
         const float artistW = avail * 0.30f;
         const float albumW = std::max(S(24), avail - titleW - artistW - S(16));
 
+        const std::string albumCol = row.track.isAlbum
+            ? (row.track.trackCount > 0 ? "Album \xC2\xB7 " + std::to_string(row.track.trackCount) +
+                                              (row.track.trackCount == 1 ? " track" : " tracks")
+                                        : std::string("Album"))
+            : row.track.album;
         DrawText(Font::Normal, row.track.title, rr.x + S(12), TextY(rr), fg, titleW - S(6));
         DrawText(Font::Normal, row.track.artist, rr.x + S(12) + titleW + S(4), TextY(rr), sub, artistW - S(6));
-        DrawText(Font::Normal, row.track.album, rr.x + S(12) + titleW + artistW + S(8), TextY(rr), sub, albumW - S(6));
-        if (row.track.durationSec > 0) {
+        DrawText(Font::Normal, albumCol, rr.x + S(12) + titleW + artistW + S(8), TextY(rr), sub, albumW - S(6));
+        if (!row.track.isAlbum && row.track.durationSec > 0) {
             std::string dur = Utf8(FormatDuration((double)row.track.durationSec));
             float dw = TextWidth(Font::Normal, dur);
             DrawText(Font::Normal, dur, std::max(durX, durX + durW - dw), TextY(rr), sub, durW);
         }
 
-        if (row.saved) {
+        if (!row.track.isAlbum && row.saved) {
             DrawText(Font::Normal, "Saved", saveRc.x + S(8), TextY(saveRc), sub, saveRc.w - S(12));
         } else {
             const bool saveHot = saveRc.In(mx, my);
             Fill(saveRc, saveHot ? p.hover : p.surface2);
             Frame(saveRc, p.border);
-            float sw = TextWidth(Font::Normal, "Save");
-            DrawText(Font::Normal, "Save", saveRc.x + std::max(S(4), (saveRc.w - sw) / 2), TextY(saveRc), p.text,
+            const char* btnLabel = row.track.isAlbum ? "Open" : "Save";
+            float sw = TextWidth(Font::Normal, btnLabel);
+            DrawText(Font::Normal, btnLabel, saveRc.x + std::max(S(4), (saveRc.w - sw) / 2), TextY(saveRc), p.text,
                      saveRc.w - S(6));
         }
     }
@@ -578,9 +1095,17 @@ bool OnlineSearchMouseDown(float x, float y, int button, int clicks) {
         return true;
     }
     const float hdrH = HeaderHeight();
-    if (y < L.online.y + hdrH) return true;
+    if (y < L.online.y + hdrH) {
+        if (button == SDL_BUTTON_LEFT) {
+            if (InlineBrowseBtnRect(L.online).In(x, y)) OpenOnlineBrowse(false);
+            else if (InlineFullBtnRect(L.online).In(x, y)) OpenOnlineBrowse(true);
+            else if (clicks >= 2) OpenOnlineBrowse(false);
+        }
+        return true;
+    }
+    const int count = (int)InlineVisibleCount();
     const int idx = (int)((y - (L.online.y + hdrH) + (float)s.scroll) / RowHeight());
-    if (idx < 0 || idx >= (int)s.rows.size()) return true;
+    if (idx < 0 || idx >= count) return true;
 
     s.selected = idx;
     s.focused = true;
@@ -589,37 +1114,16 @@ bool OnlineSearchMouseDown(float x, float y, int button, int clicks) {
     const Rect rr{L.online.x, L.online.y + hdrH + idx * RowHeight() - (float)s.scroll, L.online.w, RowHeight()};
     if (button == SDL_BUTTON_LEFT) {
         if (SaveButtonRect(rr).In(x, y)) {
-            if (!s.rows[idx].saved) StartResolve(s.rows[idx].track, ResolveAction::SaveToLibrary);
+            if (s.rows[idx].track.isAlbum) StartAlbumSave(s.rows[idx].track);
+            else if (!s.rows[idx].saved) StartResolve(s.rows[idx].track, ResolveAction::SaveToLibrary);
         } else if (clicks >= 2) {
-            StartResolve(s.rows[idx].track, ResolveAction::PlayNow);
+            if (s.rows[idx].track.isAlbum) StartAlbumSave(s.rows[idx].track);
+            else StartResolve(s.rows[idx].track, ResolveAction::PlayNow);
         }
         return true;
     }
     if (button == SDL_BUTTON_RIGHT) {
-        s.menuTrack = s.rows[idx].track;
-        auto item = [](const char* label, int arg, bool enabled = true) {
-            MenuItem m;
-            m.label = label;
-            m.action = kOnlineAction;
-            m.arg = arg;
-            m.enabled = enabled;
-            return m;
-        };
-        std::vector<MenuItem> items{
-            item("Play now", 0),
-            item("Play next", 1),
-            item("Add to queue", 2),
-            item("Save to library", 3, !s.rows[idx].saved),
-            item("Save full album to library...", 5, !s.menuTrack.album.empty()),
-        };
-        if (!s.menuTrack.artist.empty()) {
-            MenuItem sep;
-            sep.separator = true;
-            items.push_back(sep);
-            items.push_back(item("Go to artist", 4));
-        }
-        g_barOpen = -1;
-        OpenPopup(x, y, std::move(items));
+        OpenRowContextMenu(idx, x, y);
         return true;
     }
     return true;
@@ -635,6 +1139,11 @@ bool OnlineSearchWheel(float x, float y, float dy) {
 
 bool OnlineSearchKey(const SDL_KeyboardEvent& e) {
     if (!OnlineSearchFocused() || s.rows.empty()) return false;
+    const int count = (int)InlineVisibleCount();
+    if (e.key == SDLK_F11) {
+        OpenOnlineBrowse(true);
+        return true;
+    }
     if (e.key == SDLK_UP) {
         if (s.selected <= 0) {
             s.focused = false;
@@ -647,21 +1156,374 @@ bool OnlineSearchKey(const SDL_KeyboardEvent& e) {
         return true;
     }
     if (e.key == SDLK_DOWN) {
-        s.selected = std::min((int)s.rows.size() - 1, s.selected + 1);
+        s.selected = std::min(count - 1, s.selected + 1);
         EnsureRowVisible(s.selected);
         g.redraw = true;
         return true;
     }
     if (e.key == SDLK_RETURN || e.key == SDLK_KP_ENTER) {
-        if (s.selected >= 0 && s.selected < (int)s.rows.size()) {
+        if (s.selected >= 0 && s.selected < count) {
             const bool shift = (e.mod & SDL_KMOD_SHIFT) != 0;
-            StartResolve(s.rows[s.selected].track, shift ? ResolveAction::PlayNext : ResolveAction::PlayNow);
+            const online::SearchTrack& track = s.rows[s.selected].track;
+            if (track.isAlbum) StartAlbumSave(track);
+            else StartResolve(track, shift ? ResolveAction::PlayNext : ResolveAction::PlayNow);
         }
         return true;
     }
     if (e.key == SDLK_ESCAPE) {
         s.focused = false;
         g.redraw = true;
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated Online browse tab drawing & input.
+
+void DrawOnlineBrowse(const Rect& r, const Palette& p, float mx, float my) {
+    s.lastBrowseRect = r;
+    if (r.w <= 0 || r.h <= 0) return;
+    Fill(r, p.bg);
+
+    const float hdrH = BrowseHeaderHeight();
+    const Rect hdr{r.x, r.y, r.w, hdrH};
+    Fill(hdr, p.surface);
+    Fill({r.x, r.y + hdrH - S(1), r.w, S(1)}, p.border);
+
+    const BrowseHeaderLayout hl = LayoutBrowseHeader(r);
+    const auto filtered = BrowseFilteredIndices();
+    s.browseScroll = std::clamp(s.browseScroll, 0.0f, BrowseMaxScroll(r, (int)filtered.size()));
+
+    std::string title = "Online browse";
+    if (!s.modeLabel.empty()) title = s.modeLabel;
+    else if (!s.browseQuery.empty()) title = Utf8(s.browseQuery);
+    if (!filtered.empty() && !s.searching) {
+        title += "  \xC2\xB7  " + std::to_string(filtered.size()) + (filtered.size() == 1 ? " result" : " results");
+    } else if (s.searching) {
+        title += "  \xC2\xB7  Searching...";
+    }
+    DrawText(Font::Bold, title, r.x + S(12), TextY(hdr, Font::Bold), p.text, std::max(0.0f, hl.titleRight - r.x - S(16)));
+
+    if (hl.filterAll.w > 0) {
+        DrawPill(hl.filterAll, "All", p, s.filter == BrowseFilter::All, hl.filterAll.In(mx, my));
+        DrawPill(hl.filterSongs, "Songs", p, s.filter == BrowseFilter::Songs, hl.filterSongs.In(mx, my));
+        DrawPill(hl.filterAlbums, "Albums", p, s.filter == BrowseFilter::Albums, hl.filterAlbums.In(mx, my));
+    }
+    DrawPill(hl.viewToggle, s.browseGrid ? "List" : "Grid", p, false, hl.viewToggle.In(mx, my));
+    DrawPill(hl.fullToggle, s.browseExpanded ? "Exit full" : "Fullscreen", p, s.browseExpanded, hl.fullToggle.In(mx, my));
+
+    if (!online::Config().searchMusic) {
+        DrawText(Font::Normal, "Online search is off. Turn it on to browse songs, genres, decades and album covers.",
+                 r.x + S(16), r.y + hdrH + S(24), p.sub, std::max(0.0f, r.w - S(32)));
+        Rect btn{r.x + S(16), r.y + hdrH + S(58), S(168), S(28)};
+        DrawPill(btn, "Turn on online search...", p, true, btn.In(mx, my));
+        return;
+    }
+
+    // Always-available single-row quick-mix discovery chip bar.
+    const float bodyTopY = r.y + BrowseBodyTopOffset();
+    Fill({r.x, r.y + hdrH, r.w, BrowseChipBarHeight()}, p.surface);
+    Fill({r.x, bodyTopY - S(1), r.w, S(1)}, p.border);
+    const auto chips = LayoutBrowseChipBar(r);
+    const std::string curQueryNorm = online::NormalizeSearchQuery(s.browseQuery);
+    for (size_t i = 0; i < chips.size(); ++i) {
+        const bool active = _stricmp(curQueryNorm.c_str(), ui::kOnlineBrowseChips[i].query) == 0;
+        DrawPill(chips[i], ui::kOnlineBrowseChips[i].label, p, active, chips[i].In(mx, my));
+    }
+
+    if (s.browseQuery.empty() || (filtered.empty() && !s.searching && !online::SearchableQuery(s.browseQuery))) {
+        DrawText(Font::Normal,
+                 "Pick a mix above or search anything — try \"rap songs\", \"best rock music from 1980s\", "
+                 "\"songs like Daft Punk\", or \"best Queen songs\".",
+                 r.x + S(16), bodyTopY + S(20), p.sub, std::max(0.0f, r.w - S(32)));
+        return;
+    }
+
+    if (filtered.empty()) {
+        std::string msg = s.searching ? "Looking up songs online..." : (s.statusNote.empty() ? "No online matches." : s.statusNote);
+        float mw = TextWidth(Font::Normal, msg);
+        DrawText(Font::Normal, msg, r.x + std::max(S(16), (r.w - mw) / 2), bodyTopY + S(28), p.sub, r.w - S(32));
+        return;
+    }
+
+    const float contentW = BrowseContentWidth(r, (int)filtered.size());
+    const Rect body{r.x, bodyTopY, contentW, std::max(0.0f, r.B() - bodyTopY)};
+    SDL_Rect clip{(int)body.x, (int)body.y, (int)body.w, (int)body.h};
+    SDL_SetRenderClipRect(g.renderer, &clip);
+
+    if (s.browseGrid) {
+        for (int vi = 0; vi < (int)filtered.size(); ++vi) {
+            const Rect card = BrowseCardRect(r, contentW, vi);
+            if (card.B() <= body.y || card.y >= body.B()) continue;
+            const OnlineRow& row = s.rows[filtered[vi]];
+            const bool sel = vi == s.browseSelected;
+            const bool hot = !sel && card.In(mx, my);
+            Fill(card, sel ? p.select : hot ? p.hover : p.surface);
+            Frame(card, sel ? p.accent : hot ? p.sub : p.border);
+
+            const Rect art = BrowseCardArtRect(card);
+            if (SDL_Texture* tex = LookupOrRequestCover(row.track)) {
+                SDL_FRect dst{art.x, art.y, art.w, art.h};
+                SDL_RenderTexture(g.renderer, tex, nullptr, &dst);
+                Frame(art, p.border);
+            } else {
+                DrawCoverPlaceholderRect(art, row.track.album.empty() ? row.track.title : row.track.album, p);
+            }
+
+            if (row.track.isAlbum) {
+                Rect badge{art.x + S(5), art.y + S(5), S(42), S(16)};
+                Fill(badge, p.accent);
+                DrawText(Font::Bold, "Album", badge.x, TextY(badge, Font::Bold), TextOn(p.accent), badge.w, 1);
+            }
+
+            if (hot || sel) {
+                const Rect playRc = BrowseCardPlayRect(art);
+                const bool pHot = playRc.In(mx, my);
+                Fill(playRc, pHot ? p.text : p.accent);
+                DrawText(Font::Bold, row.track.isAlbum ? "\xE2\x96\xB8" : "\xE2\x96\xB6", playRc.x, TextY(playRc, Font::Bold),
+                         pHot ? TextOn(p.text) : TextOn(p.accent), playRc.w, 1);
+            }
+
+            const uint32_t fg = sel ? p.selectText : p.text;
+            const uint32_t sub = sel ? p.selectText : p.sub;
+            const float tx = card.x + S(8), tw = std::max(0.0f, card.w - S(16));
+            DrawText(Font::Bold, row.track.title, tx, art.B() + S(6), fg, tw);
+            DrawText(Font::Normal, row.track.artist, tx, art.B() + S(24), sub, tw);
+
+            const Rect saveRc = BrowseCardSaveRect(card);
+            std::string meta;
+            if (row.track.isAlbum)
+                meta = row.track.trackCount ? (std::to_string(row.track.trackCount) + " tracks") : "Album";
+            else if (row.track.durationSec > 0)
+                meta = Utf8(FormatDuration((double)row.track.durationSec));
+            else
+                meta = row.track.album;
+            DrawText(Font::Normal, meta, tx, TextY(saveRc), sub, std::max(0.0f, saveRc.x - tx - S(4)));
+
+            if (!row.track.isAlbum && row.saved) {
+                DrawText(Font::Normal, "Saved", saveRc.x, TextY(saveRc), sel ? p.selectText : p.ok, saveRc.w, 1);
+            } else {
+                const bool sHot = saveRc.In(mx, my);
+                Fill(saveRc, sHot ? p.accent : p.surface2);
+                Frame(saveRc, sHot ? p.accent : p.border);
+                DrawText(Font::Normal, row.track.isAlbum ? "Open" : "Save", saveRc.x, TextY(saveRc),
+                         sHot ? TextOn(p.accent) : p.accent, saveRc.w, 1);
+            }
+        }
+    } else {
+        for (int vi = 0; vi < (int)filtered.size(); ++vi) {
+            const Rect rr = BrowseListRowRect(r, contentW, vi);
+            if (rr.B() <= body.y || rr.y >= body.B()) continue;
+            const OnlineRow& row = s.rows[filtered[vi]];
+            const bool sel = vi == s.browseSelected;
+            const bool hot = !sel && rr.In(mx, my);
+            if (sel) Fill(rr, p.select);
+            else if (hot) Fill(rr, p.hover);
+            else if (vi % 2) Fill(rr, Mix(p.surface, p.bg, 45));
+
+            const float artSz = S(36);
+            const Rect art{rr.x + S(10), rr.y + (rr.h - artSz) / 2, artSz, artSz};
+            if (SDL_Texture* tex = LookupOrRequestCover(row.track)) {
+                SDL_FRect dst{art.x, art.y, art.w, art.h};
+                SDL_RenderTexture(g.renderer, tex, nullptr, &dst);
+                Frame(art, p.border);
+            } else {
+                DrawCoverPlaceholderRect(art, row.track.album.empty() ? row.track.title : row.track.album, p);
+            }
+
+            const uint32_t fg = sel ? p.selectText : p.text;
+            const uint32_t sub = sel ? p.selectText : p.sub;
+            const Rect saveRc = BrowseListSaveRect(rr);
+            const float durW = S(46);
+            const float durX = saveRc.x - durW - S(8);
+            const float x0 = art.R() + S(10);
+            const float avail = std::max(S(60), durX - x0 - S(10));
+            const float mainW = avail * 0.58f;
+            const float albumW = std::max(S(24), avail - mainW - S(8));
+
+            DrawText(Font::Bold, row.track.title, x0, rr.y + S(5), fg, mainW - S(6));
+            DrawText(Font::Normal, row.track.artist, x0, rr.y + S(23), sub, mainW - S(6));
+            const std::string albumCol = row.track.isAlbum
+                ? (row.track.trackCount ? "Album \xC2\xB7 " + std::to_string(row.track.trackCount) + " tracks" : "Album")
+                : row.track.album;
+            DrawText(Font::Normal, albumCol, x0 + mainW, TextY(rr), sub, albumW);
+            if (!row.track.isAlbum && row.track.durationSec > 0) {
+                std::string dur = Utf8(FormatDuration((double)row.track.durationSec));
+                float dw = TextWidth(Font::Normal, dur);
+                DrawText(Font::Normal, dur, std::max(durX, durX + durW - dw), TextY(rr), sub, durW);
+            }
+            if (!row.track.isAlbum && row.saved) {
+                DrawText(Font::Normal, "Saved", saveRc.x, TextY(saveRc), sel ? p.selectText : p.ok, saveRc.w, 1);
+            } else {
+                const bool sHot = saveRc.In(mx, my);
+                Fill(saveRc, sHot ? p.accent : p.surface2);
+                Frame(saveRc, sHot ? p.accent : p.border);
+                DrawText(Font::Normal, row.track.isAlbum ? "Open" : "Save", saveRc.x, TextY(saveRc),
+                         sHot ? TextOn(p.accent) : p.accent, saveRc.w, 1);
+            }
+        }
+    }
+    SDL_SetRenderClipRect(g.renderer, nullptr);
+
+    const float maxScroll = BrowseMaxScroll(r, (int)filtered.size());
+    if (maxScroll > 0) {
+        const float sbW = BrowseScrollbarWidth();
+        const Rect track{r.R() - sbW - S(2), bodyTopY + S(2), sbW, std::max(1.0f, r.B() - bodyTopY - S(4))};
+        Fill(track, p.surface);
+        const float bodyH = std::max(1.0f, r.B() - bodyTopY);
+        const float thumbH = std::clamp(track.h * bodyH / (bodyH + maxScroll), S(28), track.h);
+        const float thumbY = track.y + (track.h - thumbH) * (s.browseScroll / maxScroll);
+        Fill({track.x + S(2), thumbY, std::max(S(4), track.w - S(4)), thumbH},
+             track.In(mx, my) ? p.sub : p.border);
+    }
+}
+
+bool OnlineBrowseMouseDown(float x, float y, int button, int clicks) {
+    if (!s.browseOpen || !s.lastBrowseRect.In(x, y)) return false;
+    const Rect r = s.lastBrowseRect;
+    const float hdrH = BrowseHeaderHeight();
+    if (y < r.y + hdrH) {
+        if (button == SDL_BUTTON_LEFT) {
+            const BrowseHeaderLayout hl = LayoutBrowseHeader(r);
+            if (hl.filterAll.w > 0 && hl.filterAll.In(x, y)) s.filter = BrowseFilter::All;
+            else if (hl.filterSongs.w > 0 && hl.filterSongs.In(x, y)) s.filter = BrowseFilter::Songs;
+            else if (hl.filterAlbums.w > 0 && hl.filterAlbums.In(x, y)) s.filter = BrowseFilter::Albums;
+            else if (hl.viewToggle.In(x, y)) s.browseGrid = !s.browseGrid;
+            else if (hl.fullToggle.In(x, y) || clicks >= 2) {
+                ToggleOnlineBrowseExpanded();
+                return true;
+            }
+            s.browseScroll = 0;
+            s.browseSelected = BrowseFilteredIndices().empty() ? -1 : 0;
+            g.redraw = true;
+        }
+        return true;
+    }
+
+    if (!online::Config().searchMusic) {
+        Rect btn{r.x + S(16), r.y + hdrH + S(58), S(168), S(28)};
+        if (button == SDL_BUTTON_LEFT && btn.In(x, y)) EnsureOnlineSearchEnabled();
+        return true;
+    }
+
+    if (button == SDL_BUTTON_LEFT) {
+        const auto chips = LayoutBrowseChipBar(r);
+        for (size_t i = 0; i < chips.size(); ++i) {
+            if (chips[i].In(x, y)) {
+                RunBrowseChip((int)i);
+                return true;
+            }
+        }
+    }
+
+    const auto filtered = BrowseFilteredIndices();
+    const float bodyTopY = r.y + BrowseBodyTopOffset();
+    const float maxScroll = BrowseMaxScroll(r, (int)filtered.size());
+    if (button == SDL_BUTTON_LEFT && maxScroll > 0 && x >= r.R() - BrowseScrollbarWidth() - S(4) && y >= bodyTopY) {
+        const float trackH = std::max(1.0f, r.B() - bodyTopY - S(4));
+        s.browseScroll = std::clamp((y - bodyTopY) / trackH * maxScroll, 0.0f, maxScroll);
+        g.redraw = true;
+        return true;
+    }
+    if (filtered.empty() || y < bodyTopY) return true;
+
+    const float contentW = BrowseContentWidth(r, (int)filtered.size());
+    int hit = -1;
+    bool onSave = false, onPlay = false;
+    if (s.browseGrid) {
+        for (int vi = 0; vi < (int)filtered.size(); ++vi) {
+            const Rect card = BrowseCardRect(r, contentW, vi);
+            if (card.B() <= bodyTopY || card.y >= r.B() || !card.In(x, y)) continue;
+            hit = vi;
+            onSave = BrowseCardSaveRect(card).In(x, y);
+            onPlay = !onSave && BrowseCardPlayRect(BrowseCardArtRect(card)).In(x, y);
+            break;
+        }
+    } else {
+        const int vi = (int)((y - (bodyTopY + S(4)) + s.browseScroll) / BrowseListRowHeight());
+        if (vi >= 0 && vi < (int)filtered.size()) {
+            hit = vi;
+            onSave = BrowseListSaveRect(BrowseListRowRect(r, contentW, vi)).In(x, y);
+        }
+    }
+    if (hit < 0) return true;
+    s.browseSelected = hit;
+    g.redraw = true;
+    const OnlineRow& row = s.rows[filtered[hit]];
+    if (button == SDL_BUTTON_RIGHT) {
+        OpenRowContextMenu(filtered[hit], x, y);
+        return true;
+    }
+    if (button == SDL_BUTTON_LEFT) {
+        if (onSave) {
+            if (row.track.isAlbum) StartAlbumSave(row.track);
+            else if (!row.saved) StartResolve(row.track, ResolveAction::SaveToLibrary);
+        } else if (onPlay || clicks >= 2) {
+            if (row.track.isAlbum) StartAlbumSave(row.track);
+            else StartResolve(row.track, ResolveAction::PlayNow);
+        }
+    }
+    return true;
+}
+
+bool OnlineBrowseWheel(float x, float y, float dy) {
+    if (!s.browseOpen || !s.lastBrowseRect.In(x, y)) return false;
+    const float step = s.browseGrid ? S(90) : BrowseListRowHeight() * 2;
+    const auto filtered = BrowseFilteredIndices();
+    s.browseScroll = std::clamp(s.browseScroll - dy * step, 0.0f, BrowseMaxScroll(s.lastBrowseRect, (int)filtered.size()));
+    g.redraw = true;
+    return true;
+}
+
+bool OnlineBrowseKey(const SDL_KeyboardEvent& e) {
+    if (!s.browseOpen) return false;
+    if (e.key == SDLK_F11) {
+        ToggleOnlineBrowseExpanded();
+        return true;
+    }
+    if (e.key == SDLK_ESCAPE && s.browseExpanded) {
+        ToggleOnlineBrowseExpanded();
+        return true;
+    }
+    if (e.key == SDLK_SPACE) {
+        TogglePause();
+        return true;
+    }
+    const auto filtered = BrowseFilteredIndices();
+    const int n = (int)filtered.size();
+    if (!n) return false;
+    const int cols = s.browseGrid ? BrowseColumns(s.lastBrowseRect.w) : 1;
+    int next = -1;
+    if (e.key == SDLK_LEFT) next = std::max(0, s.browseSelected - 1);
+    else if (e.key == SDLK_RIGHT) next = std::min(n - 1, s.browseSelected + 1);
+    else if (e.key == SDLK_UP) next = std::max(0, s.browseSelected - cols);
+    else if (e.key == SDLK_DOWN) next = std::min(n - 1, s.browseSelected + cols);
+    else if (e.key == SDLK_HOME) next = 0;
+    else if (e.key == SDLK_END) next = n - 1;
+    if (next >= 0) {
+        s.browseSelected = next;
+        EnsureBrowseVisible(s.browseSelected);
+        g.redraw = true;
+        return true;
+    }
+    const int sel = std::clamp(s.browseSelected, 0, n - 1);
+    if (e.key == SDLK_RETURN || e.key == SDLK_KP_ENTER) {
+        const bool shift = (e.mod & SDL_KMOD_SHIFT) != 0;
+        const online::SearchTrack& tr = s.rows[filtered[sel]].track;
+        if (tr.isAlbum) StartAlbumSave(tr);
+        else StartResolve(tr, shift ? ResolveAction::PlayNext : ResolveAction::PlayNow);
+        return true;
+    }
+    if (e.key == SDLK_S && !(e.mod & SDL_KMOD_CTRL)) {
+        const OnlineRow& row = s.rows[filtered[sel]];
+        if (row.track.isAlbum) StartAlbumSave(row.track);
+        else if (!row.saved) StartResolve(row.track, ResolveAction::SaveToLibrary);
+        return true;
+    }
+    if (e.key == SDLK_Q && (e.mod & SDL_KMOD_CTRL)) {
+        const online::SearchTrack& tr = s.rows[filtered[sel]].track;
+        if (!tr.isAlbum) StartResolve(tr, ResolveAction::AddToQueue);
         return true;
     }
     return false;
@@ -674,15 +1536,47 @@ void OnlineSearchTick() {
     }
 }
 
-void OnOnlineSearchMessage(WPARAM, LPARAM lp) {
+void OnOnlineSearchMessage(WPARAM wp, LPARAM lp) {
+    if (wp == 1) {
+        std::unique_ptr<CoverPost> post(reinterpret_cast<CoverPost*>(lp));
+        if (post && post->slot < kCoverWorkers) s.coverSlots[post->slot].inFlightUrl.clear();
+        if (!post || s.shuttingDown || !s.browseOpen || !s.coverGen.Accepts(post->generation)) return;
+        if (s.covers.size() >= kMaxCachedCovers) {
+            auto oldest = std::min_element(s.covers.begin(), s.covers.end(),
+                                           [](const CoverTex& a, const CoverTex& b) { return a.used < b.used; });
+            if (oldest != s.covers.end()) {
+                if (oldest->tex) SDL_DestroyTexture(oldest->tex);
+                s.covers.erase(oldest);
+            }
+        }
+        SDL_Texture* tex = nullptr;
+        if (post->ok && g.renderer) {
+            tex = SDL_CreateTexture(g.renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC,
+                                    post->image.width, post->image.height);
+            if (tex) {
+                SDL_UpdateTexture(tex, nullptr, post->image.rgba.data(), post->image.width * 4);
+                SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+            }
+        }
+        ++s.coverTick;
+        s.covers.push_back({std::move(post->url), tex, s.coverTick, !tex});
+        g.redraw = true;
+        KickNextCoverWorker();
+        return;
+    }
+
     std::unique_ptr<SearchPost> post(reinterpret_cast<SearchPost*>(lp));
     if (!post || !s.searchGen.Accepts(post->generation)) return;
     s.searching = false;
     s.rows.clear();
+    s.modeLabel = post->reply.modeLabel;
     s.statusSource.clear();
+    s.filter = BrowseFilter::All;
+    CancelCoverWorker();
     if (!post->reply.ok) {
         s.statusNote = post->reply.error.empty() ? "Online search couldn't connect." : post->reply.error;
         s.selected = -1;
+        s.browseSelected = -1;
         g.redraw = true;
         return;
     }
@@ -693,7 +1587,9 @@ void OnOnlineSearchMessage(WPARAM, LPARAM lp) {
     }
     s.statusNote = s.rows.empty() ? "No online matches." : "";
     s.selected = s.rows.empty() ? -1 : 0;
+    s.browseSelected = s.rows.empty() ? -1 : 0;
     s.scroll = 0;
+    s.browseScroll = 0;
     ClampPaneScroll();
     g.redraw = true;
 }
@@ -769,28 +1665,37 @@ void StopOnlineSearch() {
     s.searchGen.Next();
     s.resolveGen.Next();
     s.albumGen.Next();
+    OnlineBrowseUnloadVisuals();
     if (s.searchCancel) s.searchCancel->Stop();
     if (s.resolveCancel) *s.resolveCancel = true;
     if (s.albumCancel) s.albumCancel->Stop();
     if (s.searchWorker.joinable()) s.searchWorker.join();
     if (s.resolveWorker.joinable()) s.resolveWorker.join();
     if (s.albumWorker.joinable()) s.albumWorker.join();
+    for (CoverSlot& slot : s.coverSlots)
+        if (slot.worker.joinable()) slot.worker.join();
     RemoveTree(g.dataDir + L"/preview");
     s.rows.clear();
     s.owned = import::OwnedIndex{};
     s.ownedRevision = UINT64_MAX;
+    s.browseOpen = s.browseTabOpen = s.browseExpanded = false;
 }
 
 size_t OnlineSearchRowCount() { return s.rows.size(); }
+size_t OnlineBrowseCoverCacheSize() { return s.covers.size(); }
 
-void SetOnlineSearchTestRows(const std::vector<online::SearchTrack>& rows) {
+void SetOnlineSearchTestRows(const std::vector<online::SearchTrack>& rows, const std::string& modeLabel) {
     CancelSearchWorker();
     s.rows.clear();
+    s.modeLabel = modeLabel;
     for (const online::SearchTrack& t : rows) s.rows.push_back({t, false, kNone});
     s.statusSource = rows.empty() ? "" : "Test";
     s.statusNote.clear();
     s.selected = s.rows.empty() ? -1 : 0;
+    s.browseSelected = s.rows.empty() ? -1 : 0;
     s.scroll = 0;
+    s.browseScroll = 0;
+    s.filter = BrowseFilter::All;
     g.redraw = true;
 }
 

@@ -62,10 +62,13 @@ int Pill(HDC dc, int x, const RECT& cell, const std::wstring& text, COLORREF fil
 }  // namespace
 
 // True when the cell's track earns a badge: the codec column (when known), or the title of a
-// long recording, of a busy track, or of a favorite.
+// long recording or a busy track. Favorite hearts sit in column 0's indicator gutter (or the
+// dedicated Favorite column) so every title keeps a straight left edge.
 bool HasBadge(int column, TrackId id) {
     if (column == 7) return g_lib[id].codec != Codec::Unknown;
-    return column == 2 && (g_lib[id].Duration() >= kMixSeconds || TrackBusy(id) || g_lib.Favorite(id));
+    const bool mix = g.mixInfo && g_lib[id].Duration() >= kMixSeconds;
+    const bool inlineFav = !g.favGutter && g_lib.Favorite(id);
+    return column == 2 && (mix || TrackBusy(id) || inlineFav);
 }
 
 // A track something in cordinal is using right now: the ReplayGain scanner measuring it, the tag
@@ -153,13 +156,12 @@ void DrawBadgeCell(HDC dc, int row, int subitem, TrackId id, COLORREF text, COLO
     COLORREF tag = selected ? Blend(bg, text, 22) : Blend(bg, Ref(P().accent), 18);
     COLORREF tagText = selected ? text : Blend(Ref(P().accent), TextColor(), 35);
     // The spinner, the title, then "MIX" right after it (or at the cell's end when the title is
-    // cut short). A Title column running past the list's right edge ends at that edge instead,
+    // cut short). Spill across blank adjacent cells (CellTextRight) and cap at the list's right edge
     // so a narrow window cuts the title short rather than pushing "MIX" out of sight.
     RECT client{};
     GetClientRect(g.list, &client);
-    cell.right = std::min<LONG>(cell.right, client.right - S(4));
-    // A favorite's heart leads the title, in the accent color (or the selection's text).
-    if (g_lib.Favorite(id)) {
+    cell.right = std::min<LONG>(CellTextRight(row, subitem, r.right) - S(6), client.right - S(4));
+    if (!g.favGutter && g_lib.Favorite(id)) {
         HGDIOBJ old = SelectObject(dc, g.fontSymbol);
         SetTextColor(dc, selected ? text : Ref(P().accent));
         RECT heart{cell.left, cell.top, cell.left + S(16), cell.bottom};
@@ -176,7 +178,7 @@ void DrawBadgeCell(HDC dc, int row, int subitem, TrackId id, COLORREF text, COLO
         cell.left += S(kSpinnerWidth);
     }
     std::wstring title = FormatTitle(kColumns[2].display, Lookup(id, false));
-    const bool mix = t.Duration() >= kMixSeconds;
+    const bool mix = g.mixInfo && t.Duration() >= kMixSeconds;
     int pillW = mix ? TextWidth(dc, g.font, L"MIX") + S(10) : 0;
     RECT tr = cell;
     tr.right = std::max<int>(tr.left, (int)cell.right - pillW - (mix ? S(6) : 0));

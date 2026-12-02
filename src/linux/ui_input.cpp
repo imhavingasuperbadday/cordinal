@@ -10,7 +10,7 @@ std::vector<SearchSuggestion> g_searchSuggest;
 int g_searchSuggestSel = -1;
 
 void UpdateLinuxSearchSuggest() {
-    if (!g.searchFocused || InternetRadio().active) {
+    if (!g.searchFocused || InternetRadio().active || OnlineBrowseActive()) {
         g_searchSuggest.clear();
         g_searchSuggestSel = -1;
         return;
@@ -20,7 +20,7 @@ void UpdateLinuxSearchSuggest() {
 }
 
 void SaveLinuxSearchAsAutoPlaylist() {
-    if (g.search.empty() || InternetRadio().active) return;
+    if (g.search.empty() || InternetRadio().active || OnlineBrowseActive()) return;
     AutoPlaylist a;
     if (!SearchToAutoPlaylist(g.search, a)) return;
     std::string rules = SerializeAutoPlaylist(a);
@@ -259,6 +259,7 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
     float x = e.x * Density(), y = e.y * Density();
     g_mouseX = x;
     g_mouseY = y;
+    SetListAtmospherePointer(x, y, true);
     g.redraw = true;
     // A click takes the keys from the input method's composition: the compositor commits or
     // drops its preedit of its own, so what was shown here goes now.
@@ -340,7 +341,7 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
             return;
         }
     }
-    if (e.button == SDL_BUTTON_LEFT && !g.search.empty() && !InternetRadio().active && L.search.w > 0) {
+    if (e.button == SDL_BUTTON_LEFT && !g.search.empty() && !InternetRadio().active && !OnlineBrowseActive() && L.search.w > 0) {
         Rect saveR{L.search.R() - L.search.h, L.search.y + S(1), L.search.h - S(1), L.search.h - S(2)};
         if (saveR.In(x, y)) {
             SaveLinuxSearchAsAutoPlaylist();
@@ -358,7 +359,7 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
     if (StartupReviewMouseDown(x, y, e.button)) return;
     if (e.button == SDL_BUTTON_LEFT && ToastMouseDown(x, y)) return;
     if (e.button == SDL_BUTTON_LEFT && L.lyrics.In(x, y)) {
-        LyricsMouseDown(x, y);
+        LyricsMouseDown(x, y, e.clicks);
         return;
     }
     if (e.button == SDL_BUTTON_RIGHT && L.lyrics.In(x, y)) {
@@ -367,16 +368,32 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
     }
     if (QueueMouseDown(x, y, e.button, e.clicks, SDL_GetModState())) return;
     if (!L.browser.In(x, y)) BrowserBlur();
-    if (!InternetRadio().active && OnlineSearchMouseDown(x, y, e.button, e.clicks)) return;
+    if (OnlineBrowseActive() && OnlineBrowseMouseDown(x, y, e.button, e.clicks)) return;
+    if (!InternetRadio().active && !OnlineBrowseActive() && OnlineSearchMouseDown(x, y, e.button, e.clicks)) return;
     if (e.button == SDL_BUTTON_RIGHT) {
-        if (InternetRadio().active && L.list.In(x, y)) return;
+        if ((InternetRadio().active || OnlineBrowseActive()) && L.list.In(x, y)) return;
         if (L.buttons[kBtnResume].In(x, y) && g.settings.resumeOn) { OpenComebacks(false); return; }  // the remembered songs
+        if (L.cover.w > 0 && L.cover.In(x, y) && g_coverFor != kNone && g_lib.Contains(g_coverFor)) {
+            OpenCoverMenu(x, y, g_coverFor);
+            return;
+        }
         if (L.player.In(x, y) && !L.seek.In(x, y)) { OpenLayout(); return; }
         if (L.seek.In(x, y) && g.playing != kNone) { OpenSectionMenu(x, y); return; }
         if (L.browser.In(x, y)) { BrowserMouseDown(L.browser, x, y, e.button, e.clicks, SDL_GetModState()); return; }
         if (CanvasActive() && L.list.In(x, y)) { CanvasMouseDown(L.list, x, y, e.button, e.clicks, SDL_GetModState()); return; }
         int line = L.rows.In(x, y) ? LineAt(y) : -1;
-        if (line >= 0 && g_lines[line].row >= 0) {
+        if (line >= 0 && g_lines[line].row < 0 && g.settings.theme != ThemeMode::Foobar) {
+            int group = g_lines[line].group;
+            float top = L.rows.y + (line - g_lines[line].part) * L.rowH - g.scroll;
+            if (GroupCoverRect(top).In(x, y) && group >= 0 && group < (int)g_groups.size() &&
+                g_groups[group].first < g.rows.size()) {
+                TrackId id = g.rows[g_groups[group].first];
+                if (g_lib.Contains(id)) {
+                    OpenCoverMenu(x, y, id);
+                    return;
+                }
+            }
+        } else if (line >= 0 && g_lines[line].row >= 0) {
             int row = g_lines[line].row;
             if (!g.selected[row]) SelectOnly(row);
             g.focus = row;
@@ -386,6 +403,7 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
         }
         return;
     }
+    if (e.button == SDL_BUTTON_MIDDLE && L.onlineTab.In(x, y)) { CloseOnlineBrowse(); return; }
     if (e.button == SDL_BUTTON_MIDDLE && L.radioTab.In(x, y)) { CloseRadio(); return; }
     if (e.button != SDL_BUTTON_LEFT) return;
     if (L.grip.In(x, y)) {
@@ -417,6 +435,9 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
     } else if (L.seek.In(x, y) && g.playing != kNone) {
         g_drag = Drag::Seek;
         g_seekPreview = SeekValueAt(x, y);
+    } else if (L.onlineTab.In(x, y)) {
+        Rect close{L.onlineTab.R() - S(22), L.onlineTab.y + S(3), S(19), L.onlineTab.h - S(6)};
+        if (close.In(x, y)) CloseOnlineBrowse(); else OpenOnlineBrowse(false);
     } else if (L.radioTab.In(x, y)) {
         Rect close{L.radioTab.R() - S(22), L.radioTab.y + S(3), S(19), L.radioTab.h - S(6)};
         if (close.In(x, y)) CloseRadio(); else OpenRadio();
@@ -504,7 +525,14 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
             return;
         }
         if (g_lines[line].row < 0) {
-            ClickGroup(g_lines[line].group, mod & SDL_KMOD_CTRL);  // a header selects its album
+            int group = g_lines[line].group;
+            float top = L.rows.y + (line - g_lines[line].part) * L.rowH - g.scroll;
+            if (g.settings.theme != ThemeMode::Foobar && GroupToggleRect(top).In(x, y)) {
+                ToggleGroupCollapse(group);
+                g_lastClick = 0;
+                return;
+            }
+            ClickGroup(group, mod & SDL_KMOD_CTRL);  // a header selects its album
             PrepareTrackDrag(x, y, -1, false);
             return;
         }
@@ -521,6 +549,25 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
                 if (g_lib[id].rating == rating) rating = 0;
                 SelectOnly(row);
                 SetRating({id}, rating);
+                g_lastClick = 0;
+                return;
+            }
+        }
+        if (column >= 0 && ActiveColumnTypes()[column] == ui::kColMood && !(mod & (SDL_KMOD_CTRL | SDL_KMOD_SHIFT))) {
+            float left = L.rows.x;
+            for (int i = 0; i < column; ++i) left += ColumnWidth(ActiveColumnTypes()[i]);
+            float cw = ColumnWidth(ui::kColMood);
+            float x0 = left + S(4), x1 = left + cw - S(4);
+            TrackId id = g.rows[row];
+            double dur = g_lib[id].Duration();
+            if (x1 > x0 && x >= x0 && x < x1 && dur > 0) {
+                double target = std::clamp((double)(x - x0) / (double)(x1 - x0), 0.0, 1.0) * dur;
+                SelectOnly(row);
+                if (id == g.playing && !RadioPlaying()) SeekTo(target);
+                else {
+                    PlayRow(row);
+                    SeekTo(target);
+                }
                 g_lastClick = 0;
                 return;
             }
@@ -552,6 +599,7 @@ void MouseMove(const SDL_MouseMotionEvent& e) {
     float x = e.x * Density(), y = e.y * Density();
     g_mouseX = x;
     g_mouseY = y;
+    SetListAtmospherePointer(x, y, true);
     g.redraw = true;
     if (g_trackDrag.pending && (e.state & SDL_BUTTON_LMASK) &&
         (std::fabs(x - g_trackDrag.x) >= S(4) || std::fabs(y - g_trackDrag.y) >= S(4))) {
@@ -730,13 +778,15 @@ void Wheel(const SDL_MouseWheelEvent& e) {
         BrowserWheel(L.browser, x, y, e.y);
         return;
     }
-    if (!InternetRadio().active && OnlineSearchWheel(x, y, e.y)) return;
+    if (OnlineBrowseActive() && OnlineBrowseWheel(x, y, e.y)) return;
+    if (!InternetRadio().active && !OnlineBrowseActive() && OnlineSearchWheel(x, y, e.y)) return;
     if (CanvasActive() && L.list.In(x, y)) {
         CanvasWheel(L.list, e.y, SDL_GetModState() & SDL_KMOD_CTRL);
         return;
     }
     g.scroll -= e.y * L.rowH * 3;
     ClampScroll();
+    NudgeListAtmosphereScroll(e.y * 0.045f);
     g.redraw = true;
 }
 
@@ -779,6 +829,60 @@ void MenuKey(SDL_Keycode key) {
     g.redraw = true;
 }
 
+// The e2e test's way through the menus by name, so a menu change fails the step that meant the item
+// instead of quietly choosing its neighbour (mpris.cpp, TestMenu). "Playback > Speed (pitch follows) >
+// 0.5x" opens the bar menu named first, or with `open` starts in the menu that is open (a right-click's),
+// then steps to each item with the keys a person uses (MenuKey) and chooses the last. A name ending in '*'
+// is a label's start, for labels that carry a time ("Section starts here*"). Says "ok", or which item is
+// missing or disabled, and closes the menus when it stops short.
+std::string WalkMenu(std::string_view path, bool open) {
+    std::vector<std::string> names;
+    for (size_t at = 0; at <= path.size();) {
+        size_t end = path.find(" > ", at);
+        if (end == std::string_view::npos) end = path.size();
+        names.emplace_back(path.substr(at, end - at));
+        at = end + 3;
+    }
+    auto stop = [](std::string why) {
+        CloseMenus();
+        return why;
+    };
+    std::string where = "the open menu";
+    if (open) {
+        if (g_popups.empty()) return "no menu is open";
+    } else {
+        CloseMenus();
+        const std::vector<int> menus = BarMenus();
+        int found = -1;
+        for (int i = 0; i < (int)menus.size() && found < 0; ++i)
+            if (Plain(ui::kMenuBar[menus[i]]) == names.front()) found = i;
+        if (found < 0) return "no \"" + names.front() + "\" on the menu bar";
+        OpenBarMenu(found);
+        where = names.front();
+        names.erase(names.begin());
+        if (names.empty()) return stop("nothing to choose in " + where);
+    }
+    for (size_t k = 0; k < names.size(); ++k) {
+        const std::vector<MenuItem>& items = g_popups.back().items;
+        int index = -1;
+        const std::string& name = names[k];
+        const bool prefix = !name.empty() && name.back() == '*';
+        for (int i = 0; i < (int)items.size() && index < 0; ++i)
+            if (!items[i].separator && (prefix ? items[i].label.starts_with(name.substr(0, name.size() - 1))
+                                               : items[i].label == name))
+                index = i;
+        if (index < 0) return stop("no \"" + names[k] + "\" in " + where);
+        if (!items[index].enabled) return stop("\"" + names[k] + "\" is disabled in " + where);
+        const bool last = k + 1 == names.size();
+        if (!last && items[index].sub.empty()) return stop("\"" + names[k] + "\" has no submenu in " + where);
+        for (size_t step = 0; step < items.size() && g_popups.back().hover != index; ++step) MenuKey(SDLK_DOWN);
+        if (g_popups.back().hover != index) return stop("Down never reaches \"" + names[k] + "\" in " + where);
+        MenuKey(last ? SDLK_RETURN : SDLK_RIGHT);  // Return runs it and closes the menus; Right opens the next
+        where = names[k];
+    }
+    return "ok";
+}
+
 void Key(const SDL_KeyboardEvent& e) {
     g.redraw = true;
     // While an input method composes, its field owns the keys: whatever the compositor still
@@ -793,6 +897,10 @@ void Key(const SDL_KeyboardEvent& e) {
     }
     if (g_recent.open) {
         if (e.key == SDLK_ESCAPE) g_recent.open = false;
+        return;
+    }
+    if (e.key == SDLK_ESCAPE && LyricsExpanded()) {
+        ToggleLyricsExpanded();
         return;
     }
     if (e.key == SDLK_ESCAPE && g_drag == Drag::Tracks) {
@@ -901,14 +1009,21 @@ void Key(const SDL_KeyboardEvent& e) {
             case SDLK_R:
                 if (shift) OpenRadio(); else SetRepeat(Repeat::All);
                 return;
+            case SDLK_B:
+                if (shift) { OpenOnlineBrowse(false); return; }
+                break;
             case SDLK_TAB:
-                if (InternetRadio().active && !g.playlists.empty())
+                if ((InternetRadio().active || OnlineBrowseActive()) && !g.playlists.empty())
                     SetActiveTab((g.active + (shift ? -1 : 1) + (int)g.playlists.size()) % (int)g.playlists.size());
                 else break;
                 return;
             case SDLK_J: RevealPlaying(); return;
             case SDLK_N: NewPlaylist(); return;
-            case SDLK_W: if (InternetRadio().active) CloseRadio(); else ClosePlaylist(g.active); return;
+            case SDLK_W:
+                if (InternetRadio().active) CloseRadio();
+                else if (OnlineBrowseActive()) CloseOnlineBrowse();
+                else ClosePlaylist(g.active);
+                return;
             case SDLK_D:
                 if (shift) DuplicatePlaylist();
                 else ToggleFavorites(SelectedTracks());
@@ -976,6 +1091,20 @@ void Key(const SDL_KeyboardEvent& e) {
             InternetRadio().query = g.search; if (!InternetRadio().discover) RadioRebuild();
         } else if (e.key == SDLK_RETURN || e.key == SDLK_KP_ENTER) RadioSearch();
         else if (e.key == SDLK_DOWN) { g.searchFocused = false; SDL_StopTextInput(g.window); }
+        g.redraw = true; return;
+    }
+    if (g.searchFocused && OnlineBrowseActive()) {
+        if (e.key == SDLK_ESCAPE) {
+            if (!g.search.empty()) { g.search.clear(); OnlineBrowseSearchChanged(); }
+            else { g.searchFocused = false; SDL_StopTextInput(g.window); }
+        } else if (e.key == SDLK_BACKSPACE && !g.search.empty()) {
+            if (ctrl) g.search.clear(); else g.search.pop_back();
+            OnlineBrowseSearchChanged();
+        } else if (e.key == SDLK_RETURN || e.key == SDLK_KP_ENTER) {
+            OnlineBrowseSearchNow();
+        } else if (e.key == SDLK_DOWN) {
+            g.searchFocused = false; SDL_StopTextInput(g.window);
+        }
         g.redraw = true; return;
     }
     if (g.searchFocused) {
@@ -1047,6 +1176,7 @@ void Key(const SDL_KeyboardEvent& e) {
         }
         g.redraw = true; return;
     }
+    if (OnlineBrowseActive() && OnlineBrowseKey(e)) return;
     if (BrowserKey(e)) return;
     if (OnlineSearchKey(e)) return;
     if (CanvasActive() && CanvasKey(e)) return;
@@ -1081,10 +1211,12 @@ void Key(const SDL_KeyboardEvent& e) {
             break;
         case SDLK_RIGHT:
             if (ctrl) Next();
+            else if (e.mod & SDL_KMOD_ALT) JumpChapter(1);
             else if (g.playing != kNone) SeekTo(g.engine.Position() + 5);
             break;
         case SDLK_LEFT:
             if (ctrl) Previous();
+            else if (e.mod & SDL_KMOD_ALT) JumpChapter(-1);
             else if (g.playing != kNone) SeekTo(g.engine.Position() - 5);
             break;
         case SDLK_TAB:
@@ -1144,6 +1276,7 @@ void TextInput(const SDL_TextInputEvent& e) {
     if (!g.searchFocused || !e.text) return;
     g.search += compat::Widen(e.text);
     if (InternetRadio().active) { InternetRadio().query = g.search; if (!InternetRadio().discover) RadioRebuild(); }
+    else if (OnlineBrowseActive()) { OnlineBrowseSearchChanged(); }
     else { RebuildRows(); OnlineSearchQueryChanged(g.search); UpdateLinuxSearchSuggest(); }
     g.redraw = true;
 }

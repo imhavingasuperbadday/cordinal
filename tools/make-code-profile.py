@@ -4,7 +4,7 @@ it first runs (cdpack/spec.md, "Code decoded on demand"), and a cdpack build lin
 (tools/build.ps1), so they share as few pages as possible.
 
 Run after `build.bat unpacked`, from the repository root, when the code has changed a lot:
-    py -3 tools/make-code-profile.py [--fixtures build/fixtures]
+    py -3 tools/make-code-profile.py [--fixtures build/fixtures] [--runs 2] [--keep tools/code-profile.txt]
 
 It runs `cordinal-test.exe --memory-report` against build/unpacked/cordinal.exe under a debugger
 that breaks once on the first byte of every function in the player, so the profile lists exactly
@@ -12,7 +12,11 @@ the functions that ran (about 0.7 of 3.7 MiB of code on November 16, 2026). Samp
 were resident, as it did before, listed every function sharing a page with one that ran: 2 MiB.
 Each line is the FNV-1a hash of a function's object file and decorated name (code_profile_hash,
 shared with cdpack/tools/pack.py), so it survives relinks and code moving; a function added later
-is simply not listed and is decoded when it first runs.
+is simply not listed and is decoded when it first runs. A line starting with '=' instead hashes the
+name alone, lambda numbers left out (name_key), and lists a function whose name key no cold function
+shares. That still finds a template instance the linker later takes from another object, or a lambda
+renumbered by an edit above it. Of the 922 functions a two-day-old profile missed on November 30,
+2026, 317 were template instances taken from another object and 266 were renumbered lambdas.
 
 `--write-order` writes the link order from the profile and the last link's map instead; the
 cdpack build runs it.
@@ -38,6 +42,27 @@ def code_profile_hash(obj, name):
     for byte in f"{obj}|{name}".encode():
         value = ((value ^ byte) * 16777619) & 0xffffffff
     return value
+
+
+LAMBDA_NUMBER = re.compile(r"<lambda_\d+>")
+
+
+def name_key(name):
+    """FNV-1a of '|name' with lambda numbers left out: the name alone, for a function whose object
+    changed (a template instance the linker now takes from another object) or whose lambda was
+    renumbered. cdpack/tools/pack.py has the same function."""
+    return code_profile_hash("", LAMBDA_NUMBER.sub("<lambda_>", name))
+
+
+def read_profile(text):
+    """The profile's function hashes and its name keys (lines starting with '=')."""
+    exact, names = set(), set()
+    for line in text.splitlines():
+        if line.startswith("="):
+            names.add(int(line[1:].split()[0], 16))
+        elif line.strip():
+            exact.add(int(line.split()[0], 16))
+    return exact, names
 
 
 def map_functions(text):
@@ -170,6 +195,12 @@ def trace_scenarios(command, exe, rva, starts, closing):
     return ran
 
 
+def _prefer_external(names):
+    """Picks an external-linkage alias when ICF folded one with an anonymous-namespace or lambda
+    symbol: MSVC /ORDER ignores internal-linkage names."""
+    return min(names, key=lambda n: (1 if ("?A0x" in n or "<lambda_" in n or "@?" in n) else 0, n))
+
+
 def write_order(map_path, profile_path, out):
     """Writes the link order: every profiled function, then every other one, one name per function.
 
@@ -177,11 +208,12 @@ def write_order(map_path, profile_path, out):
     ones. Each part is sorted by name, which puts a template's instances and a class's members side
     by side: cdpack compresses each 256 KiB of cold code on its own, and sorted it packed 33 KB
     smaller than in link order (November 16, 2026). Returns True when the file changed."""
-    wanted = {int(line.split()[0], 16) for line in Path(profile_path).read_text().splitlines() if line.strip()}
+    wanted, by_name = read_profile(Path(profile_path).read_text())
     names, rest = [], []
     for _, aliases in map_functions(Path(map_path).read_text(errors="replace")):
-        hot = [name for obj, name in aliases if code_profile_hash(obj, name) in wanted]
-        (names if hot else rest).append(hot[0] if hot else aliases[0][1])
+        hot = [name for obj, name in aliases if code_profile_hash(obj, name) in wanted] or \
+              [name for _, name in aliases if name_key(name) in by_name]
+        (names if hot else rest).append(_prefer_external(hot) if hot else _prefer_external([n for _, n in aliases]))
     text = "".join(f"{name}\n" for name in dict.fromkeys(sorted(names) + sorted(rest)))
     out = Path(out)
     if out.exists() and out.read_text() == text:
@@ -193,6 +225,8 @@ def write_order(map_path, profile_path, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--fixtures", default="build/fixtures")
+    parser.add_argument("--runs", type=int, default=2, help="scenario runs to trace; the profile is their union")
+    parser.add_argument("--keep", help="an earlier profile whose functions stay hot, such as tools/code-profile.txt")
     parser.add_argument("--map", default="build/cordinal.map")
     parser.add_argument("--out", default="tools/code-profile.txt")
     parser.add_argument("--order", default="build/obj/code-order.txt")
@@ -213,19 +247,45 @@ def main():
     closing = {offset for offset, aliases in functions for _, name in aliases if name in CLOSING}
     if len(closing) != len(CLOSING):
         raise SystemExit("make-code-profile: the close path's functions are not in the map")
-    ran = trace_scenarios([str(ROOT / "build/unpacked/cordinal-test.exe"), "--memory-report", str(exe),
-                           str(ROOT / args.fixtures)], exe, rva, starts, closing)
-    if len(ran) < 1000:
-        raise SystemExit(f"make-code-profile: the scenarios did not run ({len(ran)} functions)")
-    lines, hot_bytes = set(), 0
+    # Some work runs only on a machine's first start or on a timer (the Explorer menu check,
+    # listening-taste credit while playing), so one run can catch what the next misses: on November
+    # 30, 2026, the first of four runs caught 22 functions none of the other three did, and a
+    # profile without them decoded four cold chunks (1 MB) in the mini player's Lightweight mode.
+    # The profile is the union of the runs and of what --keep's earlier profile lists.
+    ran = set()
+    if args.keep:
+        exact, by_name = read_profile(Path(args.keep).read_text())
+        ran = {offset for offset, aliases in functions
+               if any(code_profile_hash(obj, name) in exact or name_key(name) in by_name for obj, name in aliases)}
+        print(f"{args.keep}: {len(ran)} functions kept")
+    for run in range(args.runs):
+        caught = trace_scenarios([str(ROOT / "build/unpacked/cordinal-test.exe"), "--memory-report", str(exe),
+                                  str(ROOT / args.fixtures)], exe, rva, starts, closing)
+        if len(caught) < 1000:
+            raise SystemExit(f"make-code-profile: the scenarios did not run ({len(caught)} functions)")
+        print(f"run {run + 1} of {args.runs}: {len(caught)} functions, {len(caught - ran)} new")
+        ran |= caught
+    hot_bytes, hot, cold_names = 0, [], set()
     for index, (offset, aliases) in enumerate(functions):
         if offset not in ran:
+            cold_names.update(name_key(name) for _, name in aliases)
             continue
         end = max(functions[index + 1][0] if index + 1 < len(functions) else size, offset + 1)
         hot_bytes += end - offset
-        lines.update(code_profile_hash(obj, name) for obj, name in aliases)
-    Path(ROOT / args.out).write_text("".join(f"{value:08x}\n" for value in sorted(lines)), newline="\n")
-    print(f"{len(ran)} of {len(functions)} functions ran, {hot_bytes / 1048576:.2f} MiB; written to {args.out}")
+        hot += aliases
+    # A function is listed by its name key when no function that stayed cold shares that key, so
+    # matching by name never makes a cold function hot in the build the profile was taken from;
+    # otherwise by its object and full name.
+    exact, names = set(), set()
+    for obj, name in hot:
+        if name_key(name) in cold_names:
+            exact.add(code_profile_hash(obj, name))
+        else:
+            names.add(name_key(name))
+    Path(ROOT / args.out).write_text("".join(f"{value:08x}\n" for value in sorted(exact)) +
+                                     "".join(f"={value:08x}\n" for value in sorted(names)), newline="\n")
+    print(f"{len(ran)} of {len(functions)} functions ran, {hot_bytes / 1048576:.2f} MiB; {len(names)} listed by "
+          f"name, {len(exact)} by object and name; written to {args.out}")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,9 @@
 #include "ui.h"
 
 #include "app.h"
+#include "atmosphere.h"
 #include "search_query.h"
+#include "status_line.h"
 #include "archive.h"
 #include "column_layout.h"
 #include "cue.h"
@@ -47,8 +49,8 @@ inline constexpr double kTempos[] = {0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0};
 // --- geometry ------------------------------------------------------------------------------------
 // The window's parts, from DoLayout. The names follow ui::kLayout.
 struct Layout {
-    Rect player, upNext, menuBar, layoutBar, quickBar, grip, buttons[6], elapsed, seek, remaining, speaker, volume, cover, title, subtitle, chip, lyrics;
-    Rect tabs, radioTab, search, viewRow, filterRow, browser, splitter, sideSplit, list, header, rows, scrollbar, online, status, visuals[2];
+    Rect player, colBody, upNext, menuBar, layoutBar, quickBar, grip, buttons[6], elapsed, seek, remaining, speaker, volume, cover, title, subtitle, chip, lyrics;
+    Rect tabs, onlineTab, radioTab, search, viewRow, filterRow, browser, splitter, sideSplit, list, header, rows, scrollbar, online, status, visuals[2];
     Rect radioSaved, radioDiscover, radioGenre, radioCountry, radioState, radioSearch, radioGrid;
     std::vector<Rect> tabRects, barItems;
     std::vector<int> tabSlots;  // the playlist each of tabRects shows (TabSlots): auto-playlists can share one
@@ -100,6 +102,8 @@ struct Group {
     int first = 0, count = 0;
     StringPool::Handle album = 0, artist = 0, date = 0;
     double seconds = 0;
+    uint64_t collapseKey = 0;
+    bool collapsed = false;
 };
 struct Line {
     int row, group, part;
@@ -147,7 +151,7 @@ enum Action {
     kFolders, kRescan, kAcceptInbox, kAcceptAllInbox, kExcludeLibrary, kDuplicateAudio, kLintLibrary,
     kSteam, kCancelSteam, kWebServer, kConvert, kConvertUndo, kCancelConvert, kOrganize, kOrganizeUndo, kWebFetch, kCopyTo, kCancelCopy,
     kIpodSync, kCancelIpodSync,
-    kTheme, kOpenRadio, kGroupAlbums, kAlwaysOnTop, kStartOnLogin, kNameThatTrack, kWhichCameFirst, kPoints, kReview, kPalette, kLyrics, kLayout, kViewSize, kBigPanel, kBigReset, kMini, kLightweight, kPickSong, kVolumeUp, kVolumeDown, kSeekBack, kSeekForward, kKeyboard, kPacks, kPackPlaylist, kHelpers, kHelperTool, kHelperCancel,
+    kTheme, kOpenRadio, kOpenOnline, kGroupAlbums, kAlwaysOnTop, kStartOnLogin, kNameThatTrack, kWhichCameFirst, kPoints, kReview, kPalette, kLyrics, kLayout, kViewSize, kBigPanel, kBigReset, kMini, kLightweight, kPickSong, kVolumeUp, kVolumeDown, kSeekBack, kSeekForward, kKeyboard, kPacks, kPackPlaylist, kHelpers, kHelperTool, kHelperCancel,
     kAbout,
     kPlay, kPlayNext, kAddToQueue, kClearQueue, kAddToNowPlaying, kAddToPlaylist, kRemoveFromNowPlaying, kOpenFolder, kColumnToggle, kPackColumnSet,
     kSectionPlay, kSectionLoop, kSectionStart, kSectionEnd, kSectionClear,
@@ -155,14 +159,16 @@ enum Action {
     kReleaseRadar,
     kNewAuto, kEditAuto, kMix, kChoice, kGroupEditions, kPreferredEdition, kRemoveEdition, kSplitEditions,
     kAlbumEditions, kEditionVersions, kRgScanAll, kFindCover, kFetchCovers, kCancelFetchCovers, kRecentAdditions,
-    kSaveLyricsTags, kSaveLyricsLrc, kArtistInfo, kRestoreCover,
+    kSaveLyricsTags, kSaveLyricsLrc, kCopyLyricsLine, kCopyLyricsAll, kLyricsExpand, kLyricsEarlier, kLyricsLater, kLyricsResetOffset,
+    kArtistInfo, kRestoreCover,
     kCoverFile, kCoverPaste, kEditAlbumTags, kMissingInfo, kQueuePanel, kQueueEdit, kMakeAlbum, kTagAlbum, kTopBar,
     // The Layout menu (panel_setup.cpp RunLayoutAction): arg is the preset, saved slot, dock, size or row.
-    kLayoutPreset, kLayoutBlank, kLayoutSave, kLayoutSaved, kLayoutForget, kLayoutDock, kLayoutWave, kLayoutWaveRow,
+    kLayoutPreset, kLayoutBlank, kLayoutSave, kLayoutSaved, kLayoutForget, kLayoutDock, kLayoutWave, kLayoutWaveRow, kLayoutSideVertical,
     kLayoutPart, kLayoutBar, kQuickBarToggle, kQuickBarEdit, kQuickBarWidget, kQuickBarTokenOp, kLayoutKeepDefault,
     kAccentPreset, kResetCustomTheme, kAlbumSort, kQuickFilterToggle, kQuickFilterPick, kQueueSavePlaylist,
     kPlayingShowArtist, kPlayingShowAlbum, kColumnBrowser, kRipCd, kCancelRip, kOnlineAction, kSyncFolder,
     kFollowUp, kFollowUpClear,
+    kParseTags, kPasteChapters, kClearChapters, kChapterPrev, kChapterNext, kHideEmptyColumns, kFindChapters,
 };
 extern std::function<void(int)> g_choicePick;  // the choice a panel's OpenChoice menu is for
 struct MenuItem {
@@ -272,6 +278,11 @@ extern SDL_Texture* g_cover;
 extern SDL_Texture* g_disc;
 extern TrackId g_coverFor, g_coverWanted;
 extern double g_coverHue;
+extern atmosphere::ArtProfile g_artProfile;
+const atmosphere::TrackFeel& CurrentTrackFeel();
+const atmosphere::TrackFeel& TargetTrackFeel();
+bool FeelAnimating();
+void ReleaseCoverAura();
 // g_cover's pixels as 0xAARRGGBB words, g_coverWidth by g_coverHeight (nullptr without a cover),
 // read by the change to the next cover (cover_fade.h), which DrawCoverFade in ui_draw.cpp runs as
 // Windows' app_art.cpp does. The texture is their only copy.
@@ -330,6 +341,9 @@ std::vector<TrackId> PlaylistTracks(const Playlist& pl);
 void SortPlaylistTracks(std::vector<TrackId>& tracks, const Playlist& pl);
 bool SortKeepsAlbums(int column);
 void BuildLines();
+Rect GroupToggleRect(float top);
+Rect GroupCoverRect(float top);
+void ToggleGroupCollapse(int group);
 // A pack's group headers (groups.ini), as on Windows; the foobar2000 theme keeps its own.
 const PackGroups* GroupLook();
 // One of a pack's header lines over the group's first track, with %group_tracks% and %group_length%.
@@ -364,6 +378,11 @@ void AcceptInbox(const std::vector<TrackId>& ids);
 void SetRating(const std::vector<TrackId>& ids, uint8_t rating);
 // The heart beside a track: all of `ids` become favorites, or stop being them when every one is.
 void ToggleFavorites(const std::vector<TrackId>& ids);
+bool JumpChapter(int delta);
+bool PasteChaptersFromClipboard(TrackId id);
+void ClearUserChapters(TrackId id);
+bool HasUserChapters(TrackId id);
+void HideEmptyColumns();
 // Always play after, as on Windows (app_playlists.cpp): the row menu's items, and their command (clear:
 // drop the one selected track's follow-up, else pair or unpair the selection).
 void AppendFollowUpItems(std::vector<MenuItem>& items, const std::vector<TrackId>& selected);
@@ -391,6 +410,7 @@ Rect PopupItemRect(const Popup& p, size_t i);
 void CloseMenus();
 void OpenBarMenu(int index);
 void OpenRowMenu(float x, float y);
+void OpenCoverMenu(float x, float y, TrackId id);
 // The queue editor, the Up next panel (queue_ui.cpp).
 void DrawUpNext(const Palette& p);
 bool QueueFocused();
@@ -469,7 +489,7 @@ bool LiveFountainShown();
 // The whole song's seek bar while Seek bar glow pulses with it: it then animates like the live one.
 bool SeekGlowPulsing();
 bool DrawWaveform(const Rect& r, double frac, const Palette& p);
-void DrawMoodCell(const Rect& cell, TrackId id, const Palette& p);  // the Mood column
+void DrawMoodCell(const Rect& cell, TrackId id, const Palette& p, bool active = false, float hoverX = -1);  // the Mood column
 void DrawSection(const Rect& r, double duration, const Palette& p);
 double TrackDuration();
 void DrawBand(const Palette& p);
@@ -482,8 +502,12 @@ void DrawRadio(const Palette& p);
 void DrawVisuals(const Palette& p);
 void DrawGroupCover(const Group& gr, const Rect& r, const Palette& p);
 void DrawGroupHeader(const Group& gr, int index, float top, float right, const Palette& p);
+void SetListAtmospherePointer(float x, float y, bool inside);
+void NudgeListAtmosphereScroll(float deltaY);
 void DrawList(const Palette& p);
 std::wstring StatusMessage();
+// The same line as pieces a narrow status bar can shorten (status_line.h).
+std::vector<statusline::Piece> StatusPieces();
 void DrawStatus(const Palette& p);
 int MenuHit(float x, float y, int* popup);
 void HoverMenu(int popup, int item);
@@ -527,7 +551,6 @@ void OpenWebServer();
 const Palette& CurrentPalette();
 void ApplyTheme();
 bool UiAnimating();
-bool ListWindAnimating();  // the track list's wind is moving or music is heard (ui_draw.cpp)
 void ShowMessage(const std::wstring& text);
 bool Confirm(const std::string& question, const char* title);
 void OnPlaylistFile(WPARAM kind, LPARAM value);

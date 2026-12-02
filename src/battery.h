@@ -18,6 +18,9 @@ std::vector<Device> Read();
 
 // "WH-1000XM4 battery 80%", several joined by bullets; long names are cut, duplicates dropped.
 std::wstring Format(const std::vector<Device>& devices);
+// The same levels without names, "80%" or "80%, 55%": what the status bar shows when the window is
+// too narrow for the full line, so the level isn't the part that gets cut (status_line.h).
+std::wstring FormatLevels(const std::vector<Device>& devices);
 
 // Starts or stops the poller; cheap to call on every status tick.
 void Watch(bool on);

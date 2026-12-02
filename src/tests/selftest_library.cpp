@@ -185,9 +185,27 @@ void TestSearch() {
         expect(L"plays:>=10", {sigur});
         expect(L"length:>4:00", {bjork});
         expect(L"favorite:yes", {bjork});
+        expect(L"mix:no", {bjork, sigur});
+        expect(L"mix:yes", {});
         expect(L"streetlights", {bjork});
         expect(L"lyrics:streetlights", {bjork});
         expect(L"year:1990..1999 format:flac rating:>=4 played:never added:30d bpm:115..125 dr:<7", {bjork});
+        {
+            // Video titles spelled in styled symbols search as their plain letters.
+            Library styled;
+            TrackId video = styled.Add(L"C:\\Music\\autumn.m4a");
+            TagData t;
+            t.title = "𝐏𝐥𝐚𝐲𝐥𝐢𝐬𝐭 A is for Autumn"; t.artist = "ＤＥＬＴＡＲＵＮＥ"; t.album = "𝓢𝓾𝓷𝓼ℯ𝓽 𝟐𝟎𝟐𝟒";
+            styled.ApplyTags(video, t);
+            styled[video].flags |= Track::kInLibrary;
+            for (const wchar_t* query : {L"playlist autumn", L"deltarune", L"sunset 2024", L"ＤＥＬＴＡ"}) {
+                const auto words = FilterWords(query);
+                TrackMatcher matcher(styled, words);
+                cases.Add(matcher.Matches(video), query);
+            }
+            cases.Add(textcase::SearchFold(L"Ⓐ\x3000𝔣ℝ") == L"a fr", L"circled, ideographic space, fraktur and letterlike fold");
+            cases.Add(textcase::SearchFold(L"日本🍂") == L"日本🍂", L"other scripts and emoji pass through whole");
+        }
 
         // Sidecar .lrc extraction
         wchar_t tmp[MAX_PATH]{};

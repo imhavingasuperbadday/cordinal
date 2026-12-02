@@ -42,6 +42,8 @@ struct State {
     std::deque<Queued> queue;
     std::map<std::string, std::string> hints;
     int wakeFd = -1;
+    int watchFd = -1;  // SDL_WatchFd
+    short watchEvents = 0;
     std::atomic<uint32_t> nextUser{SDL_EVENT_USER};
 
     std::unique_ptr<Backend> backend;
@@ -565,12 +567,23 @@ bool SDL_WaitEventTimeout(SDL_Event* event, Sint32 timeoutMs) {
         int wait = deadline == UINT64_MAX ? -1 : (int)std::min<uint64_t>(deadline - now, 1 << 30);
         const int backendWait = s.backend ? s.backend->TimeoutMs() : -1;
         if (backendWait >= 0 && (wait < 0 || backendWait < wait)) wait = backendWait;
-        pollfd fds[2];
+        pollfd fds[3];
         int n = 0;
         if (s.wakeFd >= 0) fds[n++] = {s.wakeFd, POLLIN, 0};
         if (s.backend && s.backend->Fd() >= 0) fds[n++] = {s.backend->Fd(), POLLIN, 0};
+        const int watched = s.watchFd >= 0 && s.watchEvents ? n : -1;
+        if (watched >= 0) fds[n++] = {s.watchFd, s.watchEvents, 0};
         if (poll(fds, (nfds_t)n, wait) < 0 && errno != EINTR) return false;
+        if (watched >= 0 && fds[watched].revents) {  // the caller's socket is ready: back to it
+            Pump();
+            return Pop(event);
+        }
     }
+}
+
+void SDL_WatchFd(int fd, short events) {
+    S().watchFd = fd;
+    S().watchEvents = fd >= 0 ? events : 0;
 }
 
 bool SDL_PushEvent(SDL_Event* event) {

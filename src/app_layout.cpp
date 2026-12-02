@@ -37,27 +37,34 @@ void LayoutLibrary(HDWP& dwp, RECT r, bool show) {
     bool normal = g.size == ViewSize::Normal;
     const MainLayout& l = g.layout;
     bool tabs = show && (!normal || l.tabs), search = show && (!normal || l.search);
-    bool upNext = show && normal && l.upNext;
+    bool radio = show && RadioActive();
+    bool onlineBrowse = show && !radio && OnlineBrowseActive();
+    bool onlineFocus = onlineBrowse && OnlineBrowseExpanded();
+    bool lyricsFocus = show && normal && !radio && !onlineBrowse && LyricsPanelShown() && LyricsExpanded();
+    bool upNext = show && normal && l.upNext && !lyricsFocus && !onlineFocus;
     // The Library tab's views get a row of their own under the tabs, so a view is never mistaken
     // for another tab: the views as one segmented control on the left, the browser toggle on the right.
-    bool radio = show && RadioActive();
-    bool library = show && !radio && LibraryActive() && g.size != ViewSize::Compact && (!normal || l.views);
-    bool browser = show && !radio && LibraryActive() && g.size != ViewSize::Compact && g.browserVisible, canvas = show && !radio && CanvasActive();
-    bool onlineSearch = show && !radio && OnlineSearchVisible();
-    bool saveSearch = search && !g.filter.empty() && !radio;
+    bool library = show && !radio && !onlineBrowse && !lyricsFocus && LibraryActive() && g.size != ViewSize::Compact && (!normal || l.views);
+    bool browser = show && !radio && !onlineBrowse && !lyricsFocus && LibraryActive() && g.size != ViewSize::Compact && g.browserVisible;
+    bool canvas = show && !radio && !onlineBrowse && !lyricsFocus && CanvasActive();
+    bool onlineSearch = show && !radio && !onlineBrowse && !lyricsFocus && OnlineSearchVisible();
+    bool saveSearch = search && !g.filter.empty() && !radio && !onlineBrowse;
     ShowWindow(g.tabs, tabs ? SW_SHOWNA : SW_HIDE);
     ShowWindow(RadioTab(), tabs && RadioTabOpen() ? SW_SHOWNA : SW_HIDE);
+    if (OnlineBrowseTab()) ShowWindow(OnlineBrowseTab(), tabs && OnlineBrowseTabOpen() ? SW_SHOWNA : SW_HIDE);
     ShowWindow(g.search, search ? SW_SHOWNA : SW_HIDE);
     if (g.saveSearch) ShowWindow(g.saveSearch, saveSearch ? SW_SHOWNA : SW_HIDE);
     ShowWindow(RadioView(), radio ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(lyrics, show && LyricsPanelShown() ? SW_SHOWNA : SW_HIDE);
+    if (OnlineBrowseView()) ShowWindow(OnlineBrowseView(), onlineBrowse ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(lyrics, show && !onlineFocus && LyricsPanelShown() ? SW_SHOWNA : SW_HIDE);
     if (normal) ShowWindow(UpNextPanel(), upNext ? SW_SHOWNA : SW_HIDE);
     for (HWND b : g.viewButtons) ShowWindow(b, library ? SW_SHOWNA : SW_HIDE);
     for (auto& pane : g.panes) ShowWindow(pane.list, browser ? SW_SHOWNA : SW_HIDE);
     if (g.libView) ShowWindow(g.libView, canvas ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(g.list, show && !canvas && !radio ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(g.list, show && !canvas && !radio && !onlineBrowse && !lyricsFocus ? SW_SHOWNA : SW_HIDE);
     if (OnlineSearchWindow()) ShowWindow(OnlineSearchWindow(), onlineSearch ? SW_SHOWNA : SW_HIDE);
     if (!show || canvas) ReleaseGroupArt();
+    if (!onlineBrowse) OnlineBrowseUnloadVisuals();
     g.splitRect = {};
     g.sideSplitRect = {};
     SetQuickFilterRect({});
@@ -74,11 +81,21 @@ void LayoutLibrary(HDWP& dwp, RECT r, bool show) {
     }
     int tabW = W - (search ? pad + searchW + S(ui::kSearchGap) : 0);
     int radioW = tabs && RadioTabOpen() ? std::min(S(ui::kRadioTabWidth), std::max(0, tabW)) : 0;
+    int onlineW = tabs && OnlineBrowseTabOpen() ? std::min(S(ui::kOnlineTabWidth), std::max(0, tabW - radioW)) : 0;
     if (tabs) {
-        place(g.tabs, x0, r.top, tabW - radioW, rowC);
+        place(g.tabs, x0, r.top, tabW - radioW - onlineW, rowC);
+        if (onlineW) place(OnlineBrowseTab(), x0 + tabW - radioW - onlineW, r.top, onlineW, rowC);
         place(RadioTab(), x0 + tabW - radioW, r.top, radioW, rowC);
     }
     int yL = r.top + rowC, bottom = r.bottom;
+    if (lyricsFocus) {
+        place(lyrics, x0, yL, W, bottom - yL);
+        return;
+    }
+    if (onlineFocus) {
+        place(OnlineBrowseView(), x0, yL, W, bottom - yL);
+        return;
+    }
     // The side panels take one side under the tabs (the right unless the layout says left), Up next
     // over the lyrics when both are open; the views share what's left.
     int sideMax = std::clamp(l.sideWidth, 180, 480);
@@ -101,6 +118,10 @@ void LayoutLibrary(HDWP& dwp, RECT r, bool show) {
         place(RadioView(), x0, yL, W, bottom - yL);
         return;
     }
+    if (onlineBrowse) {
+        place(OnlineBrowseView(), x0, yL, W, bottom - yL);
+        return;
+    }
     for (int i = 0, vx = x0 + pad; library && i < kViewButtons; ++i) {
         int bw = ViewButtonWidth(i);
         bool toggle = i == kViewButtons - 1;
@@ -108,7 +129,7 @@ void LayoutLibrary(HDWP& dwp, RECT r, bool show) {
         vx += bw + S(4);
     }
     if (library) yL += S(ui::kViewRow);
-    if (library && g.quickFilters) {
+    if (!radio && !canvas && g.quickFilters && g.size != ViewSize::Compact) {
         SetQuickFilterRect({x0, yL, x0 + W, yL + S(ui::kQuickFilterRowHeight)});
         yL += S(ui::kQuickFilterRowHeight);
     } else {

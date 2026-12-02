@@ -28,6 +28,11 @@ bool IsFolder(const std::wstring& dir) {
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+std::string LowerAscii(std::string s) {
+    for (char& c : s) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+    return s;
+}
+
 std::vector<Album> Collect(const std::vector<TrackId>& ids, bool needAlbumTag) {
     std::vector<Album> albums;
     std::map<std::pair<StringPool::Handle, std::string>, size_t> index;
@@ -36,8 +41,7 @@ std::vector<Album> Collect(const std::vector<TrackId>& ids, bool needAlbumTag) {
         const Track& t = g_lib[id];
         std::string album = ToUtf8(g_lib.Str(t.album));
         if (album.empty() && needAlbumTag) continue;
-        std::string lowered = album;
-        for (char& c : lowered) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        std::string lowered = LowerAscii(album);
         auto [it, added] = index.try_emplace({t.dir, lowered}, albums.size());
         if (added) {
             Album a;
@@ -62,6 +66,14 @@ std::wstring Album::Label() const {
 }
 
 std::vector<Album> AlbumsOf(const std::vector<TrackId>& ids) { return Collect(ids, false); }
+
+std::vector<Album> AlbumTargets(const std::vector<TrackId>& ids) {
+    auto albums = Collect(AlbumTracksOf(ids), false);
+    if (albums.size() <= 1) return albums;
+    const std::string want = LowerAscii(albums.front().album);
+    std::erase_if(albums, [&](const Album& a) { return LowerAscii(a.album) != want; });
+    return albums;
+}
 
 std::vector<Album> LibraryAlbums() {
     std::vector<TrackId> ids;
@@ -133,6 +145,7 @@ FolderResult SaveToFolders(const std::vector<CoverChoice>& choices, bool overwri
             case online::FolderWrite::Written:
                 ++result.written;
                 result.changed.insert(result.changed.end(), choice.album.tracks.begin(), choice.album.tracks.end());
+                online::ClearAutoCoverMiss(AutoCoverMissKey(choice.album));
                 break;
             case online::FolderWrite::Exists: ++result.kept; break;
             case online::FolderWrite::Failed:
@@ -152,6 +165,7 @@ FolderResult SaveCustom(const std::vector<CoverChoice>& choices) {
         if (customcover::Set(choice.album.paths, choice.image, error, choice.url)) {
             ++result.written;
             result.changed.insert(result.changed.end(), choice.album.tracks.begin(), choice.album.tracks.end());
+            online::ClearAutoCoverMiss(AutoCoverMissKey(choice.album));
         } else {
             ++result.failed;
             result.errors.push_back(choice.album.Label() + L": " + error);
@@ -163,7 +177,8 @@ FolderResult SaveCustom(const std::vector<CoverChoice>& choices) {
 std::vector<std::pair<TrackId, TagEdit>> EmbedEdits(const std::vector<CoverChoice>& choices, size_t& unsupported) {
     std::vector<std::pair<TrackId, TagEdit>> edits;
     unsupported = 0;
-    for (const CoverChoice& choice : choices)
+    for (const CoverChoice& choice : choices) {
+        bool any = false;
         for (TrackId id : choice.album.tracks) {
             if (!g_lib.Contains(id) || !CanWriteTags(g_lib.Path(id))) {
                 ++unsupported;
@@ -172,8 +187,86 @@ std::vector<std::pair<TrackId, TagEdit>> EmbedEdits(const std::vector<CoverChoic
             TagEdit edit;
             edit.cover = choice.image;
             edits.emplace_back(id, std::move(edit));
+            any = true;
         }
+        if (any) online::ClearAutoCoverMiss(AutoCoverMissKey(choice.album));
+    }
     return edits;
+}
+
+std::string AutoCoverMissKey(const Album& album) {
+    return online::AutoCoverMissKey(ToUtf8(album.dir), album.artist, album.album);
+}
+
+void ClearAutoCoverMiss(const std::vector<Album>& albums) {
+    for (const Album& album : albums) online::ClearAutoCoverMiss(AutoCoverMissKey(album));
+}
+
+bool AutoCoverTarget(TrackId id, std::vector<Album>& outAlbums, std::string& outMissKey) {
+    outAlbums.clear();
+    outMissKey.clear();
+    if (!g_lib.Contains(id) || !g_lib[id].album) return false;
+    auto albums = Collect(AlbumTracksOf({id}), true);
+    if (albums.empty()) return false;
+    size_t primary = 0;
+    for (size_t i = 0; i < albums.size(); ++i)
+        if (std::find(albums[i].tracks.begin(), albums[i].tracks.end(), id) != albums[i].tracks.end()) {
+            primary = i;
+            break;
+        }
+    const std::string want = LowerAscii(albums[primary].album);
+    std::erase_if(albums, [&](const Album& a) { return LowerAscii(a.album) != want; });
+    if (albums.empty() || albums[0].artist.empty() || albums[0].album.empty()) return false;
+    outMissKey = AutoCoverMissKey(albums[0]);
+    outAlbums = std::move(albums);
+    return true;
+}
+
+bool AutoFetchCover(const std::vector<Album>& albums, const std::string& missKey, online::Cancel& cancel,
+                    const online::ImageDecoder& decode, bool saveToFolder, bool overwrite, FolderResult& outResult,
+                    bool& outMissed) {
+    outResult = {};
+    outMissed = false;
+    if (albums.empty() || !online::AnyCoverSource() || !IsFolder(albums[0].dir)) return false;
+    if (online::HasAutoCoverMiss(missKey)) return false;
+    bool reached = false;
+    online::CoverSearch search;
+    search.query = {albums[0].artist, albums[0].album};
+    search.sources = online::CoverOrder();
+    search.thumbSize = 0;
+    search.reached = &reached;
+    online::CoverFound foundCover;
+    bool found = online::SearchCovers(search, cancel, decode, [&](online::CoverFound&& cover) {
+        foundCover = std::move(cover);
+    });
+    if (cancel.Stopped()) return false;
+    if (!found || !online::ConfidentCover(search.query, foundCover.candidate)) {
+        if (reached) {
+            online::RememberAutoCoverMiss(missKey);
+            outMissed = true;
+        }
+        return false;
+    }
+    std::vector<CoverChoice> choices;
+    for (Album a : albums) {
+        if (!IsFolder(a.dir)) continue;
+        if (!saveToFolder) {
+            std::vector<std::wstring> missingPaths;
+            std::vector<TrackId> missingTracks;
+            for (size_t i = 0; i < a.paths.size() && i < a.tracks.size(); ++i)
+                if (customcover::ImageFor(a.paths[i]).empty()) {
+                    missingPaths.push_back(a.paths[i]);
+                    missingTracks.push_back(a.tracks[i]);
+                }
+            if (missingPaths.empty()) continue;
+            a.paths = std::move(missingPaths);
+            a.tracks = std::move(missingTracks);
+        }
+        choices.push_back({std::move(a), foundCover.image, foundCover.candidate.url});
+    }
+    if (choices.empty()) return false;
+    outResult = saveToFolder ? SaveToFolders(choices, overwrite) : SaveCustom(choices);
+    return outResult.written > 0;
 }
 
 }  // namespace coverfetch

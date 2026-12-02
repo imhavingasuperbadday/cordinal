@@ -81,4 +81,51 @@ void TestMetadata(const std::wstring& media, const std::wstring& scratch) {
           L"METADATA embedding edits set only the cover, for every track that can hold one");
     Report(metadata_checks::EmbedUndo(copies, journal));
     DeleteTestFolder(dir);
+
+    // Expanding one track of an album gives every track in the album, and saving a custom cover
+    // clears any recorded auto-cover miss for that album.
+    {
+        metadata_checks::Group group{"album cover targets expand to the whole album and clear miss cache on save"};
+        std::wstring albumDir = scratch + L"\\album-targets";
+        DeleteTestFolder(albumDir);
+        CreateDirectoryW(albumDir.c_str(), nullptr);
+        std::wstring p1 = albumDir + L"\\01.mp3", p2 = albumDir + L"\\02.mp3", p3 = albumDir + L"\\other.mp3";
+        WriteTestBytes(p1, "x");
+        WriteTestBytes(p2, "x");
+        WriteTestBytes(p3, "x");
+        Library prevLib = std::move(g_lib);
+        g_lib = Library{};
+        auto addTrack = [](const std::wstring& path, const char* artist, const char* album) {
+            TrackId id = g_lib.Add(path);
+            g_lib[id].artist = g_lib.Intern(artist);
+            g_lib[id].album = *album ? g_lib.Intern(album) : 0;
+            g_lib[id].flags |= Track::kInLibrary;
+            return id;
+        };
+        TrackId t1 = addTrack(p1, "Daft Punk", "Discovery");
+        TrackId t2 = addTrack(p2, "Daft Punk", "Discovery");
+        TrackId t3 = addTrack(p3, "Daft Punk", "");
+        auto targets = coverfetch::AlbumTargets({t1});
+        group.Add(targets.size() == 1 && targets[0].tracks.size() == 2 &&
+                      targets[0].tracks[0] == t1 && targets[0].tracks[1] == t2,
+                  "selecting one track expands to all tracks in the album");
+        std::vector<coverfetch::Album> autoAlbums;
+        std::string missKey;
+        group.Add(!coverfetch::AutoCoverTarget(t3, autoAlbums, missKey), "a track without an album tag is skipped");
+        group.Add(coverfetch::AutoCoverTarget(t1, autoAlbums, missKey) && autoAlbums.size() == 1 && !missKey.empty(),
+                  "an album track builds a valid auto-cover target and miss key");
+        online::Start(albumDir);
+        customcover::Start(albumDir);
+        online::RememberAutoCoverMiss(missKey);
+        auto saved = coverfetch::SaveCustom({{targets[0], metadata_checks::Jpeg(), {}}});
+        group.Add(saved.written == 1 && saved.changed.size() == 2 && !online::HasAutoCoverMiss(missKey) &&
+                      !customcover::ImageFor(p1).empty() &&
+                      customcover::ImageFor(p1) == customcover::ImageFor(p2),
+                  "saving a cover applies to all tracks in the album and clears the miss");
+        customcover::Start(L"");
+        online::Start(L"");
+        g_lib = std::move(prevLib);
+        DeleteTestFolder(albumDir);
+        Report(group);
+    }
 }

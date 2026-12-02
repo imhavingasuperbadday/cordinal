@@ -54,6 +54,9 @@ int CheckLinuxTabs() {
     g.search = L"\"Now playing album\"";
     RebuildRows();
     check(g.rows.size() == ids.size() && NowPlayingAlbumTrack() == kNone, "a search in Now Playing looks through the whole list");
+    SetActiveTab(0);
+    check(g.search == L"\"Now playing album\"", "switching tabs keeps the active search query");
+    SetActiveTab(1);
     g.search.clear();
     g.playing = ids[4];
     FollowNowPlayingAlbum();
@@ -127,17 +130,49 @@ int CheckLinuxTabs() {
         const Palette subtle = CurrentPalette();
         AlbumColourConfig().strength = 3;
         const Palette bold = CurrentPalette();
+        g_coverHue = kCoverBlack;
+        AlbumColourConfig() = {AlbumColours::Interface, 3};
+        const Palette blackPal = CurrentPalette();
+        g_coverHue = kCoverWhite;
+        const Palette whitePal = CurrentPalette();
         g_coverHue = -1;
         const bool gray = &CurrentPalette() == &DarkPalette();
         g_coverHue = 200;
         AlbumColourConfig().mode = AlbumColours::Player;
         const bool player = &CurrentPalette() == &DarkPalette();
         check(subtle.from == &DarkPalette() && bold.from == &DarkPalette() && subtle.bg != DarkPalette().bg &&
-                  bold.bg != subtle.bg && PaletteLegibility(bold).empty() && gray && player,
-              "album colours turn the whole interface toward the cover, and leave it for a gray cover or the player alone");
+                  bold.bg != subtle.bg && PaletteLegibility(bold).empty() && blackPal.from == &DarkPalette() &&
+                  blackPal.bg == 0x000000 && PaletteLegibility(blackPal).empty() && whitePal.from == &DarkPalette() &&
+                  whitePal.accent == 0xFFFFFF && PaletteLegibility(whitePal).empty() && gray && player,
+              "album colours turn the whole interface toward the cover (including black/white), and leave it for a gray cover or the player alone");
         AlbumColourConfig() = savedColours;
         g_coverFor = savedFor;
         g_coverHue = savedHue;
+    }
+    // Track feel (Preferences > View, atmosphere.h): turns Light and Dark toward the track's feel
+    // and keeps every legibility rule, matching Windows' ApplyTheme.
+    {
+        const auto savedFeel = atmosphere::TrackFeelConfig();
+        const atmosphere::ArtProfile savedArt = g_artProfile;
+        const TrackId savedFor = g_coverFor;
+        const AlbumColourSettings savedColours = AlbumColourConfig();
+        AlbumColourConfig() = {AlbumColours::Player, 1};
+        g.settings.theme = ThemeMode::Dark;
+        g.playing = g_coverFor = ids[0];
+        g_artProfile = {true, 24.0, 0.9f, 0.5f, 0.7f, 0.25f};
+        atmosphere::TrackFeelConfig() = {true, 1};
+        const Palette warm = CurrentPalette();
+        g_artProfile = {true, 200.0, -0.9f, 0.55f, 0.7f, 0.25f};
+        const Palette cool = CurrentPalette();
+        atmosphere::TrackFeelConfig().enabled = false;
+        const bool off = &CurrentPalette() == &DarkPalette();
+        check(warm.from == &DarkPalette() && cool.from == &DarkPalette() && warm.bg != DarkPalette().bg &&
+                  cool.bg != warm.bg && PaletteLegibility(warm).empty() && PaletteLegibility(cool).empty() && off,
+              "track feel turns Dark toward warm and cool tracks, keeps legibility, and turns off cleanly");
+        atmosphere::TrackFeelConfig() = savedFeel;
+        g_artProfile = savedArt;
+        g_coverFor = savedFor;
+        AlbumColourConfig() = savedColours;
     }
 
     g.playlists = savedPlaylists;

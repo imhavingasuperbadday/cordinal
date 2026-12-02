@@ -1,6 +1,7 @@
 // The tag reader's text and field handling (tags_read.h): Latin-1 and UTF-16 to UTF-8, the ID3v1 genre
 // list, the generic KEY=value mapping that Vorbis comments, APE, MP4 freeform atoms, ASF and ID3 TXXX frames
 // share, and the Vorbis comment block itself with the pictures, loops and chapters it may carry.
+#include "lyrics.h"
 #include "tags_read.h"
 #include "tag_values.h"
 
@@ -184,7 +185,10 @@ void ApplyUpperField(TagData& t, const std::string& key, const std::string& valu
         std::string vstr = Upper(value);
         t.compilation = (vstr == "1" || vstr == "TRUE" || vstr == "YES");
     }
-    else if (key == "LYRICS" || key == "UNSYNCEDLYRICS" || key == "WM/LYRICS") { if (lyrics) *lyrics = value; }
+    else if (key == "LYRICS" || key == "UNSYNCEDLYRICS" || key == "SYNCEDLYRICS" ||
+             key == "SYNCHRONIZEDLYRICS" || key == "WM/LYRICS" || key == "WM/LYRICS_SYNCHRONISED") {
+        if (lyrics && (lyrics->empty() || lyrics::LooksSynced(value) || !lyrics::LooksSynced(*lyrics))) *lyrics = value;
+    }
     else if (key == "MUSICBRAINZ_ALBUMID" || key == "MUSICBRAINZ_RELEASEID" || key == "MUSICBRAINZ ALBUM ID" ||
              key == "MUSICBRAINZ RELEASE ID") t.musicBrainzRelease = value;
     else if (key == "MUSICBRAINZ_RELEASEGROUPID" || key == "MUSICBRAINZ RELEASE GROUP ID")

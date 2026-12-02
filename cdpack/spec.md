@@ -1,6 +1,10 @@
 # CDP1: cordinal's independent PE64 packing format
 
-Version 4, 2026-11-24, not yet released: an EXE with cold code is restored into private memory of
+Version 5, 2026-12-02: replaces the LZMA stream codec and in-place branch filter with CDX, a
+custom PE64-aware codec (LZ + 10-bit split rANS + x64 rel32 stream splitting + `.pdata`
+delta-varint), shrinking `workspace_slot` from 32 KiB to 12 KiB, cutting startup and cold-chunk
+decode time by ~3x, and overlapping startup chunk input checksums across worker threads.
+Version 4, 2026-11-24: an EXE with cold code is restored into private memory of
 its own, so cold chunks can be decommitted and decoded again (see "Detached images"); the header
 gains `flags`, `hook_rva` and `cold_cap`.
 Version 3, 2026-11-09: chunks may leave out whole zero pages (see "Zero pages"), and code the
@@ -28,7 +32,9 @@ BSS section; a detached one restores them elsewhere (see "Detached images"). `CD
 our compiled loader and decoder, RX from mapping onward. `CDP1` contains the versioned metadata, preserved native headers/file gaps, resource-copy records, the
 chunk table, the extent table and the chunks' raw packed streams. A relocated `.rsrc` exposes every original resource name; only RCDATA may
 refer to initially empty native-image memory. Non-RCDATA payloads remain file-backed and unchanged.
-`CDPW` provides a 4096-byte state page and one 32768-byte probability workspace per chunk. A small
+`CDPW` provides a 4096-byte state page and one 12288-byte (`workspace_slot`) decoder workspace per
+eager chunk (at least one): the loader starts no more decoding threads than that, and cold chunks
+decode one at a time in the first. A small
 `.reloc` describes the packed TLS directory's VA fields. The packed overlay is copied verbatim.
 The packed import directory starts with the loader's own documented `kernel32.dll` imports and adds
 one existing function from each remaining native dependency, so Windows loads those modules and binds
@@ -39,20 +45,32 @@ instead of staying shared with the file. The loader image itself has no imports,
 relocations, writable globals or executable stack; the packer writes the bound stub IAT's RVA into
 `cdp_anchor`.
 
-The stream framing fixes lc=3, lp=0, pb=2, a dictionary at least as large as the expanded memory image,
-and a mandatory end marker. The raw stream must consume its entire declared input, produce its
-exact declared output and finish with range-code zero. Distances must refer to initialized
-output and matches may never cross its end. There is no partial-output success and no readable
-padding contract. The API accepts a caller-owned, 16-bit-aligned workspace; it allocates nothing.
-Its model arrays have their own layout derived from the specification, not another decoder ABI.
+Each chunk begins with a 1-byte transform flags header (`chunk_x64_split`, `chunk_jmp_varint`,
+`chunk_pdata_delta`) followed by varint stream lengths and one or more CDX streams. A CDX stream
+decodes in independent blocks (typically 64 KiB) sharing a cross-block LZ window and four repeat
+offsets, using 10-bit split rANS (`M=1024`, 4-way interleaved bulk literals or 4-context x64/data
+models), a 192-symbol combined sequence token, 8-bit split short/long offset slot models, 4-bit
+alignment models, and Elias-gamma bit-packed frequency tables; uncompressed (`lm=6`) and pure
+4-way rANS (`lm=5,7`) blocks are also supported. The stream decoder must consume its entire declared
+input, produce its exact declared output, and end with every rANS state at `kRansL` and every
+bit-reader byte consumed. Distances must refer to initialized output and matches may never cross its
+end. There is no partial-output success and no readable padding contract. The API accepts a
+caller-owned, 4-byte-aligned `cdp::Models` workspace (11,416 bytes, inside the 12 KiB slot); it
+allocates nothing.
 
-Before compression, profile 1 converts the disp32 of E8/E9, 0F 80..8F, FF 15/25, and REX
-8B/89/8D mod=00 r/m=101 in executable sections into an RVA by adding the following instruction's
-RVA modulo 2^32. Scanning skips the complete recognized instruction, so operand bytes cannot
-alter the inverse scan. Every recognized disp32 is converted, including false instructions in
-embedded data; subtraction with the identical scan is an exact inverse. Non-executable data
-is untouched. File-backed visible resource payloads are zeroed in the compressed memory image
-and restored from `.rsrc` after decoding. An Adler-32 covers the transformed memory image.
+Before compression, profile 2 applies two exact reversible PE64 transforms per chunk extent:
+- **Executable extents (`chunk_x64_split`)**: splits recognized x64 disp32 fields (`E8` call, `E9`
+  and `0F 80..8F` near jumps, `FF 15/25` indirect calls/jumps, and RIP-relative `mod=00 r/m=101`
+  memory operands across REX, non-REX, `0F`, and SSE prefixes) out of the instruction body into
+  separate `call` (RVA), `jmp` (signed disp32, optionally zigzag-varint), and `rip` (RVA) streams.
+  Scanning skips each complete recognized instruction and the decoder reconstructs with an 8-byte
+  SWAR prefilter using the exact same scanner, so embedded false matches invert byte for byte.
+- **`.pdata` extents (`chunk_pdata_delta`)**: encodes each 12-byte `RUNTIME_FUNCTION` record as
+  three varint streams (`begin - prev_end`, `end - begin`, `zigzag(unwind - prev_unwind)`).
+Other non-executable sections are stored unmodified. File-backed visible resource payloads are zeroed
+in the compressed memory image and restored from `.rsrc` after decoding. Each chunk's `adler` covers
+the reconstructed native extent bytes before DIR64 relocation; `input_adler` covers the compressed
+chunk payload.
 
 The loader finds its configuration and bound `kernel32.dll` IAT through `cdp_anchor` by RIP-relative
 addressing; it does not walk the PEB, hash export tables or patch `ntdll`.
@@ -67,32 +85,33 @@ The probability workspace lives outside the stack. Compiler stack-usage reports 
 The OS-visible TLS template includes its own DIR64 fixups, independently of the restored native
 template. Static TLS indexes survive decompression, and per-thread initialization uses that template.
 
-The host verifier uses our decoder to rebuild the original file from its memory image, saved
-headers/gaps and original section table. Full-file SHA-256 equality is mandatory before publishing,
-as are resource payloads, section order/RVAs, flags and overlay equality. A second Python standard-library decode
-is an independent oracle during packing/tests, not a runtime dependency. Python's standard library
-is the build-time encoder; the player contains only our decoder and Windows-system calls.
+The host verifier uses our decoder (`decode.exe`) to rebuild the original file from its memory image,
+saved headers/gaps and original section table. Full-file SHA-256 equality is mandatory before
+publishing, as are resource payloads, section order/RVAs, flags and overlay equality. The build-time
+encoder (`encode.exe`, C++20 host tool built alongside `loader.exe`) self-verifies every compressed
+chunk through the same freestanding `stream.h` and `filter.h` decoder before writing it; the packed
+player contains only our decoder and Windows-system calls.
 
 ## Chunks, extents and threads
 
-Version 3 cuts the memory image into 1 to 64 chunks (`Header::chunk_count`), each an independent
-raw stream with its own Adler-32 of the filtered bytes (`adler`) and of the compressed bytes
-(`input_adler`). The stream framing is unchanged. A chunk's output is a list of page-aligned runs of
+Version 3 cut the memory image into 1 to 64 chunks (`Header::chunk_count`), each an independent
+stream with its own Adler-32 (`adler`) and compressed-input Adler-32 (`input_adler`). A chunk's
+output is a list of page-aligned runs of
 the image: the extent table (`Header::extent_count`) names, for each run, its offset from
 `memory_rva`, its length and its chunk. The table is sorted by offset and the runs never overlap, so
 a chunk may cover several runs separated by pages it leaves out; its output is the runs' bytes in
 offset order. Chunks are in input order: their compressed streams are contiguous and cover the
 stream exactly.
 
-An extent never crosses a section, so it is entirely code or entirely data. The packer filters each
-extent as a scan of its own when compressing it, and the loader reverses each one the same way, so a
-cut may fall anywhere and no chunk depends on a neighbour's filter state. The verifier likewise
-reverses one extent at a time and the full-file hash proves every boundary.
+An extent never crosses a section, so it is entirely code, entirely `.pdata`, or entirely other data.
+The packer transforms each extent on its own when compressing it, and the loader reverses each one
+the same way, so a cut may fall anywhere and no chunk depends on a neighbour's transform state. The
+verifier likewise reverses one extent at a time and the full-file hash proves every boundary.
 
-The loader checks every chunk's input checksum at start-up, so damage anywhere in the stream
-terminates the process before native code runs, and checks the output checksum when it decodes the
-chunk. Images of 1 MiB or more get four chunks decoded at start-up, balanced by each region's
-compressed size. The entry point starts one thread per chunk, up to the processor count from
+At start-up, worker threads verify every chunk's `input_adler` in parallel with eager chunk
+decoding; damage anywhere in the compressed stream still terminates the process before any native
+code runs. Images of 1 MiB or more get four chunks decoded at start-up, balanced by each region's
+estimated compressed size. The entry point starts one thread per chunk, up to the processor count from
 `GetSystemInfo`, with `CreateThread`; every thread, the entry thread included, takes chunks through
 an atomic counter, each with its own workspace slot, and the entry thread waits for the others before
 restoring linkage. A thread that cannot be created leaves its chunks to the rest. Worker threads run
@@ -108,8 +127,9 @@ Pages that no extent covers are zero, start and end on page boundaries, and lie 
 resource-copy destinations and relocation targets. `CDP0`, or a detached image's committed private
 memory, is demand-zero, so the loader never writes them and they stay out of the working set until
 the program touches them, as in a native image. The
-packer leaves out runs of at least 16 zero pages outside code sections and resource-copy
-destinations; in cordinal's player that is `.data`'s uninitialized tail of 207 pages. `memory_adler`
+packer leaves out every zero page outside code sections, resource-copy destinations and
+relocation targets; in cordinal's player that is `.data`'s uninitialized tail (13 pages on
+November 30, 2026; a 16-page floor until then left it in). `memory_adler`
 still covers the whole image with its zeros. The verifier fills each gap with zeros, rejects one
 inside code, and the full-file hash proves the rest.
 

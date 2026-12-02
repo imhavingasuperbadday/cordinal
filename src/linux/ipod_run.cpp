@@ -1,8 +1,10 @@
-// Classic iPod sync on Linux, matching Windows' Library > Sync to iPod. Detection and the file
-// database work are the portable src/ipod code; this file owns the worker, the device choice and
-// the SDL status/error reporting. Mounted iPods are ordinary folders on Linux.
+// Classic iPod and Rockbox sync on Linux, matching Windows' Library > Sync to iPod. Detection,
+// database/folder sync, and .scrobbler.log import are the portable src/ipod code; this file owns
+// the worker, the device choice and the SDL status/error reporting. Mounted players are ordinary
+// folders on Linux.
 #include "ui_internal.h"
 #include "ipod.h"
+#include "playlog.h"
 
 #include <algorithm>
 #include <atomic>
@@ -11,6 +13,7 @@
 #include <exception>
 #include <memory>
 #include <string_view>
+#include <unordered_map>
 
 namespace lx {
 namespace {
@@ -25,6 +28,12 @@ std::atomic<bool> cancel{false};
 bool syncing = false;
 bool stopping = false;
 std::vector<ipod::Device> detected;
+
+std::string LowerFold(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
 
 std::wstring Size(uint64_t bytes) {
     wchar_t text[32];
@@ -70,19 +79,101 @@ std::vector<ipod::SourceTrack> CaptureTracks() {
     return tracks;
 }
 
-void BeginSync(ipod::Device device, bool initialize) {
+void ImportScrobblerIfRequested(const ipod::Device& device) {
+    if (!device.hasScrobblerLog) return;
+    const auto entries = ipod::ReadScrobblerLog(device.mountpoint);
+    if (entries.empty()) return;
+
+    std::unordered_map<std::string, std::vector<TrackId>> byKey;
+    byKey.reserve(g_lib.Count());
+    for (TrackId id = 0; id < g_lib.Count(); ++id) {
+        if (!g_lib.Contains(id)) continue;
+        const Track& t = g_lib[id];
+        if (!t.title) continue;
+        std::string key = LowerFold(g_lib.View(t.artist));
+        key.push_back('\0');
+        key += LowerFold(g_lib.View(t.title));
+        byKey[std::move(key)].push_back(id);
+    }
+
+    struct Matched {
+        TrackId id;
+        uint32_t timestamp;
+        uint32_t durationSec;
+        bool skipped;
+    };
+    const auto& existing = PlayLog();
+    std::vector<Matched> toImport;
+    for (const ipod::ScrobbleEntry& entry : entries) {
+        std::string key = LowerFold(entry.artist);
+        key.push_back('\0');
+        key += LowerFold(entry.title);
+        auto it = byKey.find(key);
+        if (it == byKey.end()) continue;
+        TrackId best = it->second.front();
+        if (it->second.size() > 1 && !entry.album.empty()) {
+            const std::string wantAlbum = LowerFold(entry.album);
+            for (TrackId candidate : it->second) {
+                if (LowerFold(g_lib.View(g_lib[candidate].album)) == wantAlbum) {
+                    best = candidate;
+                    break;
+                }
+            }
+        }
+        const bool dup = std::any_of(existing.begin(), existing.end(), [&](const PlayEvent& e) {
+            const int64_t diff = static_cast<int64_t>(e.time) - static_cast<int64_t>(entry.timestamp);
+            return e.id == best && diff >= -5 && diff <= 5;
+        });
+        if (!dup) toImport.push_back({best, entry.timestamp, entry.durationSec, entry.skipped});
+    }
+    if (toImport.empty()) return;
+
+    size_t plays = 0, skips = 0;
+    for (const Matched& m : toImport) (m.skipped ? skips : plays)++;
+    std::string prompt = "Import " + std::to_string(plays) + (plays == 1 ? " play" : " plays");
+    if (skips) prompt += " and " + std::to_string(skips) + (skips == 1 ? " skip" : " skips");
+    prompt += " from .scrobbler.log on " + ToUtf8(device.name.empty() ? device.mountpoint : device.name) +
+              "?\n\n.scrobbler.log will be renamed to .scrobbler.log.imported.";
+    if (!Confirm(prompt.c_str(), "Import Rockbox plays")) return;
+
+    for (const Matched& m : toImport) {
+        Track& t = g_lib[m.id];
+        LogPlay(m.id, m.timestamp, static_cast<double>(m.durationSec), !m.skipped, m.skipped);
+        if (m.skipped) {
+            ++t.skipCount;
+        } else {
+            ++t.playCount;
+            if (m.timestamp > t.lastPlayed) t.lastPlayed = m.timestamp;
+        }
+    }
+    g.libraryDirty = true;
+    RebuildRows();
+    g.redraw = true;
+    ipod::ArchiveScrobblerLog(device.mountpoint);
+}
+
+void BeginSync(ipod::Device device, bool initialize, bool rockbox) {
     if (syncing) return;
     auto tracks = CaptureTracks();
     if (tracks.empty()) {
         ShowMessage(L"Nothing to sync.");
         return;
     }
+    ipod::SyncOptions options;
+    options.initializeIfNeeded = initialize;
+    options.rockbox = rockbox;
+    if (rockbox) {
+        const Playlist& active = Active();
+        if (active.kind != PlaylistKind::Library && !active.name.empty()) {
+            options.playlistName = ToUtf8(active.name);
+        }
+    }
     syncing = true;
     cancel = false;
     if (worker.joinable()) worker.join();
     const std::wstring name = device.name.empty() ? device.mountpoint : device.name;
     ShowMessage(L"Syncing " + std::to_wstring(tracks.size()) + L" songs to " + name + L"...");
-    worker = std::thread([mount = device.mountpoint, options = ipod::SyncOptions{initialize}, tracks = std::move(tracks)]() mutable {
+    worker = std::thread([mount = device.mountpoint, options = std::move(options), tracks = std::move(tracks)]() mutable {
         auto* result = new ipod::SyncResult;
         try {
             *result = ipod::Sync(tracks, mount, options, [](size_t done, size_t total, const std::wstring& title) {
@@ -101,6 +192,11 @@ void BeginSync(ipod::Device device, bool initialize) {
 }
 
 void ChooseDevice(const ipod::Device& device) {
+    if (device.rockbox) {
+        ImportScrobblerIfRequested(device);
+        BeginSync(device, false, true);
+        return;
+    }
     if (!device.classic) {
         ShowMessage(L"This is an iOS or SQLite iPod; its music database cannot be written by cordinal.");
         return;
@@ -113,7 +209,7 @@ void ChooseDevice(const ipod::Device& device) {
             return;
         initialize = true;
     }
-    BeginSync(device, initialize);
+    BeginSync(device, initialize, false);
 }
 
 }  // namespace
@@ -129,7 +225,7 @@ void StartIpodSync() {
         return;
     }
     if (detected.empty()) {
-        ShowMessage(L"No classic iPod found. Connect one with its iPod_Control folder mounted.");
+        ShowMessage(L"No iPod or Rockbox player found. Connect one with iPod_Control or .rockbox mounted.");
         return;
     }
     if (detected.size() == 1) {
@@ -138,7 +234,9 @@ void StartIpodSync() {
     }
     std::vector<std::string> labels;
     for (const auto& device : detected) {
-        std::string label = ToUtf8(device.name) + "  " + ToUtf8(device.mountpoint);
+        std::string label = ToUtf8(device.name);
+        if (device.rockbox) label += " (Rockbox)";
+        label += "  " + ToUtf8(device.mountpoint);
         labels.push_back(std::move(label));
     }
     OpenChoice(100, 100, labels, 0, [](int index) {
@@ -166,10 +264,20 @@ void OnIpodMessage(WPARAM wp, LPARAM lp) {
     if (!result || stopping) return;
     size_t skipped = result->skippedExisting + result->skippedMissing + result->skippedProtected +
                      result->skippedUnsupported + result->failed;
-    std::wstring text = result->databaseWritten
-                            ? L"Synced " + std::to_wstring(result->added) + (result->added == 1 ? L" song" : L" songs")
-                            : result->added ? L"Copied " + std::to_wstring(result->added) + L" songs, but the database was not written"
-                                            : L"Nothing was added";
+    std::wstring text;
+    if (result->rockbox) {
+        text = result->added
+                   ? L"Synced " + std::to_wstring(result->added) + (result->added == 1 ? L" song" : L" songs") +
+                         L" to Music/"
+                   : L"Nothing new was copied";
+        if (result->playlistWritten) text += L"; updated playlist";
+    } else if (result->databaseWritten) {
+        text = L"Synced " + std::to_wstring(result->added) + (result->added == 1 ? L" song" : L" songs");
+    } else if (result->added) {
+        text = L"Copied " + std::to_wstring(result->added) + L" songs, but the database was not written";
+    } else {
+        text = L"Nothing was added";
+    }
     if (result->bytesCopied) text += L" (" + Size(result->bytesCopied) + L")";
     if (skipped) text += L"; skipped " + std::to_wstring(skipped);
     if (result->cancelled) text += L"; cancelled";

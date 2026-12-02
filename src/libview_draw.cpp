@@ -512,9 +512,31 @@ void ReleaseTarget() {
 
 void Paint(HDC dc) {
     if (!IsWindowVisible(v.hwnd)) return;
-    if (!EnsureGraphics()) return;
     RECT rc;
     GetClientRect(v.hwnd, &rc);
+    // An empty library or empty filter needs only a plain text line: paint it with GDI instead of
+    // bringing up Direct2D, DirectWrite, WARP and the thumbnail threads for nothing.
+    if (v.items.empty() && !v.rt) {
+        FillSolid(dc, rc, WindowBg());
+        const std::wstring msg = EmptyViewText();
+        const LONG margin = (LONG)Margin();
+        const LONG top = (LONG)F(40), bottom = (LONG)F(120);
+        const LONG right = std::max(margin, rc.right - margin);
+        if (!msg.empty() && right > margin) {
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, Ref(P().sub));
+            HGDIOBJ old = SelectObject(dc, g.font);
+            RECT calc{margin, top, right, bottom};
+            DrawTextW(dc, msg.c_str(), (int)msg.size(), &calc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+            const LONG textH = calc.bottom - calc.top;
+            const LONG y = top + std::max<LONG>(0, (bottom - top - textH) / 2);
+            RECT draw{margin, y, right, std::max(bottom, y + textH)};
+            DrawTextW(dc, msg.c_str(), (int)msg.size(), &draw, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(dc, old);
+        }
+        return;
+    }
+    if (!EnsureGraphics()) return;
     if (!v.rt) {
         if (GpuDrawing()) {
             D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties();

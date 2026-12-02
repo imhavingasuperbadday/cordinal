@@ -21,7 +21,7 @@
 
 namespace app {
 
-bool ApolloMode() { return g.themeMode == ThemeMode::Apollo && g.size == ViewSize::Normal && !RadioActive(); }
+bool ApolloMode() { return g.themeMode == ThemeMode::Apollo && g.size == ViewSize::Normal && !RadioActive() && !OnlineBrowseActive(); }
 
 namespace {
 
@@ -838,7 +838,7 @@ void LayoutApollo(HDWP& dwp, RECT r) {
     auto show = [](HWND h, bool on) { ShowWindow(h, on ? SW_SHOWNA : SW_HIDE); };
     for (HWND h : {g.npTitle, g.npSub, g.elapsed, g.time, g.speaker, g.pointsChip, g.search, g.tabs,
                    GetDlgItem(g.hwnd, IDC_LYRICS), UpNextPanel(), g.libView, g.saveSearch, OnlineSearchWindow(),
-                   RadioView(), RadioTab()})
+                   OnlineBrowseView(), OnlineBrowseTab(), RadioView(), RadioTab()})
         show(h, false);  // leaving Radio comes back here, and only LayoutLibrary hides its view
     for (HWND b : g.buttons) show(b, false);
     for (HWND b : g.fbButtons) show(b, false);

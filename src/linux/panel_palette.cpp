@@ -137,9 +137,12 @@ void FindSongs() {
         for (PaletteEntry& e : *found) g_palette.entries.push_back(std::move(e));
     if (online::Config().searchMusic && g_palette.query.text == po.query) {
         for (const online::SearchTrack& t : po.rows) {
-            std::string path = t.artist.empty() ? std::string("Online") : "Online \xE2\x80\xBA " + t.artist;
-            std::string dur = t.durationSec > 0 ? Narrow(FormatDuration((double)t.durationSec)) : "";
-            PaletteEntry e = PickEntry(Pick::Song, t.title, path, dur);
+            std::string path = t.isAlbum
+                ? (t.artist.empty() ? std::string("Online \xE2\x80\xBA Album") : "Online \xE2\x80\xBA Album \xE2\x80\xBA " + t.artist)
+                : (t.artist.empty() ? std::string("Online") : "Online \xE2\x80\xBA " + t.artist);
+            std::string dur = !t.isAlbum && t.durationSec > 0 ? Narrow(FormatDuration((double)t.durationSec))
+                            : (t.isAlbum && t.trackCount > 0 ? std::to_string(t.trackCount) + " tracks" : "");
+            PaletteEntry e = PickEntry(t.isAlbum ? Pick::Album : Pick::Song, t.title, path, dur);
             e.online = true;
             e.onlineTrack = t;
             g_palette.entries.push_back(std::move(e));

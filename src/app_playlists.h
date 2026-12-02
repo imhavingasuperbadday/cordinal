@@ -27,6 +27,10 @@ void SetupColumns();
 void SaveColumns();
 void ToggleColumn(int type);
 void ResetColumns();
+void HideEmptyColumns();
+void StartInlineCellEdit(int row = -1, int sub = -1);
+void EndInlineCellEdit(bool commit);
+bool InlineCellEditing();
 void ShowColumns(const std::vector<int>& types);  // exactly these, left to right (a pack's column set)
 void MoveColumnTo(int from, int slot);            // as a header drag: lands before `slot`
 void SetColumnWidth96(int type, int width);       // saved width at 96 DPI (0: default), then refit
@@ -38,6 +42,10 @@ int ColumnHeaderDropX();
 bool ColumnHeaderLive(int subitem);
 void ShowColumnMenu(POINT pt);
 void DrawStars(HDC dc, RECT r, uint8_t rating, bool selected, bool hover);
+// Where the playing row of a favorite draws its play (or pause) mark and the heart after it, within column 0's
+// `cell`. Each rect is as wide as DrawTextW draws its text.
+void HeartedMarkRects(HDC dc, const RECT& cell, const std::wstring& mark, HFONT markFont, RECT& markRect,
+                      RECT& heartRect);
 LONG CellTextRight(int row, int sub, LONG right);
 uint8_t RatingAt(int x, uint8_t current);
 void SetRating(const std::vector<TrackId>& ids, uint8_t rating);
@@ -144,6 +152,10 @@ const ArtImage* GroupCover(const TrackGroup& gr, int size);
 TrackId RowTrack(int row);
 bool GroupHidesCell(int pos, int column, TrackId id);
 void SelectGroup(int group, bool add);
+void ToggleGroupCollapse(int group);
+RECT GroupToggleRect(int group);
+RECT GroupCoverRect(int group);
+void SetGroupHover(int group, bool overBtn);
 void DrawGroupRow(HDC dc, int row, RECT rc);
 void OnGroupArt();
 void StopGroupArt();

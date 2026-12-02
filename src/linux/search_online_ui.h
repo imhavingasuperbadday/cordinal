@@ -12,6 +12,23 @@ struct Rect;
 bool OnlineSearchVisible();
 float OnlineSearchWantedHeight(float availH);
 
+// Dedicated Online browse tab (album-cover grid/list + fullscreen expand, unloaded when hidden).
+bool OnlineBrowseActive();
+bool OnlineBrowseTabOpen();
+bool OnlineBrowseExpanded();
+size_t OnlineBrowseCount();
+void OpenOnlineBrowse(bool expand = false);
+void LeaveOnlineBrowse();
+void CloseOnlineBrowse();
+void ToggleOnlineBrowseExpanded();
+void OnlineBrowseSearchChanged();
+void OnlineBrowseSearchNow();
+void OnlineBrowseUnloadVisuals();
+void DrawOnlineBrowse(const Rect& r, const Palette& p, float mx, float my);
+bool OnlineBrowseMouseDown(float x, float y, int button, int clicks);
+bool OnlineBrowseWheel(float x, float y, float dy);
+bool OnlineBrowseKey(const SDL_KeyboardEvent& e);
+
 void OnlineSearchQueryChanged(const std::wstring& query);
 void OnlineSearchViewUpdated();
 void OnlineSearchSettingChanged();
@@ -40,6 +57,7 @@ void StopOnlineSearch();
 
 // For self-tests (selftest_ui.cpp): inspect pane state without hitting the network.
 size_t OnlineSearchRowCount();
-void SetOnlineSearchTestRows(const std::vector<online::SearchTrack>& rows);
+size_t OnlineBrowseCoverCacheSize();
+void SetOnlineSearchTestRows(const std::vector<online::SearchTrack>& rows, const std::string& modeLabel = {});
 
 }  // namespace lx

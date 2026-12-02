@@ -1,6 +1,7 @@
 // Radio tab's directory, favorites and playback state for the Linux front end.
 #include "app.h"
 #include "radio_ui.h"
+#include "search_online_ui.h"
 
 namespace lx {
 namespace {
@@ -10,6 +11,7 @@ RadioState& InternetRadio() { return state; }
 void InitRadio() { state.browser = std::make_unique<radio::Browser>(g.dataDir); RadioRebuild(); }
 void ShutdownRadio() { RadioCancelPlayback(); state.browser.reset(); }
 void OpenRadio() {
+    LeaveOnlineBrowse();
     state.tabOpen = true;
     if (state.active) return;
     state.oldSearch = g.search; g.search = state.query;

@@ -130,6 +130,7 @@ void ApplyFonts() {
     SendMessageW(g.speaker, WM_SETFONT, (WPARAM)g.fontSymbol, TRUE);
     for (HWND b : g.buttons) SendMessageW(b, WM_SETFONT, (WPARAM)g.fontSymbol, TRUE);
     RadioFonts();
+    OnlineBrowseFonts();
 }
 
 void FillSolid(HDC dc, const RECT& r, COLORREF c) {
@@ -209,10 +210,15 @@ void DrawCoverPlaceholder(HDC dc, const RECT& r, const std::wstring& name) {
 }
 
 void DrawCoverFrame(HDC dc, const RECT& r) {
-    COLORREF bg = WindowBg(), text = TextColor();
-    COLORREF edge = RGB(GetRValue(bg) + (GetRValue(text) - GetRValue(bg)) * 14 / 100,
-                        GetGValue(bg) + (GetGValue(text) - GetGValue(bg)) * 14 / 100,
-                        GetBValue(bg) + (GetBValue(text) - GetBValue(bg)) * 14 / 100);
+    COLORREF edge;
+    if (const int strength = atmosphere::TrackFeelConfig().EffectiveStrength(); strength > 0) {
+        edge = Ref(atmosphere::FeelCoverRim(P(), ActiveTrackFeel(), strength, FeelBreath()));
+    } else {
+        auto mix = [](int a, int b) { return (Rgb)(a + (b - a) * 14 / 100); };
+        const Rgb bg = P().bg, tx = P().text;
+        edge = Ref(mix(bg >> 16 & 255, tx >> 16 & 255) << 16 | mix(bg >> 8 & 255, tx >> 8 & 255) << 8 |
+                   mix(bg & 255, tx & 255));
+    }
     HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH)), op = SelectObject(dc, GetStockObject(DC_PEN));
     SetDCPenColor(dc, edge);
     Rectangle(dc, r.left - 1, r.top - 1, r.right + 1, r.bottom + 1);
@@ -224,8 +230,11 @@ void ThemeEqControls();
 
 namespace {
 Palette s_albumPal;         // the palette AlbumPalette turned toward the playing album, when it is in use
+Palette s_feelPal;          // the palette FeelPalette graded for the playing track's feel
 double s_albumHue = -1;     // the hue it was turned toward (-1: the theme's own palette)
 int s_albumStrength = -1;   // and at which strength
+atmosphere::TrackFeel s_feel{};  // the track feeling last applied to the palette
+int s_feelStrength = -1;    // and at which Track feel strength
 bool s_albumOnly = false;   // ApplyTheme for a new album colour alone: the layout and frame stay as they are
 
 // The hue the whole interface should take now: the player's (RefreshPlayerTint) with Album colours set
@@ -236,10 +245,19 @@ double WantedAlbumHue() {
     const ThemeMode m = g.themeMode;
     return (m == ThemeMode::System || m == ThemeMode::Light || m == ThemeMode::Dark) ? g.playerHue : -1;
 }
+
+atmosphere::TrackFeel WantedTrackFeel() {
+    if (atmosphere::TrackFeelConfig().EffectiveStrength() <= 0) return {};
+    const ThemeMode m = g.themeMode;
+    if (m != ThemeMode::System && m != ThemeMode::Light && m != ThemeMode::Dark) return {};
+    return TargetTrackFeel();
+}
 }  // namespace
 
 bool AlbumPaletteStale() {
-    return WantedAlbumHue() != s_albumHue || (s_albumHue >= 0 && AlbumColourConfig().strength != s_albumStrength);
+    const auto wantedFeel = WantedTrackFeel();
+    return WantedAlbumHue() != s_albumHue || (s_albumHue >= 0 && AlbumColourConfig().strength != s_albumStrength) ||
+           wantedFeel != s_feel || (wantedFeel.Active() && atmosphere::TrackFeelConfig().EffectiveStrength() != s_feelStrength);
 }
 
 bool RefreshAlbumPalette() {
@@ -261,6 +279,10 @@ void ApplyTheme() {
     s_albumHue = WantedAlbumHue();
     s_albumStrength = AlbumColourConfig().strength;
     if (s_albumHue >= 0 && AlbumPalette(*g.pal, s_albumHue, s_albumPal)) g.pal = &s_albumPal;
+    s_feel = WantedTrackFeel();
+    s_feelStrength = atmosphere::TrackFeelConfig().EffectiveStrength();
+    if (s_feel.Active() && s_feelStrength > 0 && atmosphere::FeelPalette(*g.pal, s_feel, s_feelStrength, s_feelPal))
+        g.pal = &s_feelPal;
     g.dark = g.pal->dark;
     ApplyMenuTheme(g.dark);
     for (HBRUSH* b : {&g.fieldBrush, &g.surfaceBrush})
@@ -297,10 +319,14 @@ void ApplyTheme() {
     ListView_SetTextColor(g.list, TextColor());
     SetWindowTheme(g.search, g.dark ? L"DarkMode_CFD" : L"Explorer", nullptr);
     ApplyControlTheme(g.tips, g.dark);
-    // Status bar and tabs are painted by us in both modes, from the palette.
-    SetWindowTheme(g.status, L"", L"");
+    // Status bar and tabs are painted by us in both modes, from the palette. Re-running
+    // SetWindowTheme on the status bar on palette-only updates shrinks comctl32's measured height
+    // from 23 px to 22 px on the next WM_SIZE.
+    if (!s_albumOnly) {
+        SetWindowTheme(g.status, L"", L"");
+        SetWindowTheme(g.tabs, L"", L"");
+    }
     SendMessageW(g.status, SB_SETBKCOLOR, 0, (LPARAM)SurfaceColor());
-    SetWindowTheme(g.tabs, L"", L"");
     ApolloTheme();
     // Player arrangements can change even when both themes use the system font; an album's colour
     // changes neither the arrangement nor the frame.
@@ -376,6 +402,31 @@ void SetStatusPart(int part, const std::wstring& text) {
     SendMessageW(g.status, SB_SETTEXTW, part | SBT_OWNERDRAW | SBT_NOBORDERS, (LPARAM)part);
 }
 
+// Part 0's playing line and the joined text it set there; a message or any other text set on part 0
+// never matches `g_statusFull`, so it draws as it is and never as a stale fitted line.
+static std::vector<statusline::Piece> g_statusLine;
+static std::wstring g_statusFull;
+
+void SetStatusLine(const std::vector<statusline::Piece>& line) {
+    std::wstring full = statusline::Join(line);
+    if (g_statusLine != line) {
+        g_statusLine = line;
+        g.statusParts[0].clear();  // redraw even when only a short form changed
+    }
+    g_statusFull = full;
+    SetStatusPart(0, full);
+}
+
+std::wstring StatusPartText(int part, HDC dc, int width) {
+    if (part < 0 || part >= 3) return {};
+    const std::wstring& text = g.statusParts[part];
+    if (part != 0 || g_statusLine.empty() || text != g_statusFull) return text;
+    return statusline::Fit(g_statusLine, width, [dc](const std::wstring& s) {
+        SIZE size{};
+        return GetTextExtentPoint32W(dc, s.c_str(), (int)s.size(), &size) ? (double)size.cx : 1e9;
+    });
+}
+
 void ShowMessage(const std::wstring& text) {
     g.message = ThemeInfo(g.themeMode).messagePrefix + text;
     g.messageUntil = GetTickCount64() + 6000;
@@ -397,7 +448,7 @@ std::wstring EmptyViewText() {
 }
 
 bool TranslateMainKey(MSG* msg) {
-    if (g.rename && msg->hwnd == g.rename) return false;
+    if ((g.rename && msg->hwnd == g.rename) || InlineCellEditing()) return false;
     bool main = msg->hwnd == g.hwnd || IsChild(g.hwnd, msg->hwnd);
     if (main && msg->message == WM_KEYDOWN) {
         bool ctrl = GetKeyState(VK_CONTROL) < 0, alt = GetKeyState(VK_MENU) < 0;

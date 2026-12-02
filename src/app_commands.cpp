@@ -1,6 +1,7 @@
 // Playback button state (shuffle/repeat) and dispatch for every main-window command.
 // OnCommand decodes the id ranges declared in app_state.h and runs the matching action.
 #include "app.h"
+#include "app_mystery.h"
 #include "asio.h"
 
 namespace app {
@@ -55,6 +56,7 @@ void SetRepeat(Repeat repeat) {
 void OnCommand(int id, int code, HWND ctl) {
     if (ctl == g.search && code == EN_CHANGE) {
         if (RadioActive()) { if (!g.restoringView) RadioSearchChanged(); return; }
+        if (OnlineBrowseActive()) { if (!g.restoringView) OnlineBrowseSearchChanged(); return; }
         int len = GetWindowTextLengthW(g.search);
         std::wstring text(len + 1, L'\0');
         GetWindowTextW(g.search, text.data(), len + 1);
@@ -330,8 +332,17 @@ void OnCommand(int id, int code, HWND ctl) {
         {IDM_REMOVE_DUPES, RemoveDuplicates},
         {IDM_REMOVE_DEAD, RemoveDeadItems},
         {IDM_NEW_PL, [] { NewPlaylist(L"New Playlist"); BeginRename(g.active); }},
-        {IDM_RENAME_PL, [] { BeginRename(g.active); }},
-        {IDM_REMOVE_PL, [] { if (RadioActive()) CloseRadio(); else RemovePlaylist(g.active); }},
+        {IDM_RENAME_PL, [] {
+             bool removable = Active().kind != PlaylistKind::Library && Active().kind != PlaylistKind::Inbox;
+             if (!removable && GetFocus() == g.list && !CanvasActive()) StartInlineCellEdit();
+             else BeginRename(g.active);
+         }},
+        {IDM_INLINE_EDIT, [] { StartInlineCellEdit(); }},
+        {IDM_REMOVE_PL, [] {
+             if (RadioActive()) CloseRadio();
+             else if (OnlineBrowseActive()) CloseOnlineBrowse();
+             else RemovePlaylist(g.active);
+         }},
         {IDM_NEXT_PL, [] { ActivatePlaylist((g.active + 1) % (int)g.playlists.size()); }},
         {IDM_PREV_PL, [] { ActivatePlaylist((g.active + (int)g.playlists.size() - 1) % (int)g.playlists.size()); }},
         {IDM_TASKBAR_PROGRESS, [] { SetTaskbarProgress(!g.taskbarProgress); }},
@@ -358,6 +369,8 @@ void OnCommand(int id, int code, HWND ctl) {
         {IDM_COMMAND_PALETTE, ShowCommandPalette},
         {IDC_RADIO_TAB, ActivateRadio},
         {IDM_OPEN_RADIO, ActivateRadio},
+        {IDC_ONLINE_TAB, [] { ActivateOnlineBrowse(false); }},
+        {IDM_OPEN_ONLINE, [] { ActivateOnlineBrowse(false); }},
         {IDM_GAME_NAME_THAT_TRACK, [] { ShowGames(0); }},
         {IDM_POINTS, ShowPoints},
         {IDM_REVIEW, ShowReview},
@@ -372,7 +385,25 @@ void OnCommand(int id, int code, HWND ctl) {
              if (!sel.empty()) ShowTagEditor(AlbumTracksOf(sel));
          }},
         {IDM_MAKE_ALBUM, [] { ShowAlbumMaker(SelectedTracks()); }},
+        {IDM_PARSE_TAGS, [] { ShowTagParser(SelectedTracks()); }},
         {IDM_TAG_ALBUM_MB, [] { ShowAlbumTagger(SelectedTracks()); }},
+        {IDM_CHAPTER_PREV, [] { JumpChapter(-1); }},
+        {IDM_CHAPTER_NEXT, [] { JumpChapter(1); }},
+        {IDM_PASTE_CHAPTERS, [] {
+             TrackId target = g.playing != kNone && !RadioPlaying() ? g.playing : kNone;
+             if (auto sel = SelectedTracks(); sel.size() == 1 && (target == kNone || GetFocus() == g.list)) target = sel[0];
+             if (target != kNone) PasteChaptersFromClipboard(target);
+         }},
+        {IDM_CLEAR_CHAPTERS, [] {
+             TrackId target = g.playing != kNone && !RadioPlaying() && HasUserChapters(g.playing) ? g.playing : kNone;
+             if (auto sel = SelectedTracks(); sel.size() == 1 && HasUserChapters(sel[0])) target = sel[0];
+             if (target != kNone) ClearUserChapters(target);
+         }},
+        {IDM_FIND_CHAPTERS, [] {
+             TrackId target = g.playing != kNone && !RadioPlaying() ? g.playing : kNone;
+             if (auto sel = SelectedTracks(); sel.size() == 1 && (target == kNone || GetFocus() == g.list)) target = sel[0];
+             if (target != kNone) FindChaptersOnline(target);
+         }},
         {IDM_FETCH_COVERS, FetchMissingCovers},
         {IDM_FETCH_COVERS_CANCEL, CancelCoverFetch},
         {IDM_ARTIST_INFO, ShowArtistInfo},
@@ -383,6 +414,7 @@ void OnCommand(int id, int code, HWND ctl) {
         {IDM_GAME_WHICH_CAME_FIRST, [] { ShowGames(1); }},
         {IDM_ABOUT, ShowAbout},
         {IDM_COLUMNS_RESET, ResetColumns},
+        {IDM_COLUMNS_HIDE_EMPTY, HideEmptyColumns},
         {IDM_QUEUE_NEXT, [] { QueueTracks(SelectedTracks(), true); }},
         {IDM_QUEUE_ADD, [] { QueueTracks(SelectedTracks(), false); }},
         {IDM_QUEUE_CLEAR, ClearQueue},
@@ -578,6 +610,7 @@ void OnCommand(int id, int code, HWND ctl) {
             break;
         case IDC_VIEW0: case IDC_VIEW1: case IDC_VIEW2: case IDC_VIEW3:
             SetLibraryMode((LibraryMode)(id - IDC_VIEW0));
+            OnMysteryHallwayStep();
             break;
         case IDM_RESCAN:
             if (g.libraryFolders.empty()) ShowLibraryFolders();

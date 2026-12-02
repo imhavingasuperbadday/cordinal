@@ -6,8 +6,8 @@
 #include "album_editions.h"
 #include "textcase.h"
 
-#include <algorithm>
 #include <cstdlib>
+#include <cwchar>
 #include <unordered_map>
 
 namespace {
@@ -35,6 +35,7 @@ constexpr FilterSpec kFilters[] = {
     {L"length:", L">5:00, 180..300"},
     {L"bitrate:", L">=320"},
     {L"favorite:", L"yes, no"},
+    {L"mix:", L"yes, no (1h+ mixes)"},
     {L"person:", L"artist or credit"},
     {L"missing:", L"genre, year, any"},
 };
@@ -51,50 +52,98 @@ size_t TrailingTokenStart(std::wstring_view query) {
 }
 
 std::wstring QuoteIfNeeded(std::wstring_view prefix, std::wstring_view value) {
-    if (value.find(L' ') == std::wstring_view::npos) return std::wstring(prefix) + std::wstring(value);
-    return std::wstring(prefix) + L"\"" + std::wstring(value) + L"\"";
+    const bool quote = value.find(L' ') != std::wstring_view::npos;
+    std::wstring out;
+    out.reserve(prefix.size() + value.size() + (quote ? 2 : 0));
+    out.append(prefix);
+    if (quote) out.push_back(L'"');
+    out.append(value);
+    if (quote) out.push_back(L'"');
+    return out;
 }
 
 void SuggestFromLibrary(const Library& library, std::wstring_view prefix, std::wstring_view partial,
                         int which, size_t maxItems, std::vector<SearchSuggestion>& out) {
-    std::wstring foldedPartial = textcase::SearchFold(partial);
+    const std::wstring foldedPartial = textcase::SearchFold(partial);
     struct Entry {
         std::wstring text;
         uint32_t count = 0;
+        bool isPrefix = false;
     };
     std::unordered_map<std::wstring, size_t> seen;
     std::vector<Entry> items;
-    auto add = [&](std::wstring_view raw) {
-        if (raw.empty()) return;
+    auto add = [&](std::wstring_view raw, uint32_t weight = 1) -> size_t {
+        if (raw.empty()) return ~size_t(0);
         std::wstring folded = textcase::SearchFold(raw);
-        if (!foldedPartial.empty() && folded.find(foldedPartial) == std::wstring::npos) return;
-        auto [it, inserted] = seen.emplace(folded, items.size());
-        if (inserted) items.push_back({std::wstring(raw), 1});
-        else ++items[it->second].count;
+        if (!foldedPartial.empty() && folded.find(foldedPartial) == std::wstring::npos) return ~size_t(0);
+        const bool isPref = !foldedPartial.empty() && folded.starts_with(foldedPartial);
+        auto [it, inserted] = seen.emplace(std::move(folded), items.size());
+        if (inserted) items.push_back({std::wstring(raw), weight, isPref});
+        else items[it->second].count += weight;
+        return it->second;
     };
+
     const TrackId n = (TrackId)library.Count();
     // Cap scan for huge libraries so autocomplete stays sub-millisecond.
     const TrackId step = n > 10000 ? n / 10000 : 1;
-    for (TrackId id = 0; id < n; id += step) {
-        const Track& t = library[id];
-        if (!t.InLibrary()) continue;
-        if (which == 0) {
-            if (t.genre) add(library.Str(t.genre));
-        } else if (which == 1) {
-            if (t.artist) add(library.Str(t.artist));
-        } else if (which == 2) {
-            if (t.album) add(library.Str(t.album));
-        } else if (which == 3) {
+
+    if (which == 4) {
+        // Codecs are a small dense enum; count them in one pass before formatting names.
+        uint32_t counts[64]{};
+        for (TrackId id = 0; id < n; id += step) {
+            const Track& t = library[id];
+            if (!t.InLibrary() || t.codec == Codec::Unknown) continue;
+            const size_t c = (size_t)t.codec;
+            if (c < std::size(counts)) ++counts[c];
+        }
+        for (size_t c = 0; c < std::size(counts); ++c)
+            if (counts[c]) add(CodecName((Codec)c), counts[c]);
+    } else if (which <= 2) {
+        // Interned StringPool handles repeat across every track on an album/artist/genre;
+        // open-addressing cache resolves each handle once without std::unordered_map bloat.
+        constexpr uint32_t kRejected = ~uint32_t(0);
+        struct Slot { uint32_t key = 0; uint32_t val = 0; };
+        std::vector<Slot> cache(256);
+        size_t used = 0;
+        auto grow = [&]() {
+            std::vector<Slot> next(cache.size() * 2);
+            const size_t mask = next.size() - 1;
+            for (const Slot& s : cache) {
+                if (!s.key) continue;
+                size_t p = (s.key * 2654435761u) & mask;
+                while (next[p].key) p = (p + 1) & mask;
+                next[p] = s;
+            }
+            cache.swap(next);
+        };
+        for (TrackId id = 0; id < n; id += step) {
+            const Track& t = library[id];
+            if (!t.InLibrary()) continue;
+            const uint32_t h = which == 0 ? t.genre : (which == 1 ? t.artist : t.album);
+            if (!h) continue;
+            if ((used + 1) * 10 >= cache.size() * 7) grow();
+            const size_t mask = cache.size() - 1;
+            size_t p = (h * 2654435761u) & mask;
+            while (cache[p].key && cache[p].key != h) p = (p + 1) & mask;
+            if (cache[p].key == h) {
+                if (cache[p].val != kRejected) ++items[cache[p].val].count;
+            } else {
+                const size_t idx = add(library.Str(h));
+                cache[p] = {h, idx == ~size_t(0) ? kRejected : (uint32_t)idx};
+                ++used;
+            }
+        }
+    } else {
+        for (TrackId id = 0; id < n; id += step) {
+            const Track& t = library[id];
+            if (!t.InLibrary()) continue;
             std::wstring ed = AlbumEditionSearchText(id);
             if (!ed.empty()) add(ed);
-        } else if (which == 4) {
-            if (t.codec != Codec::Unknown) add(CodecName(t.codec));
         }
     }
-    SortObjects(items.begin(), items.end(), [&](const Entry& a, const Entry& b) {
-        bool ap = !foldedPartial.empty() && textcase::SearchFold(a.text).starts_with(foldedPartial);
-        bool bp = !foldedPartial.empty() && textcase::SearchFold(b.text).starts_with(foldedPartial);
-        if (ap != bp) return ap;
+
+    SortObjects(items.begin(), items.end(), [](const Entry& a, const Entry& b) {
+        if (a.isPrefix != b.isPrefix) return a.isPrefix;
         if (a.count != b.count) return a.count > b.count;
         return a.text < b.text;
     });
@@ -105,11 +154,13 @@ void SuggestFromLibrary(const Library& library, std::wstring_view prefix, std::w
 }
 
 bool ParseNum(std::wstring_view s, double& out) {
-    if (s.empty()) return false;
-    std::string u = ToUtf8(s);
-    char* end = nullptr;
-    out = std::strtod(u.c_str(), &end);
-    return end != u.c_str() && *end == '\0';
+    if (s.empty() || s.size() >= 48) return false;
+    wchar_t buf[48];
+    for (size_t i = 0; i < s.size(); ++i) buf[i] = s[i];
+    buf[s.size()] = L'\0';
+    wchar_t* end = nullptr;
+    out = std::wcstod(buf, &end);
+    return end != buf && *end == L'\0';
 }
 
 bool ParseDurationSec(std::wstring_view s, std::string& out) {
@@ -254,7 +305,7 @@ std::vector<SearchSuggestion> SearchSuggestions(const Library& library, std::wst
 
     auto addFixed = [&](std::initializer_list<std::pair<const wchar_t*, const wchar_t*>> items) {
         for (auto [v, hint] : items) {
-            if (!foldedVal.empty() && textcase::SearchFold(v).find(foldedVal) == std::wstring::npos) continue;
+            if (!foldedVal.empty() && std::wstring_view(v).find(foldedVal) == std::wstring_view::npos) continue;
             out.push_back({prefix + v, v, hint});
             if (out.size() >= maxItems) break;
         }
@@ -274,6 +325,8 @@ std::vector<SearchSuggestion> SearchSuggestions(const Library& library, std::wst
         addFixed({{L"<7", L"compressed / loud"}, {L">=10", L"dynamic"}, {L"8..14", L"range in LU"}});
     } else if (key == L"favorite" || key == L"fav") {
         addFixed({{L"yes", L"favorites only"}, {L"no", L"non-favorites"}});
+    } else if (key == L"mix") {
+        addFixed({{L"yes", L"mixes (1 hour+)"}, {L"no", L"regular tracks"}});
     } else if (key == L"missing") {
         addFixed({{L"genre", L"empty genre"}, {L"year", L"empty date"}, {L"album", L"empty album"},
                   {L"artist", L"empty artist"}, {L"albumartist", L"empty album artist"},
@@ -304,41 +357,50 @@ bool SearchToAutoPlaylist(std::wstring_view query, AutoPlaylist& out) {
     const auto words = FilterWords(query);
     if (words.empty()) return false;
 
+    struct FieldMap {
+        const wchar_t* key;
+        RuleField field;
+    };
+    static constexpr FieldMap kMissingRules[] = {
+        {L"title", RuleField::Title},         {L"artist", RuleField::Artist},
+        {L"album", RuleField::Album},         {L"albumartist", RuleField::AlbumArtist},
+        {L"year", RuleField::Year},           {L"date", RuleField::Year},
+        {L"genre", RuleField::Genre},         {L"track", RuleField::TrackNo},
+        {L"composer", RuleField::Composer},   {L"any", RuleField::Any},
+    };
+    static constexpr FieldMap kContainsRules[] = {
+        {L"artist", RuleField::Artist},       {L"albumartist", RuleField::AlbumArtist},
+        {L"title", RuleField::Title},         {L"album", RuleField::Album},
+        {L"genre", RuleField::Genre},         {L"composer", RuleField::Composer},
+        {L"comment", RuleField::Comment},     {L"grouping", RuleField::Grouping},
+        {L"label", RuleField::Label},         {L"path", RuleField::Path},
+        {L"edition", RuleField::Edition},     {L"lyrics", RuleField::Lyrics},
+        {L"format", RuleField::Codec},        {L"codec", RuleField::Codec},
+        {L"person", RuleField::Any},
+    };
+    auto findField = [](const auto& table, std::wstring_view k, RuleField& outField) -> bool {
+        for (const auto& e : table) {
+            if (k == e.key) { outField = e.field; return true; }
+        }
+        return false;
+    };
+    auto isTruthy = [](std::wstring_view v) {
+        return v == L"yes" || v == L"true" || v == L"1" || v == L"on";
+    };
+
     for (const std::wstring& word : words) {
         size_t colon = word.find(L':');
         if (colon != std::wstring::npos && colon > 0 && colon + 1 < word.size()) {
             std::wstring key = textcase::SearchFold(std::wstring_view(word).substr(0, colon));
             std::wstring_view val = std::wstring_view(word).substr(colon + 1);
             std::wstring foldedVal = textcase::SearchFold(val);
-            if (key == L"missing") {
-                if (foldedVal == L"title") { out.root.rules.push_back({RuleField::Title, RuleOp::IsEmpty, "", ""}); continue; }
-                if (foldedVal == L"artist") { out.root.rules.push_back({RuleField::Artist, RuleOp::IsEmpty, "", ""}); continue; }
-                if (foldedVal == L"album") { out.root.rules.push_back({RuleField::Album, RuleOp::IsEmpty, "", ""}); continue; }
-                if (foldedVal == L"albumartist") { out.root.rules.push_back({RuleField::AlbumArtist, RuleOp::IsEmpty, "", ""}); continue; }
-                if (foldedVal == L"year" || foldedVal == L"date") { out.root.rules.push_back({RuleField::Year, RuleOp::IsEmpty, "", ""}); continue; }
-                if (foldedVal == L"genre") { out.root.rules.push_back({RuleField::Genre, RuleOp::IsEmpty, "", ""}); continue; }
-                if (foldedVal == L"track") { out.root.rules.push_back({RuleField::TrackNo, RuleOp::IsEmpty, "", ""}); continue; }
-                if (foldedVal == L"composer") { out.root.rules.push_back({RuleField::Composer, RuleOp::IsEmpty, "", ""}); continue; }
-                if (foldedVal == L"any") { out.root.rules.push_back({RuleField::Any, RuleOp::IsEmpty, "", ""}); continue; }
-            }
-            if (key == L"artist") { out.root.rules.push_back({RuleField::Artist, RuleOp::Contains, ToUtf8(val), ""}); continue; }
-            if (key == L"albumartist") { out.root.rules.push_back({RuleField::AlbumArtist, RuleOp::Contains, ToUtf8(val), ""}); continue; }
-            if (key == L"title") { out.root.rules.push_back({RuleField::Title, RuleOp::Contains, ToUtf8(val), ""}); continue; }
-            if (key == L"album") { out.root.rules.push_back({RuleField::Album, RuleOp::Contains, ToUtf8(val), ""}); continue; }
-            if (key == L"genre") { out.root.rules.push_back({RuleField::Genre, RuleOp::Contains, ToUtf8(val), ""}); continue; }
-            if (key == L"composer") { out.root.rules.push_back({RuleField::Composer, RuleOp::Contains, ToUtf8(val), ""}); continue; }
-            if (key == L"comment") { out.root.rules.push_back({RuleField::Comment, RuleOp::Contains, ToUtf8(val), ""}); continue; }
-            if (key == L"grouping") { out.root.rules.push_back({RuleField::Grouping, RuleOp::Contains, ToUtf8(val), ""}); continue; }
-            if (key == L"label") { out.root.rules.push_back({RuleField::Label, RuleOp::Contains, ToUtf8(val), ""}); continue; }
-            if (key == L"path") { out.root.rules.push_back({RuleField::Path, RuleOp::Contains, ToUtf8(val), ""}); continue; }
-            if (key == L"edition") { out.root.rules.push_back({RuleField::Edition, RuleOp::Contains, ToUtf8(val), ""}); continue; }
-            if (key == L"lyrics") { out.root.rules.push_back({RuleField::Lyrics, RuleOp::Contains, ToUtf8(val), ""}); continue; }
-            if (key == L"format" || key == L"codec") {
-                out.root.rules.push_back({RuleField::Codec, RuleOp::Contains, ToUtf8(val), ""});
+            RuleField rf{};
+            if (key == L"missing" && findField(kMissingRules, foldedVal, rf)) {
+                out.root.rules.push_back({rf, RuleOp::IsEmpty, "", ""});
                 continue;
             }
-            if (key == L"person") {
-                out.root.rules.push_back({RuleField::Any, RuleOp::Contains, ToUtf8(val), ""});
+            if (findField(kContainsRules, key, rf)) {
+                out.root.rules.push_back({rf, RuleOp::Contains, ToUtf8(val), ""});
                 continue;
             }
             if ((key == L"year" || key == L"date") && AddNumericRule(RuleField::Year, val, true, false, out.root.rules)) continue;
@@ -355,8 +417,12 @@ bool SearchToAutoPlaylist(std::wstring_view query, AutoPlaylist& out) {
             if (key == L"bitrate" && AddNumericRule(RuleField::Bitrate, val, true, false, out.root.rules)) continue;
             if ((key == L"length" || key == L"duration") && AddNumericRule(RuleField::Length, val, true, true, out.root.rules)) continue;
             if (key == L"favorite" || key == L"fav") {
-                bool yes = foldedVal == L"yes" || foldedVal == L"true" || foldedVal == L"1" || foldedVal == L"on";
-                out.root.rules.push_back({RuleField::Favorite, RuleOp::Equals, yes ? "1" : "0", ""});
+                out.root.rules.push_back({RuleField::Favorite, RuleOp::Equals, isTruthy(foldedVal) ? "1" : "0", ""});
+                continue;
+            }
+            if (key == L"mix") {
+                bool yes = isTruthy(foldedVal);
+                out.root.rules.push_back({RuleField::Length, yes ? RuleOp::AtLeast : RuleOp::AtMost, yes ? "3600" : "3599", ""});
                 continue;
             }
             if (key == L"played" && AddDateRule(RuleField::LastPlayed, val, true, out.root.rules)) continue;

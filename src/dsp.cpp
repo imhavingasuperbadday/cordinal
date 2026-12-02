@@ -2,6 +2,7 @@
 // stereo float in [-1, 1]; filter state is per-instance and the meters accumulate without clipping.
 #include "dsp.h"
 #include "audio_kernels.h"
+#include "sort.h"
 
 #include <algorithm>
 #include <cmath>
@@ -477,7 +478,7 @@ double Equalizer::PeakGainDb() const {
     for (int i = 0; i <= 512; ++i)
         frequencies[count++] = 2 * kPi * std::pow(std::max(1.0, rate_ / 2.0), i / 512.0) / rate_;
     for (int i = 0; i < kParametricBands; ++i) if (c.used[i]) frequencies[count++] = c.centers[i];
-    std::sort(frequencies.begin(), frequencies.begin() + count);
+    SortObjects(frequencies.begin(), frequencies.begin() + count);
     double peak = -1e9;
     for (size_t i = 0; i < count; ++i) peak = std::max(peak, response[i] = gain(frequencies[i]));
     for (size_t i = 1; i + 1 < count; ++i) {

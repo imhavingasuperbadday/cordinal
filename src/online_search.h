@@ -17,23 +17,54 @@
 
 namespace online {
 
+enum class SearchIntent : uint8_t { Direct, Browse, ArtistTop, Chart, Similar };
+
+struct AnalyzedQuery {
+    SearchIntent intent = SearchIntent::Direct;
+    std::string topic;          // cleaned topic keywords (e.g. "80s rock", "rap", "queen")
+    std::string playlistQuery;  // concise query for curated playlist search (e.g. "80s rock", "rap hits")
+    std::string modeLabel;      // short plain label shown in the UI (empty for Direct)
+    uint16_t decade = 0;        // 1950..2020 when a decade was requested, else 0
+    std::vector<std::string> topicWords;
+};
+
+struct SearchPlaylist {
+    uint64_t id = 0;
+    std::string title;
+    std::string creator;
+    unsigned trackCount = 0;
+};
+
+struct SearchArtist {
+    uint64_t id = 0;
+    std::string name;
+};
+
 struct SearchTrack {
     std::string source;      // "deezer", "itunes", or "youtube"
-    std::string id;          // provider track id, or YouTube video id
+    std::string id;          // provider track id, "album:<id>", or YouTube video id
     std::string title;
     std::string artist;
     std::string album;
     std::string artworkUrl;  // https:// artwork URL when provided
     unsigned durationSec = 0;
     uint64_t albumId = 0;    // provider album id ("deezer" album id or "itunes" collectionId)
+    unsigned trackCount = 0; // track count when isAlbum is true
+    bool isAlbum = false;    // true for album results (opens full album tracklist)
+    uint32_t rank = 0;       // provider popularity rank when available (e.g. Deezer rank)
+    uint16_t year = 0;       // release year when available (e.g. iTunes releaseDate)
 
     // Converts into a WebTrack that RunWebFetch / MatchSpotifyTrack can resolve and tag.
     WebTrack ToWebTrack() const;
+    // Compact ~200-250 px thumbnail URL for lightweight browsing grids, falling back to artworkUrl.
+    std::string ThumbnailUrl() const;
 };
 
 struct SearchReply {
     bool ok = false;
     bool fromCache = false;
+    SearchIntent intent = SearchIntent::Direct;
+    std::string modeLabel;
     std::vector<SearchTrack> tracks;
     std::string error;
 };
@@ -42,10 +73,15 @@ struct SearchReply {
 // Library > Find missing information's "missing:*" terms).
 bool SearchableQuery(std::wstring_view query);
 std::string NormalizeSearchQuery(std::wstring_view query);
+AnalyzedQuery AnalyzeSearchQuery(std::string_view query);
 
 // Pure parsers over provider replies (offline-tested).
 std::vector<SearchTrack> ParseDeezerSearchTracks(std::string_view json);
+std::vector<SearchTrack> ParseDeezerSearchAlbums(std::string_view json);
+std::vector<SearchPlaylist> ParseDeezerSearchPlaylists(std::string_view json);
+std::vector<SearchArtist> ParseDeezerSearchArtists(std::string_view json);
 std::vector<SearchTrack> ParseItunesSearchTracks(std::string_view json);
+std::vector<SearchTrack> ParseItunesSearchAlbums(std::string_view json);
 std::vector<SearchTrack> FromYouTubeCandidates(const std::vector<yt::Candidate>& candidates);
 bool ParseDeezerAlbum(std::string_view albumJson, std::string_view tracksJson, const SearchTrack& fallback,
                       WebFetchTrackList& out);

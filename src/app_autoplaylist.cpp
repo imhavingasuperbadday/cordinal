@@ -438,7 +438,7 @@ void OpenMix(MixPreset mix) {
 }
 
 void SaveSearchAsAutoPlaylist() {
-    if (g.filter.empty() || RadioActive()) return;
+    if (g.filter.empty() || RadioActive() || OnlineBrowseActive()) return;
     AutoPlaylist a;
     if (!SearchToAutoPlaylist(g.filter, a)) return;
     const std::string rules = SerializeAutoPlaylist(a);

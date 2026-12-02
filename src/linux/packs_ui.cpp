@@ -661,11 +661,27 @@ void StopPackGlobalKeys() {
 
 bool PackGlobalKeysActive() { return g_shortcutBus != nullptr; }
 
-// A non-blocking drain on the UI thread; the main loop's 100 ms wait cap is the delivery latency.
+// The main loop's wait watches the portal connection's socket (SDL_WatchFd), so a shortcut wakes it
+// at once and an idle Lightweight player sleeps instead of draining the bus ten times a second.
+// Returns how long the loop may wait: 0 with messages still to handle, else until the earliest
+// pending call times out, or -1 for no limit.
+static bool g_shortcutMore = false;
+int PackGlobalKeysWaitMs() {
+    if (!g_shortcutBus) {
+        SDL_WatchFd(-1, 0);
+        return -1;
+    }
+    SDL_WatchFd(g_shortcutBus->Fd(), g_shortcutBus->Events());
+    return g_shortcutMore ? 0 : g_shortcutBus->TimeoutMs();
+}
+
+// A non-blocking drain on the UI thread, called on every pass of the main loop.
 void TickPackGlobalKeys() {
+    g_shortcutMore = false;
     if (!g_shortcutBus) return;
     int result = 1;
     for (int round = 0; round < 4 && result > 0; ++round) result = g_shortcutBus->Process(32);
+    g_shortcutMore = result > 0;
     if (result < 0) {
         GlobalWarning(L"the desktop shortcut connection closed");
         StopPackGlobalKeys();

@@ -2,7 +2,6 @@
 import argparse
 import importlib.util
 import os
-import lzma
 from pathlib import Path
 import random
 import struct
@@ -38,18 +37,49 @@ cases = [b"", b"a", b"ab", b"a" * 4096, b"abc" * 4000, bytes(range(256)) * 20,
          rng.randbytes(8192), b"\xe8\x01\0\0\0\x48\x8d\x05\xff\xff\xff\xff" * 400]
 cases += [rng.randbytes(size) for size in (2, 3, 4, 7, 15, 31, 63, 127, 255, 4095, 4096, 4097)]
 cases += [(rng.randbytes(1024) * 8 + b"\0" * 8192) for _ in range(4)]
-# Exercise self-overlapping copies and word-sized distances with a non-periodic tail.
+# Exercise self-overlapping copies, word-sized distances, multi-block boundaries, and x64/pdata patterns.
 cases += [bytes(range(period)) * 600 + b"tail" for period in (2, 4, 5, 6, 7, 8, 9)]
+cases += [b"A\0B\0C\0D\0E\0F\0G\0H\0" * 1024 + rng.randbytes(512)]
+cases += [b"".join(struct.pack("<III", i * 32, i * 32 + 24, 0x10000 + i * 16) for i in range(1500))]
 for index, data in enumerate(cases):
     source, expected = scratch / f"case-{index}.packed", scratch / f"case-{index}.bin"
-    stream = lzma.compress(data, format=lzma.FORMAT_RAW, filters=[dict(
-        id=lzma.FILTER_LZMA1, dict_size=1 << 23, lc=3, lp=0, pb=2)])
-    source.write_bytes(stream)
     expected.write_bytes(data)
+    kind = str(index % 3)
+    subprocess.run([str(out / "encode.exe"), "--encode", str(expected), str(source), kind], check=True)
+    stream = source.read_bytes()
     subprocess.run([str(out / "decode.exe"), "--test", str(source), str(expected), str(len(data))], check=True)
     source.write_bytes(stream + b"\0")
     result = subprocess.run([str(out / "decode.exe"), "--decode", str(source), str(scratch / "unexpected.bin"), str(len(data))])
     assert result.returncode != 0, "trailing byte was accepted"
+
+# Exercise full chunk-level x64_split + pdata_delta round-trip and exact boundary/corruption rejection.
+chunk_code = bytearray(8192)
+for off in range(0, 8192 - 16, 16):
+    chunk_code[off:off + 16] = b"\x48\x8b\x05\x10\x20\x00\x00\xe8\x40\x00\x00\x00\x0f\x84\xf0\xff"
+chunk_pdata = b"".join(struct.pack("<III", 0x1000 + i * 24, 0x1000 + i * 24 + 20, 0x50000 + i * 12) for i in range(341)) + b"\0\0\0\0"
+assert len(chunk_pdata) == 4096
+chunk_raw = bytes(chunk_code) + chunk_pdata + (b"hello\0world\0" * 341 + b"\0\0\0\0")
+assert len(chunk_raw) == 16384
+raw_c = scratch / "chunk-test.raw"
+pak_c = scratch / "chunk-test.cdx"
+dec_c = scratch / "chunk-test.dec"
+man_c = scratch / "chunk-test.manifest"
+raw_c.write_bytes(chunk_raw)
+man_c.write_text(f"chunk 0 {raw_c} {pak_c}\next 0 4096 8192 1\next 8192 16384 4096 2\next 12288 20480 4096 0\n")
+enc_res = subprocess.run([str(out / "encode.exe"), "--pack-chunks", str(man_c)], check=True, capture_output=True, text=True)
+chunk_adler = int(enc_res.stdout.strip().split()[3])
+spec_str = "4096:8192:1,16384:4096:2,20480:4096:0"
+subprocess.run([str(out / "decode.exe"), "--decode-chunk", str(pak_c), str(dec_c),
+                str(len(chunk_raw)), str(chunk_adler), spec_str], check=True)
+assert dec_c.read_bytes() == chunk_raw, "chunk x64+pdata round-trip mismatch"
+# Truncated or corrupted chunk must fail cleanly
+pak_bytes = pak_c.read_bytes()
+(scratch / "chunk-trunc.cdx").write_bytes(pak_bytes[:-1])
+assert subprocess.run([str(out / "decode.exe"), "--decode-chunk", str(scratch / "chunk-trunc.cdx"),
+                       str(dec_c), str(len(chunk_raw)), str(chunk_adler), spec_str]).returncode != 0
+bad_adler = (chunk_adler + 1) & 0xffffffff
+assert subprocess.run([str(out / "decode.exe"), "--decode-chunk", str(pak_c), str(dec_c),
+                       str(len(chunk_raw)), str(bad_adler), spec_str]).returncode != 0
 
 
 
@@ -228,4 +258,25 @@ for name in ("fixture.exe", "fixture.dll"):
         raise AssertionError("unsupported CFG accepted")
     except ValueError:
         pass
-print(f"PASS {checksum_checks} checksum oracles, {len(cases)} decoder corpora, mutations, exact guards, determinism, overlay, EXE/TLS/DLL/ASLR, detached images, cold code decommitted and decoded again, the cold cap, chunked threads and corruption")
+# The profile finds hot functions through the linker map: by object and name, or (an '=' line) by name
+# alone with lambda numbers left out, which still finds a template instance the linker now takes from
+# another object and a lambda an edit renumbered. A function the profile doesn't list stays cold, and
+# a line the map lacks counts as unmatched.
+class MapImage:
+    pe, data = 0, struct.pack("<III", 0, 0, 0x6b0d7165)
+    sections = [dict(rva=0x1000, virtual=0x5000, flags=0x60000020)]
+
+
+functions = [(0x0000, "?Exact@@YAXXZ", "a.obj"), (0x1000, "?_Tidy@?$vector@H@std@@AEAAXXZ", "moved.obj"),
+             (0x2000, "??R<lambda_7>@?A0x1@app@@QEBA@XZ", "b.obj"), (0x3000, "?Cold@@YAXXZ", "a.obj"),
+             (0x4000, "?Renamed@@YAXXZ", "a.obj")]
+map_text = " Timestamp is 6b0d7165 (Mon Nov 30 07:51:49 2026)\n\n" + "".join(
+    f" 0001:{offset:08x}       {name}  {0x140001000 + offset:016x} f   {obj}\n" for offset, name, obj in functions)
+profile_text = "".join(f"{value:08x}\n" for value in (pack.code_profile_hash("a.obj", "?Exact@@YAXXZ"),
+                                                       pack.code_profile_hash("a.obj", "?Gone@@YAXXZ")))
+profile_text += "".join(f"={pack.name_key(name):08x}\n" for name in ("?_Tidy@?$vector@H@std@@AEAAXXZ",
+                                                                    "??R<lambda_3>@?A0x1@app@@QEBA@XZ"))
+hot, found, total = pack.profile_code(MapImage(), map_text, profile_text)
+assert sorted(hot) == [(0x1000, 0x2000), (0x2000, 0x3000), (0x3000, 0x4000)], hot
+assert (found, total) == (3, 4), (found, total)
+print(f"PASS {checksum_checks} checksum oracles, {len(cases)} decoder corpora, mutations, exact guards, determinism, overlay, EXE/TLS/DLL/ASLR, detached images, cold code decommitted and decoded again, the cold cap, chunked threads, corruption and code profile matching")

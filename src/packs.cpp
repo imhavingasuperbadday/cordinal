@@ -583,7 +583,7 @@ std::vector<std::pair<std::wstring, std::wstring>> StarterPackFiles(const Starte
     for (const auto& [name, rules] : s.autoPlaylists) {
         std::wstring file = name;
         for (auto& c : file)
-            if (wcschr(L"\/:*?\"<>|", c) || c < 32) c = L'_';
+            if (wcschr(L"\\/:*?\"<>|", c) || c < 32) c = L'_';
         if (file.empty()) file = L"_";
         std::wstring lower = file;
         for (auto& c : lower) c = (wchar_t)towlower(c);

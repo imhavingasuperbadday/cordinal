@@ -14,7 +14,7 @@
 
 namespace app {
 
-bool FoobarMode() { return g.themeMode == ThemeMode::Foobar && g.size == ViewSize::Normal && !RadioActive(); }
+bool FoobarMode() { return g.themeMode == ThemeMode::Foobar && g.size == ViewSize::Normal && !RadioActive() && !OnlineBrowseActive(); }
 
 namespace {
 
@@ -537,7 +537,7 @@ void LayoutFoobar(HDWP& dwp, RECT r) {
     auto show = [](HWND h, bool on) { ShowWindow(h, on ? SW_SHOWNA : SW_HIDE); };
     for (HWND h : {g.npTitle, g.npSub, g.elapsed, g.time, g.speaker, g.pointsChip, g.search, g.buttons[4],
                    g.buttons[5], GetDlgItem(g.hwnd, IDC_LYRICS), UpNextPanel(), g.saveSearch, OnlineSearchWindow(),
-                   RadioView(), RadioTab()})
+                   OnlineBrowseView(), OnlineBrowseTab(), RadioView(), RadioTab()})
         show(h, false);  // leaving Radio comes back here, and only LayoutLibrary hides its view
     for (HWND b : g.viewButtons) show(b, false);
     for (auto& pane : g.panes) show(pane.list, false);

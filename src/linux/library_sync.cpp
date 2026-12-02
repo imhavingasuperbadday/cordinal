@@ -3,6 +3,8 @@
 // its stats (same name, size and time), tracks that left a listed folder are marked missing,
 // and newly arrived files wait in the Inbox when it is enabled.
 #include "app.h"
+#include "chapters_user.h"
+#include "peaks.h"
 
 #include "album_editions.h"
 #include "archive.h"
@@ -363,8 +365,19 @@ void AcceptChapters(ChapterResult* result) {
         if (t.Loaded()) QueueTags({result->id});
         if (looping) SeekTo(g.engine.Position());
     }
+    std::wstring key = PeaksKeyName(g_lib.Path(result->id), t.fileSize, t.fileTime);
+    auto it = g.settings.userChapters.find(key);
+    if (it != g.settings.userChapters.end() && !it->second.empty()) {
+        auto user = userchapters::Decode(it->second);
+        if (!user.empty()) {
+            g.chapters = std::move(user);
+            g.redraw = true;
+            return;
+        }
+    }
     g.chapters = std::move(result->chapters);
     g.redraw = true;
+    OnlineChaptersMaybe();  // a long track with none of its own may have them on YouTube
 }
 
 void AcceptTags(std::vector<TagResult>* results) {

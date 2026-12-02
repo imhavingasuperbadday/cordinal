@@ -1,6 +1,7 @@
 // The Linux window's drawing: the shared shapes and glyphs, the menu bar and popups, and every window part.
 #include "alternate_ui.h"
 #include "battery.h"
+#include "status_line.h"
 #include "big_ui.h"
 #include "headphones_ui.h"
 #include "cover_fade.h"
@@ -8,7 +9,6 @@
 #include "search_online_ui.h"
 #include "taste.h"
 #include "ui_internal.h"
-#include "wind.h"
 
 #include <array>
 
@@ -230,6 +230,23 @@ void DrawBandButton(const Rect& r, Icon icon, const Palette& p, bool active, boo
     if (r.w <= 0) return;
     bool hot = enabled && g_popups.empty() && r.In(g_mouseX, g_mouseY);
     bool pressed = hot && g_drag == Drag::None && (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK);
+    bool primaryPlay = g.settings.primaryPlay && enabled && (icon == Icon::Play || icon == Icon::Pause) && r.h >= S(34);
+    if (primaryPlay) {
+        uint32_t fill = pressed ? Mix(p.accent, p.bg, 18) : hot ? Mix(p.accent, p.text, 14) : p.accent;
+        float pad = S(2), side = std::max(S(24), std::min(r.w, r.h) - 2 * pad);
+        float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f, rad = side * 0.5f;
+        int y0 = (int)std::floor(cy - rad), y1 = (int)std::ceil(cy + rad);
+        for (int py = y0; py < y1; ++py) {
+            float dy = (py + 0.5f) - cy;
+            if (std::fabs(dy) >= rad) continue;
+            float span = std::sqrt(rad * rad - dy * dy);
+            Fill({cx - span, (float)py, span * 2.0f, 1.0f}, fill);
+        }
+        Rect gr = r;
+        if (icon == Icon::Play) gr.x += S(1);
+        DrawIcon(icon, gr, TextOn(p.accent));
+        return;
+    }
     if (hot) {
         Fill(r, pressed ? p.select : p.hover);
         Frame(r, p.border);
@@ -474,8 +491,10 @@ bool DrawWaveform(const Rect& r, double frac, const Palette& p) {
     struct Shades { uint32_t body[kBands], mirror[kBands], edge, mirrorEdge; };
     auto shadesOf = [&](uint32_t c) {
         Shades s{};
+        const bool bright = ((c >> 16) & 0xFF) > 220 && ((c >> 8) & 0xFF) > 220 && (c & 0xFF) > 220;
         for (int i = 0; i < kBands; ++i) {
-            s.body[i] = Mix(c, 0xFFFFFF, 24 * (kBands - 1 - i) / (kBands - 1));
+            s.body[i] = bright ? Mix(c, p.surface, 16 * i / (kBands - 1))
+                               : Mix(c, 0xFFFFFF, 24 * (kBands - 1 - i) / (kBands - 1));
             s.mirror[i] = Mix(c, p.surface, 30 + 40 * i / (kBands - 1));
         }
         s.edge = Mix(c, p.surface, 35);
@@ -517,6 +536,13 @@ bool DrawWaveform(const Rect& r, double frac, const Palette& p) {
     Shades moodShades;
     uint32_t moodShadesOf = 0;
     bool moodShadesKept = false;
+    const auto& feel = CurrentTrackFeel();
+    const int feelStrength = atmosphere::TrackFeelConfig().EffectiveStrength();
+    auto glowTintFor = [&](uint32_t baseTint, float xPos) {
+        if (!feel.Active() || feelStrength <= 0) return baseTint;
+        const float pos01 = width > 1 ? (xPos - left) / (width - 1) : 0.0f;
+        return atmosphere::FeelWaveGlow(baseTint, feel, feelStrength, pos01, beat);
+    };
     for (float x = left; x < right; x += step) {
         int count = live ? (int)livePeaks.size() : kPeakBuckets;
         int first = std::clamp((int)((x - left) * count / width), 0, count - 1);
@@ -546,9 +572,10 @@ bool DrawWaveform(const Rect& r, double frac, const Palette& p) {
                 float top = cy - stripeHalf, bottom = reflect ? cy + stripeHalf + 1 : cy + 1, end = bottom;
                 fills.Add(vertical ? Rect{top, x, end - top, barWidth} : Rect{x, top, barWidth, end - top}, tint);
                 const int percent = glowPercent(tone.level, heard);
-                halo(x, barWidth, tint, percent, top, bottom, true);
-                if (x == left) firstEnd = {tint, percent};
-                lastEnd = {tint, percent};
+                const uint32_t haloTint = glowTintFor(tint, x);
+                halo(x, barWidth, haloTint, percent, top, bottom, true);
+                if (x == left) firstEnd = {haloTint, percent};
+                lastEnd = {haloTint, percent};
                 continue;
             }
             if (!moodShadesKept || tint != moodShadesOf) {
@@ -574,7 +601,7 @@ bool DrawWaveform(const Rect& r, double frac, const Palette& p) {
                 Fill(vertical ? Rect{cy + h + 1, x, 1, barWidth} : Rect{x, cy + h + 1, barWidth, 1}, fullHeight ? s.body[tip] : s.mirror[tip], alpha);
         }
         // The glow starts past the column's tip, and past its fractional end pixel when it has one.
-        halo(x, barWidth, tint, glowPercent(v / 255.0f, heard), alpha ? cy - h - 1 : cy - h,
+        halo(x, barWidth, glowTintFor(tint, x), glowPercent(v / 255.0f, heard), alpha ? cy - h - 1 : cy - h,
              !reflect ? cy + 1 : alpha ? cy + h + 2 : cy + h + 1, fullHeight);
     }
     if (stripe && glow) {
@@ -599,16 +626,19 @@ bool DrawWaveform(const Rect& r, double frac, const Palette& p) {
     return true;
 }
 
-// The Mood column: the track's moodbar as a stripe in the Moodbar colours scheme, from ListPeaks'
-// memory so a paint never decodes; the cell stays empty until the track is known (OnPeaksReady).
-void DrawMoodCell(const Rect& cell, TrackId id, const Palette& p) {
+// The Mood column: calm centered ribbon softened toward the row background unless active (hovered,
+// selected or playing). `hoverX` draws a scrub cursor hairline where clicking jumps into the track.
+void DrawMoodCell(const Rect& cell, TrackId id, const Palette& p, bool active, float hoverX) {
     std::wstring path;
     double start, end;
     if (!PeakSource(id, path, start, end)) return;
     const Track& t = g_lib[id];
     static Peaks peaks;
     if (!ListPeaks(path, t.fileSize, t.fileTime, start, end, peaks)) return;
-    const Rect r{cell.x - S(2), cell.y + S(3), cell.w + S(4), cell.h - S(6)};
+    const float ribbonH = g.settings.calmMood
+                              ? std::max(S(5), std::min(active ? S(9) : S(7), cell.h - S(6)))
+                              : std::max(S(6), cell.h - S(6));
+    const Rect r{cell.x - S(2), cell.y + (cell.h - ribbonH) / 2, cell.w + S(4), ribbonH};
     const int w = (int)r.w;
     if (w <= 0 || r.h <= 0) return;
     static MoodPalette moods;
@@ -620,8 +650,13 @@ void DrawMoodCell(const Rect& cell, TrackId id, const Palette& p) {
         int first = std::clamp(x * kPeakBuckets / w, 0, kPeakBuckets - 1);
         int last = std::clamp((x + 2) * kPeakBuckets / w, first + 1, kPeakBuckets);
         MoodTone tone = MoodOf(peaks, first, last, center);
-        if (tone.level > 0) Fill({r.x + x, r.y, (float)std::min(2, w - x), r.h}, moods.Pick(tone, true));
+        if (tone.level > 0) {
+            Rgb full = moods.Pick(tone, true);
+            Fill({r.x + x, r.y, (float)std::min(2, w - x), r.h}, (!g.settings.calmMood || active) ? full : Mix(p.bg, full, 58));
+        }
     }
+    if (hoverX >= r.x && hoverX < r.R())
+        Fill({hoverX, cell.y + S(2), std::max(1.0f, S(1)), cell.h - S(4)}, p.text);
 }
 
 void DrawSection(const Rect& r, double duration, const Palette& p) {
@@ -745,6 +780,162 @@ void ReleaseCoverFade() {
     s_coverFade = CoverFadeState{};
 }
 
+// Track atmosphere on Linux (atmosphere.h): mirrors Windows' app_playback.cpp, fusing whole-track
+// peaks (or live bands while decoding / on radio) with g_artProfile into a smoothed TrackFeel and
+// rendering the edge-fading radial aura behind L.cover.
+namespace {
+struct FeelRuntime {
+    TrackId audioTrack = kNone;
+    bool audioFromPeaks = false;
+    uint64_t liveAt = 0;
+    uint64_t listAt = 0;
+    uint64_t beatAt = 0;
+    atmosphere::AudioProfile audio{};
+    atmosphere::FeelSmoother smoother;
+    std::unique_ptr<atmosphere::OrbField> listField;
+    GlowPulse pulse;
+    GlowPulse listPulse;
+    float beat = 0;
+    SDL_Texture* auraTex = nullptr;
+    int auraW = 0, auraH = 0;
+    std::vector<uint32_t> auraPixels;
+
+    bool ListActive() const { return listField && listField->Active(); }
+    atmosphere::OrbField& EnsureList() {
+        if (!listField) listField = std::make_unique<atmosphere::OrbField>();
+        return *listField;
+    }
+} s_feel;
+
+bool LinuxListShown() {
+    return g.settings.theme != ThemeMode::Apollo && g.settings.theme != ThemeMode::Foobar &&
+           !InternetRadio().active && !CanvasActive() && L.list.w > 0 && L.list.h > 0;
+}
+
+void RefreshLinuxFeel() {
+    const int strength = atmosphere::TrackFeelConfig().EffectiveStrength();
+    const bool playing = g.playing != kNone || RadioPlaying();
+    if (!playing || strength <= 0) {
+        s_feel.audioTrack = kNone;
+        s_feel.audioFromPeaks = false;
+        s_feel.audio = {};
+        s_feel.beat = 0;
+        s_feel.smoother.Clear();
+        s_feel.listField.reset();
+        if (s_feel.auraTex || !s_feel.auraPixels.empty()) ReleaseCoverAura();
+        return;
+    }
+    if (g.playing != kNone) {
+        if (s_feel.audioTrack != g.playing) {
+            s_feel.audioTrack = g.playing;
+            s_feel.audioFromPeaks = false;
+            s_feel.audio = {};
+        }
+        if (!s_feel.audioFromPeaks && g_wave.track == g.playing && g_wave.ready) {
+            s_feel.audio = atmosphere::AnalyzePeaks(g_wave.peaks);
+            s_feel.audioFromPeaks = s_feel.audio.valid;
+        }
+    } else {
+        s_feel.audioTrack = kNone;
+        s_feel.audioFromPeaks = false;
+    }
+    const uint64_t now = SDL_GetTicks();
+    if (!s_feel.audioFromPeaks && !IsPaused()) {
+        if (now - s_feel.liveAt >= 350) {
+            s_feel.liveAt = now;
+            std::array<float, 64 * kMoodBands> bands{};
+            std::array<uint8_t, 64> peaks{};
+            if (g.engine.WaveformBands(bands.data(), 64) && g.engine.WaveformPeaks(peaks.data(), 64)) {
+                auto live = atmosphere::AnalyzeLive(bands.data(), peaks.data(), 64);
+                if (live.valid) s_feel.audio = live;
+            }
+        }
+    }
+    // Lazily populate g_artProfile if Track feel was enabled after the current cover finished loading.
+    if (!RadioPlaying() && g.playing != kNone && g_coverFor == g.playing && !g_artProfile.valid) {
+        if (const uint32_t* px = CoverPixels(); px && g_coverWidth > 0 && g_coverHeight > 0)
+            g_artProfile = atmosphere::AnalyzeArt(reinterpret_cast<const uint8_t*>(px),
+                                                  (size_t)g_coverWidth * (size_t)g_coverHeight, true);
+    }
+    const atmosphere::ArtProfile art = !RadioPlaying() && g.playing != kNone && g_coverFor == g.playing
+                                           ? g_artProfile
+                                           : atmosphere::ArtProfile{};
+    const double nowSec = now / 1000.0;
+    s_feel.smoother.SetTarget(atmosphere::Evaluate(s_feel.audio, art), nowSec, true);
+    s_feel.smoother.Step(nowSec);
+    // RefreshLinuxFeel is called several times per frame; advance beat once per tick so it doesn't
+    // decay 6-8x too fast when paused or re-sample peaks repeatedly in the same frame.
+    if (now != s_feel.beatAt) {
+        s_feel.beatAt = now;
+        if (!IsPaused()) {
+            std::array<uint8_t, 64> heard{};
+            if (g.engine.WaveformPeaks(heard.data(), heard.size()))
+                s_feel.beat = s_feel.pulse.Step(heard.data(), (int)heard.size(), nowSec);
+        } else {
+            s_feel.beat *= 0.85f;
+        }
+    }
+}
+
+void DrawCoverAura(const Palette& p) {
+    const int strength = atmosphere::TrackFeelConfig().EffectiveStrength();
+    const auto& feel = CurrentTrackFeel();
+    if (strength <= 0 || !feel.Active() || L.cover.w <= 0 || L.cover.h <= 0 || !g.renderer) return;
+    const float pad = S(28);
+    float x0 = std::max(L.player.x, L.cover.x - pad);
+    float y0 = std::max(L.grip.h > 0 ? L.grip.B() : L.player.y, L.cover.y - pad);
+    float x1 = std::min(L.player.R(), L.cover.R() + pad);
+    float y1 = std::min(L.player.B(), L.cover.B() + pad);
+    if (L.title.w > 0 && L.title.y >= L.cover.B()) y1 = std::min(y1, L.title.y);
+    else if (L.title.w > 0 && L.title.x >= L.cover.R()) x1 = std::min(x1, L.title.x);
+    const int w = (int)std::lround(x1 - x0), h = (int)std::lround(y1 - y0);
+    if (w <= 0 || h <= 0 || (w <= (int)std::lround(L.cover.w) && h <= (int)std::lround(L.cover.h))) return;
+    const int cx = (int)std::lround(L.cover.x - x0), cy = (int)std::lround(L.cover.y - y0);
+    const int cw = (int)std::lround(L.cover.w), ch = (int)std::lround(L.cover.h);
+    s_feel.auraPixels.resize((size_t)w * (size_t)h);
+    atmosphere::RenderCoverAura(s_feel.auraPixels.data(), w, h, cx, cy, cw, ch, p.surface, p.dark, feel, strength,
+                                (float)(SDL_GetTicks() / 1000.0), s_feel.beat, true);
+    if (s_feel.auraTex && (s_feel.auraW != w || s_feel.auraH != h)) {
+        SDL_DestroyTexture(s_feel.auraTex);
+        s_feel.auraTex = nullptr;
+    }
+    if (!s_feel.auraTex) {
+        s_feel.auraTex = SDL_CreateTexture(g.renderer, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
+        if (!s_feel.auraTex) return;
+        s_feel.auraW = w;
+        s_feel.auraH = h;
+        SDL_SetTextureScaleMode(s_feel.auraTex, SDL_SCALEMODE_LINEAR);
+    }
+    SDL_UpdateTexture(s_feel.auraTex, nullptr, s_feel.auraPixels.data(), w * 4);
+    SDL_FRect dst{x0, y0, (float)w, (float)h};
+    SDL_RenderTexture(g.renderer, s_feel.auraTex, nullptr, &dst);
+}
+}  // namespace
+
+const atmosphere::TrackFeel& CurrentTrackFeel() {
+    RefreshLinuxFeel();
+    return s_feel.smoother.Current();
+}
+
+const atmosphere::TrackFeel& TargetTrackFeel() {
+    RefreshLinuxFeel();
+    return s_feel.smoother.Target();
+}
+
+bool FeelAnimating() {
+    if (atmosphere::TrackFeelConfig().EffectiveStrength() <= 0) return false;
+    if (g.settings.theme == ThemeMode::Apollo || g.settings.theme == ThemeMode::Foobar) return false;
+    if (!LinuxListShown() && s_feel.ListActive()) s_feel.listField.reset();
+    return s_feel.smoother.Transitioning() || (LinuxListShown() && s_feel.ListActive());
+}
+
+void ReleaseCoverAura() {
+    if (s_feel.auraTex) SDL_DestroyTexture(s_feel.auraTex);
+    s_feel.auraTex = nullptr;
+    s_feel.auraW = s_feel.auraH = 0;
+    std::vector<uint32_t>().swap(s_feel.auraPixels);
+}
+
 double TrackDuration() {
     double dur = g.playing != kNone ? g.engine.Duration() : 0;
     if (dur <= 0 && g.playing != kNone) dur = g_lib[g.playing].Duration();
@@ -756,8 +947,12 @@ double TrackDuration() {
 Palette PlayerPalette(const Palette& base) {
     Palette p = base;
     TrackId shown = g.playing != kNone ? g.playing : g.settings.resumeOn ? g.resumeTrack : kNone;
-    if (g.settings.size == ViewSize::Normal)
+    if (g.settings.size == ViewSize::Normal) {
         p.surface = PlayerSurface(base, g_lib.Contains(shown) && !RadioPlaying() ? g_coverHue : -1);
+        if (!base.from)
+            p.surface = atmosphere::FeelPlayerSurface(base, p.surface, TargetTrackFeel(),
+                                                      atmosphere::TrackFeelConfig().EffectiveStrength());
+    }
     return p;
 }
 
@@ -796,8 +991,70 @@ void DrawBand(const Palette& base) {
     double dur = TrackDuration();
     double pos = playing ? (g_seekPreview >= 0 ? g_seekPreview : g.engine.Position()) : 0;
     if (playing && L.elapsed.w > 0) {
-        DrawText(Font::Normal, live ? "LIVE" : Utf8(FormatDuration(pos)), L.elapsed.x, TextY(L.elapsed), p.text, L.elapsed.w, 2);
-        if (dur > 0) DrawText(Font::Normal, (g.settings.timeRemaining ? "-" + Utf8(FormatDuration(std::max(0.0, dur - pos))) : Utf8(FormatDuration(dur))), L.remaining.x, TextY(L.remaining), p.text, L.remaining.w, 0);
+        const bool col = g.settings.size == ViewSize::Normal && g.settings.layout.dock >= 2;
+        const int eAlign = SeekVertical() ? 1 : col ? 0 : 2;
+        const int rAlign = SeekVertical() ? 1 : col ? 2 : 0;
+        DrawText(Font::Normal, live ? "LIVE" : Utf8(FormatDuration(pos)), L.elapsed.x, TextY(L.elapsed), p.text, L.elapsed.w, eAlign);
+        if (dur > 0) DrawText(Font::Normal, (g.settings.timeRemaining ? "-" + Utf8(FormatDuration(std::max(0.0, dur - pos))) : Utf8(FormatDuration(dur))), L.remaining.x, TextY(L.remaining), p.text, L.remaining.w, rAlign);
+    }
+    auto drawMixPill = [&](float px, float py, float ph) -> float {
+        float pw = TextWidth(Font::Normal, "MIX") + S(10), h = std::min(ph, S(16));
+        Rect pr{px, py + (ph - h) / 2, pw, h};
+        Fill(pr, Mix(p.surface, p.accent, 22));
+        DrawText(Font::Normal, "MIX", pr.x, TextY(pr), Mix(p.accent, p.text, 35), pr.w, 1);
+        return pw;
+    };
+    if (L.colBody.w > 0 && L.colBody.h >= S(54)) {
+        Fill({L.colBody.x, L.colBody.y, L.colBody.w, S(1)}, p.border);
+        float cy = L.colBody.y + S(10);
+        if (!playing && g_lib.Contains(g.resumeTrack)) {
+            DrawText(Font::Normal, "Resume last track", L.colBody.x, cy, p.sub, L.colBody.w);
+            cy += S(18);
+            const Track& rt = g_lib[g.resumeTrack];
+            std::string title = Utf8(rt.title ? g_lib.Str(rt.title) : StemOf(g_lib.Str(rt.file)));
+            DrawText(Font::Bold, title, L.colBody.x, cy, p.text, L.colBody.w);
+            cy += S(18);
+            std::string sub = g.resumePosition > 0 ? "Continue at " + Utf8(FormatDuration(g.resumePosition)) : "Click to play";
+            DrawText(Font::Normal, sub, L.colBody.x, cy, p.accent, L.colBody.w);
+        } else if (playing && !live && g_lib.Contains(g.playing)) {
+            const bool isMix = g.settings.mixInfo && dur >= 3600.0;
+            if (isMix) {
+                float sx = L.colBody.x + drawMixPill(L.colBody.x, cy, S(18)) + S(6);
+                std::string info = !g.chapters.empty() ? std::to_string(g.chapters.size()) + " chapters" : Utf8(FormatDuration(dur)) + " mix";
+                DrawText(Font::Normal, info, sx, cy + S(1), p.sub, std::max(0.0f, L.colBody.R() - sx));
+                cy += S(22);
+            }
+            if (!g.chapters.empty()) {
+                DrawText(Font::Normal, "Chapters", L.colBody.x, cy, p.sub, L.colBody.w);
+                cy += S(18);
+                int cur = -1;
+                for (int i = 0; i < (int)g.chapters.size(); ++i)
+                    if (g.chapters[i].start <= pos + 0.5) cur = i;
+                float rowH = S(20);
+                int vis = std::max(1, (int)((L.colBody.B() - cy) / rowH));
+                int first = cur >= 0 ? std::clamp(cur - vis / 2, 0, std::max(0, (int)g.chapters.size() - vis)) : 0;
+                for (int i = first; i < (int)g.chapters.size() && cy + rowH <= L.colBody.B(); ++i) {
+                    std::string title = g.chapters[i].title.empty() ? "Chapter " + std::to_string(i + 1) : g.chapters[i].title;
+                    DrawText(i == cur ? Font::Bold : Font::Normal, title, L.colBody.x, cy, i == cur ? p.accent : p.text, L.colBody.w - S(46));
+                    DrawText(Font::Normal, Utf8(FormatDuration(g.chapters[i].start)), L.colBody.R() - S(44), cy, p.sub, S(44), 2);
+                    cy += rowH;
+                }
+            } else if (!g.settings.layout.upNext) {
+                auto up = UpcomingTracks();
+                if (!up.empty() && cy + S(38) <= L.colBody.B()) {
+                    DrawText(Font::Normal, "Up next", L.colBody.x, cy, p.sub, L.colBody.w);
+                    cy += S(18);
+                    float rowH = S(20);
+                    for (size_t i = 0; i < up.size() && i < 6 && cy + rowH <= L.colBody.B(); ++i) {
+                        if (!g_lib.Contains(up[i])) continue;
+                        const Track& ut = g_lib[up[i]];
+                        std::string title = Utf8(ut.title ? g_lib.Str(ut.title) : StemOf(g_lib.Str(ut.file)));
+                        DrawText(Font::Normal, title, L.colBody.x, cy, p.text, L.colBody.w);
+                        cy += rowH;
+                    }
+                }
+            }
+        }
     }
     DrawLiveSeek(p);
     if (L.volume.w > 0) {
@@ -808,7 +1065,8 @@ void DrawBand(const Palette& base) {
     }
     if (L.cover.w <= 0) return;  // the now playing line is hidden
 
-    // The now playing line: the cover, the title in bold over the artist line.
+    // The now playing line: the cover with its atmospheric aura and luminous rim, then title & artist.
+    DrawCoverAura(p);
     Fill(L.cover, p.surface2);
     TrackId shown = playing ? g.playing : g.settings.resumeOn ? g.resumeTrack : kNone;
     if (DrawCoverFade(!live && g_lib.Contains(shown) ? shown : kNone, p)) {
@@ -827,6 +1085,11 @@ void DrawBand(const Palette& base) {
             dst = {L.cover.x, top, c, c};
         }
         SDL_RenderTexture(g.renderer, g_cover, nullptr, &dst);
+    }
+    if (const auto& feel = CurrentTrackFeel(); feel.Active() && atmosphere::TrackFeelConfig().EffectiveStrength() > 0) {
+        const float breath = 0.5f + 0.5f * std::sin((float)(SDL_GetTicks() / 1000.0) * 1.15f);
+        Frame({L.cover.x - 1, L.cover.y - 1, L.cover.w + 2, L.cover.h + 2},
+              atmosphere::FeelCoverRim(p, feel, atmosphere::TrackFeelConfig().EffectiveStrength(), breath));
     }
     std::string title, sub;
     if (live) {
@@ -873,7 +1136,7 @@ void DrawTabs(const Palette& p) {
         Rect r = L.tabRects[t];
         if (r.x >= L.tabs.R()) break;
         const int i = L.tabSlots[t];  // the playlist this tab shows
-        bool sel = !InternetRadio().active && i == g.active, hover = g_popups.empty() && r.In(g_mouseX, g_mouseY);
+        bool sel = !InternetRadio().active && !OnlineBrowseActive() && i == g.active, hover = g_popups.empty() && r.In(g_mouseX, g_mouseY);
         // The shared auto-playlist tab has no close box: it would close only the one it shows.
         bool closable = (g.playlists[i].kind == PlaylistKind::Static || g.playlists[i].kind == PlaylistKind::Auto ||
                          g.playlists[i].kind == PlaylistKind::NowPlaying) && !IsAutoTab((int)t);
@@ -903,12 +1166,32 @@ void DrawTabs(const Palette& p) {
         }
     }
     SDL_SetRenderClipRect(g.renderer, nullptr);
+    if (L.onlineTab.w > 0) {
+        const bool active = OnlineBrowseActive();
+        Fill(L.onlineTab, active ? p.surface2 : p.surface);
+        Fill({L.onlineTab.x, L.onlineTab.B() - S(1), L.onlineTab.w, S(1)}, p.border);
+        Fill({L.onlineTab.x, L.onlineTab.y + S(5), S(1), L.onlineTab.h - S(10)}, p.border);
+        if (active) Fill({L.onlineTab.x + S(6), L.onlineTab.B() - S(2), L.onlineTab.w - S(12), S(2)}, p.accent);
+        float dot = std::max(4.f, S(5)), dx = L.onlineTab.x + S(9), dy = L.onlineTab.y + (L.onlineTab.h - dot) / 2;
+        Fill({dx, dy, dot, dot}, active ? p.accent : p.faint);
+        DrawText(Font::Normal, "Online", dx + dot + S(5), TextY(L.onlineTab), active ? p.text : p.sub,
+                 std::max(0.f, L.onlineTab.w - S(18) - (dx + dot + S(5) - L.onlineTab.x)));
+        Rect close{L.onlineTab.R() - S(22), L.onlineTab.y + S(3), S(19), L.onlineTab.h - S(6)};
+        bool hover = g_popups.empty() && close.In(g_mouseX, g_mouseY);
+        if (hover) Fill(close, p.hover);
+        if (g_popups.empty() && L.onlineTab.In(g_mouseX, g_mouseY))
+            DrawText(Font::Normal, "\xC3\x97", close.x, TextY(close), hover ? p.text : p.sub, close.w, 1);
+    }
     if (L.radioTab.w > 0) {
-        Fill(L.radioTab, p.surface);
+        Fill(L.radioTab, InternetRadio().active ? p.surface2 : p.surface);
         Fill({L.radioTab.x, L.radioTab.B() - S(1), L.radioTab.w, S(1)}, p.border);
-        if (InternetRadio().active) Fill({L.radioTab.x + S(8), L.radioTab.B() - S(2), L.radioTab.w - S(16), S(2)}, p.accent);
-        DrawText(Font::Normal, "Radio", L.radioTab.x, TextY(L.radioTab),
-                 RadioPlaying() ? p.playing : InternetRadio().active ? p.text : p.sub, L.radioTab.w - S(22), 1);
+        Fill({L.radioTab.x, L.radioTab.y + S(5), S(1), L.radioTab.h - S(10)}, p.border);
+        if (InternetRadio().active) Fill({L.radioTab.x + S(6), L.radioTab.B() - S(2), L.radioTab.w - S(12), S(2)}, p.accent);
+        float dot = std::max(4.f, S(5)), dx = L.radioTab.x + S(9), dy = L.radioTab.y + (L.radioTab.h - dot) / 2;
+        Fill({dx, dy, dot, dot}, RadioPlaying() ? p.playing : InternetRadio().active ? p.accent : p.faint);
+        DrawText(Font::Normal, "Radio", dx + dot + S(5), TextY(L.radioTab),
+                 RadioPlaying() ? p.playing : InternetRadio().active ? p.text : p.sub,
+                 std::max(0.f, L.radioTab.w - S(18) - (dx + dot + S(5) - L.radioTab.x)));
         Rect close{L.radioTab.R() - S(22), L.radioTab.y + S(3), S(19), L.radioTab.h - S(6)};
         bool hover = g_popups.empty() && close.In(g_mouseX, g_mouseY);
         if (hover) Fill(close, p.hover);
@@ -920,11 +1203,13 @@ void DrawTabs(const Palette& p) {
     Fill(L.search, p.surface2);
     Frame(L.search, g.searchFocused ? p.accent : p.border);
     Fill({L.search.x + S(1), L.search.B() - S(1), L.search.w - S(2), S(1)}, g.searchFocused ? p.accent : p.dark ? p.sub : 0x838383);
-    bool showSave = !g.search.empty() && !InternetRadio().active;
+    bool showSave = !g.search.empty() && !InternetRadio().active && !OnlineBrowseActive();
     float saveW = showSave ? L.search.h : 0.f;
     float tx = L.search.x + S(4), ty = TextY(L.search);
     float textR = L.search.R() - saveW - S(4);
-    std::string cue = InternetRadio().active ? "Name, call sign or FM/AM number" : Active().kind == PlaylistKind::Library ? "Search library (Ctrl+F)" : "Search " + Utf8(Active().name) + " (Ctrl+F)";
+    std::string cue = InternetRadio().active ? "Name, call sign or FM/AM number"
+                    : OnlineBrowseActive() ? "Search songs, genres or decades (e.g. 80s rock)"
+                    : Active().kind == PlaylistKind::Library ? "Search library (Ctrl+F)" : "Search " + Utf8(Active().name) + " (Ctrl+F)";
     // The query, and while the box has the keys the input method's composition after it (the box
     // appends at its end).
     std::string shown = Utf8(g.search);
@@ -1129,6 +1414,21 @@ void DrawGroupHeader(const Group& gr, int index, float top, float right, const P
         DrawGroupCover(gr, cover, p);
         x = cover.R() + S(10);
     }
+    int hover = g_popups.empty() && L.rows.In(g_mouseX, g_mouseY) ? LineAt(g_mouseY) : -1;
+    bool showToggle = g.settings.theme != ThemeMode::Foobar && hover >= 0 && hover < (int)g_lines.size() &&
+                      g_lines[hover].row < 0 && g_lines[hover].group == index;
+    if (showToggle) {
+        Rect btn = GroupToggleRect(top);
+        bool overBtn = btn.In(g_mouseX, g_mouseY);
+        FillRound(btn, S(4), overBtn ? p.surface2 : p.bg);
+        FrameRound(btn, S(4), overBtn ? p.border : p.surface2);
+        uint32_t iconCol = overBtn ? p.text : p.sub;
+        float cx = btn.x + btn.w * 0.5f, cy = btn.y + btn.h * 0.5f;
+        float d = std::max(S(3), 2.0f), d2 = std::max(S(2), 1.0f);
+        if (gr.collapsed) Polygon({{cx - d2, cy - d}, {cx - d2, cy + d}, {cx + d, cy}}, iconCol);
+        else Polygon({{cx - d, cy - d2}, {cx + d, cy - d2}, {cx, cy + d2}}, iconCol);
+        x = btn.R() + S(6);
+    }
     std::wstring artist = gr.artist ? g_lib.Str(gr.artist) : L"Various artists";
     std::wstring year = g_lib.Str(gr.date).substr(0, 4);
     std::wstring edition = TrackEditionLabel(g.rows[gr.first]);
@@ -1148,73 +1448,139 @@ void DrawGroupHeader(const Group& gr, int index, float top, float right, const P
     DrawText(Font::Normal, Utf8(sub), x, TextY(line2), p.sub, r - x);
 }
 
-// Wind behind the track list (wind.h; app_playlists.cpp, DrawListWind): each frame steps the ribbons
-// from the heard audio, which are drawn once over the whole list between the row backgrounds and their
-// text, in the accent at a low alpha: a soft halo and a bright core, one geometry call each, so a row a
-// ribbon crosses costs nothing of its own. Apollo's list has none, as on Windows.
+// Track feel 2.5D beat-pulsing circles behind the track list (atmosphere.h; app_playlists.cpp,
+// DrawListAtmosphere): steps the depth-sorted orbs and renders them once between the row
+// backgrounds and their text.
 namespace {
-Wind g_listWind;
-uint64_t g_listWindLast = 0;
-bool ListWindHeard() { return (g.playing != kNone || RadioPlaying()) && !IsPaused(); }
-Rect ListWindArea() { return {L.rows.x + L.rows.w * 0.55f, L.rows.y, L.rows.w * 0.45f, L.rows.h}; }
-
-void StepListWind() {
-    uint64_t now = SDL_GetTicks();
-    float seconds = g_listWindLast ? (now - g_listWindLast) / 1000.0f : 0;
-    g_listWindLast = now;
-    if (!g.settings.listWind || g.settings.theme == ThemeMode::Apollo) {
-        g_listWind.Clear();
+void StepListAtmosphere() {
+    const uint64_t now = SDL_GetTicks();
+    const float dt = s_feel.listAt ? (now - s_feel.listAt) / 1000.0f : 0.0f;
+    s_feel.listAt = now;
+    if (atmosphere::TrackFeelConfig().EffectiveStrength() <= 0 || g.settings.theme == ThemeMode::Apollo ||
+        g.settings.theme == ThemeMode::Foobar) {
+        s_feel.listField.reset();
+        return;
+    }
+    const bool heard = (g.playing != kNone || RadioPlaying()) && !IsPaused();
+    const auto& feel = CurrentTrackFeel();
+    if (!heard && !s_feel.ListActive()) {
+        s_feel.listField.reset();
         return;
     }
     float bands[2 * kMoodBands] = {};
-    bool heard = ListWindHeard() && g.engine.WaveformBands(bands, 2);
-    g_listWind.Step(bands + kMoodBands, heard, seconds);  // the newer half
-}
-
-// One ribbon as a triangle strip between its two edges: a single call, its alpha in the vertices. The
-// core's alpha also melts into the area's edges (Wind::EdgeFade); the halo's extra width has already
-// tapered away by then, so it keeps its own. The music's swell widens both.
-void EmitRibbon(const WindStreak& s, const Rect& area, bool halo, float alpha, const Palette& p) {
-    float swell = g_listWind.Swell();
-    float pad = halo ? (1.1f * g.scale + 0.5f) * swell : 0.0f;
-    float lx[Wind::kPoints], ly[Wind::kPoints], rx[Wind::kPoints], ry[Wind::kPoints];
-    int n = Wind::Ribbon(s, area.w, area.h, g.scale * swell, pad, lx, ly, rx, ry);
-    if (n < 2) return;
-    SDL_Vertex v[2 * Wind::kPoints];
-    int idx[6 * (Wind::kPoints - 1)];
-    float base = std::clamp(alpha, 0.0f, 1.0f) * Wind::kBrightest;
-    for (int i = 0; i < n; ++i) {
-        SDL_FColor c = FColor(p.accent, halo ? base : base * Wind::EdgeFade(s.x[i], s.y[i]));
-        v[2 * i] = {{area.x + lx[i], area.y + ly[i]}, c, {0, 0}};
-        v[2 * i + 1] = {{area.x + rx[i], area.y + ry[i]}, c, {0, 0}};
-        if (i + 1 < n) {
-            int* t = idx + 6 * i;
-            t[0] = 2 * i; t[1] = 2 * i + 1; t[2] = 2 * i + 2;
-            t[3] = 2 * i + 1; t[4] = 2 * i + 3; t[5] = 2 * i + 2;
-        }
+    float beat = 0.0f;
+    if (heard) {
+        g.engine.WaveformBands(bands, 2);
+        std::array<uint8_t, 64> peaks{};
+        if (g.engine.WaveformPeaks(peaks.data(), peaks.size()))
+            beat = s_feel.listPulse.Step(peaks.data(), (int)peaks.size(), now / 1000.0);
     }
-    SDL_RenderGeometry(g.renderer, nullptr, v, 2 * n, idx, 6 * (n - 1));
+    s_feel.EnsureList().Step(feel, bands + kMoodBands, beat, heard, dt);
+    if (!heard && !s_feel.ListActive()) s_feel.listField.reset();
 }
 
-void DrawListWind(const Rect& rows, const Palette& p) {
-    if (!g_listWind.Active()) return;
-    Rect area = ListWindArea();
-    if (area.w <= 0 || area.h <= 0) return;
+void DrawListAtmosphere(const Rect& rows, const Palette& p) {
+    const int strength = atmosphere::TrackFeelConfig().EffectiveStrength();
+    if (strength <= 0 || !s_feel.ListActive() || g.settings.theme == ThemeMode::Apollo ||
+        g.settings.theme == ThemeMode::Foobar)
+        return;
+    const auto& field = *s_feel.listField;
+    const Rgb p1 = field.Primary();
+    if (p1 == kNoRgb) return;
+    const Rgb p2 = field.Secondary() != kNoRgb ? field.Secondary() : p1;
+
+    const Rect area{rows.x + rows.w * 0.30f, rows.y, rows.w * 0.70f, rows.h};
+    if (area.w <= 1 || area.h <= 1) return;
+    const float minDim = std::min(area.w, area.h);
+    const float kStr = strength == 1 ? 0.62f : strength == 3 ? 1.38f : 1.0f;
+    const float gain = (p.dark ? 1.0f : 0.82f) * kStr * field.MasterFade();
+    if (gain <= 0.004f) return;
+    const Rgb shadowCol = p.dark ? 0x030308 : 0x5C6275;
+    const Rgb bodyDark = p.dark ? 0x080812 : 0x7A8094;
+
+    size_t order[atmosphere::OrbField::kMaxOrbs];
+    const size_t count = field.SortedOrder(order);
+    if (!count) return;
+
+    std::vector<SDL_FPoint> pts(32);
+    auto drawDisc = [&pts](float cx, float cy, float rad, Rgb rgb, float alpha) {
+        if (rad < 1 || alpha <= 0.002f) return;
+        for (int i = 0; i < 32; ++i) {
+            float ang = (float)i / 32.0f * 6.2831853f;
+            pts[i] = {cx + std::cos(ang) * rad, cy + std::sin(ang) * rad};
+        }
+        const uint8_t a8 = (uint8_t)std::clamp((int)std::lround(alpha * 255.0f), 0, 56);
+        if (a8 > 0) Polygon(pts, rgb, a8);
+    };
+
+    std::vector<SDL_FPoint> quad(4);
+    auto drawCrescent = [&quad](float cx, float cy, float rad, float angle, Rgb rgb, float alpha) {
+        if (rad < 4 || alpha <= 0.002f) return;
+        constexpr int kSegs = 12;
+        const float rIn = rad * 0.65f, rOut = rad * 0.81f;
+        for (int pass = 0; pass < 2; ++pass) {
+            const float center = pass == 0 ? angle : angle + 3.14159265f;
+            const float span = pass == 0 ? 1.15f : 0.72f;
+            const float aScale = pass == 0 ? 1.0f : 0.38f;
+            for (int i = 0; i < kSegs; ++i) {
+                const float t0 = ((float)i / kSegs - 0.5f) * 2.0f;
+                const float t1 = ((float)(i + 1) / kSegs - 0.5f) * 2.0f;
+                const float mid = 0.5f * (t0 + t1);
+                const float taper = std::max(0.0f, 1.0f - mid * mid);
+                const uint8_t a8 = (uint8_t)std::clamp((int)std::lround(alpha * aScale * taper * taper * 255.0f), 0, 48);
+                if (a8 == 0) continue;
+                const float a0 = center + t0 * span, a1 = center + t1 * span;
+                quad[0] = {cx + std::cos(a0) * rIn, cy + std::sin(a0) * rIn};
+                quad[1] = {cx + std::cos(a0) * rOut, cy + std::sin(a0) * rOut};
+                quad[2] = {cx + std::cos(a1) * rOut, cy + std::sin(a1) * rOut};
+                quad[3] = {cx + std::cos(a1) * rIn, cy + std::sin(a1) * rIn};
+                Polygon(quad, rgb, a8);
+            }
+        }
+    };
+
     SDL_Rect part{(int)area.x, (int)area.y, (int)std::ceil(area.w), (int)std::ceil(area.h)};
     SDL_SetRenderClipRect(g.renderer, &part);
-    for (int pass = 0; pass < 2; ++pass)  // every halo first, so a core crossing one stays bright
-        for (const WindStreak& s : g_listWind.Streaks()) {
-            float fade = Wind::Fade(s);
-            if (fade <= 0.02f) continue;
-            EmitRibbon(s, area, pass == 0, fade * s.weight * (pass ? 1.0f : Wind::kHalo), p);
+
+    const auto& orbs = field.Orbs();
+    for (size_t idx = 0; idx < count; ++idx) {
+        const auto& o = orbs[order[idx]];
+        const float a = atmosphere::OrbField::OrbAlpha(o) * gain;
+        if (a <= 0.004f) continue;
+        const float cx = area.x + o.x * area.w, cy = area.y + o.y * area.h;
+        const float pulseScale = 1.0f + o.pulse * (0.04f + 0.11f * o.z);
+        const float rad = std::max(7.0f, o.radius * minDim * pulseScale);
+        const Rgb col = o.useSecondary ? p2 : p1;
+        const float base = a * (0.21f + 0.055f * o.pulse);
+
+        drawDisc(cx + rad * 0.032f, cy + rad * 0.038f, rad * 0.93f, shadowCol, base * 0.34f);
+        drawDisc(cx, cy, rad * 0.89f, atmosphere::MixRgb(bodyDark, col, p.dark ? 0.16f : 0.22f), base * 0.42f);
+        drawDisc(cx - rad * 0.025f, cy - rad * 0.025f, rad * 0.59f, col, base * 0.48f);
+        drawDisc(cx - rad * 0.045f, cy - rad * 0.045f, rad * 0.28f,
+                 atmosphere::MixRgb(col, p.dark ? 0xFFFBF2 : 0xFFFFFF, 0.26f), base * 0.52f);
+        if (o.spinner) {
+            drawCrescent(cx, cy, rad, o.angle, atmosphere::MixRgb(col, p.dark ? 0xFFFDF6 : 0xFFFFFF, 0.40f),
+                         a * (0.18f + 0.08f * o.pulse));
         }
+    }
+
     SDL_Rect restore{(int)rows.x, (int)rows.y, (int)rows.w, (int)rows.h};
     SDL_SetRenderClipRect(g.renderer, &restore);
 }
 }  // namespace
 
-bool ListWindAnimating() {
-    return g.settings.listWind && g.settings.theme != ThemeMode::Apollo && (ListWindHeard() || g_listWind.Active());
+void SetListAtmospherePointer(float x, float y, bool inside) {
+    if (!s_feel.ListActive()) return;
+    const Rect area{L.rows.x + L.rows.w * 0.30f, L.rows.y, L.rows.w * 0.70f, L.rows.h};
+    if (!inside || area.w <= 1 || area.h <= 1 || !area.In(x, y)) {
+        s_feel.listField->SetPointer(0.5f, 0.5f, false);
+        return;
+    }
+    s_feel.listField->SetPointer((x - area.x) / area.w, (y - area.y) / area.h, true);
+}
+
+void NudgeListAtmosphereScroll(float deltaY) {
+    if (s_feel.ListActive()) s_feel.listField->NudgeScroll(deltaY);
 }
 
 // The list (app_playlists.cpp, DrawTrackRow; app_ui.cpp, HeaderSubclass): the header on the list's
@@ -1244,7 +1610,9 @@ void DrawList(const Palette& p) {
         std::string name = Utf8(ActiveColumnHeading(c));
         DrawText(Font::Normal, name, tr.x, TextY(tr), sorted ? p.text : p.sub, tr.w, ColumnAt(c).align == ui::kAlignRight ? 2 : 0);
         if (sorted) {
-            float cx = xs[i] + w - S(12), cy = L.header.y + L.header.h / 2;
+            bool rightCol = ColumnAt(c).align == ui::kAlignRight;
+            float cx = rightCol ? xs[i] + w - S(10) : std::min(tr.x + TextWidth(Font::Normal, name) + S(8), xs[i] + w - S(8));
+            float cy = L.header.y + L.header.h / 2;
             if (pl.sortAscending) Polygon({{cx - S(4), cy + S(2)}, {cx, cy - S(3)}, {cx + S(4), cy + S(2)}}, p.text);
             else Polygon({{cx - S(4), cy - S(2)}, {cx + S(4), cy - S(2)}, {cx, cy + S(3)}}, p.text);
         }
@@ -1254,7 +1622,7 @@ void DrawList(const Palette& p) {
 
     SDL_Rect clip{(int)L.rows.x, (int)L.rows.y, (int)L.rows.w, (int)L.rows.h};
     SDL_SetRenderClipRect(g.renderer, &clip);
-    StepListWind();
+    StepListAtmosphere();
     int first = (int)(g.scroll / L.rowH), last = std::min((int)g_lines.size(), first + (int)(L.rows.h / L.rowH) + 2);
     int hover = g_popups.empty() ? LineAt(g_mouseY) : -1;
     bool npTab = pl.kind == PlaylistKind::NowPlaying;
@@ -1276,8 +1644,23 @@ void DrawList(const Palette& p) {
         else if (line == hover) Fill(r, p.hover);
         else if (line % 2) Fill(r, RowStripe(p));  // every other row a shade off (DrawTrackRow)
         if (playingLine(ln) && g.settings.theme == ThemeMode::Foobar) Fill(r, p.playing);
+        else if (playingLine(ln) && g.settings.theme != ThemeMode::Apollo &&
+                 atmosphere::TrackFeelConfig().EffectiveStrength() > 0) {
+            const auto& feel = CurrentTrackFeel();
+            if (feel.Active()) {
+                const Rgb baseBg = sel ? p.select : line == hover ? p.hover : line % 2 ? RowStripe(p) : p.bg;
+                constexpr int kSteps = 10;
+                for (int s = 0; s < kSteps; ++s) {
+                    const float x0 = r.x + r.w * (float)s / kSteps;
+                    const float x1 = r.x + r.w * (float)(s + 1) / kSteps;
+                    Fill({x0, r.y, x1 - x0, r.h},
+                         atmosphere::FeelPlayingRowBg(baseBg, feel, atmosphere::TrackFeelConfig().EffectiveStrength(),
+                                                      p.dark, ((float)s + 0.5f) / kSteps, s_feel.beat));
+                }
+            }
+        }
     }
-    DrawListWind(L.rows, p);
+    DrawListAtmosphere(L.rows, p);
     for (int line = std::max(0, first - 1); line < last; ++line) {
         const Line& ln = g_lines[line];
         float y = L.rows.y + line * L.rowH - g.scroll;
@@ -1317,12 +1700,26 @@ void DrawList(const Palette& p) {
             Rect cell{xs[i] + S(6), y, w - S(12), L.rowH};
             if (DrawAlternateCell(id, c, cell, font, p, ln.row)) continue;
             if (c == 0) {
-                if (isPlaying) DrawText(font, mark ? mark : playingMark, cell.x, TextY(cell, font), color, cell.w);
+                const bool heart = g.settings.favGutter && g.settings.theme != ThemeMode::Foobar &&
+                    g.settings.theme != ThemeMode::Apollo && g_lib.Favorite(id) &&
+                    std::find(ActiveColumnTypes().begin(), ActiveColumnTypes().end(), ui::kColFavorite) == ActiveColumnTypes().end();
+                if (isPlaying && heart) {
+                    // The heart follows the playing mark (DrawTrackRow).
+                    const std::string shown = mark ? std::string(mark) : playingMark;
+                    const float markW = TextWidth(font, shown);
+                    const float pair = markW + S(3) + TextWidth(Font::Normal, "\xE2\x99\xA5");
+                    const float x = (float)ui::HeartedMarkX((int)xs[i], (int)(xs[i] + w), (int)S(6), (int)std::ceil(pair));
+                    DrawText(font, shown, x, TextY(cell, font), color);
+                    DrawText(Font::Normal, "\xE2\x99\xA5", x + markW + S(3), TextY(cell), sel ? color : p.accent);
+                } else if (isPlaying) DrawText(font, mark ? mark : playingMark, cell.x, TextY(cell, font), color, cell.w);
                 else if (int queued = QueuePosition(id)) DrawText(font, "[" + std::to_string(queued) + "]", cell.x, TextY(cell, font), color, cell.w);
+                else if (heart) DrawText(Font::Normal, "\xE2\x99\xA5", xs[i], TextY(cell), sel ? color : p.accent, w, 1);
                 continue;
             }
             if (c == ui::kColMood) {
-                DrawMoodCell(cell, id, p);
+                bool rowActive = line == hover || sel || isPlaying;
+                float hx = (line == hover && g_popups.empty() && g_mouseX >= xs[i] + S(4) && g_mouseX < xs[i] + w - S(4)) ? g_mouseX : -1;
+                DrawMoodCell(cell, id, p, rowActive, hx);
                 continue;
             }
             if (c == ui::kColRating) {
@@ -1347,6 +1744,11 @@ void DrawList(const Palette& p) {
             if (text.empty()) continue;
             bool right = ColumnAt(c).align == ui::kAlignRight;
             if (!right) cell.w = CellTextWidth(ln, i, cell.w);
+            if (c == 2 && !g.settings.favGutter && g_lib.Favorite(id)) {
+                DrawText(Font::Normal, "\xE2\x99\xA5", cell.x, TextY(cell), sel ? color : p.accent, S(16));
+                cell.x += S(18);
+                cell.w = std::max(0.0f, cell.w - S(18));
+            }
             DrawText(font, text, cell.x, TextY(cell, font), color, cell.w, right ? 2 : 0);
         }
     }
@@ -1385,7 +1787,9 @@ void DrawList(const Palette& p) {
 // Battery levels after what's playing, as on Windows (app_playback.cpp, BatteryText): the HID headset
 // the headphones worker reads, then Bluetooth gear BlueZ reports. Waits until playback starts so
 // cold startup stays light, and runs only while the preference is on.
-static std::wstring BatteryText() {
+// `levels` gets the short form without device names (battery::FormatLevels).
+static std::wstring BatteryText(std::wstring& levels) {
+    levels.clear();
     static bool started = false;
     if (g.playing != kNone || RadioPlaying()) started = true;
     const bool watch = g.settings.batteryStatus && started;
@@ -1395,23 +1799,58 @@ static std::wstring BatteryText() {
     std::wstring name;
     if (int level = HeadsetBattery(name); level >= 0) devices.push_back({name, level});
     for (battery::Device& d : battery::Latest()) devices.push_back(std::move(d));
+    levels = battery::FormatLevels(devices);
     return battery::Format(devices);
 }
 
-static std::wstring PlayingStatus();
+static void PlayingStatus(std::vector<statusline::Piece>& line);
 
-std::wstring StatusMessage() {
-    if (!g.message.empty() && SDL_GetTicks() < g.messageUntil) return ThemeInfo(g.settings.theme).messagePrefix + g.message;
-    std::wstring status = PlayingStatus();
-    if (std::wstring power = BatteryText(); !power.empty()) status += L"  \x2022  " + power;
-    return status;
+std::vector<statusline::Piece> StatusPieces() {
+    if (!g.message.empty() && SDL_GetTicks() < g.messageUntil)
+        return {{L"", ThemeInfo(g.settings.theme).messagePrefix + g.message}};
+    std::vector<statusline::Piece> line;
+    PlayingStatus(line);
+    // A headset's model name is long, so its short form is just the level.
+    std::wstring levels;
+    if (std::wstring power = BatteryText(levels); !power.empty()) line.push_back({L"  \x2022  ", std::move(power), std::move(levels)});
+    return line;
 }
 
-static std::wstring PlayingStatus() {
-    if (RadioPlaying()) return IsPaused() ? L"Radio paused." : L"Live radio: " + FromUtf8(InternetRadio().playing.name);
-    if (g.playing == kNone) return L"Stopped.";
-    std::wstring status = (IsPaused() ? L"Paused | " : L"") +
-        FormatTitle(EffectiveFormat(kPackStatus, g.settings.fmtStatus), Lookup(g.playing, true));
+std::wstring StatusMessage() { return statusline::Join(StatusPieces()); }
+
+// What's playing, as pieces a narrow status bar can shorten (status_line.h; DrawStatus fits them).
+static void PlayingStatus(std::vector<statusline::Piece>& line) {
+    if (RadioPlaying()) {
+        line.push_back({L"", IsPaused() ? L"Radio paused." : L"Live radio: " + FromUtf8(InternetRadio().playing.name)});
+        if (atmosphere::TrackFeelConfig().EffectiveStrength() > 0) {
+            const auto& feel = TargetTrackFeel();
+            if (feel.Active()) {
+                std::wstring glyph = atmosphere::FeelGlyph(feel.kind);
+                line.push_back({L"  \x2022  ", glyph + L" " + atmosphere::FeelName(feel.kind), glyph});
+            }
+        }
+        return;
+    }
+    if (g.playing == kNone) {
+        line.push_back({L"", L"Stopped."});
+        return;
+    }
+    double dur = TrackDuration();
+    line.push_back({L"", (IsPaused() ? L"Paused | " : L"") +
+        std::wstring(g.settings.mixInfo && dur >= 3600.0 ? L"MIX | " : L"") +
+        FormatTitle(EffectiveFormat(kPackStatus, g.settings.fmtStatus), Lookup(g.playing, true))});
+    // The chapter playing, for any file that has chapters (app_playback.cpp, UpdateStatus).
+    if (g.chapterTrack == g.playing)
+        if (std::wstring chapter = ChapterTextAt(g.chapters, g.engine.Position()); !chapter.empty())
+            line.push_back(statusline::Chapter(L"  \x2022  ", chapter));
+    if (atmosphere::TrackFeelConfig().EffectiveStrength() > 0) {
+        const auto& feel = TargetTrackFeel();
+        if (feel.Active()) {
+            std::wstring glyph = atmosphere::FeelGlyph(feel.kind);
+            line.push_back({L"  \x2022  ", glyph + L" " + atmosphere::FeelName(feel.kind), glyph});
+        }
+    }
+    std::wstring status;  // the " | " details after it, as one piece
     const double speed = g.settings.speed, tempo = g.settings.tempo;
     if (speed != 1 || tempo != 1) {
         wchar_t rate[64];
@@ -1431,18 +1870,17 @@ static std::wstring PlayingStatus() {
             (output.upmix.empty() ? L"" : L" upmixed to " + std::wstring(output.upmix.begin(), output.upmix.end()));
     }
     if (g.stopAfterCurrent) status += L" | stop after current";
-    if (size_t yours = QueuedByYou()) status += L"  \x2022  " + std::to_wstring(yours) + L" queued";
+    if (!status.empty()) line.push_back({L"", std::move(status)});
+    if (size_t yours = QueuedByYou()) line.push_back({L"  \x2022  ", std::to_wstring(yours) + L" queued"});
     // When a long track will be over, on the local clock (app_playback.cpp, EndsAtText).
-    double dur = TrackDuration();
     if (dur >= ui::kLongTrackSeconds && !IsPaused() && g.settings.repeat != Repeat::One) {
         double left = std::max(0.0, dur - g.engine.Position()) / std::max(0.05, g.settings.speed * g.settings.tempo);
         time_t end = time(nullptr) + (time_t)left;
         tm local{};
         char clock[64];
         if (localtime_r(&end, &local) && strftime(clock, sizeof(clock), "%H:%M", &local))
-            status += L"  \x2022  ends at " + FromUtf8(clock);
+            line.push_back({L"  \x2022  ", L"ends at " + FromUtf8(clock)});
     }
-    return status;
 }
 
 // The status bar (app_window.cpp, DrawMainItem): three parts on the surface split by hairlines:
@@ -1470,14 +1908,21 @@ void DrawStatus(const Palette& p) {
         }
     std::wstring counts;
     if (InternetRadio().active) counts = std::to_wstring(InternetRadio().rows.size()) + L" stations";
-    else if (sel)
+    else if (OnlineBrowseActive()) {
+        const size_t n = OnlineBrowseCount();
+        counts = std::to_wstring(n) + (n == 1 ? L" online result" : L" online results");
+    } else if (sel)
         counts = std::to_wstring(sel) + L" selected  \x2022  " + FormatTotalDuration(HeardSeconds(total, rate));
     else {
         for (TrackId id : g.rows) total += g_lib[id].Duration();
         counts = std::to_wstring(g.rows.size()) + (g.search.empty() ? L"" : L" of " + std::to_wstring(g_sourceCount)) +
                  L" tracks  \x2022  " + FormatTotalDuration(HeardSeconds(total, rate));
     }
-    std::wstring text[] = {StatusMessage(), progress, counts};
+    // The playing line fitted to its part, so a narrow window shortens the battery and chapter
+    // instead of cutting off the small details at the end (as Windows does in DrawMainItem).
+    std::wstring text[] = {statusline::Fit(StatusPieces(), parts[1] - S(10),
+                                           [](const std::wstring& s) { return (double)TextWidth(Font::Normal, Utf8(s)); }),
+                           progress, counts};
     for (int i = 0; i < 3; ++i) {
         Rect r{parts[i], L.status.y, parts[i + 1] - parts[i], L.status.h};
         if (i > 0) Fill({r.x, r.y + S(3), S(1), r.h - S(6)}, p.border);
@@ -1552,9 +1997,10 @@ void Draw() {
     SetColor(p.bg);
     SDL_RenderClear(g.renderer);
     if (InternetRadio().active && L.list.w > 0 && L.list.h >= S(68)) DrawRadio(p);
+    else if (OnlineBrowseActive() && L.list.w > 0 && L.list.h > 0) DrawOnlineBrowse(L.list, p, g_popups.empty() ? g_mouseX : -1, g_popups.empty() ? g_mouseY : -1);
     else if (CanvasActive() && L.list.w > 0 && L.list.h > 0) DrawCanvas(L.list, p, g_popups.empty() ? g_mouseX : -1, g_popups.empty() ? g_mouseY : -1);
     else if (L.list.w > 0 && L.list.h > 0) DrawList(p);
-    if (!InternetRadio().active && L.online.w > 0 && L.online.h > 0)
+    if (!InternetRadio().active && !OnlineBrowseActive() && L.online.w > 0 && L.online.h > 0)
         DrawOnlineSearch(L.online, p, g_popups.empty() ? g_mouseX : -1, g_popups.empty() ? g_mouseY : -1);
     if (L.browser.h > 0) {
         DrawBrowser(L.browser, p, g_popups.empty() ? g_mouseX : -1, g_popups.empty() ? g_mouseY : -1);
@@ -1580,7 +2026,7 @@ void Draw() {
             px += bw + S(5);
         }
     }
-    if (L.lyrics.w > 0) DrawLyrics(L.lyrics, p);
+    if (L.lyrics.w > 0) DrawLyrics(L.lyrics, p, g_popups.empty() ? g_mouseX : -1, g_popups.empty() ? g_mouseY : -1);
     DrawTabs(p);
     DrawBigPanels(p);
     DrawUpNext(p);
@@ -1614,7 +2060,7 @@ void Draw() {
         Frame(target, p.accent);
     }
     DrawAlternateOverlay(p);
-    if (g.searchFocused && !g_searchSuggest.empty() && L.search.w > 0 && !InternetRadio().active) {
+    if (g.searchFocused && !g_searchSuggest.empty() && L.search.w > 0 && !InternetRadio().active && !OnlineBrowseActive()) {
         float w = std::max(L.search.w, S(260));
         float x = std::min(L.search.x, L.search.R() - w);
         if (x < 0) x = L.search.x;

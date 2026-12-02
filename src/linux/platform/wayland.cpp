@@ -157,7 +157,7 @@ private:
     int minW_ = 0, minH_ = 0;
     bool resizable_ = true, bordered_ = true, maximized_ = false, hidden_ = false;
     int pendingW_ = 0, pendingH_ = 0;
-    bool pendingMax_ = false;
+    bool pendingMax_ = false, pendingSuspended_ = false;
     uint32_t frac120_ = 0;
     int intScale_ = 1;
     // The window's pixels (docs/memory.md, "Linux window pixels"): the frame is drawn straight into
@@ -1458,11 +1458,14 @@ void WlWindow::OnToplevelConfigure(Args& a) {
     pendingW_ = a.Int();
     pendingH_ = a.Int();
     std::string_view states = a.Array();
-    pendingMax_ = false;
+    pendingMax_ = pendingSuspended_ = false;
     for (size_t i = 0; i + 4 <= states.size(); i += 4) {
         uint32_t s;
         memcpy(&s, states.data() + i, 4);
         if (s == 1) pendingMax_ = true;
+        // xdg-shell 6's suspended: nothing of the window can be seen (minimized, on another
+        // workspace, behind a full-screen window), so the player draws nothing until it can be.
+        if (s == 9) pendingSuspended_ = true;
     }
 }
 
@@ -1470,6 +1473,9 @@ void WlWindow::OnConfigure(uint32_t serial) {
     wl_.Send(std::move(Msg(xdgSurface_, 4).U(serial)));  // ack_configure
     maximized_ = pendingMax_;
     OnWindowState(owner_, maximized_ ? SDL_WINDOW_MAXIMIZED : 0, maximized_ ? 0 : SDL_WINDOW_MAXIMIZED);
+    const bool wasSuspended = owner_->flags & SDL_WINDOW_OCCLUDED;
+    OnWindowState(owner_, pendingSuspended_ ? SDL_WINDOW_OCCLUDED : 0, pendingSuspended_ ? 0 : SDL_WINDOW_OCCLUDED);
+    if (wasSuspended && !pendingSuspended_) OnExposed(owner_);  // the frames it skipped, drawn now
     int w = pendingW_ > 0 ? pendingW_ : owner_->w, h = pendingH_ > 0 ? pendingH_ : owner_->h;
     if (!maximized_ && pendingW_ > 0) w = std::max(w, minW_), h = std::max(h, minH_);
     const bool first = !configured;

@@ -83,6 +83,7 @@ void FinishStartup(HWND hwnd) {
 void StopAppWorkers(HWND hwnd) {
     DestroyRadio();
     DiscoverShutdown();
+    OnlineChaptersShutdown();
     StopOnlineSearch();
     musicbrainz::Stop();
     StopHelpers();  // first: it ends helper programs that workers below may be waiting on

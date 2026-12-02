@@ -9,8 +9,26 @@ namespace app {
 
 void CreateOnlineSearch(HWND parent);
 HWND OnlineSearchWindow();
+HWND OnlineBrowseTab();
+HWND OnlineBrowseView();
 bool OnlineSearchVisible();
 int OnlineSearchWantedHeight(int availH);
+
+// Dedicated Online browse tab (album-cover grid/list + fullscreen expand, unloaded when hidden).
+bool OnlineBrowseActive();
+bool OnlineBrowseTabOpen();
+bool OnlineBrowseExpanded();
+size_t OnlineBrowseCount();
+void ActivateOnlineBrowse(bool expand = false);
+void LeaveOnlineBrowse();
+void CloseOnlineBrowse();
+void ToggleOnlineBrowseExpanded();
+void OnlineBrowseSearchChanged();
+void OnlineBrowseSearchNow();
+void OnlineBrowseFocus();
+void OnlineBrowseFonts();
+void OnlineBrowseUnloadVisuals();
+void DrawOnlineBrowseTab(const DRAWITEMSTRUCT* item);
 
 void OnlineSearchQueryChanged(const std::wstring& query);
 void OnlineSearchTimer();
@@ -35,8 +53,10 @@ void OnOnlineSearchMessage(WPARAM wp, LPARAM lp);
 void OnOnlineResolveMessage(WPARAM wp, LPARAM lp);
 void StopOnlineSearch();
 
-// For self-tests (selftest_ui.cpp): inspect pane state without hitting the network.
+// For self-tests (selftest_ui.cpp): inspect pane/browse state and cover unloading without hitting the network.
 size_t OnlineSearchRowCount();
-void SetOnlineSearchTestRows(const std::vector<online::SearchTrack>& rows);
+size_t OnlineBrowseCoverCacheSize();
+void SetOnlineSearchTestRows(const std::vector<online::SearchTrack>& rows, const std::string& modeLabel = {});
+void SetOnlineBrowseTestCover(const std::string& url);
 
 }  // namespace app

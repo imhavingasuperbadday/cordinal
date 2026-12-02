@@ -62,14 +62,33 @@ unpacked (median of five starts on this machine). Format 2 and the IAT build mea
   of that day (13 cold chunks, 3.3 MB), a second trim decommitted one untouched chunk and lowered
   the commit from 11.71 to 11.29 MB, with no chunk decoded back. The player grew 9 KB (the loader,
   22 to 32 KB).
-- **The profile has aged.** On November 24, 2,169 of its 25,277 functions no longer matched the
-  build, and 10 of the 13 cold chunks decoded at start-up. Next: refresh `tools/code-profile.txt`
-  with `tools/make-code-profile.py`.
+- **The profile ages more slowly (November 30, 2026).** Two days after a refresh, 7 of 12 cold
+  chunks decoded at start-up again: template instances the linker took from another object and
+  renumbered lambdas no longer matched. The profile now lists a function by its name alone
+  whenever no cold function shares it, unions several traces, and the packer reports how much of
+  it matched; with it no cold chunk decodes in any scenario and `program` fell from 4.47 to 2.73 MB.
+  Zero pages are left out at any length, and the decoder workspace has one slot per eager chunk
+  instead of one per chunk (352 KiB less commit).
+- **Custom CDX codec (format 5, December 2, 2026).** Replaced LZMA and the in-place branch filter
+  with CDX (optimal-parsed LZ + 10-bit split rANS + x64 rel32 stream splitting + `.pdata` 3-stream
+  delta-varint), overlapped startup chunk input checksums across worker threads, and taught
+  `write_order` to prefer external-linkage aliases for ICF-folded COMDATs. Measured on the same
+  5,962,752-byte native `cordinal.exe` against format 4 LZMA:
+  - Packed size: 2,302,464 bytes vs 2,313,728 bytes (-11.3 KB; compressed stream -16.4 KB).
+  - Eager decode throughput (1-thread sum): 308.2 MB/s raw / 240.1 MB/s with untransform vs 97.2 MB/s
+    LZMA (2.5x to 3.2x faster); 4-thread critical path 3.52 ms vs 8.52 ms.
+  - Cold-chunk latency (13 x ~256 KiB): median 1.11 ms raw / 1.50 ms full vs 3.16 ms LZMA, and 0 of
+    13 cold chunks decode across all 7 everyday scenarios (`ProfileMatched` 29,484 / 29,484).
+  - Launch-to-first-paint (median of 7 runs): 79.1 ms visible / 101.5 ms first-paint vs 111.2 /
+    130.7 ms LZMA and 73.0 / 91.8 ms unpacked native (startup overhead cut from +37.8 ms to +9.7 ms).
+  - Workspace: 11,416 bytes (`workspace_slot` = 12 KiB, `CDPW` = 52 KiB) vs 32 KiB/slot (132 KiB),
+    saving 80 KiB commit; `program` dropped from 4.27 MB (with 6 stale cold chunks) to 2.77 MB.
 
 What stays private is the rest of the image: about 1.25 MB of `.text`, `.rdata` 0.71, `.pdata`
-0.20, `.rsrc` 0.15, `.data` 0.10. Next: the hot code still covers 319 pages for 0.69 MiB, because
-the linker orders each of its internal groups of `.text$mn` on its own; and `.rdata` could follow
-the same profile.
+0.20, `.rsrc` 0.15, `.data` 0.10. Next: the hot code still covers about 350 pages for 0.77 MiB.
+Almost all of the hot code outside the ordered block has internal linkage, which `/ORDER` can't
+place. Evaluated 128 KiB and 64 KiB `--lazy-block` sizes with CDX: they add +40 KB and +97 KB of
+disk size, so 256 KiB stays the default.
 
 ## 2. Windows 10 and other machines
 
@@ -93,10 +112,11 @@ filter to more x64 instruction forms.
 
 ## 5. Start-up speed
 
-Unpacking takes about 17 ms of a 36 ms launch on a four-core machine, against 23 ms for stock UPX.
-Ideas: start the decode threads before the start-up checks finish, overlap the import resolution
-with decoding, and keep tuning the decoder's inner loop, which is already about three times its
-first version.
+Format 5 cut launch-to-first-paint overhead from +37.8 ms (format 4 LZMA) down to +9.7 ms over the
+unpacked native player (101.5 ms vs 91.8 ms; window visible at 79.1 ms vs 73.0 ms) by replacing
+bit-by-bit LZMA with 10-bit split rANS + SWAR x64 reconstruction and overlapping startup chunk
+input checksums across the worker threads. Remaining work: overlap import resolution with eager
+decoding if further startup trimming is needed.
 
 ## 6. Coverage of Windows features
 

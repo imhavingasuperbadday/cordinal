@@ -162,7 +162,11 @@ struct HeAacEncoder::Impl {
             const int b = (int)std::lround(k0 * std::pow((double)k2 / k0, (double)(i + 1) / num_bands));
             vdk[i] = b - a;
         }
-        std::sort(vdk.begin(), vdk.end());
+        for (int i = 1; i < num_bands; ++i) {
+            int v = vdk[i], j = i;
+            while (j > 0 && vdk[j - 1] > v) { vdk[j] = vdk[j - 1]; --j; }
+            vdk[j] = v;
+        }
         n_high = (unsigned)num_bands;
         f_high[0] = k0;
         for (unsigned i = 0; i < n_high; ++i) f_high[i + 1] = f_high[i] + (unsigned)vdk[i];

@@ -114,6 +114,60 @@ bool SortKeepsAlbums(int column) {  // #, Artist, Album, Year, Album artist, Dis
 
 const PackGroups* GroupLook() { return g.settings.theme == ThemeMode::Foobar ? nullptr : PackGroupLook(); }
 
+static uint64_t HashBytes(std::string_view s, uint64_t h = 14695981039346656037ull) {
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static uint64_t HashGroupKey(const std::wstring& s) {
+    uint64_t h = 14695981039346656037ull;
+    for (wchar_t ch : s) {
+        h ^= (uint64_t)ch;
+        h *= 1099511628211ull;
+    }
+    return h ? h : 1;
+}
+
+static uint64_t MakeCollapseKey(const Group& gr, const std::wstring* customKey) {
+    if (customKey && !customKey->empty()) return HashGroupKey(*customKey);
+    uint64_t h = HashBytes(g_lib.View(gr.album));
+    h ^= 0xff;
+    h *= 1099511628211ull;
+    h = HashBytes(g_lib.View(gr.artist), h);
+    return h ? h : 1;
+}
+
+Rect GroupToggleRect(float top) {
+    float h = L.rowH;
+    const PackGroups* look = GroupLook();
+    float size = 2 * h - S(8);
+    float btnSize = std::min(S(18), std::max(S(12), 2 * h - S(10)));
+    float btnLeft = (look && !look->cover) ? L.rows.x + S(6) : L.rows.x + S(8) + size + S(6);
+    float btnTop = top + (2 * h - btnSize) / 2;
+    return {btnLeft, btnTop, btnSize, btnSize};
+}
+
+Rect GroupCoverRect(float top) {
+    const PackGroups* look = GroupLook();
+    if (look && !look->cover) return {};
+    float size = 2 * L.rowH - S(8);
+    return {L.rows.x + S(8), top + S(5), size, size};
+}
+
+void ToggleGroupCollapse(int group) {
+    if (group < 0 || group >= (int)g_groups.size() || g.settings.theme == ThemeMode::Foobar) return;
+    uint64_t key = g_groups[group].collapseKey;
+    if (g_groups[group].collapsed) g.settings.collapsedGroups.erase(key);
+    else g.settings.collapsedGroups.insert(key);
+    SaveSettings();
+    BuildLines();
+    ClampScroll();
+    g.redraw = true;
+}
+
 // The album groups and display lines for g.rows. A pack's `by` format groups runs of two or more
 // tracks whose formatted text matches instead of albums (app_groups.cpp, BuildRows).
 void BuildLines() {
@@ -133,6 +187,7 @@ void BuildLines() {
             while (q < n && keys[q] == keys[p]) ++q;
         else if (grouping && first.album)
             while (q < n && SameAlbum(first, g_lib[g.rows[q]])) ++q;
+        bool collapsed = false;
         if (q - p >= 2) {
             Group gr;
             gr.first = p;
@@ -148,14 +203,17 @@ void BuildLines() {
                 if (!gr.date) gr.date = t.date;
             }
             if (!gr.artist) gr.artist = oneArtist ? first.artist : 0;
+            gr.collapseKey = MakeCollapseKey(gr, !keys.empty() ? &keys[p] : nullptr);
+            gr.collapsed = g.settings.theme != ThemeMode::Foobar && g.settings.collapsedGroups.count(gr.collapseKey) != 0;
+            collapsed = gr.collapsed;
             int k = (int)g_groups.size();
             g_groups.push_back(gr);
             g_lines.push_back({-1, k, 0});
             g_lines.push_back({-1, k, 1});
         }
         for (int k = p; k < q; ++k) {
-            g_lineOfRow[k] = (int)g_lines.size();
-            g_lines.push_back({k, q - p >= 2 ? (int)g_groups.size() - 1 : -1, 0});
+            g_lineOfRow[k] = collapsed ? (int)g_lines.size() - 2 : (int)g_lines.size();
+            if (!collapsed) g_lines.push_back({k, q - p >= 2 ? (int)g_groups.size() - 1 : -1, 0});
         }
         p = q;
     }
@@ -185,13 +243,23 @@ bool GroupHidesCell(const Line& line, int column) {
     }
 }
 
-// How wide a track's left-aligned text in the index'th shown column (`width` wide) may run: on across
-// the columns after it whose cells the album header already speaks for, so a long title uses the
-// blank Artist and Album cells beside it instead of being cut short.
+// How wide a track's left-aligned text in the index'th shown column (`width` wide) may run: across
+// adjacent columns hidden by the album header OR genuinely empty left-aligned text cells, so long
+// titles use blank Artist/Album/Year columns instead of clipping early.
 float CellTextWidth(const Line& line, size_t index, float width) {
     const auto& types = ActiveColumnTypes();
-    for (size_t k = index + 1; k < types.size() && types[k] > 0 && GroupHidesCell(line, types[k]); ++k)
-        width += ColumnWidth(types[k]);
+    TrackId id = line.row >= 0 && line.row < (int)g.rows.size() ? g.rows[line.row] : kNone;
+    for (size_t k = index + 1; k < types.size(); ++k) {
+        int c = types[k];
+        if (c <= 0 || c == ui::kColRating || c == ui::kColMood || c == ui::kColFavorite || c == ui::kColCover) break;
+        bool blank = GroupHidesCell(line, c);
+        if (!blank && g.settings.titleSpill) {
+            if (ColumnAt(c).align != ui::kAlignLeft || id == kNone || !g_lib.Contains(id)) break;
+            blank = Cell(id, c).empty();
+        }
+        if (!blank) break;
+        width += ColumnWidth(c);
+    }
     return width;
 }
 
@@ -635,6 +703,7 @@ void RebuildRows() {
 void SetActiveTab(int tab) {
     if (tab < 0 || tab >= (int)g.playlists.size()) return;
     LeaveRadio();
+    LeaveOnlineBrowse();
     bool leavingInbox = !g.playlists.empty() && Active().kind == PlaylistKind::Inbox && tab != g.active;
     if (g_drag == Drag::Tracks) SDL_CaptureMouse(false);
     if (g_drag == Drag::Tracks) g_drag = Drag::None;
@@ -646,8 +715,6 @@ void SetActiveTab(int tab) {
         g_autoTabShown = Active().identity;
     }
     if (leavingInbox) UpdateInboxTab();
-    g.search.clear();
-    OnlineSearchQueryChanged(g.search);
     g.selected.clear();
     g.rows.clear();
     g.rowItems.clear();

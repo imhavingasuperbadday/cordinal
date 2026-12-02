@@ -68,7 +68,7 @@ std::vector<std::string> Wrap(Font font, const std::string& text, float width); 
 void DrawPointsChip(const Rect& r, const Palette& p);
 void DrawToast(const Rect& chip, const Palette& p);
 void DrawLiveSeek(const Palette& p);  // the waveforms' own 60 Hz partial frame
-void DrawLyrics(const Rect& area, const Palette& p);  // lyrics.cpp
+void DrawLyrics(const Rect& area, const Palette& p, float mouseX = -1, float mouseY = -1);  // lyrics.cpp
 void DrawMini(const Palette& p);                      // mini.cpp
 void ReleaseFountainTexture();
 bool DrawLiveFountain(const Rect& area, double progress, const Palette& p);  // fountain.cpp

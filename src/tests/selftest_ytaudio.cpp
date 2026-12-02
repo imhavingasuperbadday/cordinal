@@ -1,5 +1,7 @@
-// YouTube link recognition and InnerTube parsing against fabricated replies (ytaudio.h).
+// YouTube link recognition and InnerTube parsing against fabricated replies (ytaudio.h), and the pure
+// half of the chapter lookup built on them (chapters_online.h).
 #include "selftest_common.h"
+#include "chapters_online.h"
 #include "ytaudio.h"
 
 #include <string>
@@ -340,5 +342,54 @@ void TestYtAudio() {
                   found[2].title == "Compact Row" && found[2].channel == "Another Channel" &&
                   found[2].durationSec == 3723 && found[2].topic,
               L"search rows read titles, channels, lengths and Topic channels");
+    }
+
+    // Chapters from YouTube (chapters_online.h): the description, the id in a yt-dlp file name, the
+    // loose title match a search result must pass, and YouTube's own rule for what counts as chapters.
+    batch.Next(L"chapters come from a video's description, found by the file name's id or a matching title");
+    {
+        testlog::Cases cases;
+        std::string description;
+        unsigned length = 0;
+        cases.Add(yt::ParseDescription(R"json({"videoDetails": {"videoId": "Jll9o4Wzo7E", "lengthSeconds": "13916",
+            "shortDescription": "Tracklist:\n0:00 Start Menu\n4:12 - Field of Hopes\n1:02:03 [Finale]\nThanks for listening"}})json",
+                                       description, length) &&
+                      length == 13916 && description.find("\n4:12 - Field of Hopes\n") != std::string::npos,
+                  L"description read");
+        const std::vector<Chapter> chapters = onlinechapters::FromDescription(description, 13916);
+        std::string none;
+        cases.Add(yt::ParseDescription(kBotWall, none, length) && none.empty() && length == 100 &&
+                      !yt::ParseDescription("not a player reply", none, length) &&
+                      !yt::ParseDescription(R"json({"videoDetails": {"videoId": "short"}})json", none, length),
+                  L"no description");
+        cases.Add(chapters.size() == 3 && chapters[0].start == 0 && chapters[0].title == "Start Menu" &&
+                      chapters[1].start == 252 && chapters[1].title == "Field of Hopes" && chapters[2].start == 3723 &&
+                      chapters[2].title == "Finale",
+                  L"three chapters");
+        cases.Add(onlinechapters::FromDescription("0:00 Intro\n3:00 Outro", 3600).empty(), L"two are no chapters");
+        cases.Add(onlinechapters::FromDescription("1:00 a\n2:00 b\n3:00 c", 3600).empty(), L"first isn't 0:00");
+        cases.Add(onlinechapters::FromDescription("0:00 a\n2:00 b\n3:00:00 c", 3600).empty() &&
+                      onlinechapters::FromDescription("0:00 a\n2:00 b\n3:00:00 c\n4:00 d", 3600).size() == 3,
+                  L"past the end is left out");
+        cases.Add(onlinechapters::VideoIdInName(L"C:\\Music\\Pumpkin Waltz (1 hour) [pXyHZxjJaEc].mp3") == "pXyHZxjJaEc" &&
+                      onlinechapters::VideoIdInName(L"/home/me/Music/Mix [No AI].m4a").empty() &&
+                      onlinechapters::VideoIdInName(L"Mix [abc].m4a").empty() &&
+                      onlinechapters::VideoIdInName(L"Mix [pXyHZxjJaE!].m4a").empty(),
+                  L"id in file name");
+        const std::string file = "Undertale\xE2\xA7\xB8" "Deltarune Mix\xEF\xBC\x9A Part 1 \xF0\x9F\x8E\x83 [Jll9o4Wzo7E]";
+        cases.Add(onlinechapters::SameTitle(file, "Undertale/Deltarune Mix: Part 1 \xF0\x9F\x8E\x83", 40) &&
+                      onlinechapters::SameTitle("BOSSA NOVA DELTARUNE_ VOLUME 4", "BOSSA NOVA DELTARUNE: VOLUME 4", 0),
+                  L"yt-dlp's stand-ins");
+        cases.Add(!onlinechapters::SameTitle("BOSSA NOVA DELTARUNE VOLUME 4", "BOSSA NOVA DELTARUNE VOLUME 3", 0) &&
+                      !onlinechapters::SameTitle("", "Anything", 0),
+                  L"another title");
+        cases.Add(onlinechapters::SameTitle("Cottage Cafe Gentle and Lively Jazz",
+                                            "Cottage Cafe | Gentle and Lively Jazz | Study & Work Music", 1) &&
+                      !onlinechapters::SameTitle("Cottage Cafe Gentle and Lively Jazz",
+                                                 "Cottage Cafe | Gentle and Lively Jazz | Study & Work Music", 4) &&
+                      !onlinechapters::SameTitle("Jazz Mix", "Late Night Jazz Mix for Studying", 0),
+                  L"a cut-short title only at the same length");
+        Check(cases.Passed(), L"chapters come from a video's description, found by the file name's id or a matching title%s",
+              cases.failed.c_str());
     }
 }
