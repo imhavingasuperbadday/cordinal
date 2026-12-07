@@ -69,6 +69,9 @@ void GamesText(const std::wstring& text);
 bool GamesWantsText(float x, float y);
 bool GamesAnimating();  // a clip plays, or the next pair is on its way
 void OnGameResult(LPARAM lp);  // WM_APP_GAME
+void OpenPong();        // View > Games and stats > Circle Pong... (pong_ui.cpp)
+bool PongOpen();
+bool PongAnimating();
 void OpenHelpers();  // View > Helpers
 void OpenPacks();    // View > Packs
 void OpenLayout();   // Layout > Customize layout
@@ -94,6 +97,12 @@ void OpenOrganize(std::vector<TrackId> ids);  // the tracks given, or the whole 
 // Library > Copy to folder or device: `playlist` names the playlist the tracks are (its .m3u8, and the
 // copies it owns), empty for a selection.
 void OpenCopy(const std::vector<TrackId>& ids, const std::wstring& playlist);
+// Library > Send to phone... (send_ui.cpp): Quick Drop QR + native LocalSend v2.1.
+void OpenSendToPhone(const std::vector<TrackId>& ids);
+bool SendToPhoneBusy();
+void CancelSendToPhone();
+void OnSendToPhoneMessage(WPARAM wp, LPARAM lp);
+void StopSendToPhone();
 bool PanelReplanPending();  // the organize, copy or convert preview waits to be replanned once typing pauses
 // coverfetch_ui.cpp: covers, as app_coverfetch.cpp does on Windows. The picker (Change cover...) and
 // the review of Library > Fetch missing covers are panels; the tag editor opens the picker over
@@ -193,6 +202,7 @@ void PanelMouseMove(float x, float y);
 void PanelMouseUp();
 void PanelWheel(float x, float y, float dy);
 void PanelKey(const SDL_KeyboardEvent& e);
+void PanelKeyUp(const SDL_KeyboardEvent& e);
 void PanelText(const char* text);
 void PanelFileChosen(int purpose, const std::wstring& path);
 bool PanelWantsText(float x, float y);  // over a text field (for the I-beam cursor)

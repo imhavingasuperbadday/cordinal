@@ -331,6 +331,7 @@ void ActivateRadio() {
     tabOpen = true;
     if (g.size >= ViewSize::Spotlight) SetViewSize(ViewSize::Normal);
     LeaveOnlineBrowse();
+    LeaveShelf();
     if (open) { SetFocus(view); return; }
     CapturePlaylistPosition(); open = true;
     TabCtrl_SetCurSel(g.tabs, -1);

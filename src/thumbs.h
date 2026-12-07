@@ -63,6 +63,8 @@ private:
     UINT msg_ = 0;
     std::wstring dir_;
     std::vector<std::thread> threads_;
+    std::vector<std::thread::id> exited_;
+    size_t activeWorkers_ = 0;
     mutable std::mutex mx_;
     std::condition_variable cv_;
     std::deque<Job> jobs_;                             // pending requests, newest first when taken

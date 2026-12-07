@@ -85,6 +85,7 @@ void TestTags(const std::wstring& dir) {
 
     // Offline tag splitter (tag_parse.h) and user-pasted mix chapters (chapters_user.h).
     {
+#ifndef CORDINAL_NO_LIBEXTRAS
         Library lib;
         TrackId a = lib.Add(L"C:\\music\\David Bowie - Heroes - 2017 Remaster.mp3");
         lib[a].title = lib.Intern("David Bowie - Heroes - 2017 Remaster");
@@ -100,6 +101,7 @@ void TestTags(const std::wstring& dir) {
         bool ok3 = tagparse::MatchPattern(L"Artist \x2013 Song (2024)", L"%artist% - %title% (%year%)", lib, b, true, e3, s3) &&
                    e3.artist == "Artist" && e3.title == "Song" && e3.date == "2024";
         Check(ok1 && ok2 && ok3, L"tag_parse: splits Artist - Title, respects overwrite flag, and handles en-dashes");
+#endif
 
         auto ch = userchapters::ParseTracklist(L"0:00 Intro\n4:12 - Boss Theme\n1:23:45 [Finale]\nOutro 2:00:00\n9:00:00 Too Late", 7500.0);
         auto round = userchapters::Decode(userchapters::Encode(ch));
@@ -558,6 +560,7 @@ void TestReplayGainTags(const std::wstring& root, const std::wstring& scratchDir
 // Steam library folders: both the 2021+ VDF format (escaped backslashes, nested apps blocks) and
 // the older numbered-key format, plus discovery of music albums and in-game soundtracks from a
 // synthetic Steam tree (SFX-only folders and stray wavs must not be mistaken for soundtracks).
+#ifndef CORDINAL_NO_SCROBBLE
 void TestSteam(const std::wstring& scratch) {
     // Two libraries as Steam 2021+ writes them, with escaped backslashes and a nested apps block.
     const std::string vdf =
@@ -719,6 +722,7 @@ void TestSteam(const std::wstring& scratch) {
           L"STEAM choosing additional formats later can include an automatically skipped copy again");
     DeleteTestFolder(lib);
 }
+#endif
 
 // ID3 CHAP frames, as yt-dlp writes them into an MP3, and MP4's two kinds of chapters.
 void TestChapters(const std::wstring& scratch) {
@@ -928,13 +932,14 @@ void TestCrashDump(const std::wstring& scratch) {
     Check(first && !again && reported == last, L"CRASH new dump reported once (first=%d again=%d)", first, again);
 }
 
+#ifndef CORDINAL_NO_SCROBBLE
 // ListenBrainz: JSON escaping and UTF-8 handling, rejection of artistless listens, the encrypted
 // token, the on-disk queue surviving a restart, and that nothing is sent while it is off. Sending is
 // disabled for the test, so no request ever leaves the machine.
 void TestListenBrainz(const std::wstring& scratch) {
     using namespace listenbrainz;
     const std::string info = "\"media_player\":\"cordinal\",\"submission_client\":\"cordinal\","
-                             "\"submission_client_version\":\"0.1.21\"";
+                             "\"submission_client_version\":\"0.1.22\"";
 
     Listen a;
     a.listenedAt = 1700000000;
@@ -1013,3 +1018,4 @@ void TestListenBrainz(const std::wstring& scratch) {
     Stop();
     SetSendingDisabledForTest(false);
 }
+#endif

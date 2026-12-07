@@ -91,7 +91,7 @@ void HideSearchSuggest() {
 }
 
 void UpdateSearchSuggest() {
-    if (!g.search || GetFocus() != g.search || RadioActive() || g.closing) {
+    if (!g.search || GetFocus() != g.search || RadioActive() || ShelfActive() || g.closing) {
         HideSearchSuggest();
         return;
     }
@@ -129,6 +129,7 @@ LRESULT CALLBACK SearchSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR
         if (RadioActive() && wp == VK_DOWN) { RadioFocus(); return 0; }
         if (RadioActive() && wp == VK_ESCAPE) { SetWindowTextW(h, L""); RadioFocus(); return 0; }
         if (OnlineBrowseActive() && wp == VK_ESCAPE) { SetWindowTextW(h, L""); OnlineBrowseFocus(); return 0; }
+        if (ShelfActive() && wp == VK_ESCAPE) { SetWindowTextW(h, L""); ShelfFocus(); return 0; }
         if (wp == 'A' && GetKeyState(VK_CONTROL) < 0) {
             SendMessageW(h, EM_SETSEL, 0, -1);
             return 0;

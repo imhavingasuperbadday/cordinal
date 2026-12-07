@@ -380,18 +380,25 @@ LRESULT DrawTrackbar(NMCUSTOMDRAW* cd) {
 }
 
 static HWND s_barDrag = nullptr;  // the bar whose channel (not thumb) the mouse is down on
+static int s_barDownPos = -1;
+static bool s_barMoved = false;
 
-// Moves `h` to the position under `pt` (BarFracAt) and tells the parent, which previews the time
-// while a drag is in progress.
-void DragBarTo(HWND h, POINT pt) {
+int BarPosAt(HWND h, POINT pt) {
     int lo = (int)SendMessageW(h, TBM_GETRANGEMIN, 0, 0), hi = (int)SendMessageW(h, TBM_GETRANGEMAX, 0, 0);
-    int pos = lo + (int)std::lround(BarFracAt(h, pt) * (hi - lo));
+    return lo + (int)std::lround(BarFracAt(h, pt) * (hi - lo));
+}
+
+// Moves `h` to `pos` and tells the parent (`code` is TB_THUMBPOSITION on an immediate seek-bar
+// click or TB_THUMBTRACK while dragging).
+int DragBarTo(HWND h, POINT pt, WORD code = TB_THUMBTRACK) {
+    int pos = BarPosAt(h, pt);
     SendMessageW(h, TBM_SETPOS, TRUE, pos);
     // The stock bar only repaints the strip the thumb left; over a waveform it isn't drawn at
     // all and the split is the playhead, so repaint the whole bar (without the background
     // erase, which blinks the waveform away).
     InvalidateRect(h, nullptr, FALSE);
-    SendMessageW(GetParent(h), WM_HSCROLL, MAKEWPARAM(TB_THUMBTRACK, pos), (LPARAM)h);
+    SendMessageW(GetParent(h), WM_HSCROLL, MAKEWPARAM(code, pos), (LPARAM)h);
+    return pos;
 }
 
 LRESULT CALLBACK TrackbarSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
@@ -408,13 +415,20 @@ LRESULT CALLBACK TrackbarSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_P
         POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         if (vertical || FlatPlayerBar(h) || (FoobarMode() && (h == g.seek || h == g.volume)) || !PtInRect(&thumb, pt)) {
             s_barDrag = h;
+            s_barMoved = false;
             SetFocus(h);
             SetCapture(h);
-            DragBarTo(h, pt);
+            // Seek immediately on mouse-down so clicking part of a track doesn't wait for release.
+            s_barDownPos = DragBarTo(h, pt, h == g.seek ? TB_THUMBPOSITION : TB_THUMBTRACK);
             return 0;
         }
     } else if (msg == WM_MOUSEMOVE && s_barDrag == h) {
-        DragBarTo(h, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        int nextPos = BarPosAt(h, pt);
+        if (h != g.seek || s_barMoved || nextPos != s_barDownPos) {
+            if (nextPos != s_barDownPos) s_barMoved = true;
+            DragBarTo(h, pt, TB_THUMBTRACK);
+        }
         return 0;
     } else if (msg == WM_TIMER && h == g.seek && (FountainStep(wp) || WaveformStep(wp))) {
         InvalidateRect(h, nullptr, FALSE);  // the next live waveform or fountain frame
@@ -424,16 +438,19 @@ LRESULT CALLBACK TrackbarSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_P
         return msg == WM_ERASEBKGND;  // the paint fills the whole bar
     } else if ((msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) && s_barDrag == h) {
         HWND parent = GetParent(h);
-        if (msg == WM_LBUTTONUP) DragBarTo(h, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});  // the release decides the position
+        if (msg == WM_LBUTTONUP && (h != g.seek || s_barMoved))
+            DragBarTo(h, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, TB_THUMBTRACK);  // the release decides the dragged position
         int pos = (int)SendMessageW(h, TBM_GETPOS, 0, 0);
         s_barDrag = nullptr;  // before ReleaseCapture: its WM_CAPTURECHANGED must not fire again
+        s_barDownPos = -1;
+        s_barMoved = false;
         if (msg == WM_LBUTTONUP) ReleaseCapture();
-        // MainScroll seeks on TB_ENDTRACK alone, so a lost capture still has to end the drag, or
-        // g.seeking would stay set and the bar would stop following playback.
+        // MainScroll seeks on TB_ENDTRACK when g.seeking is true (i.e. dragged); a plain click
+        // already sought on mouse-down, so this avoids a redundant second seek.
         SendMessageW(parent, WM_HSCROLL, MAKEWPARAM(TB_ENDTRACK, pos), (LPARAM)h);
         return 0;
     } else if (msg == WM_NCDESTROY) {
-        if (s_barDrag == h) s_barDrag = nullptr;
+        if (s_barDrag == h) { s_barDrag = nullptr; s_barDownPos = -1; s_barMoved = false; }
         if (h == g.seek) liveBarSurface.Reset();
         RemoveWindowSubclass(h, TrackbarSubclass, 0);
     }

@@ -280,6 +280,7 @@ void StopPickerOnline() {
 }
 
 void StartPickerOnline() {
+#ifndef CORDINAL_NO_ONLINE
     if (!p.hwnd || !p.songs || !online::Config().searchMusic || !po || !online::SearchableQuery(po->query)) return;
     if (po->busy.load()) {
         SetTimer(p.hwnd, kPickerOnlineTimer, 80, nullptr);
@@ -301,6 +302,7 @@ void StartPickerOnline() {
         state->busy = false;
         if (!PostMessageW(target, WM_APP_PICKER_ONLINE, 0, (LPARAM)res)) delete res;
     });
+#endif
 }
 
 // Lowercase, without mnemonics or dots ("..."), single spaces, and '>' for the palette's separator.

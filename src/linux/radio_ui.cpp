@@ -2,6 +2,7 @@
 #include "app.h"
 #include "radio_ui.h"
 #include "search_online_ui.h"
+#include "shelf_ui.h"
 
 namespace lx {
 namespace {
@@ -12,6 +13,7 @@ void InitRadio() { state.browser = std::make_unique<radio::Browser>(g.dataDir); 
 void ShutdownRadio() { RadioCancelPlayback(); state.browser.reset(); }
 void OpenRadio() {
     LeaveOnlineBrowse();
+    LeaveShelf();
     state.tabOpen = true;
     if (state.active) return;
     state.oldSearch = g.search; g.search = state.query;

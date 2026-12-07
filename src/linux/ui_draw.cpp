@@ -7,6 +7,7 @@
 #include "cover_fade.h"
 #include "discart.h"
 #include "search_online_ui.h"
+#include "shelf_ui.h"
 #include "taste.h"
 #include "ui_internal.h"
 
@@ -1136,7 +1137,7 @@ void DrawTabs(const Palette& p) {
         Rect r = L.tabRects[t];
         if (r.x >= L.tabs.R()) break;
         const int i = L.tabSlots[t];  // the playlist this tab shows
-        bool sel = !InternetRadio().active && !OnlineBrowseActive() && i == g.active, hover = g_popups.empty() && r.In(g_mouseX, g_mouseY);
+        bool sel = !InternetRadio().active && !OnlineBrowseActive() && !ShelfActive() && i == g.active, hover = g_popups.empty() && r.In(g_mouseX, g_mouseY);
         // The shared auto-playlist tab has no close box: it would close only the one it shows.
         bool closable = (g.playlists[i].kind == PlaylistKind::Static || g.playlists[i].kind == PlaylistKind::Auto ||
                          g.playlists[i].kind == PlaylistKind::NowPlaying) && !IsAutoTab((int)t);
@@ -1182,6 +1183,22 @@ void DrawTabs(const Palette& p) {
         if (g_popups.empty() && L.onlineTab.In(g_mouseX, g_mouseY))
             DrawText(Font::Normal, "\xC3\x97", close.x, TextY(close), hover ? p.text : p.sub, close.w, 1);
     }
+    if (L.shelfTab.w > 0) {
+        const bool active = ShelfActive();
+        const size_t trayN = ShelfTrayCount();
+        Fill(L.shelfTab, active ? p.surface2 : p.surface);
+        Fill({L.shelfTab.x, L.shelfTab.B() - S(1), L.shelfTab.w, S(1)}, p.border);
+        Fill({L.shelfTab.x, L.shelfTab.y + S(5), S(1), L.shelfTab.h - S(10)}, p.border);
+        if (active) Fill({L.shelfTab.x + S(6), L.shelfTab.B() - S(2), L.shelfTab.w - S(12), S(2)}, p.accent);
+        float gx = L.shelfTab.x + S(8), gy = L.shelfTab.y + (L.shelfTab.h - S(8)) / 2;
+        uint32_t barCol = active || trayN > 0 ? p.accent : p.faint;
+        Fill({gx, gy + S(1), S(2), S(7)}, barCol);
+        Fill({gx + S(3), gy, S(2), S(8)}, barCol);
+        Fill({gx + S(6), gy + S(2), S(2), S(6)}, barCol);
+        std::string lbl = trayN > 0 ? "Shelf \xC2\xB7 " + std::to_string(trayN) : "Shelf";
+        DrawText(active ? Font::Bold : Font::Normal, lbl, gx + S(12), TextY(L.shelfTab),
+                 active ? p.text : trayN > 0 ? p.accent : p.sub, std::max(0.f, L.shelfTab.R() - (gx + S(12)) - S(4)));
+    }
     if (L.radioTab.w > 0) {
         Fill(L.radioTab, InternetRadio().active ? p.surface2 : p.surface);
         Fill({L.radioTab.x, L.radioTab.B() - S(1), L.radioTab.w, S(1)}, p.border);
@@ -1203,12 +1220,13 @@ void DrawTabs(const Palette& p) {
     Fill(L.search, p.surface2);
     Frame(L.search, g.searchFocused ? p.accent : p.border);
     Fill({L.search.x + S(1), L.search.B() - S(1), L.search.w - S(2), S(1)}, g.searchFocused ? p.accent : p.dark ? p.sub : 0x838383);
-    bool showSave = !g.search.empty() && !InternetRadio().active && !OnlineBrowseActive();
+    bool showSave = !g.search.empty() && !InternetRadio().active && !OnlineBrowseActive() && !ShelfActive();
     float saveW = showSave ? L.search.h : 0.f;
     float tx = L.search.x + S(4), ty = TextY(L.search);
     float textR = L.search.R() - saveW - S(4);
     std::string cue = InternetRadio().active ? "Name, call sign or FM/AM number"
                     : OnlineBrowseActive() ? "Search songs, genres or decades (e.g. 80s rock)"
+                    : ShelfActive() ? "Filter bookshelf & crate (Ctrl+F)"
                     : Active().kind == PlaylistKind::Library ? "Search library (Ctrl+F)" : "Search " + Utf8(Active().name) + " (Ctrl+F)";
     // The query, and while the box has the keys the input method's composition after it (the box
     // appends at its end).
@@ -1434,7 +1452,8 @@ void DrawGroupHeader(const Group& gr, int index, float top, float right, const P
     std::wstring edition = TrackEditionLabel(g.rows[gr.first]);
     if (!edition.empty()) artist += L"  \x00B7  " + edition;
     std::wstring title = g_lib.Str(gr.album), sub = year.empty() ? artist : artist + L"  \x00B7  " + year;
-    std::wstring stats = std::to_wstring(gr.count) + L" tracks  \x00B7  " + FormatDuration(gr.seconds);
+    std::wstring stats = (gr.discCount > 1 ? std::to_wstring(gr.discCount) + L" discs  \x00B7  " : L"") +
+                         std::to_wstring(gr.count) + L" tracks  \x00B7  " + FormatDuration(gr.seconds);
     if (look) {
         if (!look->title.empty()) title = GroupHeaderText(look->title, gr);
         if (!look->subtitle.empty()) sub = GroupHeaderText(look->subtitle, gr);
@@ -1738,9 +1757,13 @@ void DrawList(const Palette& p) {
             // Away from the normal rate, Duration and BPM say what is heard (library.h HeardCell).
             static std::wstring heardW;
             static std::string heard;
-            bool atRate = HeardCell(c, t, g.settings.speed * g.settings.tempo, heardW);
-            if (atRate) heard = Utf8(heardW);
-            const std::string& text = atRate ? heard : Cell(id, c);
+            bool custom = HeardCell(c, t, g.settings.speed * g.settings.tempo, heardW);
+            if (!custom && c == 1 && ln.group >= 0 && g_groups[ln.group].multiDisc) {
+                heardW = FormatAlbumTrackNo(t, true);
+                custom = true;
+            }
+            if (custom) heard = Utf8(heardW);
+            const std::string& text = custom ? heard : Cell(id, c);
             if (text.empty()) continue;
             bool right = ColumnAt(c).align == ui::kAlignRight;
             if (!right) cell.w = CellTextWidth(ln, i, cell.w);
@@ -1851,11 +1874,14 @@ static void PlayingStatus(std::vector<statusline::Piece>& line) {
         }
     }
     std::wstring status;  // the " | " details after it, as one piece
-    const double speed = g.settings.speed, tempo = g.settings.tempo;
-    if (speed != 1 || tempo != 1) {
-        wchar_t rate[64];
-        if (speed != 1 && tempo != 1) swprintf(rate, std::size(rate), L" | %gx speed, %gx tempo", speed, tempo);
-        else swprintf(rate, std::size(rate), L" | %gx %ls", speed != 1 ? speed : tempo, speed != 1 ? L"speed" : L"tempo");
+    const double speed = g.settings.speed, tempo = g.settings.tempo, tuning = g.settings.tuningHz;
+    if (speed != 1 || tempo != 1 || tuning != 440) {
+        std::wstring rate;
+        wchar_t part[32];
+        auto add = [&](const wchar_t* s) { rate += rate.empty() ? L" | " : L", "; rate += s; };
+        if (speed != 1) { swprintf(part, std::size(part), L"%gx speed", speed); add(part); }
+        if (tempo != 1) { swprintf(part, std::size(part), L"%gx tempo", tempo); add(part); }
+        if (tuning != 440) { swprintf(part, std::size(part), L"A=%g Hz", tuning); add(part); }
         status += rate;
     }
     if (g.settings.layout.statusDetails) {
@@ -1911,6 +1937,9 @@ void DrawStatus(const Palette& p) {
     else if (OnlineBrowseActive()) {
         const size_t n = OnlineBrowseCount();
         counts = std::to_wstring(n) + (n == 1 ? L" online result" : L" online results");
+    } else if (ShelfActive()) {
+        const size_t discs = ShelfDiscCount();
+        counts = std::to_wstring(discs) + (discs == 1 ? L" disc" : L" discs");
     } else if (sel)
         counts = std::to_wstring(sel) + L" selected  \x2022  " + FormatTotalDuration(HeardSeconds(total, rate));
     else {
@@ -1998,9 +2027,10 @@ void Draw() {
     SDL_RenderClear(g.renderer);
     if (InternetRadio().active && L.list.w > 0 && L.list.h >= S(68)) DrawRadio(p);
     else if (OnlineBrowseActive() && L.list.w > 0 && L.list.h > 0) DrawOnlineBrowse(L.list, p, g_popups.empty() ? g_mouseX : -1, g_popups.empty() ? g_mouseY : -1);
+    else if (ShelfActive() && L.list.w > 0 && L.list.h > 0) DrawShelfStudio(L.list, p, g_popups.empty() ? g_mouseX : -1, g_popups.empty() ? g_mouseY : -1);
     else if (CanvasActive() && L.list.w > 0 && L.list.h > 0) DrawCanvas(L.list, p, g_popups.empty() ? g_mouseX : -1, g_popups.empty() ? g_mouseY : -1);
     else if (L.list.w > 0 && L.list.h > 0) DrawList(p);
-    if (!InternetRadio().active && !OnlineBrowseActive() && L.online.w > 0 && L.online.h > 0)
+    if (!InternetRadio().active && !OnlineBrowseActive() && !ShelfActive() && L.online.w > 0 && L.online.h > 0)
         DrawOnlineSearch(L.online, p, g_popups.empty() ? g_mouseX : -1, g_popups.empty() ? g_mouseY : -1);
     if (L.browser.h > 0) {
         DrawBrowser(L.browser, p, g_popups.empty() ? g_mouseX : -1, g_popups.empty() ? g_mouseY : -1);
@@ -2041,6 +2071,8 @@ void Draw() {
     if (g_folders.open) DrawFoldersDialog(p);
     if (g_recent.open) DrawRecentAdditions(p);
     if (g_aboutOpen) DrawAbout(p);
+    if (g_dataCachesOpen) DrawDataCaches(p);
+    if (g_relocateOpen) DrawRelocateDialog(p);
     if (g_web.open) DrawWeb(p);
     if (PanelOpen()) DrawPanel(p, g_mouseX, g_mouseY);
     if (g_exclude.open) DrawExcludeConfirm(p);

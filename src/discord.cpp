@@ -7,6 +7,7 @@
 #include "customcover.h"
 #include "library.h"
 #include "metadata_fetch.h"
+#include "tags.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -64,6 +65,7 @@ std::thread g_worker;
 std::string g_want, g_endpoint;  // guarded by g_mu
 uint64_t g_version = 0;          // guarded by g_mu
 bool g_stop = false;             // guarded by g_mu
+bool g_resetRetry = false;       // guarded by g_mu: a fresh non-empty activity clears backoff
 std::atomic<bool> g_stopping{false};  // read inside the worker's waits for a reply
 std::atomic<uint32_t> g_sent{0};
 
@@ -289,8 +291,28 @@ void Worker() {
     int retrySeconds = 15;
     std::unique_lock lock(g_mu);
     while (!g_stop) {
+        if (g_resetRetry) {
+            g_resetRetry = false;
+            retryAt = {};
+            retrySeconds = 15;
+        }
         if (g_version == sent) {
-            g_cv.wait(lock);
+            if (conn.IsOpen() && !g_want.empty()) {
+                // Watch for Discord restarting or closing the pipe while idle on the same song.
+                if (g_cv.wait_for(lock, std::chrono::seconds(5)) == std::cv_status::timeout && !g_stop) {
+                    lock.unlock();
+                    const bool alive = Drain(conn);
+                    if (!alive) conn.Close();
+                    lock.lock();
+                    if (!alive) {
+                        sent = 0;  // force reconnect + resend when Discord is back
+                        retryAt = {};
+                        retrySeconds = 15;
+                    }
+                }
+            } else {
+                g_cv.wait(lock);
+            }
             continue;
         }
         const std::string want = g_want, endpoint = g_endpoint;
@@ -309,8 +331,13 @@ void Worker() {
             continue;
         }
         lock.unlock();
-        bool ok = conn.IsOpen() || Handshake(conn, endpoint);
-        ok = ok && SetActivity(conn, want);
+        const bool wasOpen = conn.IsOpen();
+        bool ok = (wasOpen || Handshake(conn, endpoint)) && SetActivity(conn, want);
+        if (!ok && wasOpen && !want.empty()) {
+            // Stale pipe after Discord restarted: reconnect immediately once before backing off.
+            conn.Close();
+            ok = Handshake(conn, endpoint) && SetActivity(conn, want);
+        }
         if (!ok || want.empty()) conn.Close();  // cleared: let go of Discord until there is something to show
         lock.lock();
         if (ok) {
@@ -336,6 +363,7 @@ void Want(const std::string& activity) {
     g_shown = activity;
     std::lock_guard lock(g_mu);
     g_want = activity;
+    if (!activity.empty()) g_resetRetry = true;
     ++g_version;
     if (!g_worker.joinable()) {
         if (g_want.empty()) return;  // never started and nothing to show: stay idle
@@ -444,8 +472,11 @@ std::string ReusableHostedCover(std::string_view value, int64_t nowSeconds) {
         uploaded = uploaded * 10 + (c - '0');
     }
     const int64_t age = nowSeconds - uploaded;
-    if (age < 0 || age >= kHostedReuseSeconds) return {};
-    return std::string(online::HostedAddress(value.substr(tab + 1)));
+    if (age < 0) return {};
+    std::string url = online::HostedAddress(value.substr(tab + 1));
+    if (url.empty()) return {};
+    if (url.starts_with("https://litter.catbox.moe/") && age >= kHostedReuseSeconds) return {};
+    return url;
 }
 
 namespace {
@@ -552,10 +583,24 @@ std::string Frame(uint32_t opcode, std::string_view json) {
     return frame;
 }
 
+void SetChapter(NowPlaying& now, const std::vector<Chapter>& chapters) {
+    now.chapter.clear();
+    now.chapterStart = 0;
+    now.chapterEnd = 0;
+    if (chapters.empty()) return;
+    size_t index = 0;
+    while (index + 1 < chapters.size() && chapters[index + 1].start <= now.position) ++index;
+    now.chapter = "Chapter " + std::to_string(index + 1) + "/" + std::to_string(chapters.size());
+    if (!chapters[index].title.empty()) now.chapter += ": " + chapters[index].title;
+    now.chapterStart = chapters[index].start;
+    now.chapterEnd = index + 1 < chapters.size() ? chapters[index + 1].start : now.duration;
+}
+
 std::string ActivityJson(const NowPlaying& now, Show mode, int64_t nowMs, int64_t albumStartMs, std::string_view cover) {
     if (mode == Show::Off || !now.active || now.paused) return {};
     const double rate = now.rate > 0 ? now.rate : 1;
     std::string_view details, state, hover;
+    std::string hoverOwned;
     int64_t start = 0, end = 0;
     if (now.radio) {  // the stream's song by the station, or just the station
         details = now.title.empty() ? now.artist : now.title;
@@ -568,10 +613,32 @@ std::string ActivityJson(const NowPlaying& now, Show mode, int64_t nowMs, int64_
         start = albumStartMs;
     } else {
         details = now.title;
-        state = now.artist;
-        hover = now.album;
-        start = nowMs - (int64_t)(now.position * 1000 / rate);
-        if (now.duration > now.position) end = start + (int64_t)(now.duration * 1000 / rate);
+        const int64_t trackStart = nowMs - (int64_t)(now.position * 1000 / rate);
+        if (!now.chapter.empty()) {
+            state = now.chapter;
+            // Keep artist and album on the cover line (Discord's third line / tooltip) while the chapter owns state.
+            if (!now.artist.empty() && !now.album.empty() && now.album != now.title) {
+                hoverOwned = now.artist + " \xC2\xB7 " + now.album;
+                hover = hoverOwned;
+            } else if (!now.artist.empty()) {
+                hover = now.artist;
+            } else {
+                hover = now.album;
+            }
+            if (now.chapterEnd > now.chapterStart && now.chapterEnd > now.position) {
+                const double chStart = now.position >= now.chapterStart ? now.chapterStart : 0;
+                start = trackStart + (int64_t)(chStart * 1000 / rate);
+                end = trackStart + (int64_t)(now.chapterEnd * 1000 / rate);
+            } else {
+                start = trackStart;
+                if (now.duration > now.position) end = start + (int64_t)(now.duration * 1000 / rate);
+            }
+        } else {
+            state = now.artist;
+            hover = now.album;
+            start = trackStart;
+            if (now.duration > now.position) end = start + (int64_t)(now.duration * 1000 / rate);
+        }
     }
     if (details.empty()) return {};
     std::string json = "{\"type\":2";

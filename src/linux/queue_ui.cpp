@@ -526,7 +526,7 @@ void ToggleQueue() {
         ToggleBigPanel(2);
     } else {
         if (g.settings.size == ViewSize::Compact) SetViewSize(ViewSize::Normal);
-        g.settings.layout.upNext = show;
+        g.settings.defaultLayout.upNext = g.settings.layout.upNext = show;
         SaveSettings();
     }
     q.focused = show;

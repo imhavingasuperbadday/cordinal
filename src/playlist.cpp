@@ -501,7 +501,7 @@ int InlineFilterTerm(const Library& library, TrackId id, std::wstring_view word,
     if (key == L"genre") return hasHandle(t.genre) ? 1 : 0;
     if (key == L"composer") return hasHandle(t.composer) ? 1 : 0;
     if (key == L"comment") return hasHandle(t.comment) ? 1 : 0;
-    if (key == L"grouping") return hasHandle(t.grouping) ? 1 : 0;
+    if (key == L"grouping" || key == L"shelf") return hasHandle(t.grouping) ? 1 : 0;
     if (key == L"label") return hasHandle(t.label) ? 1 : 0;
     if (key == L"path") return hasText(library.Path(id)) ? 1 : 0;
     if (key == L"edition") return hasText(AlbumEditionSearchText(id)) ? 1 : 0;

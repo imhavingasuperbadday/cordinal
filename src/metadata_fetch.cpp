@@ -29,7 +29,7 @@ namespace online {
 
 // The version is kept with the others in tools/check-updates.ps1.
 const char kRequestHeaders[] =
-    "User-Agent: cordinal/0.1.21 (https://github.com/imhavingasuperbadday/cordinal)\r\n"
+    "User-Agent: cordinal/0.1.22 (https://github.com/imhavingasuperbadday/cordinal)\r\n"
     "Accept: application/json\r\n";
 
 namespace {
@@ -62,7 +62,7 @@ int Int(const web::JsonValue& value) { return atoi(value.text.c_str()); }
 
 Cancel::Cancel() {
 #ifdef _WIN32
-    session_ = WinHttpOpen(L"cordinal/0.1.21 (https://github.com/imhavingasuperbadday/cordinal)",
+    session_ = WinHttpOpen(L"cordinal/0.1.22 (https://github.com/imhavingasuperbadday/cordinal)",
                            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 #endif
 }
@@ -969,34 +969,41 @@ std::string HostCover(const std::string& image, Cancel& cancel) {
 #ifdef _WIN32
     if (!session) return {};  // stopped: never fall back to an uncancellable session
 #endif
-    // Litterbox's documented form: the request type, how long to keep the file, and the file itself.
     const std::string boundary = "cordinal-cover-7d3f9a21c4e85b60";
-    std::string body;
-    body.reserve(image.size() + 512);
-    auto field = [&](const char* name, const std::string& value) {
-        body += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value + "\r\n";
+    auto upload = [&](const char* endpoint, bool temporary, unsigned timeoutMs) -> std::string {
+        std::string body;
+        body.reserve(image.size() + 512);
+        auto field = [&](const char* name, const std::string& value) {
+            body += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value + "\r\n";
+        };
+        field("reqtype", "fileupload");
+        if (temporary) field("time", std::to_string(kHostedHours) + "h");
+        body += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"fileToUpload\"; filename=\"cover." +
+                (png ? "png" : "jpg") + "\"\r\nContent-Type: image/" + (png ? "png" : "jpeg") + "\r\n\r\n";
+        body += image;
+        body += "\r\n--" + boundary + "--\r\n";
+        const std::string headers =
+            std::string(kRequestHeaders) + "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n";
+        web::HttpReply r = web::HttpFetch(session, endpoint, "POST", body, headers, timeoutMs, 4096);
+        if (cancel.Stopped() || r.status != 200) return {};
+        return HostedAddress(r.body);
     };
-    field("reqtype", "fileupload");
-    field("time", std::to_string(kHostedHours) + "h");
-    body += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"fileToUpload\"; filename=\"cover." +
-            (png ? "png" : "jpg") + "\"\r\nContent-Type: image/" + (png ? "png" : "jpeg") + "\r\n\r\n";
-    body += image;
-    body += "\r\n--" + boundary + "--\r\n";
-    const std::string headers =
-        std::string(kRequestHeaders) + "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n";
-    web::HttpReply r = web::HttpFetch(session, "https://litterbox.catbox.moe/resources/internals/api.php", "POST", body,
-                                      headers, 30000, 4096);
-    if (cancel.Stopped() || r.status != 200) return {};
-    return HostedAddress(r.body);
+    // Prefer litterbox's temporary 72-hour host; fall back to catbox.moe when litterbox is unavailable.
+    if (std::string url = upload("https://litterbox.catbox.moe/resources/internals/api.php", true, 10000);
+        !url.empty() || cancel.Stopped())
+        return url;
+    return upload("https://catbox.moe/user/api.php", false, 30000);
 }
 
 std::string HostedAddress(std::string_view reply) {
     // The reply is the address alone. Anything else (an error page, a stray character) is not shown.
     while (!reply.empty() && (unsigned char)reply.back() <= ' ') reply.remove_suffix(1);
     while (!reply.empty() && (unsigned char)reply.front() <= ' ') reply.remove_prefix(1);
-    if (!reply.starts_with("https://litter.catbox.moe/") || reply.size() <= 26 || reply.size() > 256 ||
-        reply.find_first_of("\"'<>\\ \t\r\n") != std::string_view::npos)
-        return {};
+    constexpr std::string_view kLitter = "https://litter.catbox.moe/";
+    constexpr std::string_view kCatbox = "https://files.catbox.moe/";
+    const bool ok = (reply.starts_with(kLitter) && reply.size() > kLitter.size()) ||
+                    (reply.starts_with(kCatbox) && reply.size() > kCatbox.size());
+    if (!ok || reply.size() > 256 || reply.find_first_of("\"'<>\\ \t\r\n") != std::string_view::npos) return {};
     return std::string(reply);
 }
 

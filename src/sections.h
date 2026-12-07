@@ -8,11 +8,29 @@
 #include <string_view>
 
 // Section tags. 0 ends the list. Never reuse a tag for another meaning.
+// Future tags whose payload stores saved track positions set kSectionHasTrackRefs so older or lite
+// builds drop them instead of writing back stale indices; unmarked unknown tags pass through intact.
 enum : uint64_t { kSectionEnd = 0, kSectionPlayLog = 1, kSectionPoints = 2, kSectionAudioHash = 3, kSectionPlaylistViews = 4,
        kSectionLoudness = 5, kSectionAlbumMeasurement = 6, kSectionFirstPlayed = 7, kSectionAlbumEditions = 8,
        kSectionAlbumArt = 9, kSectionTaste = 10, kSectionTasteParts = 11, kSectionChecksum = 12,
        kSectionFavorites = 13, kSectionWork = 14, kSectionCredits = 15, kSectionLyrics = 16,
-       kSectionFollowUps = 17 };
+       kSectionFollowUps = 17, kSectionHasTrackRefs = 0x8000 };
+
+// Unknown sections are packed as [8-byte LE tag][payload] in a plain std::string so
+// std::vector<std::string> reuses existing instantiations without adding template code.
+__forceinline std::string PackUnknownSection(uint64_t tag, std::string_view payload) {
+    std::string out(8 + payload.size(), '\0');
+    for (int i = 0; i < 8; ++i) out[i] = (char)((tag >> (i * 8)) & 0xFF);
+    if (!payload.empty()) std::copy(payload.begin(), payload.end(), out.begin() + 8);
+    return out;
+}
+__forceinline bool UnpackUnknownSection(std::string_view packed, uint64_t& tag, std::string_view& payload) {
+    if (packed.size() < 8) return false;
+    tag = 0;
+    for (int i = 0; i < 8; ++i) tag |= uint64_t((unsigned char)packed[i]) << (i * 8);
+    payload = packed.substr(8);
+    return true;
+}
 
 // Appends LEB128 varints to a string. U writes an unsigned varint, I a zig-zag-encoded signed one,
 // and Bytes a U length followed by the raw bytes.
@@ -26,7 +44,7 @@ public:
             out_ += (char)(b | (v ? 0x80 : 0));
         } while (v);
     }
-    void I(int64_t v) { U(((uint64_t)v << 1) ^ (uint64_t)-(v < 0)); }
+    __forceinline void I(int64_t v) { U(((uint64_t)v << 1) ^ (uint64_t)-(v < 0)); }
     void Bytes(std::string_view s) {
         U(s.size());
         out_.append(s);
@@ -42,7 +60,7 @@ class ByteReader {
 public:
     explicit ByteReader(std::string_view in) : in_(in) {}
     bool ok = true;
-    bool Done() const { return in_.empty(); }
+    __forceinline bool Done() const { return in_.empty(); }
     std::string_view Bytes(size_t limit = SIZE_MAX) {
         uint64_t length = U(std::min<uint64_t>(limit, in_.size()));
         if (!ok || length > in_.size()) { Fail(); return {}; }
@@ -63,8 +81,8 @@ public:
         }
         return Fail();
     }
-    template <typename T> T Unsigned() { return (T)U(std::numeric_limits<T>::max()); }
-    int64_t I() {
+    template <typename T> __forceinline T Unsigned() { return (T)U(std::numeric_limits<T>::max()); }
+    __forceinline int64_t I() {
         uint64_t v = U();
         return (int64_t)(v >> 1) ^ -(int64_t)(v & 1);
     }

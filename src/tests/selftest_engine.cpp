@@ -922,17 +922,29 @@ void TestEngine(const std::wstring& gapDir, const std::wstring& cueDir, const st
     ev.times.clear();
     engine.Play(PlayItem{5, gapDir + L"\\b.mp3"});
     Pump(600);
+    const ULONGLONG seekStart = GetTickCount64();
     engine.Seek(2.0);
-    Pump(400);
+    Pump(200, [&] { return engine.Position() >= 1.95; });
+    const ULONGLONG seekMs = GetTickCount64() - seekStart;
+    Pump(250);
     double pos = engine.Position();
-    batch.Next(L"ENGINE seeks land where asked, a seek bound to the old track cannot move its replacement, "
-               L"and pause holds");
-    Check(pos > 2.0 && pos < 2.6, L"ENGINE seek to 2.0 s -> position %.2f s", pos);
+    batch.Next(L"ENGINE seeks land promptly where asked, track switches flush immediately, a seek bound to "
+               L"the old track cannot move its replacement, and pause holds");
+    Check(pos > 2.0 && pos < 2.6 && seekMs < 150,
+          L"ENGINE seek to 2.0 s -> position %.2f s (landed in %llu ms)", pos, seekMs);
+    ev.list.clear();
+    ev.times.clear();
+    const ULONGLONG switchStart = GetTickCount64();
     PlayItem replaced{5, gapDir + L"\\b.mp3"};
     engine.Play(PlayItem{6, gapDir + L"\\b.mp3"});
     engine.Seek(2.0, &replaced);
-    Pump(400);
-    Check(engine.Position() < 1.0, L"ENGINE a seek bound to the previous track cannot seek its replacement");
+    Pump(400, [&] {
+        return std::find(ev.list.begin(), ev.list.end(), std::pair{EngineEvent::TrackStarted, 6ull}) != ev.list.end();
+    });
+    const ULONGLONG switchMs = GetTickCount64() - switchStart;
+    Check(engine.Position() < 1.0 && switchMs < 250,
+          L"ENGINE track switch starts promptly (%llu ms) and a seek bound to the previous track cannot seek its replacement",
+          switchMs);
     engine.SetPaused(true);
     Pump(200);  // the 12 ms fade out, then what the device had queued plays out
     double p1 = engine.Position();
@@ -1063,6 +1075,29 @@ void TestEngine(const std::wstring& gapDir, const std::wstring& cueDir, const st
     }
     Check(rates.Passed(), L"ENGINE at 2x speed and 2x tempo track time runs at twice the clock and b.flac plays for 1.25 s%ls",
           rates.failed.c_str());
+
+    // Tuning / pitch shift (A=432 Hz): shifts pitch without changing playback speed or track duration.
+    {
+        ev.list.clear();
+        ev.times.clear();
+        engine.Play(PlayItem{1, gapDir + L"\\a.flac"});
+        Pump(3000, [&] { return engine.Position() > 0.05; });
+        engine.SetPitch(432.0 / 440.0);
+        Pump(400);
+        LARGE_INTEGER frequency, first, last;
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&first);
+        const double from = engine.Position();
+        Pump(200);
+        QueryPerformanceCounter(&last);
+        const double slope = (engine.Position() - from) / ((last.QuadPart - first.QuadPart) / (double)frequency.QuadPart);
+        const bool bp = engine.Output().bitPerfect;
+        engine.SetPitch(1);
+        engine.Stop();
+        Pump(200);
+        Check(std::fabs(slope - 1.0) < 0.1 && !bp,
+              L"ENGINE SetPitch(432/440) keeps 1.0x track speed (slope=%.2fx, bitPerfect=%d)", slope, (int)bp);
+    }
 
     // An empty range reaches EOF without presenting any audio to the device. A marker at the
     // current output position must not announce it as audible before any sample is consumed.

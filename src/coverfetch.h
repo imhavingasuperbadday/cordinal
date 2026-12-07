@@ -24,10 +24,15 @@ struct Album {
     std::wstring Label() const;  // "Artist - Album"
 };
 
+// UI thread. Expands tracks in `ids` that have an album tag to all tracks of their album
+// (including multi-disc folders); tracks without an album tag stay on their own so loose singles
+// in a shared folder never inherit each other's covers.
+std::vector<TrackId> CoverTracksOf(const std::vector<TrackId>& ids);
 // UI thread. The albums of `ids`, by folder and album name, in their order. An album without an
 // album tag takes its folder's name, so a manual search still has something to ask for.
 std::vector<Album> AlbumsOf(const std::vector<TrackId>& ids);
-// UI thread. Expands `ids` to all tracks of its album (including multi-disc folders).
+// UI thread. Expands tagged tracks in `ids` to all tracks of their album (including multi-disc
+// folders) while keeping untagged tracks scoped to `ids`.
 std::vector<Album> AlbumTargets(const std::vector<TrackId>& ids);
 // UI thread. Every album of the library with an album tag, for Fetch missing covers.
 std::vector<Album> LibraryAlbums();

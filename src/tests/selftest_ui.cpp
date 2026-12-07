@@ -1278,6 +1278,15 @@ void TestLayoutMenu() {
     const bool barReloaded = g.layoutBar;
     OnCommand(IDM_LAYOUT_BAR, 0, nullptr);
     const bool barOff = !g.layoutBar && g.playerRect.top == 0 && IniInt(L"Layout", L"LayoutBar", 1) == 0;
+    // A temporary reveal must not ride along with an explicit dock change.
+    g.layout = g.defaultLayout;
+    g.layout.search = !hadDefault.search;
+    const Dock newDock = hadDefault.player == Dock::Right ? Dock::Bottom : Dock::Right;
+    OnCommand(IDM_LAYOUT_DOCK_BASE + (int)newDock, 0, nullptr);
+    OnCommand(IDM_LAYOUT_WAVE_ROW, 0, nullptr);
+    LoadMainLayout();
+    Check(g.layout.player == newDock && g.layout.waveOwnRow != hadDefault.waveOwnRow &&
+              g.layout.search == hadDefault.search, L"reopening restores only explicit layout edits");
     // Explicit Keep as default updates g.defaultLayout without changing Ask policy.
     g.layout.pad = 10;
     ApplyMainLayout();
@@ -1668,6 +1677,7 @@ void TestUiControls(const std::wstring& scratch) {
     g.inst = GetModuleHandleW(nullptr);
     g.iniPath = scratch + L"\\ui-test-settings.ini";
     g.dataDir = scratch;
+#ifndef CORDINAL_NO_RADIO
     radio::Station station;
     station.id = "local-station"; station.name = "Test rock station"; station.url = "http://127.0.0.1:1/";
     radio::Station frequencyStation;
@@ -1677,6 +1687,7 @@ void TestUiControls(const std::wstring& scratch) {
     bool radioFolder = CreateDirectoryW(radioDir.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
     if (!Ready(radioFolder && radio::SaveFavorites(radioDir + L"\\stations.json", {station, frequencyStation}),
                L"saved stations for UI")) return;
+#endif
     g_lib = Library();
     g.playlists = {{L"Library", {}, PlaylistKind::Library}, {L"Test playlist", {}},
                    {L"Test auto-playlist", {}, PlaylistKind::Auto}};
@@ -1770,6 +1781,7 @@ void TestUiControls(const std::wstring& scratch) {
         Check(opened && matched && accepted,
               L"UI: the tag editor completes an artist from the library and accepts it");
     }
+#ifndef CORDINAL_NO_CONVERT
     {
         // Library > Convert...: the summary follows the format and the mode, and the copies' folder
         // row is only for copies. Nothing is converted here (the cord-conversion suite runs it).
@@ -1801,6 +1813,8 @@ void TestUiControls(const std::wstring& scratch) {
               L"UI: the Convert window counts what each format converts (MP3: \"%ls\", FLAC: \"%ls\") and keeps the folder choice "
               L"to copies", asMp3.c_str(), asFlac.c_str());
     }
+#endif
+#ifndef CORDINAL_NO_CDRIP
     {
         // Library > Rip CD...: both lossless formats, a folder to start from, and Rip and Look up
         // waiting for a disc to be read, with or without a drive (the cd-rip suite rips).
@@ -1816,6 +1830,7 @@ void TestUiControls(const std::wstring& scratch) {
         batch.Next(L"UI: the Rip CD window offers FLAC and .cord and waits for a disc before ripping");
         Check(laidOut, L"UI: the Rip CD window offers FLAC and .cord and waits for a disc before ripping");
     }
+#endif
     {
         // A track with no title, artist or number: the editor offers its file name's, shown as the
         // empty fields' hints, and turning the box off takes the hints away (nothing is saved here).
@@ -1914,6 +1929,7 @@ void TestUiControls(const std::wstring& scratch) {
               discovery.failed.c_str());
         ActivatePlaylist(0);
     }
+#ifndef CORDINAL_NO_RADIO
     {
         ActivateRadio();
         SetWindowTextW(g.search, L"98.5 FM");
@@ -1927,6 +1943,7 @@ void TestUiControls(const std::wstring& scratch) {
         SetWindowTextW(g.search, L"");
         ActivatePlaylist(0);
     }
+#endif
     {
         // Hold the UI queue while changing songs: only one lyric result should be outstanding,
         // then the worker must load the latest request when that result is handled.
@@ -2628,6 +2645,7 @@ void TestUiControls(const std::wstring& scratch) {
                 {"remaining", &g.time}, {"speaker", &g.speaker}, {"volume", &g.volume}, {"title", &g.npTitle},
                 {"subtitle", &g.npSub}, {"tabs", &g.tabs}, {"search", &g.search}, {"list", &g.list}, {"status", &g.status}};
             if (!strcmp(name, "cover")) return g.artRect;
+            if (!strcmp(name, "shelf_tab")) return rect(ShelfTab());
             if (!strcmp(name, "radio_tab")) return rect(RadioTab());
             for (const auto& c : controls)
                 if (!strcmp(name, c.name)) return rect(*c.h);
@@ -2660,6 +2678,14 @@ void TestUiControls(const std::wstring& scratch) {
             bool alternateRadioVisible = RadioActive() && (GetWindowLongPtrW(RadioView(), GWL_STYLE) & WS_VISIBLE) &&
                                          (GetWindowLongPtrW(RadioTab(), GWL_STYLE) & WS_VISIBLE);
             ActivatePlaylist(0);
+#ifndef CORDINAL_NO_LIBEXTRAS
+            ActivateShelf();
+            bool alternateShelfVisible = ShelfActive() && (GetWindowLongPtrW(ShelfView(), GWL_STYLE) & WS_VISIBLE) &&
+                                         !(GetWindowLongPtrW(g.seek, GWL_STYLE) & WS_VISIBLE);
+            ActivatePlaylist(0);
+            bool shelfCleanExit = !ShelfActive() && !(GetWindowLongPtrW(ShelfView(), GWL_STYLE) & WS_VISIBLE);
+            alternateRadioVisible = alternateRadioVisible && alternateShelfVisible && shelfCleanExit;
+#endif
             // The theme's own layout takes over again, so the station grid must not stay over its list.
             bool radioHidden = !(GetWindowLongPtrW(RadioView(), GWL_STYLE) & WS_VISIBLE) &&
                                (GetWindowLongPtrW(g.list, GWL_STYLE) & WS_VISIBLE);
@@ -2768,6 +2794,8 @@ void TestUiControls(const std::wstring& scratch) {
     batch.Next(L"UI: Library offers classic iPod sync");
     Check(GetMenuState(GetSubMenu(menu, 4), IDM_IPOD_SYNC, MF_BYCOMMAND) != (UINT)-1,
           L"UI: Library has the Sync to iPod command");
+    Check(GetMenuState(GetSubMenu(menu, 4), IDM_SEND_PHONE, MF_BYCOMMAND) != (UINT)-1,
+          L"UI: Library has the Send to phone command");
     WndProc(g.hwnd, WM_INITMENUPOPUP, (WPARAM)GetSubMenu(menu, 1), 0);
     batch.Next(L"UI: playlist commands that do not apply are disabled");
     Check((GetMenuState(GetSubMenu(menu, 1), IDM_CLEAR, MF_BYCOMMAND) & MF_GRAYED) != 0,
@@ -3217,7 +3245,9 @@ void TestUiControls(const std::wstring& scratch) {
     TestPortedUi(scratch);
     TestReplayGainRestart(scratch);
     TestPersonalization(scratch);
+#ifndef CORDINAL_NO_WEB
     TestWebPreferences(scratch);
+#endif
     TestLightweightMode();
     TestKeyboardShortcuts();
     TestLayoutMenu();
@@ -3240,6 +3270,7 @@ void TestUiControls(const std::wstring& scratch) {
             g_lib.Touch();
             RebuildView(true);
         }
+#ifndef CORDINAL_NO_ONLINE
         const TrackId firstId =
             !g.view.empty() && g.view[0] < Active().items.size() ? Active().items[g.view[0]] : kNone;
         const std::wstring localQuery =
@@ -3296,6 +3327,7 @@ void TestUiControls(const std::wstring& scratch) {
               L"UI: online search + browse tab (localHitHidden=%d prompt=%d rows=%d kept=%d browse=%d cov=%d col=%d unload=%d close=%d clear=%d)",
               localHitHidden, promptOnEmptyLocal, panePopulated, searchKeptAcrossTabs, browseOpened, coverLoaded,
               browseCollapsed, unloadedOnLeave, closedCleanly, hiddenOnClear);
+#endif
     }
     {
         // Batch 4 regressions: empty quick bar stays empty, named workspaces round-trip quickBar=0,

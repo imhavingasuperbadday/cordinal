@@ -1,6 +1,6 @@
 # Release packing with cordinal's own packer (cdpack/). Python runs the build-time encoder and
 # verifier: CDPACK_PYTHON names one (release CI sets it), else the py launcher's 3.14.
-param([string]$BuildDir)
+param([string]$BuildDir, [switch]$Lite)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$BuildDir) { $BuildDir = Join-Path $root 'build' }
@@ -9,6 +9,10 @@ $source = Join-Path $root 'cdpack'
 $tools = Join-Path $BuildDir 'tools\cdpack'
 if (!(Test-Path -LiteralPath (Join-Path $source 'tools\build.ps1'))) { throw 'Bundled cdpack sources are missing.' }
 & (Join-Path $source 'tools\build.ps1') -Out $tools
+$publishDir = if ($Lite) { Join-Path $BuildDir 'lite' } else { $BuildDir }
+$unpackedDir = if ($Lite) { Join-Path $BuildDir 'lite\unpacked' } else { Join-Path $BuildDir 'unpacked' }
+$appName = if ($Lite) { 'cordinal-lite.exe' } else { 'cordinal.exe' }
+$testName = if ($Lite) { 'cordinal-lite-test.exe' } else { 'cordinal-test.exe' }
 $stage = (New-Item -ItemType Directory -Path (Join-Path $BuildDir ('cdpack-' + [Guid]::NewGuid().ToString('N')))).FullName
 $reports = @()
 $python = @(if ($env:CDPACK_PYTHON) { $env:CDPACK_PYTHON } else { 'py.exe'; '-3.14' })
@@ -16,20 +20,20 @@ $python = @(if ($env:CDPACK_PYTHON) { $env:CDPACK_PYTHON } else { 'py.exe'; '-3.
 # age it; the map turns those hashes into the addresses of this build. Only the player has a map,
 # so only it is packed with code decoded on demand. Without both files the packager makes an
 # ordinary, all-eager image.
-$profile = Join-Path $root 'tools\code-profile.txt'
-$map = Join-Path $BuildDir 'cordinal.map'
+$profile = Join-Path $root $(if ($Lite) { 'tools\code-profile-lite.txt' } else { 'tools\code-profile.txt' })
+$map = Join-Path $BuildDir $(if ($Lite) { 'lite\cordinal-lite.map' } else { 'cordinal.map' })
 $hot = @()
 if ((Test-Path -LiteralPath $profile) -and (Test-Path -LiteralPath $map)) {
     $hot = @('--profile', $profile, '--map', $map)
 }
-foreach ($name in @('cordinal.exe', 'cordinal-test.exe')) {
-    $native = Join-Path $BuildDir ('unpacked\' + $name)
+foreach ($name in @($appName, $testName)) {
+    $native = Join-Path $unpackedDir $name
     $packed = Join-Path $stage $name
     $report = Join-Path $stage ($name + '.json')
     # The companion has no map, so no cold code; it is still restored into private memory as the
     # player is, so its whole self-test runs against the detached layout (cdpack/spec.md).
     # @() outside the if: PowerShell unrolls a one-element array an if returns (tools/build.ps1).
-    $extra = @(if ($name -eq 'cordinal.exe') { $hot } else { '--detach' })
+    $extra = @(if ($name -eq $appName) { if ($hot.Count) { $hot } else { '--detach' } } else { '--detach' })
     & $python[0] @($python | Select-Object -Skip 1) (Join-Path $source 'tools\pack.py') pack $native $packed `
         --tools $tools --report $report @extra
     if ($LASTEXITCODE) { throw "Independent packing/verification failed: $name" }
@@ -45,15 +49,16 @@ foreach ($name in @('cordinal.exe', 'cordinal-test.exe')) {
 }
 # The standalone verifier has already compared every original file byte and visible resource.
 # Publish neither executable until both checks pass, matching the stock pipeline's pair contract.
-foreach ($name in @('cordinal.exe', 'cordinal-test.exe')) {
-    Copy-Item -LiteralPath (Join-Path $stage $name) -Destination (Join-Path $BuildDir $name) -Force
-    & icacls.exe (Join-Path $BuildDir $name) /setintegritylevel M | Out-Null
+foreach ($name in @($appName, $testName)) {
+    Copy-Item -LiteralPath (Join-Path $stage $name) -Destination (Join-Path $publishDir $name) -Force
+    & icacls.exe (Join-Path $publishDir $name) /setintegritylevel M | Out-Null
     if ($LASTEXITCODE) { throw "Cannot set integrity label: $name" }
 }
-$reports | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $BuildDir 'packing.json') -Encoding UTF8
-foreach ($name in @('cordinal.exe', 'cordinal-test.exe')) {
+$reportFile = if ($Lite) { Join-Path $publishDir 'packing-lite.json' } else { Join-Path $BuildDir 'packing.json' }
+$reports | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $reportFile -Encoding UTF8
+foreach ($name in @($appName, $testName)) {
     Remove-Item -LiteralPath (Join-Path $stage $name), (Join-Path $stage ($name + '.json'))
 }
 Remove-Item -LiteralPath $stage
-& (Join-Path $PSScriptRoot 'check-size.ps1') -Exe (Join-Path $BuildDir 'cordinal.exe') `
-    -UnpackedExe (Join-Path $BuildDir 'unpacked\cordinal.exe')
+& (Join-Path $PSScriptRoot 'check-size.ps1') -Exe (Join-Path $publishDir $appName) `
+    -UnpackedExe (Join-Path $unpackedDir $appName)

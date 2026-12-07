@@ -173,11 +173,13 @@ bool ComputePeaks(const std::wstring& path, double start, double end, Peaks& out
 // Until this runs, GetPeaks never queues.
 void StartPeaks(HWND notify, UINT msg, const std::wstring& cacheDir);
 void StopPeaks();
+void ClearPeaksCache();
 // Abandons the current and queued waveform requests when no track needs them any more.
 void CancelPeaks();
 // Warms one likely next track without interrupting the playing track's waveform.
 void PrefetchPeaks(const std::wstring& path, uint64_t fileSize, uint64_t fileTime, double start, double end);
 void CancelPeakPrefetch();
+void TrimPeaksMemory();
 
 // Returns true and fills `out` when the peaks are cached in memory or on disk. Otherwise queues
 // the computation (newest request first; obsolete work is cancelled) and

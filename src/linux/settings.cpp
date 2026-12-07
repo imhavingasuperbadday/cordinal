@@ -11,6 +11,7 @@
 #include "listenbrainz.h"
 #include "metadata_fetch.h"
 #include "backup.h"
+#include "ini_doc.h"
 #include "mystery_door.h"
 #include "peaks.h"
 #include "radio_ui.h"
@@ -45,28 +46,61 @@ std::string MusicFolder() {
 
 namespace {
 
-std::map<std::string, std::string> ReadIni(const std::wstring& path) {
-    std::map<std::string, std::string> values;
-    FILE* f = fopen(compat::Narrow(path.c_str()).c_str(), "r");
-    if (!f) return values;
-    char line[8192];
-    while (fgets(line, sizeof(line), f)) {
-        std::string s = line;
-        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-        size_t eq = s.find('=');
-        if (s.empty() || s[0] == '#' || eq == std::string::npos) continue;
-        values[s.substr(0, eq)] = s.substr(eq + 1);
-    }
+// Lossless INI store for Linux settings.ini: keeps comments, unknown keys, and external edits
+// intact across saves by diffing against the loaded baseline and merging onto disk if modified.
+struct SettingsStore {
+    std::wstring path;
+    bool loaded = false;
+    uint64_t fingerprint = 0;
+    ini::Doc<char> doc;
+    std::map<std::string, std::string> baseline;
+} g_iniStore;
+
+std::string ReadAllBytes(const std::wstring& path) {
+    std::string bytes;
+    if (path.empty()) return bytes;
+    FILE* f = fopen(compat::Narrow(path.c_str()).c_str(), "rb");
+    if (!f) return bytes;
+    char buf[8192];
+    size_t n = 0;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) bytes.append(buf, n);
     fclose(f);
+    return bytes;
+}
+
+std::map<std::string, std::string> ParseKeyMap(std::string_view text) {
+    std::map<std::string, std::string> values;
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = text.find('\n', start);
+        if (end == std::string_view::npos) end = text.size();
+        std::string_view line = text.substr(start, end - start);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        start = end + 1;
+        size_t eq = line.find('=');
+        if (line.empty() || line[0] == '#' || line[0] == ';' || eq == std::string_view::npos) continue;
+        values[std::string(line.substr(0, eq))] = std::string(line.substr(eq + 1));
+    }
     return values;
 }
 
-int ToInt(const std::map<std::string, std::string>& v, const char* key, int fallback) {
+std::map<std::string, std::string> ReadIni(const std::wstring& path) {
+    const std::string bytes = ReadAllBytes(path);
+    g_iniStore.path = path;
+    g_iniStore.loaded = true;
+    g_iniStore.fingerprint = ini::Fingerprint(bytes);
+    g_iniStore.doc.Parse(bytes, false);
+    return ParseKeyMap(bytes);
+}
+
+std::string SerializeKnownSettings();
+
+int ToInt(const std::map<std::string, std::string>& v, const std::string& key, int fallback) {
     auto it = v.find(key);
     return it == v.end() || it->second.empty() ? fallback : atoi(it->second.c_str());
 }
 
-float ToFloat(const std::map<std::string, std::string>& v, const char* key, float fallback, float lo, float hi) {
+float ToFloat(const std::map<std::string, std::string>& v, const std::string& key, float fallback, float lo, float hi) {
     auto it = v.find(key);
     if (it == v.end() || it->second.empty()) return fallback;
     float f = strtof(it->second.c_str(), nullptr);
@@ -79,12 +113,13 @@ std::string FloatText(float f) {
     return buf;
 }
 
-// The equalizer as the Windows build keeps it ([Equalizer] in its settings.ini): the sliders, and
-// an imported parametric curve as AutoEq filter lines.
-void LoadEq(const std::map<std::string, std::string>& v, EqSettings& eq) {
-    eq.enabled = ToInt(v, "eq_enabled", 0) != 0;
-    eq.preamp = ToFloat(v, "eq_preamp", 0, -60, 24);
-    if (auto it = v.find("eq_bands"); it != v.end()) {
+// Parameterized by key prefix so both the active EQ ("eq_") and saved custom presets ("eq_preset_N_")
+// share the exact same serialization format.
+void LoadEqPrefixed(const std::map<std::string, std::string>& v, const std::string& pfx, EqSettings& eq) {
+    eq = {};
+    eq.enabled = ToInt(v, pfx + "enabled", 0) != 0;
+    eq.preamp = ToFloat(v, pfx + "preamp", 0, -60, 24);
+    if (auto it = v.find(pfx + "bands"); it != v.end()) {
         const char* p = it->second.c_str();
         for (int i = 0; i < kEqBands && *p; ++i) {
             char* end = nullptr;
@@ -94,27 +129,30 @@ void LoadEq(const std::map<std::string, std::string>& v, EqSettings& eq) {
             p = *end == ',' ? end + 1 : end;
         }
     }
-    int count = ToInt(v, "eq_filter_count", 0);
+    int count = ToInt(v, pfx + "filter_count", 0);
     if (count > 0 && count <= kParametricBands) {
         std::string text = "Preamp: " + FloatText(eq.preamp) + " dB\n";
         for (int i = 0; i < count; ++i)
-            if (auto it = v.find("eq_filter" + std::to_string(i + 1)); it != v.end()) text += it->second + "\n";
+            if (auto it = v.find(pfx + "filter" + std::to_string(i + 1)); it != v.end()) text += it->second + "\n";
         EqSettings loaded = eq;
         std::wstring error;
         if (ParseAutoEq(text, loaded, error) && loaded.filterCount == count) {
             loaded.enabled = eq.enabled;
-            loaded.parametric = ToInt(v, "eq_parametric", 0) != 0;
+            loaded.parametric = ToInt(v, pfx + "parametric", 0) != 0;
             eq = loaded;
         }
     }
-    eq.crossfeed = ToInt(v, "eq_crossfeed", 0) != 0;
+    eq.crossfeed = ToInt(v, pfx + "crossfeed", 0) != 0;
 }
 
-std::string EqText(const EqSettings& eq) {
-    std::string text = "eq_enabled=" + std::to_string(eq.enabled) + "\neq_preamp=" + FloatText(eq.preamp) + "\neq_bands=";
+void LoadEq(const std::map<std::string, std::string>& v, EqSettings& eq) { LoadEqPrefixed(v, "eq_", eq); }
+
+std::string EqTextPrefixed(const std::string& pfx, const EqSettings& eq) {
+    std::string text = pfx + "enabled=" + std::to_string(eq.enabled) + "\n" + pfx + "preamp=" + FloatText(eq.preamp) +
+                       "\n" + pfx + "bands=";
     for (int i = 0; i < kEqBands; ++i) text += (i ? "," : "") + FloatText(eq.gains[i]);
-    text += "\neq_parametric=" + std::to_string(eq.parametric) + "\neq_crossfeed=" + std::to_string(eq.crossfeed) +
-            "\neq_filter_count=" + std::to_string(eq.filterCount) + "\n";
+    text += "\n" + pfx + "parametric=" + std::to_string(eq.parametric) + "\n" + pfx + "crossfeed=" +
+            std::to_string(eq.crossfeed) + "\n" + pfx + "filter_count=" + std::to_string(eq.filterCount) + "\n";
     // FormatAutoEq's first line is the preamp; each filter follows on a line of its own.
     std::string autoEq = FormatAutoEq(eq);
     size_t start = autoEq.find('\n');
@@ -122,11 +160,13 @@ std::string EqText(const EqSettings& eq) {
         size_t end = autoEq.find('\n', ++start);
         std::string line = autoEq.substr(start, end == std::string::npos ? std::string::npos : end - start);
         while (!line.empty() && line.back() == '\r') line.pop_back();
-        text += "eq_filter" + std::to_string(i + 1) + "=" + line + "\n";
+        text += pfx + "filter" + std::to_string(i + 1) + "=" + line + "\n";
         start = end;
     }
     return text;
 }
+
+std::string EqText(const EqSettings& eq) { return EqTextPrefixed("eq_", eq); }
 
 void EnsureSpecialPlaylists() {
     auto find = [](PlaylistKind kind) {
@@ -192,6 +232,7 @@ void LoadSettings() {
     s.nttBest = ToInt(v, "games_ntt_best", 0);
     s.wcfStreak = ToInt(v, "games_wcf_streak", 0);
     s.wcfBest = ToInt(v, "games_wcf_best", 0);
+    s.pongCollision = ToInt(v, "pong_collision", 0) != 0;
     if (auto it = v.find("packs_on"); it != v.end()) s.packsOn = it->second;
     if (auto it = v.find("ui_theme_pack"); it != v.end()) s.packThemeKey = it->second;
     if (auto it = v.find("helpers_on"); it != v.end()) s.helpersOn = it->second;
@@ -299,7 +340,13 @@ void LoadSettings() {
         if (auto it = v.find(key); it != v.end() && !it->second.empty()) *target = compat::Widen(it->second.c_str());
     s.soundEffects = ToInt(v, "sound_effects", 0) != 0;
     s.roboticSounds = ToInt(v, "robotic_sounds", 1) != 0;
-    mystery::LoadFun(ToInt(v, "fun", 0), (uint32_t)std::chrono::steady_clock::now().time_since_epoch().count());
+    {
+        const uint64_t t1 = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
+        const uint64_t t2 = (uint64_t)std::chrono::system_clock::now().time_since_epoch().count();
+        const uint32_t funSeed = (uint32_t)t1 ^ (uint32_t)(t1 >> 32) ^
+                                 ((uint32_t)t2 * 0x9E3779B1u) ^ g.rng();
+        mystery::LoadFun(ToInt(v, "fun", 0), funSeed);
+    }
     bool folderKey = false;
     for (int i = 0;; ++i) {
         auto it = v.find("folder" + std::to_string(i));
@@ -325,6 +372,7 @@ void LoadSettings() {
     // Playback rates (Playback > Speed and Tempo) come back as saved: the next start keeps them.
     s.speed = ToFloat(v, "speed", 1, 0.25f, 4);
     s.tempo = ToFloat(v, "tempo", 1, 0.25f, 4);
+    s.tuningHz = ToFloat(v, "tuning_hz", 440, 220, 880);
     s.volumeCurve = std::clamp(ToInt(v, "volume_curve", 0), 0, kVolumeCurves - 1);
     s.softwareVolume = ToInt(v, "software_volume", 1) != 0;
     s.volumeWedge = ToInt(v, "volume_wedge", 0) != 0;
@@ -475,6 +523,17 @@ void LoadSettings() {
     s.rgAutoScan = ToInt(v, "rg_autoscan", 1) != 0;
     s.rgEstimate = ToInt(v, "rg_estimate", 1) != 0;
     LoadEq(v, s.eq);
+    s.customEqPresets.clear();
+    int presetCount = std::clamp(ToInt(v, "eq_preset_count", 0), 0, 64);
+    for (int i = 1; i <= presetCount; ++i) {
+        std::string pfx = "eq_preset_" + std::to_string(i) + "_";
+        auto it = v.find(pfx + "name");
+        if (it == v.end() || it->second.empty()) continue;
+        EqSettings peq;
+        LoadEqPrefixed(v, pfx, peq);
+        peq.enabled = true;
+        s.customEqPresets.push_back({compat::Widen(it->second.c_str()), peq});
+    }
     s.reverb.preset = (ReverbPreset)std::clamp(ToInt(v, "reverb", 0), 0, (int)ReverbPreset::Count - 1);
     s.reverb.mix = ToFloat(v, "reverb_amount", 0.4f, 0, 1);
     s.loudnessComp = ToInt(v, "loudness_compensation", 0) != 0;
@@ -504,12 +563,14 @@ void LoadSettings() {
         }
         if (columns.size() > 1) s.columns = columns;
     }
+    g_iniStore.baseline = ParseKeyMap(SerializeKnownSettings());
 }
 
-void SaveSettings() {
-    SaveHeadphoneProfiles();
+namespace {
+
+std::string SerializeKnownSettings() {
     const Settings& s = g.settings;
-    std::string text = "# cordinal settings\n";
+    std::string text;
     text += AlternateSettingsText();
     text += "big_layout=" + BigLayoutText() + "\ncompact_placement=" + CompactPlacementText() + "\n";
     text += "web_port=" + std::to_string(s.webPort) + "\nweb_start=" + std::to_string(s.webStart) + "\n";
@@ -523,7 +584,7 @@ void SaveSettings() {
     text += "inbox_enabled=" + std::to_string(s.inboxEnabled) + "\n";
     text += "steam_offered=" + std::to_string(s.steamOffered) + "\n";
     text += "volume=" + std::to_string((int)std::lround(s.volume * 100)) + "\n";
-    text += "speed=" + FloatText((float)s.speed) + "\ntempo=" + FloatText((float)s.tempo) + "\n";
+    text += "speed=" + FloatText((float)s.speed) + "\ntempo=" + FloatText((float)s.tempo) + "\ntuning_hz=" + FloatText((float)s.tuningHz) + "\n";
     text += "shuffle=" + std::to_string(s.shuffle) + "\nexclusive=" + std::to_string(s.exclusive) + "\n";
     text += "upmix=" + std::to_string(s.upmix) + "\n";
     text += "skip_aware_shuffle=" + std::to_string(s.skipAwareShuffle) + "\n";
@@ -652,7 +713,8 @@ void SaveSettings() {
     text += "games_ntt_guesses=";
     for (size_t i = 0; i < s.nttGuesses.size(); ++i) text += (i ? "," : "") + std::to_string(s.nttGuesses[i]);
     text += "\ngames_ntt_streak=" + std::to_string(s.nttStreak) + "\ngames_ntt_best=" + std::to_string(s.nttBest) +
-            "\ngames_wcf_streak=" + std::to_string(s.wcfStreak) + "\ngames_wcf_best=" + std::to_string(s.wcfBest) + "\n";
+            "\ngames_wcf_streak=" + std::to_string(s.wcfStreak) + "\ngames_wcf_best=" + std::to_string(s.wcfBest) +
+            "\npong_collision=" + std::to_string(s.pongCollision) + "\n";
     text += "time_remaining=" + std::to_string(s.timeRemaining) + "\nalways_on_top=" + std::to_string(s.alwaysOnTop) + "\n";
     text += "gpu_drawing=" + std::to_string(s.gpuDrawing) + "\n";
     text += "lightweight_shows=" + std::to_string(s.lightweightShows) + "\nlightweight_numpad=" +
@@ -706,6 +768,15 @@ void SaveSettings() {
             "\nrg_preamp_noinfo=" + FloatText(s.rg.preampNoInfo) + "\nrg_keep=" + FloatText(s.rg.keep) +
             "\nrg_autoscan=" + std::to_string(s.rgAutoScan) + "\nrg_estimate=" + std::to_string(s.rgEstimate) + "\n";
     text += EqText(HeadphonesGlobalEq());
+    if (!s.customEqPresets.empty()) {
+        size_t n = std::min<size_t>(s.customEqPresets.size(), 64);
+        text += "eq_preset_count=" + std::to_string(n) + "\n";
+        for (size_t i = 0; i < n; ++i) {
+            std::string pfx = "eq_preset_" + std::to_string(i + 1) + "_";
+            text += pfx + "name=" + compat::Narrow(s.customEqPresets[i].name.c_str()) + "\n";
+            text += EqTextPrefixed(pfx, s.customEqPresets[i].eq);
+        }
+    }
     text += "reverb=" + std::to_string((int)s.reverb.preset) + "\nreverb_amount=" + FloatText(s.reverb.mix) +
             "\nloudness_compensation=" + std::to_string(s.loudnessComp) + "\nnight_mode=" + std::to_string(s.nightMode) +
             "\nloops=" + std::to_string(s.loops) + "\n";
@@ -724,12 +795,64 @@ void SaveSettings() {
         text += (i ? "," : "") + key + ":" + std::to_string(s.widths[column]);
     }
     text += "\n";
+    return text;
+}
+
+}  // namespace
+
+void SaveSettings() {
+    if (g.safeMode) return;
+    SaveHeadphoneProfiles();
+    auto current = ParseKeyMap(SerializeKnownSettings());
+    const bool sameProfile = g_iniStore.loaded && g_iniStore.path == g.settingsPath;
+    if (!sameProfile) {
+        const std::string diskBytes = ReadAllBytes(g.settingsPath);
+        g_iniStore.path = g.settingsPath;
+        g_iniStore.loaded = true;
+        g_iniStore.fingerprint = ini::Fingerprint(diskBytes);
+        g_iniStore.doc.Parse(diskBytes, false);
+        g_iniStore.baseline.clear();
+    }
+
+    ini::Patch<char> patch;
+    if (!sameProfile) {
+        for (const auto& [k, v] : current) patch.RecordSet("", k, v);
+    } else {
+        for (const auto& [k, v] : current) {
+            auto it = g_iniStore.baseline.find(k);
+            if (it == g_iniStore.baseline.end() || it->second != v) patch.RecordSet("", k, v);
+        }
+        for (const auto& [k, _] : g_iniStore.baseline) {
+            if (!current.contains(k)) patch.RecordDeleteKey("", k);
+        }
+    }
+
+    const std::string diskBytes = ReadAllBytes(g.settingsPath);
+    const bool fileExists = !diskBytes.empty();
+    if (patch.Empty() && fileExists) return;
+    if (!fileExists && patch.Empty()) {
+        // Brand-new profile with no changes yet: write the current settings so the file exists.
+        for (const auto& [k, v] : current) patch.RecordSet("", k, v);
+    }
+
+    // Merge-on-save: if settings.ini changed on disk since we last synced, re-parse it and apply
+    // only our changed keys so external edits, comments, and unknown keys survive intact.
+    if (fileExists && ini::Fingerprint(diskBytes) != g_iniStore.fingerprint)
+        g_iniStore.doc.Parse(diskBytes, false);
+    if (g_iniStore.doc.sections.empty()) g_iniStore.doc.Parse("# cordinal settings\n", false);
+    patch.Apply(g_iniStore.doc);
+
+    const std::string text = g_iniStore.doc.Serialize("\n");
     std::string path = compat::Narrow(g.settingsPath.c_str()), temp = path + ".tmp";
-    if (FILE* f = fopen(temp.c_str(), "w")) {
+    if (FILE* f = fopen(temp.c_str(), "wb")) {
         bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
         ok = fclose(f) == 0 && ok;
-        if (ok) rename(temp.c_str(), path.c_str());
-        else remove(temp.c_str());
+        if (ok && rename(temp.c_str(), path.c_str()) == 0) {
+            g_iniStore.fingerprint = ini::Fingerprint(text);
+            g_iniStore.baseline = std::move(current);
+        } else {
+            remove(temp.c_str());
+        }
     }
 }
 

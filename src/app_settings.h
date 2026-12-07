@@ -18,12 +18,33 @@ bool RestoreUnsavedLibrary(std::wstring* kept = nullptr);
 // whether to try again, save a copy elsewhere, or quit without it; returns once the user has chosen.
 void SaveBeforeClose();
 // settings.ini (g.iniPath), read and edited in memory and saved shortly after a change (app_ini.cpp).
-// Lookups follow the Win32 profile API. IniWrite returns false while the last save failed; that
-// failure is reported to the user once.
+// Lookups follow the Win32 profile API. Saves merge only this process's changed keys onto disk so
+// external edits, comments, and keys owned by other builds (e.g. Full vs. Lite) are never overwritten.
+// IniWrite returns false while the last save failed; that failure is reported to the user once.
+bool IniHasKey(const wchar_t* section, const wchar_t* key);
 std::wstring IniRead(const wchar_t* section, const wchar_t* key, const wchar_t* def);
 int IniInt(const wchar_t* section, const wchar_t* key, int def);
+inline int IniInt(const wchar_t* section, const wchar_t* key, int def, int lo, int hi) {
+    return std::clamp(IniInt(section, key, def), lo, hi);
+}
+inline bool IniBool(const wchar_t* section, const wchar_t* key, bool def) {
+    return IniInt(section, key, def ? 1 : 0) != 0;
+}
 float IniFloat(const wchar_t* section, const wchar_t* key, float def);
+inline float IniFloat(const wchar_t* section, const wchar_t* key, float def, float lo, float hi) {
+    const float v = IniFloat(section, key, def);
+    return std::isfinite(v) ? std::clamp(v, lo, hi) : def;
+}
 bool IniWrite(const wchar_t* section, const wchar_t* key, const std::wstring& value);
+// Writes only when `value` differs from `baseline` (or when `force` is true) and updates `baseline`.
+// Use for settings saved in batches so untouched or build-stubbed keys never clobber settings.ini.
+template <typename T, typename FormatFn>
+bool IniWriteIfChanged(const wchar_t* section, const wchar_t* key, const T& value, T& baseline, bool force,
+                       FormatFn&& format) {
+    if (!force && value == baseline) return true;
+    baseline = value;
+    return IniWrite(section, key, format(value));
+}
 // Removes a key, or the whole section when `key` is null.
 void IniDelete(const wchar_t* section, const wchar_t* key);
 // A section's key=value entries in file order, and its replacement (empty removes the section).
@@ -40,6 +61,8 @@ std::wstring JoinInts(const std::vector<int>& v);
 void InitDataPaths();
 void LoadFormats();
 void SaveEq();
+void LoadCustomEqPresets();
+void SaveCustomEqPresets();
 void SaveOutputReplayGainHeadroom(float db);
 EqSettings ReadEqSettings(const wchar_t* section);
 void WriteEqSettings(const wchar_t* section, const EqSettings& eq);

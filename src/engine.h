@@ -78,6 +78,13 @@ public:
     void SetPaused(bool paused);
     // An updated item applies edited section marks without starting a new listening session.
     void Seek(double seconds, const PlayItem* updated = nullptr);
+    // Real-time DJ turntable / CDJ scratching: grabs the current track at `startSeconds`, plays
+    // pitch-shifted forward and authentic reversed audio as `SetScratchPosition` moves the virtual
+    // platter, then `EndScratch` seeks seamlessly to the final position and frees scratch memory.
+    bool BeginScratch(double startSeconds);
+    void SetScratchPosition(double seconds);
+    void EndScratch(bool resumePlay);
+    bool Scratching() const;
 
     void SetVolume(float linear);
     // Exclusive output plays each track at its own sample rate with nothing in between (no
@@ -94,6 +101,8 @@ public:
     void SetOutputMode(OutputMode mode, const std::wstring& asioDriver);
     // Opens the playing ASIO driver's own settings window; false when no ASIO driver is loaded.
     bool ShowAsioPanel();
+    // System sleep/hibernate (suspending=true) and wake (suspending=false).
+    void OnPowerEvent(bool suspending);
     // Plays on a network speaker (speakers.h id) instead of this computer; empty comes back. On Linux
     // a speaker's id is an output device (SetOutputDevice).
     void SetSpeaker(const std::string& id);
@@ -124,10 +133,12 @@ public:
     void SetBitcrush(const BitcrushSettings& bitcrush);
     void SetSmartVolume(bool loudness, bool night);
     // Speed plays faster or slower with the pitch following (the resampler's ratio); tempo keeps
-    // the pitch (TimeStretch). Position, Duration and Seek stay in the track's own time. A change
-    // carries on from what is heard, with the 12 ms fade.
+    // the pitch (TimeStretch); pitch shifts pitch without changing tempo (resampler + TimeStretch).
+    // Position, Duration and Seek stay in the track's own time. A change carries on from what is
+    // heard, with the 12 ms fade.
     void SetSpeed(double speed);
     void SetTempo(double tempo);
+    void SetPitch(double pitch);
     double TakeEstimate(unsigned long long token);  // LUFS, NaN if none is waiting
     // glide: an estimated gain, applied as a slow level change rather than the usual quick one.
     void SetGain(unsigned long long token, float gain, bool glide = false);

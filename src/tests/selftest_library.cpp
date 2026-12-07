@@ -198,10 +198,10 @@ void TestSearch() {
             t.title = "𝐏𝐥𝐚𝐲𝐥𝐢𝐬𝐭 A is for Autumn"; t.artist = "ＤＥＬＴＡＲＵＮＥ"; t.album = "𝓢𝓾𝓷𝓼ℯ𝓽 𝟐𝟎𝟐𝟒";
             styled.ApplyTags(video, t);
             styled[video].flags |= Track::kInLibrary;
-            for (const wchar_t* query : {L"playlist autumn", L"deltarune", L"sunset 2024", L"ＤＥＬＴＡ"}) {
-                const auto words = FilterWords(query);
-                TrackMatcher matcher(styled, words);
-                cases.Add(matcher.Matches(video), query);
+            for (const wchar_t* styledQuery : {L"playlist autumn", L"deltarune", L"sunset 2024", L"ＤＥＬＴＡ"}) {
+                const auto styledWords = FilterWords(styledQuery);
+                TrackMatcher matcher(styled, styledWords);
+                cases.Add(matcher.Matches(video), styledQuery);
             }
             cases.Add(textcase::SearchFold(L"Ⓐ\x3000𝔣ℝ") == L"a fr", L"circled, ideographic space, fraktur and letterlike fold");
             cases.Add(textcase::SearchFold(L"日本🍂") == L"日本🍂", L"other scripts and emoji pass through whole");
@@ -230,6 +230,7 @@ void TestSearch() {
         cases.Add(!sugFormat.empty() && sugFormat[0].insert == L"format:FLAC", L"suggest format:FLAC");
         cases.Add(ApplySearchSuggestion(L"format:fl", L"format:FLAC") == L"format:FLAC ", L"apply value suggestion");
 
+#ifndef CORDINAL_NO_LITEEXTRAS
         // Search -> AutoPlaylist conversion & evaluation
         AutoPlaylist converted;
         cases.Add(SearchToAutoPlaylist(L"year:1990..1999 format:flac rating:>=4 played:never added:30d bpm:115..125 dr:<7 lyrics:streetlights", converted),
@@ -246,9 +247,11 @@ void TestSearch() {
             }
         }
         cases.Add(autoOut == std::vector<TrackId>{bjork}, L"SearchToAutoPlaylist matches bjork");
+#endif
         Check(cases.Passed(), L"SEARCH diacritics, inline filters, lyrics, autocomplete and auto-playlist%ls",
               cases.failed.c_str());
     }
+#ifndef CORDINAL_NO_LIBEXTRAS
     batch.Next(L"REDISCOVER offers well-played songs and albums once their own gap has passed");
     {
         Library lib;
@@ -285,6 +288,7 @@ void TestSearch() {
                   RediscoverGapDays(100) == 30 && RediscoverGapDays(1) == 300 && RediscoverGapDays(10000) == 14,
               L"REDISCOVER offers well-played songs and albums once their own gap has passed");
     }
+#endif
     batch.Next(L"ALBUM tracks of a selection cover the whole album, across disc folders, without crossing albums");
     {
         auto add = [](const wchar_t* path, const char* album, const char* artist, const char* date) {
@@ -649,6 +653,50 @@ void TestLibraryDb(const std::wstring& scratch) {
           FileNameOf(used).c_str());
     LoadLibrary(live, back);
     DeleteFileW(live.c_str());
+
+    // Unknown sections without kSectionHasTrackRefs pass through verbatim across load/save
+    // (preserving future or full-only data when lite saves); sections with kSectionHasTrackRefs
+    // are dropped safely because an older/lite reader cannot remap their track indices.
+    batch.Next(L"LIBRARY DB preserves unmarked unknown sections and drops track-ref-marked unknown sections");
+    {
+        LibraryArchive orig;
+        const bool readOrig = ReadLibraryArchive(file, orig);
+        orig.unknownSections.push_back(PackUnknownSection(999, "future-global-blob"));
+        std::wstring rtErr;
+        const std::wstring rtFile = scratch + L"-unknown.cdb";
+        const bool wroteOrig = readOrig && WriteLibraryArchive(rtFile, orig, rtErr);
+        // Also inject a kSectionHasTrackRefs unknown tag before the checksum to confirm it is dropped on save.
+        std::string raw = ReadTestBytes(rtFile);
+        bool injected = false;
+        if (wroteOrig && raw.size() > 7 && raw.substr(raw.size() - 7, 2) == std::string("\x0C\x04", 2) && raw.back() == '\0') {
+            std::string body = raw.substr(0, raw.size() - 7);
+            ByteWriter bw(body);
+            bw.U(kSectionHasTrackRefs | 500);
+            bw.Bytes("stale-track-index-blob");
+            uint32_t crc = Crc32((const unsigned char*)body.data(), body.size(), 0);
+            const char crcBytes[4] = {(char)(crc & 0xFF), (char)((crc >> 8) & 0xFF), (char)((crc >> 16) & 0xFF), (char)((crc >> 24) & 0xFF)};
+            bw.U(kSectionChecksum);
+            bw.Bytes(std::string_view(crcBytes, 4));
+            bw.U(kSectionEnd);
+            injected = WriteTestBytes(rtFile, body);
+        }
+        std::vector<Playlist> rtPl;
+        const bool rtLoaded = injected && LoadLibrary(rtFile, rtPl);
+        const std::wstring rtSaved = scratch + L"-unknown-resaved.cdb";
+        const bool resaved = rtLoaded && SaveLibrary(rtSaved, rtPl);
+        LibraryArchive after;
+        const bool reread = resaved && ReadLibraryArchive(rtSaved, after);
+        uint64_t afterTag = 0;
+        std::string_view afterPayload;
+        Check(reread && after.unknownSections.size() == 1 &&
+                  UnpackUnknownSection(after.unknownSections[0], afterTag, afterPayload) &&
+                  afterTag == 999 && afterPayload == "future-global-blob",
+              L"LIBRARY DB unmarked unknown section (tag 999) survives load/save verbatim and marked track-ref tag is dropped");
+        DeleteFileW(rtFile.c_str());
+        DeleteFileW(rtSaved.c_str());
+        DeleteFileW((rtSaved + L".bak").c_str());
+        LoadLibrary(file, back);
+    }
 
     batch.Next(L"LIBRARY DB corrupt and unreadable files are set aside and named for the user");
     HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
@@ -1296,9 +1344,13 @@ void TestPlayLog(const std::wstring& scratch) {
     Check(saved && loaded && PlayLog().size() == 3 && PlayLog()[1].id == g_lib.Find(keptPath) &&
               PlayLog()[2].id == g_lib.Find(kept2Path) && PlayLog()[2].flags == PlayEvent::kSkip,
           L"PLAY LOG round trip retains tracks referenced only by listening history");
+#ifndef CORDINAL_NO_GAMES
     Check(PointsTotal() == total && PointsInitialized() && PointsRecent().size() == recent &&
               PointsRecent().back().id == g_lib.Find(kept2Path),
           L"POINTS round trip keeps the total, initialization and recent events of removed tracks");
+#else
+    (void)total; (void)recent;
+#endif
 
     batch.Next(L"LIBRARY DB v2 every truncated prefix of a file with sections is rejected");
     std::string valid = ReadTestBytes(file);
@@ -1325,6 +1377,7 @@ void TestPlayLog(const std::wstring& scratch) {
         while (FindNextFileW(find, &fd));
         FindClose(find);
     }
+#ifndef CORDINAL_NO_LITEEXTRAS
     batch.Next(L"PLAY LOG plays-in-30-and-365-days rules count the plays in each window per track");
     // Auto-playlist rules on the play count of the last 30 and 365 days (skips don't count).
     ResetPlayState();
@@ -1348,6 +1401,7 @@ void TestPlayLog(const std::wstring& scratch) {
     Check(evaluate("30", "1") == std::vector<TrackId>{r1}, L"PLAY LOG rule: plays in the last 30 days");
     Check(evaluate("365", "2") == std::vector<TrackId>{r1} && evaluate("365", "1") == (std::vector<TrackId>{r1, r2}),
           L"PLAY LOG rule: plays in the last 365 days, counted per track");
+#endif
     ResetPlayState();
 }
 
@@ -1724,6 +1778,30 @@ void TestAutoPlaylists() {
           L"MIXES Forgotten Favorites keeps hearts and high ratings unheard for 90 days");
     Check(titles(mix(MixPreset::RecentlyAdded)) == std::vector<std::wstring>{L"Gamma", L"Alpha", L"Epsilon"},
           L"MIXES Recently Added holds the last 30 days, newest first");
+    {
+        // An album whose tracks arrived across consecutive seconds must still list tracks 1..N in
+        // ascending order inside Recently added rather than reversing/scrambling them by timestamp.
+        Library albumLib;
+        std::vector<TrackId> popIds;
+        const uint32_t ts[] = {now - 7, now - 6, now - 6, now - 5, now - 4};
+        for (int n = 1; n <= 5; ++n) {
+            TrackId id = albumLib.Add(L"C:\\Lib\\PopFood\\0" + std::to_wstring(n) + L".flac");
+            Track& tr = albumLib[id];
+            tr.title = albumLib.Intern("Track " + std::to_string(n));
+            tr.artist = albumLib.Intern("Jack Stauber");
+            tr.albumArtist = tr.artist;
+            tr.album = albumLib.Intern("Pop Food");
+            tr.disc = 1;
+            tr.trackNo = (uint16_t)n;
+            tr.added = ts[n - 1];
+            tr.flags |= Track::kInLibrary;
+            popIds.push_back(id);
+        }
+        AutoPlaylist recent = mix(MixPreset::RecentlyAdded);
+        std::vector<TrackId> got;
+        EvaluateAutoPlaylist(recent, albumLib, {}, got);
+        Check(got == popIds, L"MIXES Recently Added keeps album tracks in ascending track order");
+    }
     Check(titles(mix(MixPreset::LikeThis, "Rock")) == std::vector<std::wstring>{L"Alpha", L"Beta"},
           L"MIXES Mix like this song follows the seed's genre");
     AutoPlaylist tempo = mix(MixPreset::LikeThis, "", 180);

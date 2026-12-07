@@ -120,6 +120,7 @@ int TestSizeRegressions(const std::wstring& scratch, FILE* log) {
     check(unwound, L"C++ exceptions retain stack unwinding, typed catches and RAII cleanup");
     // The custom sorts are held to std::sort / std::stable_sort by the sorting suite (selftest_workflows.cpp).
 
+#ifndef CORDINAL_NO_LITEEXTRAS
     // Legacy auto-playlist limit lines: partial words, a sign, an overflow and a missing field must
     // all still parse exactly as the original parser did.
     struct Case { const char* line; uint32_t limit; bool minutes, ordered; PickBy pick; };
@@ -137,6 +138,7 @@ int TestSizeRegressions(const std::wstring& scratch, FILE* log) {
                    playlist.pick == c.pick;
     }
     check(parsing, L"playlist numeric extraction retains legacy partial, signed, overflow and missing-field behavior");
+#endif
     check(CheckId3Aliases(scratch), L"ID3v2.2/2.3/2.4 metadata aliases retain fields, number pairs, comments and lyrics");
 
     bool icons = true;

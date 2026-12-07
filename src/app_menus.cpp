@@ -84,6 +84,7 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(file, MF_STRING, IDM_IMPORT_M3U, L"&Open playlist file...");
     AppendMenuW(file, MF_STRING, IDM_EXPORT_M3U, L"&Save playlist as...\tCtrl+S");
+#ifndef CORDINAL_LITE
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(file, MF_STRING, IDM_EXPORT_COLLECTION, L"&Export collection...");
     AppendMenuW(file, MF_STRING, IDM_IMPORT_COLLECTION, L"&Import collection...");
@@ -91,9 +92,13 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(file, MF_STRING, IDM_BACKUP, L"&Back up library and settings...");
     AppendMenuW(file, MF_STRING, IDM_RESTORE_BACKUP, L"&Restore backup...");
     AppendMenuW(file, MF_STRING, IDM_IMPORT_STATISTICS, L"Import pla&yback statistics...");
+    AppendMenuW(file, MF_STRING, IDM_RELOCATE_FOLDER, L"Re&locate missing folder...");
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(file, MF_STRING, IDM_WEB_SERVER, L"&Web server...");
     AppendMenuW(file, MF_STRING, IDM_LISTENBRAINZ, L"S&crobbling...");
+#else
+    AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
+#endif
     AppendMenuW(file, MF_STRING, IDM_PREFERENCES, L"&Preferences...\tCtrl+,");
     AppendMenuW(file, MF_STRING, IDM_KEYBOARD, L"&Keyboard shortcuts...");
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
@@ -116,9 +121,13 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(edit, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(edit, MF_STRING, IDM_PROPERTIES, L"Edit &tags...\tAlt+Enter");
     AppendMenuW(edit, MF_STRING, IDM_EDIT_ALBUM_TAGS, L"Edit al&bum tags...");
+#ifndef CORDINAL_LITE
     AppendMenuW(edit, MF_STRING, IDM_MAKE_ALBUM, L"&Make album...");
+#endif
     AppendMenuW(edit, MF_STRING, IDM_PARSE_TAGS, L"Gu&ess tags from title / filename...");
+#ifndef CORDINAL_LITE
     AppendMenuW(edit, MF_STRING, IDM_TAG_ALBUM_MB, L"Tag album from MusicBrain&z...");
+#endif
     AppendMenuW(edit, MF_STRING, IDM_FAVORITE, L"&Favorite\tCtrl+D");
     AppendMenuW(edit, MF_STRING, IDM_TAG_UNDO, L"Undo last ta&g edit");
     AppendHelperTools(edit, true);  // the tools of the helpers that are on, when there are any
@@ -151,7 +160,7 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(playback, MF_STRING, IDM_PLAY_HISTORY, L"Play h&istory...");
     AppendMenuW(playback, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(playback, MF_POPUP, (UINT_PTR)ReplayGainMenu(), L"Replay&Gain");
-    HMENU speed = CreatePopupMenu(), tempo = CreatePopupMenu();
+    HMENU speed = CreatePopupMenu(), tempo = CreatePopupMenu(), tuning = CreatePopupMenu();
     for (int i = 0; i < (int)std::size(kSpeeds); ++i) {
         wchar_t buf[32];
         swprintf_s(buf, kSpeeds[i] == 1 ? L"&Normal" : L"%gx", kSpeeds[i]);
@@ -162,8 +171,17 @@ HMENU BuildMenu(bool full) {
         swprintf_s(buf, kTempos[i] == 1 ? L"&Normal" : L"%gx", kTempos[i]);
         AppendMenuW(tempo, MF_STRING, IDM_TEMPO_BASE + i, buf);
     }
+    static const wchar_t* const tuningLabels[] = {
+        L"4&15 Hz", L"4&32 Hz", L"&Normal (440 Hz)", L"44&2 Hz", L"44&4 Hz", L"4&52 Hz",
+    };
+    static_assert(std::size(tuningLabels) == std::size(kTunings));
+    for (int i = 0; i < (int)std::size(kTunings); ++i)
+        AppendMenuW(tuning, MF_STRING, IDM_TUNING_BASE + i, tuningLabels[i]);
+    AppendMenuW(tuning, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(tuning, MF_STRING, IDM_TUNING_CUSTOM, L"&Custom Hz...");
     AppendMenuW(playback, MF_POPUP, (UINT_PTR)speed, L"Spee&d (pitch follows)");
     AppendMenuW(playback, MF_POPUP, (UINT_PTR)tempo, L"Temp&o (pitch stays)");
+    AppendMenuW(playback, MF_POPUP, (UINT_PTR)tuning, L"Tuning (A4 H&z)");
     HMENU reverb = CreatePopupMenu();
     static const wchar_t* const reverbNames[] = {L"&Off", L"&Room", L"&Hall", L"&Plate"};
     for (int i = 0; i < (int)ReverbPreset::Count; ++i) AppendMenuW(reverb, MF_STRING, IDM_REVERB_BASE + i, reverbNames[i]);
@@ -207,13 +225,17 @@ HMENU BuildMenu(bool full) {
     HMENU library = CreatePopupMenu();
     AppendMenuW(library, MF_STRING, IDM_LIBRARY_FOLDERS, L"Library &folders...");
     AppendMenuW(library, MF_STRING, IDM_RESCAN, L"&Rescan folders");
+#ifndef CORDINAL_LITE
+    AppendMenuW(library, MF_STRING, IDM_OPEN_SHELF, L"Shelf (&3D library)...\tCtrl+Shift+S");
     AppendMenuW(library, MF_STRING, IDM_SYNC, L"Sync wit&h other PCs...");
+#endif
     AppendMenuW(library, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(library, MF_STRING, IDM_INBOX_ACCEPT_ALL, L"Add everything in the &Inbox");
     AppendMenuW(library, MF_STRING, IDM_REMOVE_MISSING, L"For&get missing files...");
     AppendMenuW(library, MF_STRING, IDM_RECENT_ADDITIONS, L"Remove recen&t additions (24 hours)...");
+#ifndef CORDINAL_LITE
     AppendMenuW(library, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(library, MF_STRING, IDM_ORGANIZE, L"&Organize files...");
+    AppendMenuW(library, MF_STRING, IDM_ORGANIZE, L"Organi&ze files...");
     AppendMenuW(library, MF_STRING, IDM_WEBFETCH, L"Save music from the &web...");
     AppendMenuW(library, MF_STRING, IDM_RELEASE_RADAR, L"New releases &by your favorite artists...");
     AppendMenuW(library, MF_STRING, IDM_KEEP_DISCOVERY, L"&Keep the discovered song\tCtrl+Alt+K");
@@ -224,6 +246,7 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(library, MF_STRING, IDM_RIP_CD, L"Rip C&D...");
     AppendMenuW(library, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(library, MF_STRING, IDM_COPY_TO, L"Cop&y to folder or device...");
+    AppendMenuW(library, MF_STRING, IDM_SEND_PHONE, L"Send t&o phone...");
     AppendMenuW(library, MF_STRING, IDM_IPOD_SYNC, L"Sync to i&Pod...");
     AppendMenuW(library, MF_SEPARATOR, 0, nullptr);
     AppendEditionMenu(library);  // the same submenu a row's right-click shows
@@ -236,6 +259,7 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(library, MF_STRING, IDM_DUPLICATES, L"Find duplic&ates...");
     AppendMenuW(library, MF_STRING, IDM_LINT, L"Lint &my library...");
     AppendMenuW(library, MF_STRING, IDM_STEAM, L"Add &Steam soundtracks");
+#endif
 
     HMENU view = CreatePopupMenu();
     // Ids follow ThemeMode so a single radio-check call can index them. Light and Dark lead, then
@@ -248,11 +272,13 @@ HMENU BuildMenu(bool full) {
         if (ThemeAvailable((ThemeMode)t)) AppendMenuW(themes, MF_STRING, IDM_THEME_BASE + t, ThemeInfo((ThemeMode)t).name);
     AppendPackThemes(themes);
     AppendMenuW(view, MF_POPUP, (UINT_PTR)themes, L"&Theme");
+#ifndef CORDINAL_LITE
     AppendMenuW(view, MF_POPUP, (UINT_PTR)PacksMenu(), L"Pac&ks");
     AppendMenuW(view, MF_POPUP, (UINT_PTR)HelpersMenu(), L"&Helpers");
     AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(view, MF_STRING, IDM_OPEN_RADIO, L"&Radio\tCtrl+Shift+R");
     AppendMenuW(view, MF_STRING, IDM_OPEN_ONLINE, L"Online &browse\tCtrl+Shift+B");
+#endif
     AppendMenuW(view, MF_STRING, IDM_GROUP_ALBUMS, L"&Group tracks by album");
     HMENU albumSort = CreatePopupMenu();
     static const wchar_t* const kSortLabels[] = {L"&Artist A\x2013Z", L"Al&bum A\x2013Z", L"&Year (newest)",
@@ -270,14 +296,19 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(view, MF_STRING, IDM_COMMAND_PALETTE, L"&Command palette...\tCtrl+Shift+P");
     AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
     // The extras that play with your library and your listening, behind one entry.
+#ifndef CORDINAL_NO_GAMES
     HMENU extras = CreatePopupMenu();
     AppendMenuW(extras, MF_STRING, IDM_GAME_NAME_THAT_TRACK, L"&Name That Track...");
     AppendMenuW(extras, MF_STRING, IDM_GAME_WHICH_CAME_FIRST, L"&Which Came First...");
+    AppendMenuW(extras, MF_STRING, IDM_GAME_CIRCLE_PONG, L"&Circle Pong...");
     AppendMenuW(extras, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(extras, MF_STRING, IDM_POINTS, L"cordinal &points...");
     AppendMenuW(extras, MF_STRING, IDM_REVIEW, L"&Year in review...");
     AppendMenuW(view, MF_POPUP, (UINT_PTR)extras, L"Games and &stats");
+#endif
     HMENU help = CreatePopupMenu();
+    AppendMenuW(help, MF_STRING, IDM_DATA_CACHES, L"&Data and caches...");
+    AppendMenuW(help, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(help, MF_STRING, IDM_ABOUT, L"&About cordinal");
 
     // The titles are shared with the Linux port's menu bar (ui_spec.h).
@@ -297,6 +328,7 @@ std::vector<ACCEL> BuiltInAccelerators() {
     return {
         {FCONTROL | FSHIFT | FVIRTKEY, 'R', IDM_OPEN_RADIO},
         {FCONTROL | FSHIFT | FVIRTKEY, 'B', IDM_OPEN_ONLINE},
+        {FCONTROL | FSHIFT | FVIRTKEY, 'S', IDM_OPEN_SHELF},
         {FCONTROL | FSHIFT | FVIRTKEY, 'T', IDM_REOPEN_PL},
         {FCONTROL | FSHIFT | FVIRTKEY, 'D', IDM_DUPLICATE_PL},
         {FCONTROL | FSHIFT | FVIRTKEY, VK_PRIOR, IDM_MOVE_PL_LEFT},
@@ -380,6 +412,7 @@ void UpdateMainMenu(HMENU m) {
         {IDM_EQUALIZER, g.eq.enabled || g.eq.crossfeed}, {IDM_ALWAYS_ON_TOP, g.alwaysOnTop},
         {IDM_GROUP_ALBUMS, g.groupAlbums}, {IDM_LYRICS, LyricsPanelShown()},
         {IDM_QUEUE_SHOW, QueueShown()}, {IDM_LIGHTWEIGHT, g.lightweight},
+        {IDM_OPEN_SHELF, ShelfActive()},
         {IDM_FAVORITE, allFavorite},
     };
     for (const auto& item : checks) CheckMenuItem(m, item.id, MF_BYCOMMAND | (item.checked ? MF_CHECKED : MF_UNCHECKED));
@@ -391,6 +424,13 @@ void UpdateMainMenu(HMENU m) {
         CheckMenuItem(m, IDM_SPEED_BASE + i, MF_BYCOMMAND | (g.speed == kSpeeds[i] ? MF_CHECKED : MF_UNCHECKED));
     for (int i = 0; i < (int)std::size(kTempos); ++i)
         CheckMenuItem(m, IDM_TEMPO_BASE + i, MF_BYCOMMAND | (g.tempo == kTempos[i] ? MF_CHECKED : MF_UNCHECKED));
+    bool tuningMatched = false;
+    for (int i = 0; i < (int)std::size(kTunings); ++i) {
+        const bool match = std::fabs(g.tuningHz - kTunings[i]) < 0.05;
+        if (match) tuningMatched = true;
+        CheckMenuItem(m, IDM_TUNING_BASE + i, MF_BYCOMMAND | (match ? MF_CHECKED : MF_UNCHECKED));
+    }
+    CheckMenuItem(m, IDM_TUNING_CUSTOM, MF_BYCOMMAND | (!tuningMatched ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuRadioItem(m, IDM_REPEAT_BASE, IDM_REPEAT_BASE + (int)Repeat::Count - 1, IDM_REPEAT_BASE + (int)g.repeat, MF_BYCOMMAND);
     // Built-in and pack themes are two id ranges of one radio group.
     for (int t = 0; t < ThemeTotal(); ++t) {
@@ -422,7 +462,7 @@ void UpdateMainMenu(HMENU m) {
         {IDM_PLAYING_PL, g.playing != kNone},
         {IDM_PLAYING_SHOW_ALBUM, g.playing != kNone}, {IDM_PLAYING_SHOW_ARTIST, g.playing != kNone},
         {IDM_INBOX_ACCEPT_ALL, hasInbox},
-        {IDM_QUEUE_CLEAR, !g.queue.empty()}, {IDM_QUEUE_SAVE_PLAYLIST, !g.queue.empty()}, {IDM_SPOTS, g.resumeOn}, {IDM_PLAY_HISTORY, !PlayLog().empty()}, {IDM_SAVE_SEARCH_AUTO, !g.filter.empty() && !RadioActive() && !OnlineBrowseActive()}, {IDM_EDIT_AUTO, Active().kind == PlaylistKind::Auto},
+        {IDM_QUEUE_CLEAR, !g.queue.empty()}, {IDM_QUEUE_SAVE_PLAYLIST, !g.queue.empty()}, {IDM_SPOTS, g.resumeOn}, {IDM_PLAY_HISTORY, !PlayLog().empty()}, {IDM_SAVE_SEARCH_AUTO, !g.filter.empty() && !RadioActive() && !OnlineBrowseActive() && !ShelfActive()}, {IDM_EDIT_AUTO, Active().kind == PlaylistKind::Auto},
         {IDM_RENAME_PL, removable}, {IDM_REMOVE_PL, RadioActive() || OnlineBrowseActive() || removable},
         {IDM_REMOVE, selected && (editable || LibraryActive())}, {IDM_CROP, selected && editable},
         {IDM_CLEAR, populated}, {IDM_REMOVE_DUPES, populated}, {IDM_REMOVE_DEAD, populated},
@@ -485,6 +525,7 @@ void UpdateMainMenu(HMENU m) {
     ShowWhileRunning(m, IDM_RIP_CD, IDM_RIP_CANCEL, L"Cancel rip", RipBusy());
     EnableMenuItem(m, IDM_RIP_CD, MF_BYCOMMAND | (RipBusy() ? MF_GRAYED : MF_ENABLED));
     ShowWhileRunning(m, IDM_COPY_TO, IDM_COPY_CANCEL, L"Cancel copy", CopyBusy());
+    ShowWhileRunning(m, IDM_SEND_PHONE, IDM_SEND_PHONE_CANCEL, L"Cancel send to phone", SendToPhoneBusy());
     ShowWhileRunning(m, IDM_BACKUP, IDM_CANCEL_BACKUP, L"Cancel backup", BackupBusy());
     ShowWhileRunning(m, IDM_IMPORT_COLLECTION, IDM_COLLECTION_CANCEL, CollectionCancelText().c_str(), CollectionRunning());
     for (UINT id : {IDM_EXPORT_COLLECTION, IDM_IMPORT_COLLECTION})

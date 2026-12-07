@@ -73,6 +73,11 @@ struct EqPreset {
     const wchar_t* name;
     std::array<float, kEqBands> gains;
 };
+struct SavedEqPreset {
+    std::wstring name;
+    EqSettings eq;
+    bool operator==(const SavedEqPreset&) const = default;
+};
 const std::vector<EqPreset>& EqPresets();
 // The peaking-filter gains (at kEqFrequencies, kGraphicQ) that make the combined curve meet every
 // graphic slider at its band center, compensating for neighbouring bands' overlap.
@@ -93,6 +98,8 @@ public:
     double PeakGainDb() const;
     // The filters' response at `hz` in dB, without the preamp or crossfeed (for drawing the curve).
     double FilterDb(double hz) const;
+    // One filter's response at `hz` in dB (for highlighting the selected parametric filter).
+    double BandDb(int index, double hz) const;
 
 private:
     static constexpr double kFadeSeconds = 0.015;

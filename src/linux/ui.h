@@ -33,6 +33,7 @@ std::string CoverFileFor(TrackId id);
 void SetThumb(CoverImage* image);  // an album header's cover; takes ownership
 void RefreshTrackArt(TrackId id);  // a file's size or modification time changed
 void OnFoldersChosen(std::vector<std::wstring>* folders);  // takes ownership
+void OnRelocateFolderChosen(std::wstring* chosen);         // takes ownership
 void OnFileChosen(int purpose, std::wstring* path);        // WM_APP_FILE; takes ownership
 void OnPlaylistFile(WPARAM kind, LPARAM value);
 void TickPlaylistImport();

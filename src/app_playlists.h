@@ -116,6 +116,7 @@ void UpdateInboxTab();
 void AcceptInbox(const std::vector<TrackId>& ids);
 void RemoveMissingTracks();
 void ShowLibraryFolders();
+void ShowRelocateFolder();
 // The question queued when a startup scan finds a Steam game uninstalled (WM_APP_UNINSTALLED_GAMES).
 void AskRemoveUninstalledGames();
 std::wstring MusicFolder();
@@ -148,6 +149,7 @@ int RowOfViewPos(int pos);
 int HeaderGroupOfRow(int row);
 int HeaderRows();
 int GroupOfRow(int row);
+const TrackGroup* GroupOfViewPos(int pos);
 const ArtImage* GroupCover(const TrackGroup& gr, int size);
 TrackId RowTrack(int row);
 bool GroupHidesCell(int pos, int column, TrackId id);

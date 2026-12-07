@@ -255,8 +255,8 @@ const Ops kWebFetchOps{
 };
 
 const Ops* const kOps[] = {
-    nullptr, &kEqOps, &kHeadphonesOps, &kTagsOps, &kPrefsOps, &kRulesOps, &kOrganizeOps, &kCopyOps, &kListenBrainzOps,
-    &kFormatOps, &kDeviceOps, &kPointsOps, &kReviewOps, &kPaletteOps, &kLayoutOps, &kPacksOps, &kHelpersOps, &kGamesOps,
+    nullptr, &kEqOps, &kHeadphonesOps, &kTagsOps, &kPrefsOps, &kRulesOps, &kOrganizeOps, &kCopyOps, &kSendOps, &kListenBrainzOps,
+    &kFormatOps, &kDeviceOps, &kPointsOps, &kReviewOps, &kPaletteOps, &kLayoutOps, &kPacksOps, &kHelpersOps, &kGamesOps, &kPongOps,
     &kEditionsOps, &kCoversOps, &kArtistOps, &kExportOps, &kAlbumOps, &kKeysOps, &kComebackOps, &kAlbumTagOps, &kDuplicatesOps, &kLintOps, &kConvertOps, &kRipOps, &kWebFetchOps,
     &kRadarOps,
 };
@@ -461,6 +461,10 @@ void PanelWheel(float x, float y, float dy) {
 
 void PanelKey(const SDL_KeyboardEvent& e) {
     if (const Ops* ops = OpenOps(); ops && ops->key) ops->key(e);
+}
+
+void PanelKeyUp(const SDL_KeyboardEvent& e) {
+    if (const Ops* ops = OpenOps(); ops && ops->keyUp) ops->keyUp(e);
 }
 
 void PanelText(const char* text) {

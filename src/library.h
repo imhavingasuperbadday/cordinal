@@ -362,6 +362,20 @@ inline bool SameAlbum(const Track& a, const Track& b) {
     if (a.albumArtist || b.albumArtist) return a.albumArtist == b.albumArtist;
     return a.dir == b.dir;
 }
+// Canonical track order within an album: unset disc (0) joins disc 1 so mixed tags never split
+// disc 1 apart, and unnumbered tracks (0) sort after numbered ones instead of before track 1.
+inline uint32_t AlbumTrackOrderKey(const Track& t) {
+    const uint32_t disc = t.disc ? (uint32_t)t.disc : 1u;
+    const uint32_t track = t.trackNo ? (uint32_t)t.trackNo : 0xFFFFu;
+    return (disc << 16) | track;
+}
+// Effective disc number of a track when counting discs inside an album group.
+inline uint16_t EffectiveDisc(const Track& t) { return t.disc ? t.disc : (uint16_t)1; }
+// Formats a track's number for display: "01" normally, or "1.01" inside a multi-disc album so
+// disc 1 and disc 2 never show duplicate "01" rows.
+std::wstring FormatAlbumTrackNo(const Track& t, bool multiDisc, bool pad = true);
+// Counts distinct effective discs across a slice of tracks and reports whether they span multiple discs.
+void CountAlbumDiscs(const TrackId* ids, size_t count, uint16_t& discCount, bool& multiDisc);
 // Now Playing shows the whole of the playing track's album, but a list that playback started from (Top
 // rated, a search) holds only some of its tracks. This adds the rest of the album (SameAlbum with
 // `playing`: library or Inbox tracks whose files exist, in disc and track order) to `items`, right behind

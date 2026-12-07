@@ -330,7 +330,7 @@ bool LibraryActive() { return g.active == 0 && !g.playlists.empty() && g.playlis
 bool CanvasActive() { return g.libView && LibraryActive() && g.libMode != LibraryMode::Tracks && !FoobarMode() && !ApolloMode(); }
 
 void SetLibraryMode(LibraryMode mode) {
-    g.libMode = mode;
+    g.defaultLibraryMode = g.libMode = mode;
     for (HWND b : g.viewButtons) InvalidateRect(b, nullptr, FALSE);
     Layout();
     RebuildView();
@@ -339,7 +339,7 @@ void SetLibraryMode(LibraryMode mode) {
 }
 
 void ToggleBrowser() {
-    g.browserVisible = !g.browserVisible;
+    g.defaultBrowserVisible = g.browserVisible = !g.browserVisible;
     if (!g.browserVisible) ResetBrowser();
     Layout();
     InvalidateRect(g.viewButtons[kViewButtons - 1], nullptr, FALSE);

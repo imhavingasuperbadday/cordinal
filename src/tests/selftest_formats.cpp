@@ -621,6 +621,9 @@ std::string Midi() {
 }
 
 void TestZipArchives(const std::wstring& dir) {
+#ifdef CORDINAL_NO_COLLECTIONS
+    (void)dir;
+#else
     testlog::Batch batch;
     batch.Next(L"a ZIP lists its music and nothing else, its stored and deflated members decode exactly, and "
                L"members keep their tags and archive identity");
@@ -669,6 +672,7 @@ void TestZipArchives(const std::wstring& dir) {
     const bool listed = std::any_of(scanned.begin(), scanned.end(), [&](const ScanFile& f) { return f.path == tone; }) &&
                         std::any_of(scanned.begin(), scanned.end(), [&](const ScanFile& f) { return f.path == stored + L"\\chip.sid|2"; });
     Check(listed, L"the library scanner finds the songs inside a ZIP in a library folder");
+#endif
 }
 
 void TestDsd(const std::wstring& dir) {
@@ -710,7 +714,7 @@ void TestDsd(const std::wstring& dir) {
     const auto named = [](unsigned hz, const wchar_t* want) { return std::wstring_view(DsdRateName(hz)) == want; };
     bool words = true, bytes = true;
     for (unsigned w = 0; w < 65536; ++w) words = words && DopWord(DopPayload((uint16_t)w)) == w;
-    for (unsigned b = 0; b < 256; ++b) bytes = bytes && DsdByte(DsdBytePayload((uint8_t)b)) == b;
+    for (unsigned byteVal = 0; byteVal < 256; ++byteVal) bytes = bytes && DsdByte(DsdBytePayload((uint8_t)byteVal)) == byteVal;
     Check(words && bytes && DopWord(std::nanf("")) == 0x6969 && DopWord(1.0f) == 0x6969 && DopWord(-0.5f) == 0x6969 &&
               DsdByte(-0.1f) == kDsdIdle && DsdByte(1.5f) == kDsdIdle && DsdByte(std::nanf("")) == kDsdIdle,
           L"every DoP word and ASIO byte round trips through its payload float, and junk maps to the idle pattern");

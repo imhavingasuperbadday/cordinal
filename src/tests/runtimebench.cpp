@@ -279,12 +279,14 @@ int RunRuntimeBenchmark(const std::vector<std::wstring>& args) {
         SetThreadDesktop(original); CloseDesktop(desktop);
         return ok?0:1;
     }
+#ifndef CORDINAL_NO_WEB
     if (args.size()>3 && args[3]==L"web") {
         ok = MeasureWebRuntime(log) && ok;
         DestroyWindow(window);
         fwprintf(log,L"result=%ls\n",ok?L"PASS":L"FAIL");
         fclose(log); CoUninitialize(); return ok?0:1;
     }
+#endif
     if (switching) {
         app::g.engine.SetVolume(0);
         auto pump = [](DWORD ms) {

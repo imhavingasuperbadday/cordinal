@@ -877,15 +877,15 @@ namespace {
 
 std::vector<TrackId> g_coverFileFor;  // the selection Choose image file... was asked for
 
-// Gives every album of `ids`, whole, the image. A cover belongs to the album, so one selected track
-// is enough; an album spread over disc folders gets it in each.
+// Gives every tagged album of `ids`, whole, the image; tracks without an album tag stay on their
+// own so loose singles in one folder don't overwrite each other's covers.
 void UseImageFor(const std::vector<TrackId>& ids, std::string image) {
     int w = 0, h = 0;
     if (online::InspectImage(image, w, h) == online::ImageType::None) {
         ShowMessage(L"Covers have to be complete JPEG or PNG images of at most 20 MB.");
         return;
     }
-    auto albums = coverfetch::AlbumsOf(AlbumTracksOf(ids));
+    auto albums = coverfetch::AlbumsOf(coverfetch::CoverTracksOf(ids));
     if (albums.empty()) {
         ShowMessage(L"Select an album or one of its tracks first.");
         return;
@@ -984,7 +984,7 @@ void PasteCover(const std::vector<TrackId>& ids) {
         return;
     }
     if (text.starts_with("https://") || text.starts_with("http://")) {
-        OpenPicker(AlbumTracksOf(ids), {}, false);
+        OpenPicker(coverfetch::CoverTracksOf(ids), {}, false);
         if (pk.open) PasteImage();
         return;
     }

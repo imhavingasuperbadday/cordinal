@@ -64,6 +64,7 @@ void Dispatch(const Message& m) {
         case WM_APP_CHAPTERS_ONLINE: OnOnlineChaptersMessage(m.lp); break;
         case WM_APP_ORGANIZE: OnOrganizeDone(); break;
         case WM_APP_COPY: OnCopyMessage(m.wp, m.lp); break;
+        case WM_APP_SEND: OnSendToPhoneMessage(m.wp, m.lp); break;
         case WM_APP_COLLECTION: OnCollectionMessage(m.wp, m.lp); break;
         case WM_APP_SPEAKERS: OnSpeakersFound(m.lp); break;
         case WM_APP_IPOD: OnIpodMessage(m.wp, m.lp); break;
@@ -89,6 +90,7 @@ void Dispatch(const Message& m) {
         case WM_APP_GAME: OnGameResult(m.lp); break;
         case WM_APP_FILE: OnFileChosen((int)m.wp, reinterpret_cast<std::wstring*>(m.lp)); break;
         case WM_APP + 32: OnMigration(m.wp,m.lp); break;
+        case WM_APP + 95: OnRelocateFolderChosen(reinterpret_cast<std::wstring*>(m.lp)); break;
         default: break;
     }
 }
@@ -232,41 +234,49 @@ int Run(int argc, char** argv) {
     bool checkLayout = argc == 2 && !strcmp(argv[1], "--check-layout");
     if (argc == 3 && !strcmp(argv[1], "--capture-ui")) captureDir = argv[2];
     bool parity = checkLayout || !captureDir.empty();
-    std::vector<std::string> forward;
-    bool command = !parity && argc == 2 && argv[1][0] == '-' && argv[1][1] == '-';
+    bool safeMode = false;
+    std::vector<std::string> rawArgs;
     for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
+        if (!strcmp(argv[i], "--safe") || !strcmp(argv[i], "--safe-mode")) safeMode = true;
+        else rawArgs.push_back(argv[i]);
+    }
+    std::vector<std::string> forward;
+    bool command = !parity && !safeMode && rawArgs.size() == 1 && rawArgs[0].size() >= 2 && rawArgs[0][0] == '-' &&
+                   rawArgs[0][1] == '-';
+    for (const auto& arg : rawArgs) {
+        std::string a = arg;
         if (!command && a[0] != '/') {
-            char* full = realpath(argv[i], nullptr);
+            char* full = realpath(arg.c_str(), nullptr);
             if (full) a = full;
             free(full);
         }
         forward.push_back(a);
     }
-    if (!parity && ForwardToRunning(forward)) return 0;
+    if (!parity && !safeMode && ForwardToRunning(forward)) return 0;
     if (command) {
         fprintf(stderr, "cordinal isn't running\n");
         return 1;
     }
     std::vector<std::wstring> paths;
-    for (int i = 1; i < argc && !parity; ++i) {
+    for (size_t i = 0; i < rawArgs.size() && !parity; ++i) {
         std::wstring full(4096, L'\0');
-        DWORD n = GetFullPathNameW(compat::Widen(argv[i]).c_str(), (DWORD)full.size(), full.data(), nullptr);
+        DWORD n = GetFullPathNameW(compat::Widen(rawArgs[i].c_str()).c_str(), (DWORD)full.size(), full.data(), nullptr);
         full.resize(n < full.size() ? n : 0);
         if (!full.empty()) paths.push_back(full);
     }
 
     SplitCodeMappings();
-    SDL_SetAppMetadata("cordinal", "0.1.21", "cordinal");
+    SDL_SetAppMetadata("cordinal", "0.1.22", "cordinal");
     SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_PREFER_LIBDECOR, "1");
     if (parity) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         fprintf(stderr, "cordinal: %s\n", SDL_GetError());
         return 1;
     }
+    g.safeMode = safeMode;
     InitPaths();
     InitRadio();
-    LoadSettings();
+    if (!g.safeMode) LoadSettings();
     StartTagWorker();
     LoadLibraryFile();
     customcover::Start(g.dataDir);  // before any cover is decoded
@@ -347,6 +357,7 @@ int Run(int argc, char** argv) {
     // The remembered playback rates (LoadSettings) apply before the first track plays.
     g.engine.SetSpeed(s.speed);
     g.engine.SetTempo(s.tempo);
+    g.engine.SetPitch(s.tuningHz / 440.0);
     if (s.exclusive) g.engine.SetExclusive(true);
     if (s.upmix) g.engine.SetUpmix(true);
     g.engine.SetOutputDevice(s.outputDevice);
@@ -369,16 +380,21 @@ int Run(int argc, char** argv) {
     if (!parity) InitializePresentation();
     if (g.settings.alwaysOnTop) SDL_SetWindowAlwaysOnTop(g.window, true);
     SetActiveTab(g.active);
-    LoadPacks();
-    LoadHelpers();
+    if (!g.safeMode) {
+        LoadPacks();
+        LoadHelpers();
+    }
     ResetPreferenceSuggestions();
-    InitWeb();
+    if (!g.safeMode) InitWeb();
     InitScrobble();
     if (!paths.empty()) ExpandPaths(paths, Opening::Play);
-    else if (!parity) ReopenLastTrack();  // the last session's song, paused or playing, as Preferences asks
+    else if (!parity && !g.safeMode) ReopenLastTrack();  // the last session's song, paused or playing, as Preferences asks
     // Coming back: offer songs left partway and ones gone quiet, unless all there is is the song just reopened.
-    if (paths.empty() && !parity && HasComebacks()) OpenComebacks(false);
-    if (s.folders.empty() && paths.empty()) ShowMessage(L"Add your music: Library \x25B8 Library folders...");
+    if (paths.empty() && !parity && !g.safeMode && HasComebacks()) OpenComebacks(false);
+    if (g.safeMode)
+        ShowMessage(L"Safe mode: packs, helpers, custom theme, saved settings, and auto-resume are off for this session.");
+    else if (s.folders.empty() && paths.empty())
+        ShowMessage(L"Add your music: Library \x25B8 Library folders...");
     // Diagnostics leave the user's profile untouched.
     if (checkLayout) {
         int off = CheckLayout();
@@ -480,6 +496,7 @@ int Run(int argc, char** argv) {
     StopRipper();
     StopOrganizer();
     StopCopier();
+    StopSendToPhone();
     StopCollection();
     StopIpod();
     StopArtistInfo();

@@ -64,6 +64,7 @@ bool DrawMainItem(LPARAM lp) {
     auto* di = reinterpret_cast<DRAWITEMSTRUCT*>(lp);
     if (di->hwndItem == RadioTab()) { DrawRadioTab(di); return TRUE; }
     if (di->hwndItem == OnlineBrowseTab()) { DrawOnlineBrowseTab(di); return TRUE; }
+    if (di->hwndItem == ShelfTab()) { DrawShelfTab(di); return TRUE; }
     if (di->CtlType == ODT_BUTTON && di->CtlID >= IDC_VIEW0 && di->CtlID < IDC_VIEW0 + kViewButtons) {
         DrawViewButton(di);
         return TRUE;
@@ -172,6 +173,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!wp) {
                 ReleaseGroupArt();
                 OnlineBrowseUnloadVisuals();
+                ShelfUnloadVisuals();
             } else {
                 // Showing again after the tick stopped rebuilding a hidden window: catch up first,
                 // so the first frame the user sees is already the new view.
@@ -290,7 +292,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_HSCROLL: MainScroll(wp, lp); return 0;
         case WM_TIMER:
             if (wp == kWebTimer) { WebTick(); return 0; }
-            if (HelperTimer(wp) || ArtFadeTimer(wp) || FeelTimer(wp)) return 0;
+            if (HelperTimer(wp) || ArtFadeTimer(wp) || FeelTimer(wp) || CoverDiscTimer(wp)) return 0;
             if (wp == kSearchTimer) { FlushSearch(); return 0; }
             if (wp == kOnlineSearchTimer) { OnlineSearchTimer(); return 0; }
             if (wp == kUiTimer) MainTick();
@@ -301,6 +303,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ENGINE:
             OnEngineEvent((EngineEvent)wp, (unsigned long long)lp);
             return 0;
+        case WM_POWERBROADCAST:
+            if (wp == PBT_APMSUSPEND) {
+                g.engine.OnPowerEvent(true);
+            } else if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+                g.engine.OnPowerEvent(false);
+                if ((g.playing != kNone || RadioPlaying()) && !g.engine.Paused())
+                    ShowMessage(L"Resumed audio output after sleep.");
+            }
+            return TRUE;
         case WM_APP_STARTUP: FinishStartup(hwnd); return 0;
         case WM_APP_KEYS: NumpadKeyPressed((int)wp, lp != 0); return 0;
         case WM_APP_BACKUP: OnBackupMessage(lp); return 0;
@@ -345,6 +356,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_COPY:
             OnCopyMessage(wp, lp);
             return 0;
+        case WM_APP_SEND:
+            OnSendToPhoneMessage(wp, lp);
+            return 0;
+        case WM_APP_SHELF_ART:
+            OnShelfArtMessage();
+            return 0;
         case WM_APP_IPOD:
             OnIpodMessage(wp, lp);
             return 0;
@@ -377,12 +394,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
                     return TRUE;
                 }
+                if (CoverDiscSetCursor(pt)) return TRUE;
                 if (LayoutSetCursor(pt)) return TRUE;
             }
             break;
         case WM_LBUTTONDOWN: {
             if (LayoutMouse(msg, lp)) return 0;  // the player's handle and top bars (app_custom.cpp)
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (CoverDiscMouse(msg, pt)) return 0;
             if (PtInRect(&g.artRect, pt)) {
                 if (!Resume()) RevealPlayingTrack();
                 return 0;
@@ -408,6 +427,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_MOUSEMOVE:
             if (LayoutMouse(msg, lp)) return 0;
+            if (CoverDiscMouse(msg, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) return 0;
             if (g.sideSplitting) {
                 const int startX = (int)(INT_PTR)GetPropW(hwnd, L"CordinalSideSplitX");
                 const int startW = (int)(INT_PTR)GetPropW(hwnd, L"CordinalSideSplitW");
@@ -430,6 +450,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONUP:
         case WM_CAPTURECHANGED:
             if (LayoutMouse(msg, lp)) return 0;
+            if (CoverDiscMouse(msg, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) return 0;
             if (g.sideSplitting) {
                 g.sideSplitting = false;
                 RemovePropW(hwnd, L"CordinalSideSplitX");
@@ -440,6 +461,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (g.splitting) {
                 g.splitting = false;
+                g.defaultBrowserHeight = g.browserHeight;
                 SaveBrowserSettings();
                 if (msg == WM_LBUTTONUP) ReleaseCapture();
             }
@@ -462,6 +484,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // One picture dropped on its own is a cover for the album it lands on, not music to add.
             POINT at{};
             DragQueryPoint(drop, &at);
+            if (ShelfActive() && ShelfDropFiles(drop, at)) {
+                DragFinish(drop);
+                return 0;
+            }
             DragFinish(drop);
             if (paths.size() == 1 && IsCoverImageFile(paths[0])) {
                 DropCover(paths[0], at);

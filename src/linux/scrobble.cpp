@@ -91,6 +91,7 @@ void DiscordTick() {
         now.position = g.engine.Position();
         now.duration = g.engine.Duration() > 0 ? g.engine.Duration() : t.Duration();
         now.rate = g.settings.speed * g.settings.tempo;
+        if (g.chapterTrack == g.playing) discord::SetChapter(now, g.chapters);
     }
     discord::Update(now);
 }

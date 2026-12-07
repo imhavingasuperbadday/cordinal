@@ -415,7 +415,7 @@ void AppendPackThemes(HMENU themes) {
 
 bool PackCommand(int id) {
     if (id >= IDM_PACK_THEME_BASE && id < IDM_PACK_THEME_BASE + (int)s.themeKeys.size()) {
-        g.themeMode = (ThemeMode)((int)ThemeMode::Count + id - IDM_PACK_THEME_BASE);
+        g.defaultTheme = g.themeMode = (ThemeMode)((int)ThemeMode::Count + id - IDM_PACK_THEME_BASE);
         ApplyTheme();
         SavePreferences();
         // A theme that breaks the contrast rules still loads; the user hears which pair fails.

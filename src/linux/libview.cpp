@@ -148,7 +148,7 @@ void BrowserShowValue(BrowseField field, StringPool::Handle value) {
 }
 
 void ToggleBrowser() {
-    g.settings.browserVisible = !g.settings.browserVisible;
+    g.settings.defaultBrowserVisible = g.settings.browserVisible = !g.settings.browserVisible;
     if (!g.settings.browserVisible)  // a hidden browser filters nothing
         for (Pane& pane : g_panes) pane.selected.clear();
     SaveSettings();

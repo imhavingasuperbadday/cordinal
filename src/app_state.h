@@ -74,9 +74,11 @@ constexpr UINT WM_APP_COPY = WM_APP + 11;     // wParam 1: lParam is a CopyResul
 constexpr UINT WM_APP_RIP = WM_APP + 12;      // wParam 1: lParam is a cdrip::Result; else lParam = track << 8 | percent
 // How long conversions stay undoable (Preferences > Conversion), in days, in the order offered.
 constexpr unsigned kConvertMemoryDays[] = {1, 3, 7, 49};
-// Playback speed (pitch follows), tempo (pitch stays) and reverb amount, in menu order.
+// Playback speed (pitch follows), tempo (pitch stays), concert tuning (A4 Hz) and reverb amount, in menu order.
 constexpr double kSpeeds[] = {0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 2.0};
 constexpr double kTempos[] = {0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0};
+constexpr double kTunings[] = {415.0, 432.0, 440.0, 442.0, 444.0, 452.0};
+constexpr double kTuningDefault = 440.0, kTuningMin = 220.0, kTuningMax = 880.0;
 constexpr float kReverbMixes[] = {0.25f, 0.4f, 0.55f, 0.75f};
 constexpr UINT WM_APP_SMTC = WM_APP + 60;          // wParam = smtc::Button
 constexpr UINT WM_APP_LISTENBRAINZ = WM_APP + 61;  // see listenbrainz.h
@@ -99,6 +101,8 @@ constexpr UINT WM_APP_ONLINE_RESOLVE = WM_APP + 77; // lParam owns a resolved on
 constexpr UINT WM_APP_ARTIST_PLAY = WM_APP + 78;    // lParam owns a resolved album track (app_artistinfo.cpp)
 constexpr UINT WM_APP_UNINSTALLED_GAMES = WM_APP + 79;  // ask about uninstalled Steam games' folders (app_library.cpp)
 constexpr UINT WM_APP_CHAPTERS_ONLINE = WM_APP + 80;    // lParam owns a YouTube chapter lookup's result (app_chapters_online.cpp)
+constexpr UINT WM_APP_SEND = WM_APP + 81;               // Send to phone updates & completion (app_send.cpp)
+constexpr UINT WM_APP_SHELF_ART = WM_APP + 82;          // Shelf studio cover thumbnails ready (app_shelf.cpp)
 constexpr UINT_PTR kSearchTimer = 3;
 constexpr UINT_PTR kOnlineSearchTimer = 7;
 constexpr UINT_PTR kUiTimer = 1;
@@ -114,6 +118,8 @@ inline constexpr wchar_t kEqClass[] = L"CordinalEqualizer";
 inline constexpr wchar_t kHeadphonesClass[] = L"CordinalHeadphones";
 inline constexpr wchar_t kEqGraphClass[] = L"CordinalEqGraph";
 inline constexpr wchar_t kFoldersClass[] = L"CordinalLibraryFolders";
+inline constexpr wchar_t kRelocateClass[] = L"CordinalRelocateFolder";
+inline constexpr wchar_t kDataCachesClass[] = L"CordinalDataCaches";
 inline constexpr wchar_t kAutoClass[] = L"CordinalAutoPlaylist";
 inline constexpr wchar_t kAppName[] = L"cordinal";
 
@@ -133,11 +139,14 @@ enum : int {
     IDC_EQ_HW_CURVE,
     IDC_EQ_RG_HEADROOM, IDC_EQ_RG_HEADROOM_LABEL,
     IDC_EQ_GRAPH, IDC_EQ_AUTO_PREAMP,
+    IDC_EQ_P_FILTER, IDC_EQ_P_ADD, IDC_EQ_P_DEL, IDC_EQ_P_ON, IDC_EQ_P_TYPE,
+    IDC_EQ_P_FREQ, IDC_EQ_P_FREQ_EDIT, IDC_EQ_P_GAIN, IDC_EQ_P_GAIN_EDIT, IDC_EQ_P_Q, IDC_EQ_P_Q_EDIT,
+    IDC_EQ_SAVE_PRESET,
     IDC_SHUFFLE = 2900, IDC_REPEAT, IDC_RESUME,
     IDC_ELAPSED = 2910, IDC_LYRICS,
     IDC_FB_TREE = 2920, IDC_FB_VIEW, IDC_FB_FILTER, IDC_FB_PROPS,  // the foobar2000 theme's Album List panel
     IDC_FOLDERS_MUSIC,
-    IDC_RADIO_TAB = 2930, IDC_SAVE_SEARCH, IDC_ONLINE_TAB,
+    IDC_RADIO_TAB = 2930, IDC_SAVE_SEARCH, IDC_ONLINE_TAB, IDC_SHELF_TAB,
 };
 
 // Menu/command ids. The trailing ranges (IDM_*_BASE) reserve contiguous blocks so
@@ -263,6 +272,16 @@ enum : int {
     IDM_INLINE_EDIT,
     IDM_COLUMNS_HIDE_EMPTY,
     IDM_FIND_CHAPTERS,  // Playback > Jump to chapter > Find chapters on YouTube (app_chapters_online.cpp)
+    IDM_GAME_CIRCLE_PONG,  // View > Games and stats > Circle Pong (app_pong.cpp)
+    // Send to phone: Quick Drop QR + native LocalSend (app_send.cpp).
+    IDM_SEND_PHONE = 4540, IDM_SEND_PHONE_PL, IDM_SEND_PHONE_CANCEL,
+    IDM_RELOCATE_FOLDER = 4545,  // Library > Relocate missing folder... (app_library.cpp)
+    IDM_DATA_CACHES = 4546,      // Help > Data & caches... / Preferences > Startup (app_platform.cpp)
+    // Shelf (3D bookshelf, crate, disc tray; app_shelf.cpp).
+    IDM_OPEN_SHELF = 4550, IDM_SHELF_TO_TRAY, IDM_SHELF_SHOW, IDM_SHELF_NEW, IDM_SHELF_CLEAR,
+    IDM_SHELF_ASSIGN_BASE = 4560,  // + custom shelf index (up to 64 custom shelves in context menu)
+    IDM_TUNING_BASE = 4630,        // + kTunings index
+    IDM_TUNING_CUSTOM = 4645,
 };
 constexpr int kMaxPacks = 64, kMaxPackThemes = 64, kMaxPackAutoPlaylists = 64, kMaxPackColumnSets = 30;
 constexpr int kMaxHelpers = 32, kMaxHelperVisualizers = 16, kMaxHelperTools = 40;
@@ -354,6 +373,8 @@ struct TrackGroup {
     StringPool::Handle album, artist, date;  // artist: the album artist, or the one artist of all its tracks, or 0
     double seconds;
     uint64_t collapseKey = 0;
+    uint16_t discCount = 1;
+    bool multiDisc = false;
     bool collapsed = false;
 };
 
@@ -399,6 +420,7 @@ struct App {
     HWND hwnd = nullptr, list = nullptr, header = nullptr, tabs = nullptr, seek = nullptr, volume = nullptr,
          status = nullptr, search = nullptr, saveSearch = nullptr, npTitle = nullptr, npSub = nullptr, time = nullptr,
          speaker = nullptr, tips = nullptr, rename = nullptr, eqWnd = nullptr, headphonesWnd = nullptr, foldersWnd = nullptr,
+         relocateWnd = nullptr, dataCachesWnd = nullptr,
          elapsed = nullptr;  // left of the seek bar; `time` on its right shows the time left or the length
     bool timeRemaining = true;  // click the time right of the seek bar to switch
     bool waveform = true;      // off uses a regular seek bar, overriding live waveform and fountain settings
@@ -421,6 +443,7 @@ struct App {
     bool seekGlow = true;       // the seek bar's colours glow softly past its edges, every style and source alike
     bool pauseFade = true;      // the waveform fades to its paused colour and back instead of switching at once
     int coverFade = 0;          // the cover's change to the next one: coverfade::Style, off by default (cover_fade.h)
+    bool coverDisc = true;      // show the player's album cover printed onto a spinning optical disc (drag to DJ-scratch)
     bool resumeOn = true;       // remember the stopped / last-playing track's position across restarts
     bool resumeInSong = false;  // reopen with that track loaded, paused where it stopped
     bool resumePlay = false;    // start a reopened track at once instead of waiting paused
@@ -591,6 +614,7 @@ struct App {
 
     EqSettings eq;
     EqSettings globalEq;  // unassigned outputs use this curve; remembered device curves stay separate
+    std::vector<SavedEqPreset> customEqPresets;
     std::wstring eqOutputId;
     bool rememberOutputEq = false;
     HeadsetController headsets;
@@ -601,6 +625,7 @@ struct App {
     bool musicBrainzLookup = false;  // optional background album-edition lookup (MusicBrainz)
     bool steamSoundEffects = false;  // Add Steam soundtracks also takes games' sound-effect folders
     bool askRemoveUninstalledGames = true;  // offer to remove an uninstalled Steam game's library folder
+    bool pongCollision = false;             // Circle Pong: paddles collide and push each other along the circle
     float rgPreamp = 0, rgPreampNoInfo = 0;
     float rgHeadphoneHeadroom = 0;  // explicit per-output reserve for EQ performed inside a headset
     float rgKeep = 0.4f;  // the share of a loud album's cut that is skipped, so loud songs stay louder
@@ -608,7 +633,7 @@ struct App {
     // Effects after the EQ. Speed and tempo are kept in [Player] as they change; the rest are saved.
     ReverbSettings reverb;
     BitcrushSettings bitcrush;
-    double speed = 1, tempo = 1;
+    double speed = 1, tempo = 1, tuningHz = kTuningDefault;
     bool loudnessComp = false, nightMode = false;
 
     ArtImage art;
@@ -642,6 +667,7 @@ struct App {
     bool statsDirty = true, dirty = false;
     int ticksSinceSave = 0;
     std::wstring dataDir, iniPath, libraryPath;
+    bool safeMode = false;  // started with --safe / --safe-mode or Shift held
 
     std::thread tagWorker;
     std::mutex tagMx;

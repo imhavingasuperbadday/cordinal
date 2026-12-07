@@ -146,7 +146,7 @@ void BuildGroups() {
             auto& slot = editions[it->second];
             auto found = std::find_if(slot.visible.begin(), slot.visible.end(),
                                       [&](const auto& item) { return item.first == edition->id; });
-            if (found == slot.visible.end()) slot.visible.push_back({edition->id, {}});
+            if (found == slot.visible.end()) slot.visible.push_back({edition->id, {id}});
             else found->second.push_back(id);
             continue;
         }
@@ -223,13 +223,28 @@ void BuildGroups() {
         v.albums.erase(v.albums.begin() + (ptrdiff_t)*it);
         lists.erase(lists.begin() + (ptrdiff_t)*it);
     }
-    // Compute aggregate album stats (added, plays, average rating, codec) for sorting and richer headers.
+    // Keep every album's tracks unique and in ascending disc/track/file order, and compute
+    // aggregate album stats (added, plays, average rating, codec, disc count) for sorting and headers.
     for (size_t i = 0; i < v.albums.size(); ++i) {
         Album& a = v.albums[i];
+        auto& list = lists[i];
+        if (!a.group && list.size() > 1) {
+            SortRecords(list.begin(), list.end(), [](TrackId x, TrackId y) {
+                const uint32_t kx = AlbumTrackOrderKey(g_lib[x]), ky = AlbumTrackOrderKey(g_lib[y]);
+                if (kx != ky) return kx < ky;
+                std::wstring fx = g_lib.Str(g_lib[x].file), fy = g_lib.Str(g_lib[y].file);
+                if (fx.empty() != fy.empty()) return fy.empty();
+                int c = StrCmpLogicalW(fx.c_str(), fy.c_str());
+                return c != 0 ? c < 0 : x < y;
+            });
+            list.erase(std::unique(list.begin(), list.end()), list.end());
+        }
         a.maxAdded = a.totalPlays = a.ratingSum = a.ratedCount = 0;
         a.codec = Codec::Unknown;
-        for (TrackId id : lists[i]) {
+        a.seconds = 0;
+        for (TrackId id : list) {
             const Track& tr = g_lib[id];
+            a.seconds += tr.Duration();
             if (tr.added > a.maxAdded) a.maxAdded = tr.added;
             a.totalPlays += tr.playCount;
             if (tr.rating > 0) {
@@ -238,6 +253,7 @@ void BuildGroups() {
             }
             if (a.codec == Codec::Unknown && tr.codec != Codec::Unknown) a.codec = tr.codec;
         }
+        CountAlbumDiscs(list.data(), list.size(), a.discCount, a.multiDisc);
     }
     if (g.albumSort != ui::AlbumSort::Artist && v.albums.size() > 1) {
         std::vector<size_t> order(v.albums.size());
@@ -496,11 +512,12 @@ void LibViewRebuild() {
     InvalidateRect(v.hwnd, nullptr, FALSE);
 }
 
-// A Preferences change or Ctrl+wheel: the live tile size for this session.
+// A Preferences change or Ctrl+wheel: update and save the album cover tile size.
 void LibViewSetCoverSize(int pixels) {
     const int size = std::clamp(pixels, 80, 300);
-    if (g.coverSize == size && v.tile == size) return;
-    g.coverSize = v.tile = size;
+    if (g.coverSize == size && v.tile == size && g.defaultCoverSize == size) return;
+    g.defaultCoverSize = g.coverSize = v.tile = size;
+    SaveBrowserSettings();
     if (!v.hwnd) return;
     DropBitmaps();
     LayoutItems();

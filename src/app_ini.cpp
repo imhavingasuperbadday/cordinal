@@ -1,35 +1,37 @@
-// settings.ini held in memory. The Win32 profile API opens, parses and, for a write, rewrites the whole
-// file on every call: about 7 ms a write on the maintainer's PC (November 2026), so saving the
-// preferences (some 150 keys) froze the window for a second, and every menu toggle paused. Reads and
-// writes now touch this copy; a write wakes a short-lived thread that saves the file once, atomically
-// (a temporary file replaces it), a moment later. IniFlush saves at once and waits.
+// settings.ini held in memory (backed by ini::Doc / ini::Patch in ini_doc.h). The Win32 profile API
+// opens, parses and, for a write, rewrites the whole file on every call: about 7 ms a write on the
+// maintainer's PC (November 2026), so saving the preferences (some 150 keys) froze the window for a
+// second, and every menu toggle paused. Reads and writes now touch this copy; a write wakes a
+// short-lived thread that saves the file once, atomically (a temporary file replaces it), a moment
+// later. IniFlush saves at once and waits.
+//
+// Merge-on-save: every edit is also recorded in a compacted Patch. If settings.ini changed on disk
+// since it was last read or written (a hand edit, another build such as Lite/Full, or another tool),
+// Save() re-reads the disk file and replays only this process's pending edits on top of it instead of
+// overwriting external changes from a stale snapshot.
 //
 // The copy follows g.iniPath: when the path changes, unsaved edits go to the old file and the new one is
-// read. IniRefresh rereads the file when something else changed it (LoadState and LoadPreferences call
-// it). Lookups follow the profile API: names ignore case, the first of duplicate sections or keys
-// wins, values are trimmed and lose one pair of enclosing quotes. The file is written as UTF-16.
+// read. IniRefresh rereads the file when something else changed it (merging any unsaved edits on top).
+// Lookups follow the profile API: names ignore case, the first of duplicate sections or keys wins,
+// values are trimmed and lose one pair of enclosing quotes. The file is written as UTF-16.
 #include "app.h"
 #include "backup.h"
+#include "ini_doc.h"
 
 namespace app {
 namespace {
-
-struct Section {
-    std::wstring name;                // empty for the lines above the first header
-    bool header = false;              // false only for those lines
-    std::vector<std::wstring> lines;  // everything below the header, as written
-};
 
 // Shared with the saving thread: `lock` guards everything but `writing`, which keeps saves in order
 // (taken before `lock`, never after).
 struct Store {
     SRWLOCK lock = SRWLOCK_INIT;
     CRITICAL_SECTION writing;
-    std::wstring path;  // the file `sections` came from
+    std::wstring path;  // the file `doc` came from
     bool loaded = false;
-    std::vector<Section> sections;
+    ini::Doc<wchar_t> doc;
+    ini::Patch<wchar_t> pending;    // compacted edits made since the last disk sync
     uint64_t edits = 0, saved = 0;  // edits made / edits on disk
-    uint64_t fingerprint = 0;  // the file as last read or written
+    uint64_t fingerprint = 0;       // the file as last read or written
     bool failed = false, reported = false, writer = false;
     Store() { InitializeCriticalSection(&writing); }
 } store;
@@ -41,34 +43,10 @@ struct Exclusive {
     ~Exclusive() { ReleaseSRWLockExclusive(&store.lock); }
 };
 
-bool SameName(std::wstring_view a, std::wstring_view b) {
-    return CompareStringOrdinal(a.data(), (int)a.size(), b.data(), (int)b.size(), TRUE) == CSTR_EQUAL;
-}
-
-std::wstring_view Trim(std::wstring_view s) {
-    while (!s.empty() && (s.front() == L' ' || s.front() == L'\t')) s.remove_prefix(1);
-    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t' || s.back() == L'\r')) s.remove_suffix(1);
-    return s;
-}
-
-// "key = value" -> key and value, trimmed. A line without '=' is a key with no value.
-bool SplitLine(std::wstring_view line, std::wstring_view& key, std::wstring_view& value) {
-    size_t eq = line.find(L'=');
-    key = Trim(line.substr(0, eq));
-    value = eq == std::wstring_view::npos ? std::wstring_view{} : Trim(line.substr(eq + 1));
-    return eq != std::wstring_view::npos;
-}
-
-// The file's contents as a number. A change of the same length within one tick of the file clock leaves
-// the write time alone, so IniRefresh compares the bytes; it runs only when the profile is loaded.
-uint64_t Fingerprint(const std::string& bytes) {
-    uint64_t hash = 14695981039346656037ull;
-    for (char c : bytes) hash = (hash ^ (uint8_t)c) * 1099511628211ull;
-    return hash ^ bytes.size();
-}
 std::string ReadAll(const std::wstring& path) {
     std::string bytes;
-    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) backup::ReadBytes(path, bytes);
+    if (!path.empty() && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+        backup::ReadBytes(path, bytes);
     return bytes;
 }
 
@@ -95,49 +73,22 @@ std::wstring Decode(const std::string& bytes) {
     return text;
 }
 
-// Called with the lock held.
-void Parse(const std::wstring& text) {
-    store.sections.assign(1, Section{});
-    size_t start = 0;
-    while (start < text.size()) {
-        size_t end = text.find(L'\n', start);
-        if (end == std::wstring::npos) end = text.size();
-        std::wstring_view line(text.data() + start, end - start);
-        if (!line.empty() && line.back() == L'\r') line.remove_suffix(1);
-        start = end + 1;
-        std::wstring_view trimmed = Trim(line);
-        if (!trimmed.empty() && trimmed.front() == L'[') {
-            trimmed.remove_prefix(1);
-            Section s;
-            s.name = Trim(trimmed.substr(0, trimmed.find(L']')));
-            s.header = true;
-            store.sections.push_back(std::move(s));
-        } else {
-            store.sections.back().lines.emplace_back(line);
-        }
-    }
-    if (store.sections.front().lines.empty()) store.sections.erase(store.sections.begin());
+std::string SerializeDoc(const ini::Doc<wchar_t>& doc) {
+    const std::wstring text = doc.Serialize(L"\r\n");
+    std::string bytes("\xFF\xFE", 2);
+    bytes.append((const char*)text.data(), text.size() * 2);
+    return bytes;
 }
 
 void Load(const std::wstring& path, const std::string& bytes) {
     Exclusive hold;
     store.path = path;
     store.loaded = true;
-    store.fingerprint = Fingerprint(bytes);
+    store.fingerprint = ini::Fingerprint(bytes);
     store.saved = store.edits;
+    store.pending.Clear();
     store.failed = store.reported = false;
-    Parse(Decode(bytes));
-}
-
-std::string Serialize() {
-    std::wstring text;
-    for (const Section& s : store.sections) {
-        if (s.header) text += L"[" + s.name + L"]\r\n";
-        for (const std::wstring& line : s.lines) text += line + L"\r\n";
-    }
-    std::string bytes("\xFF\xFE", 2);
-    bytes.append((const char*)text.data(), text.size() * 2);
-    return bytes;
+    store.doc.Parse(Decode(bytes));
 }
 
 bool WriteAtomically(const std::wstring& path, const std::string& bytes) {
@@ -158,29 +109,55 @@ bool WriteAtomically(const std::wstring& path, const std::string& bytes) {
 }
 
 // Writes the copy if it has unsaved edits. Safe from any thread; saves happen one at a time, in order.
+// When the file on disk changed since we last synced, re-reads it and replays only our pending patch
+// so external edits (hand edits, Full/Lite, or another tool) are never overwritten.
 bool Save() {
     EnterCriticalSection(&store.writing);
     std::wstring path;
-    std::string bytes;
-    uint64_t edits;
+    std::string fastBytes;
+    ini::Patch<wchar_t> patchSnapshot;
+    uint64_t edits = 0, baseFp = 0;
     {
         Exclusive hold;
-        if (store.path.empty()) store.saved = store.edits;  // no profile to save to (some self-tests)
+        if (store.path.empty()) {
+            store.saved = store.edits;  // no profile to save to (some self-tests)
+            store.pending.Clear();
+        }
         if (store.edits == store.saved) {
             LeaveCriticalSection(&store.writing);
             return true;
         }
         path = store.path;
-        bytes = Serialize();
+        baseFp = store.fingerprint;
         edits = store.edits;
+        patchSnapshot = store.pending;
+        fastBytes = SerializeDoc(store.doc);
     }
+
+    const std::string diskBytes = ReadAll(path);
+    const bool diskChanged = !diskBytes.empty() && ini::Fingerprint(diskBytes) != baseFp;
+    ini::Doc<wchar_t> mergedDoc;
+    std::string bytes;
+    if (diskChanged) {
+        mergedDoc.Parse(Decode(diskBytes));
+        patchSnapshot.Apply(mergedDoc);
+        bytes = SerializeDoc(mergedDoc);
+    } else {
+        bytes = std::move(fastBytes);
+    }
+
     const bool ok = WriteAtomically(path, bytes);
     {
         Exclusive hold;
         if (path == store.path) {
             if (ok) {
+                store.pending.DropUpTo(edits);
+                if (diskChanged) {
+                    store.doc = std::move(mergedDoc);
+                    store.pending.Apply(store.doc);  // keep any edits that arrived during disk I/O
+                }
                 store.saved = edits;
-                store.fingerprint = Fingerprint(bytes);
+                store.fingerprint = ini::Fingerprint(bytes);
             }
             store.failed = !ok;
         }
@@ -214,41 +191,15 @@ void Follow() {
 }
 
 // Called with the lock held, after an edit.
-void Edited() {
-    ++store.edits;
-    if (store.writer) return;
-    store.writer = true;
-    HANDLE thread = CreateThread(nullptr, 64 * 1024, SaveLater, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
-    if (thread) CloseHandle(thread);
-    else store.writer = false;  // saved by the next IniFlush
-}
-
-Section* FindSection(std::wstring_view name) {
-    for (Section& s : store.sections)
-        if (s.header && SameName(s.name, name)) return &s;
-    return nullptr;
-}
-
-std::wstring* FindLine(Section& s, std::wstring_view key) {
-    for (std::wstring& line : s.lines) {
-        std::wstring_view k, v;
-        SplitLine(line, k, v);
-        if (!k.empty() && SameName(k, key)) return &line;
+uint64_t Edited() {
+    const uint64_t seq = ++store.edits;
+    if (!store.writer) {
+        store.writer = true;
+        HANDLE thread = CreateThread(nullptr, 64 * 1024, SaveLater, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        if (thread) CloseHandle(thread);
+        else store.writer = false;  // saved by the next IniFlush
     }
-    return nullptr;
-}
-
-// The value as GetPrivateProfileString returns it, or false when the key is missing.
-bool Lookup(const wchar_t* section, const wchar_t* key, std::wstring& out) {
-    Section* s = FindSection(section);
-    std::wstring* line = s ? FindLine(*s, key) : nullptr;
-    if (!line) return false;
-    std::wstring_view k, v;
-    SplitLine(*line, k, v);
-    if (v.size() >= 2 && (v.front() == L'"' || v.front() == L'\'') && v.back() == v.front())
-        v = v.substr(1, v.size() - 2);
-    out = v;
-    return true;
+    return seq;
 }
 
 // The report is shown once until a save succeeds again, so one failing SaveState is one message.
@@ -267,12 +218,20 @@ bool ReportFailure() {
 
 }  // namespace
 
+bool IniHasKey(const wchar_t* section, const wchar_t* key) {
+    if (g.safeMode) return false;
+    Follow();
+    Exclusive hold;
+    return store.doc.HasKey(section, key);
+}
+
 std::wstring IniRead(const wchar_t* section, const wchar_t* key, const wchar_t* def) {
+    if (g.safeMode) return std::wstring(ini::detail::Trim(std::wstring_view(def ? def : L"")));
     Follow();
     std::wstring value;
     Exclusive hold;
-    if (Lookup(section, key, value)) return value;
-    return std::wstring(Trim(def ? def : L""));
+    if (store.doc.Lookup(section, key, value)) return value;
+    return std::wstring(ini::detail::Trim(std::wstring_view(def ? def : L"")));
 }
 
 // GetPrivateProfileInt: the default when the key is missing or empty, else the leading number as
@@ -299,98 +258,74 @@ int IniInt(const wchar_t* section, const wchar_t* key, int def) {
 }
 
 bool IniWrite(const wchar_t* section, const wchar_t* key, const std::wstring& value) {
+    if (g.safeMode) return true;
     Follow();
     {
         Exclusive hold;
-        Section* s = FindSection(section);
-        if (!s) {
-            store.sections.push_back(Section{section, true, {}});
-            s = &store.sections.back();
-        }
-        std::wstring line = std::wstring(key) + L"=" + value;
-        if (std::wstring* old = FindLine(*s, key)) {
-            if (*old == line) return !store.failed;
-            *old = std::move(line);
-        } else {
-            // After the section's last entry, so blank lines between sections stay between them.
-            size_t at = s->lines.size();
-            while (at && Trim(s->lines[at - 1]).empty()) --at;
-            s->lines.insert(s->lines.begin() + at, std::move(line));
-        }
-        Edited();
+        if (!store.doc.Set(section, key, value)) return !store.failed;
+        const uint64_t seq = Edited();
+        store.pending.RecordSet(section, key, value, seq);
     }
     return ReportFailure();
 }
 
 void IniDelete(const wchar_t* section, const wchar_t* key) {
+    if (g.safeMode) return;
     Follow();
     Exclusive hold;
-    for (size_t i = 0; i < store.sections.size(); ++i) {
-        Section& s = store.sections[i];
-        if (!s.header || !SameName(s.name, section)) continue;
-        if (!key) {
-            store.sections.erase(store.sections.begin() + i);
-            Edited();
-            return;
-        }
-        if (std::wstring* line = FindLine(s, key)) {
-            s.lines.erase(s.lines.begin() + (line - s.lines.data()));
-            Edited();
-        }
+    if (!key) {
+        if (!store.doc.DeleteSection(section)) return;
+        const uint64_t seq = Edited();
+        store.pending.RecordDeleteSection(section, seq);
         return;
     }
+    if (!store.doc.DeleteKey(section, key)) return;
+    const uint64_t seq = Edited();
+    store.pending.RecordDeleteKey(section, key, seq);
 }
 
 std::vector<std::pair<std::wstring, std::wstring>> IniEntries(const wchar_t* section) {
+    if (g.safeMode) return {};
     Follow();
-    std::vector<std::pair<std::wstring, std::wstring>> entries;
     Exclusive hold;
-    if (Section* s = FindSection(section))
-        for (const std::wstring& line : s->lines) {
-            std::wstring_view k, v;
-            if (SplitLine(line, k, v) && !k.empty()) entries.emplace_back(k, v);
-        }
-    return entries;
+    return store.doc.Entries(section);
 }
 
 void IniReplaceSection(const wchar_t* section, const std::vector<std::pair<std::wstring, std::wstring>>& entries) {
+    if (g.safeMode) return;
     if (entries.empty()) return IniDelete(section, nullptr);
     Follow();
     Exclusive hold;
-    Section* s = FindSection(section);
-    if (!s) {
-        store.sections.push_back(Section{section, true, {}});
-        s = &store.sections.back();
-    }
-    s->lines.clear();
-    for (const auto& [k, v] : entries) s->lines.push_back(k + L"=" + v);
-    Edited();
+    if (!store.doc.ReplaceSection(section, entries)) return;
+    const uint64_t seq = Edited();
+    store.pending.RecordReplaceSection(section, entries, seq);
 }
 
 std::vector<std::wstring> IniSectionNames() {
+    if (g.safeMode) return {};
     Follow();
-    std::vector<std::wstring> names;
     Exclusive hold;
-    for (const Section& s : store.sections)
-        if (s.header) names.push_back(s.name);
-    return names;
+    return store.doc.SectionNames();
 }
 
 bool IniFlush() {
+    if (g.safeMode) return true;
     Follow();
     const bool ok = Save();
     return ReportFailure() && ok;
 }
 
 void IniRefresh() {
+    if (g.safeMode) return;
     Follow();
     const std::string bytes = ReadAll(g.iniPath);
-    {
-        Exclusive hold;
-        // Unsaved edits win over a change made elsewhere; they reach the file with the next save.
-        if (store.edits != store.saved || Fingerprint(bytes) == store.fingerprint) return;
-    }
-    Load(g.iniPath, bytes);
+    const uint64_t fp = ini::Fingerprint(bytes);
+    Exclusive hold;
+    if (fp == store.fingerprint) return;
+    store.doc.Parse(Decode(bytes));
+    // Re-apply any unsaved edits from this process on top of the updated disk file.
+    store.pending.Apply(store.doc);
+    store.fingerprint = fp;
 }
 
 }  // namespace app

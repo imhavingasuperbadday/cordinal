@@ -190,7 +190,49 @@ uint32_t StringRanks::operator()(StringPool::Handle h) const {
 }
 
 // Album artist, year, album, disc, track, file name: the order MusicBee and foobar2000 browse in.
+// Tracks belonging to the same album (SameAlbum) share one canonical artist and year so mixed dates
+// or compilation track artists never split an album apart, and disc/track numbers always sort cleanly.
 void SortLibraryOrder(std::vector<TrackId>& items) {
+    // Reuses SortRecords<uint32_t*> (already instantiated by StringRanks) to group SameAlbum
+    // tracks and assign one canonical artist + earliest date per album with zero extra templates.
+    std::vector<uint32_t> slots;
+    slots.reserve(items.size());
+    std::vector<StringPool::Handle> canonArtist(items.size()), canonDate(items.size());
+    for (uint32_t i = 0; i < (uint32_t)items.size(); ++i) {
+        const Track& t = g_lib[items[i]];
+        canonArtist[i] = t.albumArtist ? t.albumArtist : t.artist;
+        canonDate[i] = t.date;
+        if (t.album) slots.push_back(i);
+    }
+    SortRecords(slots.begin(), slots.end(), [&](uint32_t a, uint32_t b) {
+        const Track &ta = g_lib[items[a]], &tb = g_lib[items[b]];
+        if (ta.album != tb.album) return ta.album < tb.album;
+        const bool ha = ta.albumArtist != 0, hb = tb.albumArtist != 0;
+        if (ha != hb) return ha < hb;
+        return (ha ? ta.albumArtist : ta.dir) < (hb ? tb.albumArtist : tb.dir);
+    });
+    for (size_t i = 0; i < slots.size();) {
+        const Track& first = g_lib[items[slots[i]]];
+        size_t j = i + 1;
+        while (j < slots.size() && SameAlbum(first, g_lib[items[slots[j]]])) ++j;
+        StringPool::Handle artist = first.albumArtist ? first.albumArtist : first.artist;
+        StringPool::Handle date = first.date;
+        bool mixedArtist = false;
+        for (size_t k = i + 1; k < j; ++k) {
+            const Track& t = g_lib[items[slots[k]]];
+            if (!t.albumArtist && !mixedArtist && t.artist != artist) {
+                mixedArtist = true;
+                artist = 0;
+            }
+            if (t.date && (!date || g_lib.View(t.date) < g_lib.View(date))) date = t.date;
+        }
+        for (size_t k = i; k < j; ++k) {
+            canonArtist[slots[k]] = artist;
+            canonDate[slots[k]] = date;
+        }
+        i = j;
+    }
+
     std::vector<StringPool::Handle> strings;
     size_t sorted = 0;
     auto compact = [&] {
@@ -201,9 +243,9 @@ void SortLibraryOrder(std::vector<TrackId>& items) {
         strings.erase(std::unique(strings.begin(), strings.end()), strings.end());
         sorted = strings.size();
     };
-    for (TrackId id : items) {
-        const Track& t = g_lib[id];
-        for (auto h : {t.albumArtist ? t.albumArtist : t.artist, t.date, t.album}) strings.push_back(h);
+    for (size_t i = 0; i < items.size(); ++i) {
+        const Track& t = g_lib[items[i]];
+        for (auto h : {canonArtist[i], canonDate[i], t.album}) strings.push_back(h);
         if (strings.size() - sorted >= 8192) compact();
     }
     compact();
@@ -214,10 +256,9 @@ void SortLibraryOrder(std::vector<TrackId>& items) {
     };
     std::vector<Key> keys;
     keys.reserve(items.size());
-    for (TrackId id : items) {
-        const Track& t = g_lib[id];
-        keys.push_back({rank(t.albumArtist ? t.albumArtist : t.artist), rank(t.date), rank(t.album),
-                        ((uint32_t)t.disc << 16) | t.trackNo, id});
+    for (size_t i = 0; i < items.size(); ++i) {
+        const Track& t = g_lib[items[i]];
+        keys.push_back({rank(canonArtist[i]), rank(canonDate[i]), rank(t.album), AlbumTrackOrderKey(t), items[i]});
     }
     SortRecords(keys.begin(), keys.end(), [](const Key& a, const Key& b) {
         return std::tie(a.artist, a.date, a.album, a.discTrack, a.id) <
@@ -243,8 +284,9 @@ void SortLibraryOrder(std::vector<TrackId>& items) {
     for (size_t i = 0; i < items.size(); ++i) items[i] = keys[i].id;
 }
 
-// Sorts playlist items by a visible column. The key of a row is the column's formatted text
-// (numeric columns are compared as numbers instead), so equal keys keep their previous order.
+// Sorts playlist items by a visible column. For album-grouping columns (Artist, Album, Year,
+// Album artist, Album cover), albums follow the requested direction while tracks inside each album
+// always stay in ascending disc/track/file order instead of flipping upside down on descending sort.
 // `mapping`, when given, maps each old position to its new one so stored positions can be remapped.
 void SortItems(std::vector<TrackId>& items, int column, bool ascending, std::vector<uint32_t>* mapping) {
     struct Entry {
@@ -252,15 +294,78 @@ void SortItems(std::vector<TrackId>& items, int column, bool ascending, std::vec
         TrackId id;
     };
     const bool numeric = column == 1 || column == 6 || column == 13;
+    const bool dateAdded = column == 15;
+    if (dateAdded) {
+        std::vector<uint32_t> albumAdded(items.size()), slots, order(items.size());
+        slots.reserve(items.size());
+        for (uint32_t i = 0; i < (uint32_t)items.size(); ++i) {
+            const Track& t = g_lib[items[i]];
+            albumAdded[i] = t.added;
+            order[i] = i;
+            if (t.album) slots.push_back(i);
+        }
+        SortRecords(slots.begin(), slots.end(), [&](uint32_t a, uint32_t b) {
+            const Track &ta = g_lib[items[a]], &tb = g_lib[items[b]];
+            if (ta.album != tb.album) return ta.album < tb.album;
+            const bool ha = ta.albumArtist != 0, hb = tb.albumArtist != 0;
+            if (ha != hb) return ha < hb;
+            return (ha ? ta.albumArtist : ta.dir) < (hb ? tb.albumArtist : tb.dir);
+        });
+        for (size_t i = 0; i < slots.size();) {
+            const Track& first = g_lib[items[slots[i]]];
+            uint32_t newest = first.added;
+            size_t j = i + 1;
+            while (j < slots.size() && SameAlbum(first, g_lib[items[slots[j]]])) {
+                if (g_lib[items[slots[j]]].added > newest) newest = g_lib[items[slots[j]]].added;
+                ++j;
+            }
+            for (size_t k = i; k < j; ++k) albumAdded[slots[k]] = newest;
+            i = j;
+        }
+        SortRecords(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            if (albumAdded[a] != albumAdded[b]) return ascending ? albumAdded[a] < albumAdded[b] : albumAdded[a] > albumAdded[b];
+            const Track &ta = g_lib[items[a]], &tb = g_lib[items[b]];
+            const bool aa = ta.album != 0, ab = tb.album != 0;
+            if (aa != ab) return aa > ab;
+            if (aa) {
+                if (ta.album != tb.album) return ta.album < tb.album;
+                const bool ha = ta.albumArtist != 0, hb = tb.albumArtist != 0;
+                if (ha != hb) return ha < hb;
+                const auto oa = ha ? ta.albumArtist : ta.dir, ob = hb ? tb.albumArtist : tb.dir;
+                if (oa != ob) return oa < ob;
+                const uint32_t ka = AlbumTrackOrderKey(ta), kb = AlbumTrackOrderKey(tb);
+                if (ka != kb) return ka < kb;
+            }
+            return a < b;
+        });
+        std::vector<TrackId> sorted(items.size());
+        if (mapping) mapping->resize(items.size());
+        for (size_t i = 0; i < items.size(); ++i) {
+            sorted[i] = items[order[i]];
+            if (mapping) (*mapping)[order[i]] = (uint32_t)i;
+        }
+        items.swap(sorted);
+        return;
+    }
+    const wchar_t* groupSort = nullptr;
+    switch (column) {
+        case 3: groupSort = L"[%artist%]|[%year%]|[%album%]"; break;
+        case 4: groupSort = L"[%album%]|[%album artist%]"; break;
+        case 5: groupSort = L"[%year%]|[%album%]|[%album artist%]"; break;
+        case 10:
+        case 25: groupSort = L"[%album artist%]|[%year%]|[%album%]"; break;
+        default: break;
+    }
     std::vector<wchar_t> chars;
     if (!numeric) chars.reserve(items.size() * 16);
     std::vector<Entry> keyed;
     keyed.reserve(items.size());
+    const wchar_t* fmt = groupSort ? groupSort : ColumnAt(column).sort;
     for (size_t i = 0; i < items.size(); ++i) {
         TrackId id = items[i];
         uint32_t off = (uint32_t)chars.size();
         if (!numeric) {
-            std::wstring s = FormatTitle(ColumnAt(column).sort, Lookup(id, false));
+            std::wstring s = FormatTitle(fmt, Lookup(id, false));
             chars.insert(chars.end(), s.c_str(), s.c_str() + s.size() + 1);
         }
         keyed.push_back({off, (uint32_t)i, id});
@@ -270,12 +375,22 @@ void SortItems(std::vector<TrackId>& items, int column, bool ascending, std::vec
         if (numeric) {
             const Track& at = g_lib[a.id];
             const Track& bt = g_lib[b.id];
-            uint32_t av = column == 1 ? at.trackNo ? ((uint32_t)at.disc << 16) | at.trackNo : 0 : column == 6 ? at.durationMs : at.disc;
-            uint32_t bv = column == 1 ? bt.trackNo ? ((uint32_t)bt.disc << 16) | bt.trackNo : 0 : column == 6 ? bt.durationMs : bt.disc;
+            uint32_t av = column == 1 ? (at.trackNo ? AlbumTrackOrderKey(at) : 0) : column == 6 ? at.durationMs : at.disc;
+            uint32_t bv = column == 1 ? (bt.trackNo ? AlbumTrackOrderKey(bt) : 0) : column == 6 ? bt.durationMs : bt.disc;
             if (!av != !bv) return av != 0;
             c = av < bv ? -1 : av > bv ? 1 : 0;
-        } else c = StrCmpLogicalW(chars.data() + a.offset, chars.data() + b.offset);
+        } else {
+            c = StrCmpLogicalW(chars.data() + a.offset, chars.data() + b.offset);
+        }
         if (c != 0) return ascending ? c < 0 : c > 0;
+        if (groupSort) {
+            const uint32_t ka = AlbumTrackOrderKey(g_lib[a.id]), kb = AlbumTrackOrderKey(g_lib[b.id]);
+            if (ka != kb) return ka < kb;
+            std::wstring fa = g_lib.Str(g_lib[a.id].file), fb = g_lib.Str(g_lib[b.id].file);
+            if (fa.empty() != fb.empty()) return fb.empty();
+            int fc = StrCmpLogicalW(fa.c_str(), fb.c_str());
+            if (fc != 0) return fc < 0;
+        }
         return a.order < b.order;
     });
     if (mapping) mapping->resize(items.size());
@@ -839,9 +954,29 @@ HMENU BuildListContextMenu() {
     AppendMenuW(m, MF_STRING | (en == MF_ENABLED && !OrganizeBusy() ? MF_ENABLED : MF_GRAYED), IDM_ORGANIZE, L"&Organize files...");
     AppendMenuW(m, MF_STRING | (en == MF_ENABLED && !ConvertBusy() ? MF_ENABLED : MF_GRAYED), IDM_CONVERT, L"Con&vert...");
     AppendMenuW(m, MF_STRING | (en == MF_ENABLED && !CopyBusy() ? MF_ENABLED : MF_GRAYED), IDM_COPY_TO, L"Cop&y to folder or device...");
+    AppendMenuW(m, MF_STRING | en, IDM_SEND_PHONE, L"Se&nd to phone...");
     AppendMenuW(m, MF_STRING | en, IDM_PROPERTIES, L"Edit &tags...\tAlt+Enter");
     AppendMenuW(m, MF_STRING | en, IDM_EDIT_ALBUM_TAGS, L"Edit al&bum tags...");
     AppendMenuW(m, MF_STRING | en, IDM_MAKE_ALBUM, L"&Make album...");
+#ifndef CORDINAL_LITE
+    if (en == MF_ENABLED) {
+        HMENU sh = CreatePopupMenu();
+        AppendMenuW(sh, MF_STRING, IDM_SHELF_TO_TRAY, L"&Send to Disc Tray");
+        AppendMenuW(sh, MF_STRING, IDM_SHELF_SHOW, L"Sho&w on Shelf");
+        AppendMenuW(sh, MF_SEPARATOR, 0, nullptr);
+        auto names = ShelfCustomNames();
+        std::wstring curShelf = (!selected.empty() && g_lib.Contains(selected.front()) && g_lib[selected.front()].grouping)
+                                    ? g_lib.Str(g_lib[selected.front()].grouping) : std::wstring();
+        for (size_t i = 0; i < names.size() && i < 64; ++i) {
+            bool match = !curShelf.empty() && _wcsicmp(names[i].c_str(), curShelf.c_str()) == 0;
+            AppendMenuW(sh, MF_STRING | (match ? MF_CHECKED : 0), IDM_SHELF_ASSIGN_BASE + (UINT)i, names[i].c_str());
+        }
+        if (!names.empty()) AppendMenuW(sh, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(sh, MF_STRING, IDM_SHELF_NEW, L"+ &New shelf...");
+        if (!curShelf.empty()) AppendMenuW(sh, MF_STRING, IDM_SHELF_CLEAR, L"&Remove from shelf");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)sh, L"She&lf");
+    }
+#endif
     AppendMenuW(m, MF_STRING | en, IDM_PARSE_TAGS, L"G&uess tags from title / filename...");
     AppendMenuW(m, MF_STRING | en, IDM_TAG_ALBUM_MB, L"Tag album from MusicBrain&z...");
     // The cover as a submenu: a file or the clipboard's picture becomes the album's cover at once;
@@ -895,6 +1030,7 @@ HMENU BuildTabContextMenu(int index) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_EXPORT_M3U, L"&Save as...");
     AppendMenuW(m, MF_STRING | (index >= 0 && !CopyBusy() ? MF_ENABLED : MF_GRAYED), IDM_COPY_PL, L"Cop&y to folder or device...");
+    AppendMenuW(m, MF_STRING | (index >= 0 ? MF_ENABLED : MF_GRAYED), IDM_SEND_PHONE_PL, L"Send to &phone...");
     ApplyShortcutLabels(m);
     return m;
 }
@@ -922,6 +1058,13 @@ void CellText(int row, int col, std::wstring& out) {
         // Away from the normal rate, Duration and BPM say what is heard (library.h HeardCell). They
         // skip the cache, which would hold them past the next rate change.
         if (HeardCell(ColumnType(col), g_lib[id], g.speed * g.tempo, out)) return;
+        // Multi-disc album groups show "1.01" / "2.01" in # so disc 1 and disc 2 never duplicate "01".
+        if (ColumnType(col) == 1) {
+            if (const TrackGroup* gr = GroupOfViewPos(pos); gr && gr->multiDisc) {
+                out = FormatAlbumTrackNo(g_lib[id], true);
+                return;
+            }
+        }
         static uint32_t revision = 0;
         if (revision != g_lib.Revision()) { ClearCellCache(); revision = g_lib.Revision(); }
         uint64_t key = (uint64_t)id * kMaxColumnTypes + ColumnType(col);

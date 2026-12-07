@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 
 using Microsoft::WRL::ComPtr;
 
@@ -168,37 +169,57 @@ void ThumbLoader::Start(HWND notify, UINT msg, std::wstring cacheDir, int thread
 
 // Bumps the generation so in-flight jobs are dropped, then joins the workers.
 void ThumbLoader::Stop() {
+    std::vector<std::thread> all;
     {
         std::lock_guard<std::mutex> lock(mx_);
         quit_ = true;
+        activeWorkers_ = 0;
         ++generation_;
         jobs_.clear();
         results_.clear();
         active_.clear();
+        exited_.clear();
         pruned_ = false;
         cacheBytes_ = 0;
+        all.swap(threads_);
     }
     cv_.notify_all();
-    for (auto& t : threads_) t.join();
-    threads_.clear();
+    for (auto& t : all) if (t.joinable()) t.join();
 }
 
 // Queues a decode unless the same (key, size) is already pending or done (active_ dedupes). The
 // pending queue is bounded: past the limit the oldest request is dropped, since it has scrolled
 // away and the newest is what's on screen now.
 void ThumbLoader::Request(uint64_t key, const std::wstring& mediaPath, int size) {
+    std::vector<std::thread> dead;
     {
         std::lock_guard<std::mutex> lock(mx_);
         if (quit_ || !active_.emplace(key, size).second) return;
+        if (!exited_.empty()) {
+            for (auto it = threads_.begin(); it != threads_.end();) {
+                auto done = std::find(exited_.begin(), exited_.end(), it->get_id());
+                if (done != exited_.end()) {
+                    dead.push_back(std::move(*it));
+                    it = threads_.erase(it);
+                    exited_.erase(done);
+                } else {
+                    ++it;
+                }
+            }
+        }
         jobs_.push_back({key, mediaPath, size, generation_});
         if (jobs_.size() > pendingLimit_) {
             active_.erase({jobs_.front().key, jobs_.front().size});
             jobs_.pop_front();
         }
         // Each new worker waits for mx_ before it looks for a job.
-        while (threads_.size() < (size_t)threadCount_) threads_.emplace_back(&ThumbLoader::Run, this);
+        while (activeWorkers_ < (size_t)threadCount_) {
+            ++activeWorkers_;
+            threads_.emplace_back(&ThumbLoader::Run, this);
+        }
     }
     cv_.notify_all();
+    for (auto& t : dead) if (t.joinable()) t.join();
 }
 
 // UI-side drain: returns the oldest ready result and frees its active_ slot so it can be requested
@@ -219,7 +240,7 @@ std::unique_ptr<ThumbResult> ThumbLoader::TakeResult() {
 
 ThumbLoader::MemoryUsage ThumbLoader::Memory() const {
     std::lock_guard<std::mutex> lock(mx_);
-    MemoryUsage usage{jobs_.size(), results_.size(), 0, threads_.size()};
+    MemoryUsage usage{jobs_.size(), results_.size(), 0, activeWorkers_};
     for (const auto& result : results_) usage.readyBytes += result->image.pixels.size() * sizeof(uint32_t);
     return usage;
 }
@@ -271,11 +292,18 @@ void ThumbLoader::Run() {
         std::lock_guard<std::mutex> lock(mx_);
         cacheBytes_ = bytes;
     }
+    bool timedOut = false;
     for (;;) {
         Job job;
         {
             std::unique_lock<std::mutex> lock(mx_);
-            cv_.wait(lock, [&] { return quit_ || !jobs_.empty(); });
+            // Exit after a brief idle spell so steady-state browsing doesn't keep idle COM/WIC
+            // worker threads and their apartments resident; Request respawns on demand.
+            if (!cv_.wait_for(lock, std::chrono::seconds(4), [&] { return quit_ || !jobs_.empty(); })) {
+                if (!quit_ && activeWorkers_ > 0) --activeWorkers_;
+                timedOut = true;
+                break;
+            }
             if (quit_) break;
             job = std::move(jobs_.back());  // newest first
             jobs_.pop_back();
@@ -301,6 +329,10 @@ void ThumbLoader::Run() {
         }
     }
     CoUninitialize();
+    if (timedOut) {
+        std::lock_guard<std::mutex> lock(mx_);
+        exited_.push_back(std::this_thread::get_id());
+    }
 }
 
 // Called by a worker after it wrote a cache entry. The folder holds thousands of names, so it is

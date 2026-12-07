@@ -217,11 +217,13 @@ void DrawTrackRow(const Album& a, int t, D2D1_RECT_F r, bool hover) {
     // One buffer each: a scroll paints the same row shapes again, and these stay on the UI thread.
     static std::wstring num, title, len, who;
     if (playing) num = g.engine.Paused() ? L"\x275A\x275A" : L"\x25B6";
-    else if (tr.trackNo) num = std::to_wstring(tr.trackNo);
+    else if (tr.trackNo) num = FormatAlbumTrackNo(tr, a.multiDisc, a.multiDisc);
     else num.clear();
+    const float numW = a.multiDisc ? F(36) : F(26);
+    const float numPad = a.multiDisc ? F(44) : F(34);
     // A track cordinal is working on shows the spinner where its number goes.
     if (!playing && TrackBusy(id)) DrawSpinnerD2D({r.left + F(15), (r.top + r.bottom) / 2}, sel ? P().selectText : P().accent);
-    else Text(num, playing ? v.fGlyph.Get() : v.fNum.Get(), {r.left + F(4), r.top, r.left + F(26), r.bottom}, Col(playing && !sel ? P().playing : sub));
+    else Text(num, playing ? v.fGlyph.Get() : v.fNum.Get(), {r.left + F(4), r.top, r.left + numW, r.bottom}, Col(playing && !sel ? P().playing : sub));
     if (tr.title) AssignPool(title, tr.title);
     else title = StemOf(g_lib.Str(tr.file));
     float right = r.right - F(6);
@@ -234,12 +236,12 @@ void DrawTrackRow(const Album& a, int t, D2D1_RECT_F r, bool hover) {
     }
     StringPool::Handle artist = tr.artist;
     if (artist && artist != a.artist) {
-        float aw = std::min(F(220), std::max(0.f, right - r.left - F(34)) * 0.4f);
+        float aw = std::min(F(220), std::max(0.f, right - r.left - numPad) * 0.4f);
         AssignPool(who, artist);
         Text(who, v.fSmall.Get(), {right - aw, r.top, right, r.bottom}, Col(sub));
         right -= aw + F(8);
     }
-    float titleLeft = r.left + F(34);
+    float titleLeft = r.left + numPad;
     // A favorite keeps its heart beside the title, where the row is read.
     if (g_lib.Favorite(id)) {
         Text(L"\x2665", v.fStars.Get(), {titleLeft, r.top, titleLeft + F(14), r.bottom},
@@ -273,6 +275,10 @@ const std::wstring& AlbumSubtitle(const Album& a, bool year) {
         AppendPool(s, a.genre);
     }
     s += L"  \x2022  ";
+    if (a.discCount > 1) {
+        s += std::to_wstring(a.discCount);
+        s += L" discs, ";
+    }
     s += std::to_wstring(a.trackCount);
     s += a.trackCount == 1 ? L" track, " : L" tracks, ";
     s += FormatTotalDuration(a.seconds);

@@ -516,6 +516,9 @@ bool ReadParts(ByteReader& reader, uint64_t trackCount, const std::vector<TrackI
 }  // namespace
 
 void ObservePlayback(TrackId id, double previous, double position, double duration) {
+#ifdef CORDINAL_NO_GAMES
+    (void)id; (void)previous; (void)position; (void)duration;
+#else
     if (id == kInvalidTrack || !std::isfinite(previous) || !std::isfinite(position) || !(duration > 0.5)) return;
     double delta = position - previous;
     // Listening straight through moves no bin: how far someone got before leaving is not a passage
@@ -529,6 +532,7 @@ void ObservePlayback(TrackId id, double previous, double position, double durati
         CreditSpan(bins->data(), previous, position, duration, -36);
         g_save = true;
     }
+#endif
 }
 
 bool ConsumeTasteSave() {
@@ -545,6 +549,9 @@ void NoteSession(TrackId id) {
 }
 
 void NoteMood(TrackId id, const Peaks& peaks) {
+#ifdef CORDINAL_NO_GAMES
+    (void)id; (void)peaks;
+#else
     if (id == kInvalidTrack) return;
     MoodSketch sketch = SketchPeaks(peaks);
     if (!sketch.Known()) return;
@@ -555,6 +562,7 @@ void NoteMood(TrackId id, const Peaks& peaks) {
     g_moods[id] = sketch;
     TouchModel();
     g_save = true;
+#endif
 }
 
 TasteState CurrentTaste() {
@@ -610,6 +618,10 @@ void RemapTaste(const std::vector<TrackId>& mapping) {
 }
 
 std::vector<double> TasteWeights(const Library& library, const std::vector<TrackId>& candidates, TrackId from, uint32_t now) {
+#ifdef CORDINAL_NO_GAMES
+    (void)library; (void)from; (void)now;
+    return std::vector<double>(candidates.size(), 1.0);
+#else
     if (!Fresh(library)) Rebuild(library, now);
     const bool seeded = from != kInvalidTrack && library.Contains(from);
     const Track* seed = seeded ? &library[from] : nullptr;
@@ -649,10 +661,15 @@ std::vector<double> TasteWeights(const Library& library, const std::vector<Track
             if (weight < cut) weight = std::max(0.01, weight * 0.04);
     }
     return weights;
+#endif
 }
 
 std::vector<double> OrderWeights(const Library& library, const std::vector<TrackId>& candidates, TrackId from, uint32_t now,
                                  bool taste) {
+#ifdef CORDINAL_NO_GAMES
+    (void)library; (void)now; (void)taste;
+    return ListeningWeights(candidates, from);
+#else
     if (!taste) return ListeningWeights(candidates, from);
     std::vector<double> weights = TasteWeights(library, candidates, from, now);
     // A shuffle of the whole list keeps a slice of plain shuffle, about one pick in seven: songs the
@@ -665,6 +682,7 @@ std::vector<double> OrderWeights(const Library& library, const std::vector<Track
             for (double& weight : weights) weight = (1 - kPlainShare) * weight / total + kPlainShare / weights.size();
     }
     return weights;
+#endif
 }
 
 std::string EncodeTaste(const TasteState& state, const std::vector<uint32_t>& newId) {

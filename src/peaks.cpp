@@ -748,9 +748,16 @@ public:
             currentPrefetch_ = currentList_ = false;
             progressId_ = 0;
             queuedBefore_ = false;
+            workerActive_ = false;
+            exited_.clear();
+        }
+        std::vector<std::thread> all;
+        {
+            std::lock_guard<std::mutex> lock(mx_);
+            all.swap(threads_);
         }
         cv_.notify_all();
-        if (thread_.joinable()) thread_.join();
+        for (auto& t : all) if (t.joinable()) t.join();
     }
 
     void Cancel() {
@@ -761,6 +768,31 @@ public:
             cancel_ = true;
         }
         cv_.notify_one();
+    }
+
+    void ClearCache() {
+        {
+            std::lock_guard<std::mutex> lock(mx_);
+            jobs_.clear();
+            prefetch_.reset();
+            list_.clear();
+            std::vector<CachedPeaks>().swap(listCache_);
+            nextList_ = 0;
+            failed_.clear();
+            failed_.shrink_to_fit();
+            cacheCount_ = nextCache_ = 0;
+            cacheBytes_ = 0;
+            pruned_ = false;
+            cancel_ = true;
+        }
+        cv_.notify_one();
+    }
+
+    void TrimMemory() {
+        std::lock_guard<std::mutex> lock(mx_);
+        std::vector<CachedPeaks>().swap(listCache_);
+        nextList_ = 0;
+        if (failed_.empty()) failed_.shrink_to_fit();
     }
 
     bool Get(const std::wstring& path, uint64_t size, uint64_t time, double start, double end, Peaks& out,
@@ -788,6 +820,7 @@ public:
             dir = dir_;
         }
         bool hit = ReadPeakFile(dir + kPathSep + KeyName(key), key, out);
+        std::vector<std::thread> dead;
         {
             std::lock_guard<std::mutex> lock(mx_);
             if (!running()) return hit;
@@ -819,21 +852,22 @@ public:
                 prefetch_->ready = now + (rapid ? kRequestDelay : std::chrono::milliseconds(0));
                 jobs_.push_back(std::move(*prefetch_));
                 prefetch_.reset();
-                StartWorker();
-                cv_.notify_one();
-                return false;
+                StartWorker(dead);
+            } else {
+                if (!++nextId_) ++nextId_;  // zero means no queued request
+                requestId = nextId_;
+                jobs_.push_back({requestId, key, path, start, end, now + (rapid ? kRequestDelay : std::chrono::milliseconds(0))});
+                StartWorker(dead);
             }
-            if (!++nextId_) ++nextId_;  // zero means no queued request
-            requestId = nextId_;
-            jobs_.push_back({requestId, key, path, start, end, now + (rapid ? kRequestDelay : std::chrono::milliseconds(0))});
-            StartWorker();
         }
         cv_.notify_one();
+        for (auto& t : dead) if (t.joinable()) t.join();
         return false;
     }
 
     void Prefetch(const std::wstring& path, uint64_t size, uint64_t time, double start, double end) {
         const uint64_t key = KeyOf(path, size, time, start, end);
+        std::vector<std::thread> dead;
         {
             std::lock_guard<std::mutex> lock(mx_);
             if (!running()) return;
@@ -845,13 +879,15 @@ public:
             if (!++nextId_) ++nextId_;
             prefetch_ = Job{nextId_, key, path, start, end, std::chrono::steady_clock::now() + kRequestDelay};
             if (currentList_) cancel_ = true;  // the next track matters more than a list cell
-            StartWorker();
+            StartWorker(dead);
         }
         cv_.notify_one();
+        for (auto& t : dead) if (t.joinable()) t.join();
     }
 
     bool List(const std::wstring& path, uint64_t size, uint64_t time, double start, double end, Peaks& out) {
         const uint64_t key = KeyOf(path, size, time, start, end);
+        std::vector<std::thread> dead;
         {
             std::lock_guard<std::mutex> lock(mx_);
             if (!running()) return false;
@@ -867,9 +903,10 @@ public:
             if (!++nextId_) ++nextId_;
             list_.push_front({nextId_, key, path, start, end, {}});
             if (list_.size() > kListQueue) list_.pop_back();
-            StartWorker();
+            StartWorker(dead);
         }
         cv_.notify_one();
+        for (auto& t : dead) if (t.joinable()) t.join();
         return false;
     }
 
@@ -917,9 +954,25 @@ private:
     bool running() const { return !dir_.empty(); }
 
     // Caller holds mx_; the new thread waits for it. A player that never shows a waveform never
-    // starts the thread.
-    void StartWorker() {
-        if (!stop_ && !thread_.joinable()) thread_ = std::thread(&PeakService::Run, this);
+    // starts the thread, and an idle worker exits so it doesn't hold a thread stack and COM state
+    // between songs.
+    void StartWorker(std::vector<std::thread>& dead) {
+        if (!exited_.empty()) {
+            for (auto it = threads_.begin(); it != threads_.end();) {
+                auto done = std::find(exited_.begin(), exited_.end(), it->get_id());
+                if (done != exited_.end()) {
+                    dead.push_back(std::move(*it));
+                    it = threads_.erase(it);
+                    exited_.erase(done);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (!stop_ && !workerActive_) {
+            workerActive_ = true;
+            threads_.emplace_back(&PeakService::Run, this);
+        }
     }
 
     // Caller holds mx_. Entries are replaced in insertion order.
@@ -977,6 +1030,7 @@ private:
             }
         }
         if (list) cacheBytes_.store(PruneCache(dir_), std::memory_order_relaxed);
+        bool timedOut = false;
         for (;;) {
             Job job;
             Peaks p{};
@@ -984,7 +1038,12 @@ private:
             std::wstring cacheDir;
             {
                 std::unique_lock<std::mutex> lock(mx_);
-                cv_.wait(lock, [&] { return stop_ || !jobs_.empty() || prefetch_ || !list_.empty(); });
+                if (!cv_.wait_for(lock, std::chrono::seconds(4),
+                                  [&] { return stop_ || !jobs_.empty() || prefetch_ || !list_.empty(); })) {
+                    if (!stop_) workerActive_ = false;
+                    timedOut = true;
+                    break;
+                }
                 if (stop_) break;
                 listed = jobs_.empty() && !prefetch_;
                 if (listed) {
@@ -1070,11 +1129,17 @@ private:
             if (notify && listed) PostMessageW(notify, msg, 0, 0);
         }
         CoUninitialize();
+        if (timedOut) {
+            std::lock_guard<std::mutex> lock(mx_);
+            exited_.push_back(std::this_thread::get_id());
+        }
     }
 
     std::mutex mx_;
     std::condition_variable cv_;
-    std::thread thread_;
+    std::vector<std::thread> threads_;
+    std::vector<std::thread::id> exited_;
+    bool workerActive_ = false;
     std::atomic<bool> stop_{true};
     std::atomic<bool> cancel_{true};
     HWND notify_ = nullptr;
@@ -1112,6 +1177,10 @@ void StopPeaks() {
     if (g_peaks) g_peaks->Stop();
 }
 
+void ClearPeaksCache() {
+    if (g_peaks) g_peaks->ClearCache();
+}
+
 void CancelPeaks() {
     if (g_peaks) g_peaks->Cancel();
 }
@@ -1122,6 +1191,10 @@ void PrefetchPeaks(const std::wstring& path, uint64_t fileSize, uint64_t fileTim
 
 void CancelPeakPrefetch() {
     if (g_peaks) g_peaks->CancelPrefetch();
+}
+
+void TrimPeaksMemory() {
+    if (g_peaks) g_peaks->TrimMemory();
 }
 
 bool GetPeaks(const std::wstring& path, uint64_t fileSize, uint64_t fileTime, double start, double end, Peaks& out,

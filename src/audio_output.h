@@ -114,10 +114,25 @@ public:
     void Stop();
 
     unsigned Rate() const { return rate_; }
-    void SetPaused(bool paused) { paused_ = paused; wake(); }
+    void SetPaused(bool paused) {
+        if (!paused) suspended_ = false;
+        paused_ = paused;
+        wake();
+    }
     bool Paused() const { return paused_; }
+    // Arm a device flush without waking the render thread yet (lock-free, safe under ringMx).
+    void PrepareFlush(unsigned long long pos) {
+        suspended_ = false;
+        flushPos_.store(pos, std::memory_order_relaxed);
+        flush_.store(true, std::memory_order_release);
+    }
+    void Wake() { wake(); }
+    bool FlushPending() const { return flush_.load(std::memory_order_acquire); }
     // Drops what the device has queued; playback continues from source position `pos`.
-    void Flush(unsigned long long pos) { flushPos_ = pos; flush_ = true; wake(); }
+    void Flush(unsigned long long pos) {
+        PrepareFlush(pos);
+        wake();
+    }
 
     // Source position that the speakers have actually reached.
     unsigned long long PlayedPosition() const { return played_; }
@@ -127,6 +142,29 @@ public:
         reopen_ = true;
         wake();
     }
+#ifdef _WIN32
+    // Endpoint unplugged/disabled/removed, or a new endpoint came online while waiting.
+    void EndpointChanged(bool active) {
+        if (mode_ == OutputMode::Asio && wantedMode_ == OutputMode::Asio && !waiting_) return;
+        if (!active || waiting_) {
+            reopen_ = true;
+            wake();
+        }
+    }
+    // System sleep/hibernate (suspending=true) and wake (suspending=false). Releasing the endpoint
+    // before sleep prevents USB DAC drivers from hanging, and reopening with a fresh enumerator on
+    // wake recovers cleanly if Audiosrv or the USB bus reset while asleep.
+    void PowerEvent(bool suspending) {
+        suspended_ = suspending;
+        if (!suspending) {
+            resetEnumerator_ = true;
+            reopen_ = true;
+        }
+        wake();
+    }
+    static bool IsRecoverableError(HRESULT hr);
+    static bool IsServiceError(HRESULT hr);
+#endif
 
     // Switches between shared, exclusive and ASIO output (re-opens the device; ResetFn follows).
     void SetMode(OutputMode mode);
@@ -200,6 +238,7 @@ private:
     std::thread thread_;
     HANDLE event_ = nullptr, ready_ = nullptr, rateDone_ = nullptr;
     std::atomic<bool> quit_{false}, paused_{false}, flush_{false}, reopen_{false}, rateRequest_{false};
+    std::atomic<bool> suspended_{false}, resetEnumerator_{false};
     std::atomic<unsigned> rate_{48000}, wantedRate_{0};
     std::atomic<OutputMode> mode_{OutputMode::Shared}, wantedMode_{OutputMode::Shared};
     std::atomic<bool> wantedUpmix_{false};

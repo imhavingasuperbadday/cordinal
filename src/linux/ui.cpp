@@ -112,6 +112,8 @@ Folders g_folders;
 ExcludeConfirm g_exclude;
 RecentPanel g_recent;
 bool g_aboutOpen = false;
+bool g_dataCachesOpen = false;
+bool g_relocateOpen = false;
 // The Web server window (File > Web server): its controls are 0 the port, 1 Start/Stop, 2 Start with cordinal,
 // 3 Pair device, 4 Remove all, 5 Close, 6 Open web player, 7 Copy phone address, 8 Copy code, 9 Listen away
 // from home, 10 Check again, 11 Copy internet address, 12 the fixed code and 13 Use this code.
@@ -269,7 +271,7 @@ bool UiAnimating() {
             !IsPaused() && L.seek.w > 0) || PauseFading() ||
            (MiniActive() && g.playing != kNone && !IsPaused()) || PointsChipAnimating() || LyricsAnimating() ||
            (FountainStyleShown() && FountainAppearance().motion && g.playing != kNone && !IsPaused()) ||
-           GamesAnimating() || CoverFading() || FeelAnimating() || ((g.settings.theme == ThemeMode::Foobar || g.settings.theme == ThemeMode::Apollo) &&
+           GamesAnimating() || PongAnimating() || CoverFading() || FeelAnimating() || ((g.settings.theme == ThemeMode::Foobar || g.settings.theme == ThemeMode::Apollo) &&
            (g.playing != kNone ? !IsPaused() : g_visuals.Moving()));
 }
 
@@ -281,8 +283,9 @@ bool SeekAnimationOnly() {
     if (!((LiveWaveformShown() || LiveFountainShown() || SeekGlowPulsing()) && (g.playing != kNone || RadioPlaying()) &&
           !IsPaused() && L.seek.w > 0)) return false;
     if (g_drag != Drag::None || g.searchFocused || !g_popups.empty() || g_folders.open || g_aboutOpen ||
+        g_dataCachesOpen || g_relocateOpen ||
         g_web.open || g_exclude.open || PanelOpen() || StartupReviewOpen() || MiniActive()) return false;
-    if (PointsChipAnimating() || LyricsAnimating() || GamesAnimating() || CoverFading() || FeelAnimating()) return false;
+    if (PointsChipAnimating() || LyricsAnimating() || GamesAnimating() || PongAnimating() || CoverFading() || FeelAnimating()) return false;
     if (FountainStyleShown() && FountainAppearance().motion && g.playing != kNone && !IsPaused()) return false;
     return !((g.settings.theme == ThemeMode::Foobar || g.settings.theme == ThemeMode::Apollo) &&
              (g.playing != kNone ? !IsPaused() : g_visuals.Moving()));
@@ -504,9 +507,10 @@ bool ClockPartsOnly() {
     if (g.settings.gpuDrawing || MiniActive() || LightweightHidesWindow() || AlternateMode() || L.player.w <= 0) return false;
     if (g.settings.theme == ThemeMode::Foobar || g.settings.theme == ThemeMode::Apollo) return false;
     if (g_drag != Drag::None || g.searchFocused || !g_popups.empty() || g_folders.open || g_recent.open || g_aboutOpen ||
+        g_dataCachesOpen || g_relocateOpen ||
         g_web.open || g_exclude.open || PanelOpen() || StartupReviewOpen())
         return false;
-    if (PointsChipAnimating() || LyricsShown() || GamesAnimating() || CoverFading() || PauseFading() ||
+    if (PointsChipAnimating() || LyricsShown() || GamesAnimating() || PongAnimating() || CoverFading() || PauseFading() ||
         (FountainStyleShown() && FountainAppearance().motion) || g_timeFieldShown)
         return false;
     if (UiAnimating() && !SeekAnimationOnly()) return false;

@@ -17,12 +17,21 @@ bool s_encountered = false;
 
 constexpr double kPi = 3.14159265358979323846;
 
-uint32_t NextHash(uint32_t x) {
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    return x;
+// SplitMix32 / MurmurHash3 finalizer: full bit avalanche so sequential or low-entropy seeds spread
+// evenly across 1..100 without clustering.
+uint32_t Mix32(uint32_t x) {
+    x += 0x9E3779B9u;
+    x = (x ^ (x >> 16)) * 0x85EBCA6Bu;
+    x = (x ^ (x >> 13)) * 0xC2B2AE35u;
+    return x ^ (x >> 16);
 }
+
+// Lemire's multiply-high range reduction: uniform in [0, range) without modulo bias.
+uint32_t UniformRange(uint32_t h, uint32_t range) {
+    return (uint32_t)(((uint64_t)h * (uint64_t)range) >> 32);
+}
+
+uint32_t NextHash(uint32_t x) { return Mix32(x); }
 
 // Exact 36x49 pixel geometry of spr_shortcut_door_0.png (from DELTARUNE / Undertale's grey door):
 //   '.' transparent, '1' outer outline, '2' inner border, '3' frame & knob, '4' door leaf, '5' inset panels.
@@ -234,8 +243,17 @@ void LoadFun(int savedFun, uint32_t seed) {
         s_fun = kTargetFun;
         return;
     }
-    s_fun = (int)(NextHash(seed ? seed : 0x6617u) % 100u) + 1;
+    uint32_t h = Mix32((seed ? seed : 0x6617u) ^ (uint32_t)savedFun * 0x27D4EB2Du);
+    int rolled = (int)UniformRange(h, 100u) + 1;
+    // Avoid rolling the exact same non-66 Fun value back-to-back across launches.
+    if (savedFun >= 1 && savedFun <= 100 && rolled == savedFun) {
+        rolled = (int)UniformRange(Mix32(h ^ 0xA511E9B3u), 99u) + 1;
+        if (rolled >= savedFun) ++rolled;
+    }
+    s_fun = rolled;
 }
+
+void RerollFun(uint32_t seed) { LoadFun(s_fun == kTargetFun ? 0 : s_fun, seed); }
 
 int FunValue() { return s_fun; }
 int FunToSave() { return s_fun; }
@@ -243,6 +261,27 @@ int FunToSave() { return s_fun; }
 void SetFunForTest(int fun) {
     s_fun = std::clamp(fun, 1, 100);
     if (s_fun != kTargetFun) s_doorVisible = false;
+}
+
+uint32_t FunMix(uint32_t salt) {
+    uint32_t h = Mix32((uint32_t)s_fun * 0x9E3779B1u ^ 0x517CC1B7u);
+    return Mix32(h ^ (salt * 0x85EBCA77u + 0xC2B2AE3Du));
+}
+
+float FunUnit(uint32_t salt) {
+    return (float)(FunMix(salt) >> 8) * (1.0f / 16777216.0f);
+}
+
+float FunDifficulty(uint32_t matchSalt) {
+    // Fun == 66 gets an uncanny, razor-sharp ace band (0.90..1.00).
+    if (s_fun == kTargetFun) return 0.90f + 0.10f * FunUnit(0x66170000u ^ matchSalt);
+    // Anchor 70% to a scrambled + continuous blend of FunValue() so every Fun value has a distinct
+    // feel (not just a trivial linear ramp), plus 30% fresh match-to-match variation from FunMix.
+    const float scrambled = FunUnit(0x46554E31u);
+    const float continuous = (float)(s_fun - 1) / 99.0f;
+    const float anchor = 0.65f * scrambled + 0.35f * continuous;
+    const float jitter = FunUnit(0x504F4E47u ^ matchSalt);
+    return std::clamp(0.70f * anchor + 0.30f * jitter, 0.0f, 1.0f);
 }
 
 bool DoorVisible() { return s_doorVisible; }
@@ -280,7 +319,7 @@ bool OnSearchWhisper(std::u16string_view loweredUtf16) {
 void ConsumeEncounter(uint32_t seed) {
     s_doorVisible = false;
     s_encountered = true;
-    int next = (int)(NextHash(seed ? seed : 0x1766u) % 99u) + 1;
+    int next = (int)UniformRange(Mix32(seed ? seed : 0x1766u), 99u) + 1;
     if (next >= kTargetFun) ++next;  // guarantee consumed fun leaves 66
     s_fun = next;
 }

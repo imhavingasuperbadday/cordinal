@@ -45,8 +45,8 @@ void TrimCovers(size_t budget) {
 }
 
 bool SortKeepsAlbums(int column) {
-    // #, Artist, Album, Year, Album artist, Disc: sorting by these keeps an album's tracks together.
-    return column <= 0 || column == 1 || column == 3 || column == 4 || column == 5 || column == 10 || column == 13;
+    // #, Artist, Album, Year, Album artist, Disc, Date added: sorting by these keeps an album's tracks together.
+    return column <= 0 || column == 1 || column == 3 || column == 4 || column == 5 || column == 10 || column == 13 || column == 15;
 }
 
 // Index of the last group whose header starts at or before `row`, or -1.
@@ -237,12 +237,24 @@ void BuildRows() {
             gr.date = first.date;
             if (foobar) gr.pad = coverRows > gr.count ? coverRows - gr.count : 0;
             bool oneArtist = true;
+            uint64_t discMask = 0;
+            uint16_t maxDisc = 1;
+            bool multiTotal = false;
             for (uint32_t k = p; k < q; ++k) {
                 const Track& t = g_lib[items[g.view[k]]];
                 gr.seconds += t.Duration();
                 oneArtist &= t.artist == first.artist;
                 if (!gr.date) gr.date = t.date;
+                const uint16_t d = EffectiveDisc(t);
+                if (d > maxDisc) maxDisc = d;
+                if (d >= 1 && d <= 64) discMask |= 1ull << (d - 1);
+                if (t.discTotal > 1) multiTotal = true;
             }
+            unsigned distinctDiscs = 0;
+            for (uint64_t m = discMask; m; m &= m - 1) ++distinctDiscs;
+            if (maxDisc > 64) distinctDiscs = std::max<unsigned>(distinctDiscs, 2u);
+            gr.discCount = (uint16_t)std::max<unsigned>(1u, distinctDiscs);
+            gr.multiDisc = distinctDiscs > 1 || multiTotal;
             if (!gr.artist) gr.artist = oneArtist ? first.artist : 0;
             gr.collapseKey = MakeCollapseKey(gr, !keys.empty() ? &keys[p] : nullptr);
             gr.collapsed = !foobar && g.collapsedGroups.count(gr.collapseKey) != 0;
@@ -512,7 +524,12 @@ void DrawGroupRow(HDC dc, int row, RECT rc) {
     else artist.assign(L"Various artists", 15);
     AssignPool(year, gr.date);
     if (year.size() > 4) year.resize(4);
-    stats = std::to_wstring(gr.count);
+    stats.clear();
+    if (gr.discCount > 1) {
+        stats += std::to_wstring(gr.discCount);
+        stats += L" discs  \x00B7  ";
+    }
+    stats += std::to_wstring(gr.count);
     stats += L" tracks  \x00B7  ";
     stats += FormatDuration(gr.seconds);
     line2text = artist;

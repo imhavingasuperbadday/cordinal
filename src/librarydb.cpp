@@ -10,8 +10,9 @@
 //     1 = the play log (playlog.cpp), 2 = cordinal points (points.cpp), 8 = album groups and
 //     editions (album_editions.h), 9 = explicit group-cover choices, 10 = taste mood sketches,
 //     11 = taste part bins (taste.cpp), 13 = the user's favorites and 12 = a CRC-32 (4 bytes,
-//     little-endian) of every byte before its tag, written last. Readers skip unknown tags, so
-//     older versions still read a sealed file.
+//     little-endian) of every byte before its tag, written last. Unknown tags without
+//     kSectionHasTrackRefs are preserved verbatim on save; unknown tags with kSectionHasTrackRefs
+//     are dropped because this build cannot remap their saved track positions.
 //
 // Integers are LEB128 varints (signed ones zigzag-encoded) so typical libraries stay small.
 // Saving writes a temp file and swaps it in with ReplaceFile, keeping the previous file as
@@ -50,7 +51,10 @@ struct Sections {
          hasAlbums = false, hasFirstPlayed = false, hasAlbumEditions = false, hasAlbumArt = false, hasTaste = false,
          hasTasteParts = false, hasFavorites = false, hasWork = false, hasCredits = false, hasLyrics = false,
          hasFollowUps = false;
+    std::vector<std::string> unknown;
 };
+
+std::vector<std::string> g_unknownSections;
 
 // Optional version-2 section: old readers skip it, so the database format stays compatible.
 std::string EncodeViews(const std::vector<Playlist>& playlists, const std::vector<uint32_t>& newId) {
@@ -737,6 +741,13 @@ bool ReadSections(Reader& r, Sections& out) {
         } else if (tag == kSectionFollowUps) {
             out.followUps.assign(body);
             out.hasFollowUps = true;
+        } else {
+            for (const auto& u : out.unknown) {
+                uint64_t existingTag = 0;
+                std::string_view ignored;
+                if (UnpackUnknownSection(u, existingTag, ignored) && existingTag == tag) return false;
+            }
+            if ((tag & kSectionHasTrackRefs) == 0) out.unknown.push_back(PackUnknownSection(tag, body));
         }
     }
 }
@@ -834,6 +845,7 @@ static bool WriteDatabase(const std::wstring& file, const Library& library,
                           const PointsState* points, const std::map<AlbumId, AlbumMeasurement>& measurements,
                           const std::vector<AlbumGroup>& albumGroups,
                           const TrackMusicBrainzTable& musicBrainz, const TasteState& taste,
+                          const std::vector<std::string>& unknownSections,
                           std::wstring* error) {
     std::wstring ignored;
     std::wstring& failure = error ? *error : ignored;
@@ -968,6 +980,15 @@ static bool WriteDatabase(const std::wstring& file, const Library& library,
         w.U(kSectionFollowUps);
         w.Bytes(EncodeFollowUps(library, newId));
     }
+    for (const auto& u : unknownSections) {
+        uint64_t tag = 0;
+        std::string_view payload;
+        if (UnpackUnknownSection(u, tag, payload) && tag != kSectionEnd && tag != kSectionChecksum &&
+            (tag & kSectionHasTrackRefs) == 0) {
+            w.U(tag);
+            w.Bytes(payload);
+        }
+    }
     w.Seal();
     std::vector<uint32_t>().swap(newId);
     return w.Commit();
@@ -1100,6 +1121,7 @@ bool ReadLibraryArchive(const std::wstring& file, LibraryArchive& out) {
         auto& first = data.library[e.id].firstPlayed;
         if (!first || e.time < first) first = e.time;
     }
+    data.unknownSections = std::move(sections.unknown);
     data.library.Touch();
     out = std::move(data);
     return true;
@@ -1107,7 +1129,7 @@ bool ReadLibraryArchive(const std::wstring& file, LibraryArchive& out) {
 
 bool WriteLibraryArchive(const std::wstring& file, const LibraryArchive& data, std::wstring& error) {
     return WriteDatabase(file, data.library, data.playlists, data.log, data.hasPoints ? &data.points : nullptr,
-                         data.albums, data.albumGroups, data.trackMusicBrainz, data.taste, &error);
+                         data.albums, data.albumGroups, data.trackMusicBrainz, data.taste, data.unknownSections, &error);
 }
 
 LibraryArchive CaptureLibraryArchive(const std::vector<Playlist>& playlists) {
@@ -1136,6 +1158,7 @@ LibraryArchive CaptureLibraryArchive(const std::vector<Playlist>& playlists) {
         if (data.library.Contains(id)) data.trackMusicBrainz.Set(id, ids.releaseGroup, ids.release);
     });
     data.taste = CurrentTaste();
+    data.unknownSections = g_unknownSections;
     return data;
 }
 
@@ -1146,6 +1169,7 @@ static void ApplyLibraryArchive(LibraryArchive&& data, std::vector<Playlist>& pl
     g_albumMeasurements = std::move(data.albums);
     g_albumGroups = std::move(data.albumGroups);
     g_trackMusicBrainz = std::move(data.trackMusicBrainz);
+    g_unknownSections = std::move(data.unknownSections);
     AlbumGroupsChanged();
     if (!data.hasAlbumEditions) AutoGroupAlbums();  // migrate a library written before editions existed
     else ReconcileAlbumGroups();
@@ -1156,7 +1180,7 @@ static void ApplyLibraryArchive(LibraryArchive&& data, std::vector<Playlist>& pl
 
 bool SaveLibrary(const std::wstring& file, const std::vector<Playlist>& playlists, std::wstring* error) {
     return WriteDatabase(file, g_lib, playlists, PlayLog(), PointsInitialized() ? &CurrentPointsState() : nullptr,
-                         g_albumMeasurements, g_albumGroups, g_trackMusicBrainz, CurrentTaste(), error);
+                         g_albumMeasurements, g_albumGroups, g_trackMusicBrainz, CurrentTaste(), g_unknownSections, error);
 }
 
 bool LoadLibrary(const std::wstring& file, std::vector<Playlist>& playlists, std::wstring* preserved) {

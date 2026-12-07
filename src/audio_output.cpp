@@ -333,9 +333,21 @@ public:
         std::lock_guard<std::mutex> lock(mx_);
         out_ = nullptr;
     }
-    STDMETHODIMP OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
-    STDMETHODIMP OnDeviceAdded(LPCWSTR) override { return S_OK; }
-    STDMETHODIMP OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+    STDMETHODIMP OnDeviceStateChanged(LPCWSTR, DWORD newState) override {
+        std::lock_guard<std::mutex> lock(mx_);
+        if (out_) out_->EndpointChanged(newState == DEVICE_STATE_ACTIVE);
+        return S_OK;
+    }
+    STDMETHODIMP OnDeviceAdded(LPCWSTR) override {
+        std::lock_guard<std::mutex> lock(mx_);
+        if (out_) out_->EndpointChanged(true);
+        return S_OK;
+    }
+    STDMETHODIMP OnDeviceRemoved(LPCWSTR) override {
+        std::lock_guard<std::mutex> lock(mx_);
+        if (out_) out_->EndpointChanged(false);
+        return S_OK;
+    }
     STDMETHODIMP OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
 
 private:
@@ -984,6 +996,29 @@ void AudioOutput::RunSpeaker(unsigned long long& sourcePos) {
 // and resume does not pay for a re-open, short enough that switching to another program's audio
 // (a browser tab, say) does not have to wait for the player to be closed.
 constexpr ULONGLONG kIdleReleaseMs = 2000;
+// If an active WASAPI stream stays completely full without advancing for this long (e.g. a USB DAC
+// that silently stalled across sleep/wake), reopen it instead of freezing playback.
+constexpr ULONGLONG kStallTimeoutMs = 2500;
+
+bool AudioOutput::IsServiceError(HRESULT hr) {
+    return hr == AUDCLNT_E_SERVICE_NOT_RUNNING || hr == RPC_E_DISCONNECTED ||
+           hr == HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE) ||
+           hr == HRESULT_FROM_WIN32(RPC_S_CALL_FAILED);
+}
+
+bool AudioOutput::IsRecoverableError(HRESULT hr) {
+    if (IsServiceError(hr)) return true;
+    switch (hr) {
+        case AUDCLNT_E_DEVICE_INVALIDATED:
+        case AUDCLNT_E_ENDPOINT_CREATE_FAILED:
+        case AUDCLNT_E_RESOURCES_INVALIDATED:
+        case AUDCLNT_E_CPUUSAGE_EXCEEDED:
+        case AUDCLNT_E_DEVICE_IN_USE:
+            return true;
+        default:
+            return false;
+    }
+}
 
 // Render thread. Each pass: honour a pending reopen/flush/pause, hand the device a buffer, then
 // map the frames it has played back to a source position for PlayedPosition(). A lost device
@@ -1106,9 +1141,28 @@ void AudioOutput::Run() {
     size_t chunkHead = 0;
     unsigned long long deviceWritten = 0;
     bool running = false;
-    ULONGLONG idleSince = 0;  // when a paused output started sitting on the device
+    ULONGLONG idleSince = 0;   // when a paused output started sitting on the device
+    ULONGLONG stallSince = 0;  // when an active WASAPI buffer stopped draining
+
+    auto recreateEnumerator = [&] {
+        if (enumerator) enumerator->UnregisterEndpointNotificationCallback(notifier);
+        enumerator.Reset();
+        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))))
+            enumerator->RegisterEndpointNotificationCallback(notifier);
+    };
 
     while (!quit_) {
+        if (suspended_) {
+            if (running && dev.client) dev.client->Stop();
+            running = false;
+            if (dev.Open()) {
+                dev = Device{};
+                holding_ = false;
+            }
+            stallSince = 0;
+            WaitForSingleObject(event_, 250);
+            continue;
+        }
         if (!SpeakerId().empty()) {
             // A network speaker takes over: this computer's device (or ASIO driver) is let go meanwhile.
             if (running && dev.client) dev.client->Stop();
@@ -1120,6 +1174,7 @@ void AudioOutput::Run() {
             continue;
         }
         bool lost = reopen_.exchange(false);
+        HRESULT lostHr = S_OK;
         // A paused output gives the endpoint back instead of sitting on it: an exclusive stream
         // keeps the device claimed for as long as its IAudioClient lives, even stopped, so a
         // paused player blocks every other program (a browser's audio renderer then fails with
@@ -1132,6 +1187,7 @@ void AudioOutput::Run() {
         if (dev.client && paused_ && running && !dsd) {
             dev.client->Stop();
             running = false;
+            stallSince = 0;
         }
         if (dev.Open() && paused_ && !wantDevice) {
             ULONGLONG now = GetTickCount64();
@@ -1140,6 +1196,7 @@ void AudioOutput::Run() {
                 dev = Device{};  // the claim goes with the client (or the ASIO driver)
                 holding_ = false;
                 running = false;
+                stallSince = 0;
             }
         } else {
             idleSince = 0;
@@ -1156,71 +1213,114 @@ void AudioOutput::Run() {
                 chunkHead = 0;
                 sourcePos = flushPos_;
                 played_ = sourcePos;
+                stallSince = 0;
                 if (upmixer) upmixer->Reset();
             }
             if (!paused_ || dsd) {
                 UINT32 padding = 0;
                 hr = dev.client->GetCurrentPadding(&padding);
-                if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                if (FAILED(hr)) {
                     lost = true;
-                } else if (SUCCEEDED(hr)) {
+                    lostHr = hr;
+                } else {
                     // Exclusive event-driven streams take a whole buffer per period; GetBuffer
-                    // refuses while the device still holds the last one.
-                    UINT32 avail = dev.exclusive ? dev.bufferFrames : dev.bufferFrames - padding;
+                    // refuses while the device still holds the last one. On a fresh start or
+                    // right after Reset(), shared mode pre-rolls ~20 ms instead of the whole
+                    // 100 ms buffer so the first pre-decoded chunk starts playing immediately
+                    // without zero-padding the rest of the buffer.
+                    UINT32 avail = dev.exclusive ? dev.bufferFrames
+                                                 : (padding < dev.bufferFrames ? dev.bufferFrames - padding : 0);
+                    if (!dev.exclusive && !running && avail > 0) {
+                        const UINT32 preRoll = std::max<UINT32>(dev.rate / 50, 1024u);
+                        if (avail > preRoll) avail = preRoll;
+                    }
                     BYTE* data = nullptr;
-                    if (avail > 0 && SUCCEEDED(dev.render->GetBuffer(avail, &data))) {
-                        size_t audio;
-                        if (dev.upmix.count) {
-                            convert.resize((size_t)avail * 2);
-                            audio = render_(convert.data(), avail, sourcePos);
-                            upmixer->Process(convert.data(), avail, reinterpret_cast<float*>(data));
-                        } else if (dsd) {
-                            convert.resize((size_t)avail * 2);
-                            audio = paused_ ? 0 : render_(convert.data(), avail, sourcePos);
-                            PackDop(convert.data(), avail, audio, dev.format, dopMarker_, data);
-                        } else if (dev.format == SampleFormat::Float32) {
-                            audio = render_(reinterpret_cast<float*>(data), avail, sourcePos);
-                        } else {
-                            convert.resize((size_t)avail * 2);
-                            audio = render_(convert.data(), avail, sourcePos);
-                            ConvertSamples(convert.data(), convert.size(), dev.format, data);
+                    if (avail > 0) {
+                        hr = dev.render->GetBuffer(avail, &data);
+                        if (SUCCEEDED(hr)) {
+                            stallSince = 0;
+                            size_t audio;
+                            if (dev.upmix.count) {
+                                convert.resize((size_t)avail * 2);
+                                audio = render_(convert.data(), avail, sourcePos);
+                                upmixer->Process(convert.data(), avail, reinterpret_cast<float*>(data));
+                            } else if (dsd) {
+                                convert.resize((size_t)avail * 2);
+                                audio = paused_ ? 0 : render_(convert.data(), avail, sourcePos);
+                                PackDop(convert.data(), avail, audio, dev.format, dopMarker_, data);
+                            } else if (dev.format == SampleFormat::Float32) {
+                                audio = render_(reinterpret_cast<float*>(data), avail, sourcePos);
+                            } else {
+                                convert.resize((size_t)avail * 2);
+                                audio = render_(convert.data(), avail, sourcePos);
+                                ConvertSamples(convert.data(), convert.size(), dev.format, data);
+                            }
+                            hr = dev.render->ReleaseBuffer(avail, 0);
+                            if (FAILED(hr) && IsRecoverableError(hr)) {
+                                lost = true;
+                                lostHr = hr;
+                            } else {
+                                deviceWritten += avail;
+                                if (chunkHead > 0 && chunkHead == chunks.size()) {
+                                    chunks.clear();
+                                    chunkHead = 0;
+                                } else if (chunkHead >= 8) {
+                                    chunks.erase(chunks.begin(), chunks.begin() + (ptrdiff_t)chunkHead);
+                                    chunkHead = 0;
+                                }
+                                chunks.push_back({deviceWritten, sourcePos, audio, avail});
+                            }
+                        } else if (IsRecoverableError(hr)) {
+                            lost = true;
+                            lostHr = hr;
                         }
-                        dev.render->ReleaseBuffer(avail, 0);
-                        deviceWritten += avail;
-                        if (chunkHead > 0 && chunkHead == chunks.size()) {
-                            chunks.clear();
-                            chunkHead = 0;
-                        } else if (chunkHead >= 8) {
-                            chunks.erase(chunks.begin(), chunks.begin() + (ptrdiff_t)chunkHead);
-                            chunkHead = 0;
+                    } else if (running && !paused_) {
+                        ULONGLONG now = GetTickCount64();
+                        if (!stallSince) stallSince = now;
+                        else if (now - stallSince >= kStallTimeoutMs) {
+                            lost = true;
+                            stallSince = 0;
                         }
-                        chunks.push_back({deviceWritten, sourcePos, audio, avail});
                     }
-                    if (!running) {
-                        dev.client->Start();
-                        running = true;
+                    if (!lost && !running) {
+                        hr = dev.client->Start();
+                        if (FAILED(hr) && IsRecoverableError(hr)) {
+                            lost = true;
+                            lostHr = hr;
+                        } else if (SUCCEEDED(hr)) {
+                            running = true;
+                        }
                     }
-                    // Played device frames -> played source position.
-                    UINT32 queued = 0;
-                    dev.client->GetCurrentPadding(&queued);
-                    unsigned long long playedDevice = deviceWritten > queued ? deviceWritten - queued : 0;
-                    while (chunks.size() - chunkHead > 1 && chunks[chunkHead].deviceEnd <= playedDevice) ++chunkHead;
-                    unsigned long long playedSource = sourcePos;
-                    for (size_t i = chunkHead; i < chunks.size(); ++i) {
-                        const Chunk& c = chunks[i];
-                        if (c.deviceEnd <= playedDevice) continue;
-                        unsigned long long start = c.deviceEnd - c.total;
-                        size_t into = playedDevice > start ? (size_t)(playedDevice - start) : 0;
-                        playedSource = c.sourceEnd - c.audio + std::min(into, c.audio);
-                        break;
+                    if (!lost) {
+                        // Played device frames -> played source position.
+                        UINT32 queued = 0;
+                        hr = dev.client->GetCurrentPadding(&queued);
+                        if (FAILED(hr) && IsRecoverableError(hr)) {
+                            lost = true;
+                            lostHr = hr;
+                        } else if (SUCCEEDED(hr)) {
+                            unsigned long long playedDevice = deviceWritten > queued ? deviceWritten - queued : 0;
+                            while (chunks.size() - chunkHead > 1 && chunks[chunkHead].deviceEnd <= playedDevice) ++chunkHead;
+                            unsigned long long playedSource = sourcePos;
+                            for (size_t i = chunkHead; i < chunks.size(); ++i) {
+                                const Chunk& c = chunks[i];
+                                if (c.deviceEnd <= playedDevice) continue;
+                                unsigned long long start = c.deviceEnd - c.total;
+                                size_t into = playedDevice > start ? (size_t)(playedDevice - start) : 0;
+                                playedSource = c.sourceEnd - c.audio + std::min(into, c.audio);
+                                break;
+                            }
+                            played_ = playedSource;
+                        }
                     }
-                    played_ = playedSource;
                 }
             }
         }
         if (lost) {
             if (running && dev.client) dev.client->Stop();
             running = false;
+            stallSince = 0;
+            if (resetEnumerator_.exchange(false) || IsServiceError(lostHr) || !enumerator) recreateEnumerator();
             bool requested = rateRequest_.exchange(false);  // RequestRate is waiting: no reset callback
             const DsdTransport wasDsd = dsd_;                // a DSD stream reopens as the same transport
             Device fresh;
@@ -1257,7 +1357,11 @@ void AudioOutput::Run() {
             if (FAILED(opened)) {
                 dev = Device{};  // release the device first: exclusive mode can't be opened twice
                 holding_ = false;
-                opened = open(fresh);
+                if (enumerator) opened = open(fresh);
+                if (IsServiceError(opened)) {
+                    recreateEnumerator();
+                    if (enumerator) opened = open(fresh);
+                }
             }
             if (SUCCEEDED(opened)) {
                 dev = fresh;
@@ -1278,15 +1382,21 @@ void AudioOutput::Run() {
                 if (requested) SetEvent(rateDone_);
             } else {
                 if (requested) SetEvent(rateDone_);
+                {
+                    std::lock_guard<std::mutex> lock(problemMx_);
+                    problem_ = (IsServiceError(opened) || IsServiceError(lostHr))
+                                   ? L"Windows Audio service isn't running; waiting for it to come back."
+                                   : L"Audio device disconnected; waiting for an output device.";
+                }
                 waiting_ = true;  // the UI says why the clock has stopped until this succeeds
-                Sleep(500);
+                WaitForSingleObject(event_, 500);
                 reopen_ = true;  // try again
             }
         }
         WaitForSingleObject(event_, 200);
     }
     if (running && dev.client) dev.client->Stop();
-    enumerator->UnregisterEndpointNotificationCallback(notifier);
+    if (enumerator) enumerator->UnregisterEndpointNotificationCallback(notifier);
     notifier->Detach();
     notifier->Release();
     dev = Device{};

@@ -2,6 +2,7 @@
 // OnCommand decodes the id ranges declared in app_state.h and runs the matching action.
 #include "app.h"
 #include "app_mystery.h"
+#include "app_pong.h"
 #include "asio.h"
 
 namespace app {
@@ -57,6 +58,7 @@ void OnCommand(int id, int code, HWND ctl) {
     if (ctl == g.search && code == EN_CHANGE) {
         if (RadioActive()) { if (!g.restoringView) RadioSearchChanged(); return; }
         if (OnlineBrowseActive()) { if (!g.restoringView) OnlineBrowseSearchChanged(); return; }
+        if (ShelfActive()) { if (!g.restoringView) ShelfSearchChanged(); return; }
         int len = GetWindowTextLengthW(g.search);
         std::wstring text(len + 1, L'\0');
         GetWindowTextW(g.search, text.data(), len + 1);
@@ -137,9 +139,12 @@ void OnCommand(int id, int code, HWND ctl) {
     // Ctrl+R (IDM_REPEAT_BASE + All) toggles repeat; the menu's other items set their mode.
     if (id >= IDM_SIZE_BASE && id < IDM_SIZE_BASE + (int)ViewSize::Count) {
         SetViewSize((ViewSize)(id - IDM_SIZE_BASE));
+        g.defaultSize = g.size;
+        SavePreferences();
         return;
     }
-    if (LayoutCommand(id) || WaveLookCommand(id) || ConvertCommand(id) || RipCommand(id) || CopyCommand(id)) return;
+    if (LayoutCommand(id) || WaveLookCommand(id) || ConvertCommand(id) || RipCommand(id) || CopyCommand(id) ||
+        SendToPhoneCommand(id)) return;
     if (id >= IDM_PANEL_BASE && id < IDM_PANEL_BASE + (int)kPanelCount) {
         TogglePanel(id - IDM_PANEL_BASE);
         return;
@@ -154,6 +159,14 @@ void OnCommand(int id, int code, HWND ctl) {
     }
     if (id >= IDM_TEMPO_BASE && id < IDM_TEMPO_BASE + (int)std::size(kTempos)) {
         SetTempo(kTempos[id - IDM_TEMPO_BASE]);
+        return;
+    }
+    if (id >= IDM_TUNING_BASE && id < IDM_TUNING_BASE + (int)std::size(kTunings)) {
+        SetTuning(kTunings[id - IDM_TUNING_BASE]);
+        return;
+    }
+    if (id == IDM_TUNING_CUSTOM) {
+        ShowPreferences("playback.tuning");
         return;
     }
     if (id >= IDM_REVERB_BASE && id < IDM_REVERB_BASE + (int)ReverbPreset::Count) {
@@ -291,9 +304,9 @@ void OnCommand(int id, int code, HWND ctl) {
         return;
     }
     if (id >= IDM_THEME_BASE && id < IDM_THEME_BASE + (int)ThemeMode::Count && ThemeAvailable((ThemeMode)(id - IDM_THEME_BASE))) {
-        g.themeMode = (ThemeMode)(id - IDM_THEME_BASE);
+        g.defaultTheme = g.themeMode = (ThemeMode)(id - IDM_THEME_BASE);
         ApplyTheme();
-        // Live theme is a session choice; Startup defaults (or Automatic saving) keeps it.
+        SavePreferences();
         return;
     }
     // Commands with no notification-specific state share one dispatch loop.
@@ -315,6 +328,7 @@ void OnCommand(int id, int code, HWND ctl) {
         {IDM_ADD_FOLDER, [] { AddPaths(PickPaths(true), false); }},
         {IDM_IMPORT_M3U, ImportPlaylistFile},
         {IDM_EXPORT_M3U, ExportPlaylistFile},
+#ifndef CORDINAL_LITE
         {IDM_BACKUP, BackUpProfile},
         {IDM_RESTORE_BACKUP, RestoreProfile},
         {IDM_IMPORT_STATISTICS, ImportPlaybackStatistics},
@@ -322,11 +336,14 @@ void OnCommand(int id, int code, HWND ctl) {
         {IDM_EXPORT_COLLECTION, ExportCollection},
         {IDM_IMPORT_COLLECTION, ImportCollection},
         {IDM_COLLECTION_CANCEL, CancelCollection},
+#endif
         {IDM_EXIT, [] { SendMessageW(g.hwnd, WM_CLOSE, 0, 0); }},
+#ifndef CORDINAL_LITE
         {IDM_WEB_SERVER, ShowWebServer},
         {IDM_RELEASE_RADAR, [] { ShowReleaseRadar(); }},
         {IDM_KEEP_DISCOVERY, DiscoverKeep},
         {IDM_IPOD_SYNC, ShowIpod},
+#endif
         {IDM_REMOVE, [] { RemoveTracks(false); }},
         {IDM_CROP, [] { RemoveTracks(true); }},
         {IDM_REMOVE_DUPES, RemoveDuplicates},
@@ -367,10 +384,21 @@ void OnCommand(int id, int code, HWND ctl) {
         {IDM_FORMAT, ShowFormatWindow},
         {IDM_PREFERENCES, [] { ShowPreferences(); }},
         {IDM_COMMAND_PALETTE, ShowCommandPalette},
+#ifndef CORDINAL_LITE
         {IDC_RADIO_TAB, ActivateRadio},
         {IDM_OPEN_RADIO, ActivateRadio},
         {IDC_ONLINE_TAB, [] { ActivateOnlineBrowse(false); }},
         {IDM_OPEN_ONLINE, [] { ActivateOnlineBrowse(false); }},
+        {IDC_SHELF_TAB, ToggleShelf},
+        {IDM_OPEN_SHELF, ToggleShelf},
+        {IDM_SHELF_TO_TRAY, [] { ShelfSendToDiscTray(SelectedTracks(), false); }},
+        {IDM_SHELF_SHOW, [] {
+             auto sel = SelectedTracks();
+             if (!sel.empty()) ShelfShowTrackOnShelf(sel.front());
+             else ActivateShelf();
+         }},
+        {IDM_SHELF_NEW, [] { ShelfPromptNewShelfAndAssign(SelectedTracks()); }},
+        {IDM_SHELF_CLEAR, [] { ShelfAssignTracksToShelf(SelectedTracks(), L""); }},
         {IDM_GAME_NAME_THAT_TRACK, [] { ShowGames(0); }},
         {IDM_POINTS, ShowPoints},
         {IDM_REVIEW, ShowReview},
@@ -380,13 +408,18 @@ void OnCommand(int id, int code, HWND ctl) {
         {IDM_RESTORE_COVER, [] { RestoreOriginalCovers(SelectedTracks()); }},
         {IDM_COVER_FILE, [] { ChooseCoverFile(SelectedTracks()); }},
         {IDM_COVER_PASTE, [] { PasteCover(SelectedTracks()); }},
+#endif
         {IDM_EDIT_ALBUM_TAGS, [] {
              auto sel = SelectedTracks();
              if (!sel.empty()) ShowTagEditor(AlbumTracksOf(sel));
          }},
+#ifndef CORDINAL_LITE
         {IDM_MAKE_ALBUM, [] { ShowAlbumMaker(SelectedTracks()); }},
+#endif
         {IDM_PARSE_TAGS, [] { ShowTagParser(SelectedTracks()); }},
+#ifndef CORDINAL_LITE
         {IDM_TAG_ALBUM_MB, [] { ShowAlbumTagger(SelectedTracks()); }},
+#endif
         {IDM_CHAPTER_PREV, [] { JumpChapter(-1); }},
         {IDM_CHAPTER_NEXT, [] { JumpChapter(1); }},
         {IDM_PASTE_CHAPTERS, [] {
@@ -399,6 +432,7 @@ void OnCommand(int id, int code, HWND ctl) {
              if (auto sel = SelectedTracks(); sel.size() == 1 && HasUserChapters(sel[0])) target = sel[0];
              if (target != kNone) ClearUserChapters(target);
          }},
+#ifndef CORDINAL_LITE
         {IDM_FIND_CHAPTERS, [] {
              TrackId target = g.playing != kNone && !RadioPlaying() ? g.playing : kNone;
              if (auto sel = SelectedTracks(); sel.size() == 1 && (target == kNone || GetFocus() == g.list)) target = sel[0];
@@ -412,6 +446,8 @@ void OnCommand(int id, int code, HWND ctl) {
         {IDM_DUPLICATES, ShowDuplicates},
         {IDM_LINT, ShowLint},
         {IDM_GAME_WHICH_CAME_FIRST, [] { ShowGames(1); }},
+        {IDM_GAME_CIRCLE_PONG, ShowCirclePong},
+#endif
         {IDM_ABOUT, ShowAbout},
         {IDM_COLUMNS_RESET, ResetColumns},
         {IDM_COLUMNS_HIDE_EMPTY, HideEmptyColumns},
@@ -429,7 +465,11 @@ void OnCommand(int id, int code, HWND ctl) {
         {IDM_REDO, [] { StepPlaylistEdit(true); }},
         {IDC_VIEW4, ToggleBrowser},
         {IDM_LIBRARY_FOLDERS, ShowLibraryFolders},
+#ifndef CORDINAL_LITE
+        {IDM_RELOCATE_FOLDER, ShowRelocateFolder},
+        {IDM_DATA_CACHES, ShowDataCaches},
         {IDM_SYNC, ShowSync},
+#endif
         {IDM_REMOVE_MISSING, RemoveMissingTracks},
         {IDM_RECENT_ADDITIONS, ShowRecentAdditions},
         {IDM_INBOX_ACCEPT, [] { AcceptInbox(SelectedTracks()); }},
@@ -623,6 +663,15 @@ void OnCommand(int id, int code, HWND ctl) {
             AcceptInbox(all);
             break;
         }
+        default:
+#ifndef CORDINAL_LITE
+            if (id >= IDM_SHELF_ASSIGN_BASE && id < IDM_SHELF_ASSIGN_BASE + 64) {
+                auto names = ShelfCustomNames();
+                size_t idx = (size_t)(id - IDM_SHELF_ASSIGN_BASE);
+                if (idx < names.size()) ShelfAssignTracksToShelf(SelectedTracks(), names[idx]);
+            }
+#endif
+            break;
     }
 }
 

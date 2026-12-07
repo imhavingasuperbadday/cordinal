@@ -34,6 +34,19 @@ std::vector<std::string> PemCertificates(std::string_view pem);
 bool CertificateInfo(const std::string& der, uint64_t& notBefore, uint64_t& notAfter, std::vector<std::string>& names);
 std::string Sha256(std::string_view data);
 
+// Streaming SHA-256 for large files without buffering the whole file in memory.
+class Sha256Hasher {
+public:
+    Sha256Hasher();
+    ~Sha256Hasher();
+    Sha256Hasher(const Sha256Hasher&) = delete;
+    Sha256Hasher& operator=(const Sha256Hasher&) = delete;
+    bool Update(const void* data, size_t size);
+    std::string Finish();  // 32 raw bytes, empty on error
+private:
+    void* state_ = nullptr;
+};
+
 // A certificate chain (the server's first) bound to its key, with the TLS credentials made from them.
 // Immutable: connections keep the identity they started with while a renewal replaces it.
 class TlsIdentity {
@@ -91,6 +104,34 @@ private:
     unsigned header_ = 0, trailer_ = 0, maximum_ = 0;
 #else
     void* engine_ = nullptr;  // the BearSSL server engine with its record buffers
+#endif
+};
+
+// One outbound TLS 1.2/1.3 client session with manual certificate pinning: exposes the peer's leaf
+// DER certificate after handshake so the caller can verify its SHA-256 fingerprint (LocalSend).
+// Call Handshake with empty `input` first to emit ClientHello.
+class TlsClientSession {
+public:
+    TlsClientSession();
+    ~TlsClientSession();
+    TlsClientSession(const TlsClientSession&) = delete;
+    TlsClientSession& operator=(const TlsClientSession&) = delete;
+    int Handshake(std::string& input, std::string& output);
+    int Decrypt(std::string& input, std::string& plain, std::string& output);
+    bool Encrypt(std::string_view data, std::string& output);
+    void Shutdown(std::string& output);
+    const std::string& PeerCertificateDer() const { return peerCert_; }
+private:
+    bool established_ = false;
+    std::string peerCert_;
+#ifdef _WIN32
+    int Continue(std::string& input, std::string& output, bool initial);
+    CredHandle credentials_{};
+    CtxtHandle context_{};
+    bool hasCred_ = false, hasContext_ = false;
+    unsigned header_ = 0, trailer_ = 0, maximum_ = 0;
+#else
+    void* engine_ = nullptr;  // the BearSSL client engine and pinning verifier
 #endif
 };
 

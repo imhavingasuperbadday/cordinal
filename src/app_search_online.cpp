@@ -1762,6 +1762,7 @@ void OnlineBrowseUnloadVisuals() {
 void ActivateOnlineBrowse(bool expand) {
     if (g.size >= ViewSize::Spotlight) SetViewSize(ViewSize::Normal);
     LeaveRadio();
+    LeaveShelf();
     OnlineSearchState& s = State();
     const bool already = s_browseOpen;
     const std::wstring carryQuery = (!already && !g.filter.empty()) ? g.filter : std::wstring();

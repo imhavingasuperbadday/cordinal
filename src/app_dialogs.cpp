@@ -168,8 +168,12 @@ void PaintAbout(HDC dc, RECT rc) {
     SetBkMode(dc, TRANSPARENT);
     const int right = a.width - a.pad;
     if (a.icon) DrawIconEx(dc, a.iconRect.left, a.iconRect.top, a.icon, a.iconSize, a.iconSize, 0, nullptr, DI_NORMAL);
+#ifdef CORDINAL_LITE
+    DrawAboutText(dc, a.titleFont, TextColor(), L"cordinal lite", a.textLeft, a.titleTop, right - a.textLeft, DT_SINGLELINE);
+#else
     DrawAboutText(dc, a.titleFont, TextColor(), L"cordinal", a.textLeft, a.titleTop, right - a.textLeft, DT_SINGLELINE);
-    DrawAboutText(dc, g.font, SubColor(), L"Version 0.1.21", a.textLeft, a.versionTop, right - a.textLeft, DT_SINGLELINE);
+#endif
+    DrawAboutText(dc, g.font, SubColor(), L"Version 0.1.22", a.textLeft, a.versionTop, right - a.textLeft, DT_SINGLELINE);
     DrawAboutText(dc, g.font, TextColor(), kAboutTagline, a.textLeft, a.taglineTop, right - a.textLeft, DT_WORDBREAK);
     FillSolid(dc, {a.pad, a.ruleY, right, a.ruleY + 1}, Ref(P().border));
     int y = a.rowsTop;

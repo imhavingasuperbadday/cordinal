@@ -106,6 +106,13 @@ bool CopyBusy();
 bool CopyDialogMessage(MSG* msg);
 void OnCopyMessage(WPARAM wp, LPARAM lp);
 void StopCopier();
+// Send to phone: Quick Drop QR + native LocalSend (app_send.cpp).
+bool SendToPhoneCommand(int id);
+bool SendToPhoneBusy();
+bool SendToPhoneDialogMessage(MSG* msg);
+void ShowSendToPhone(const std::vector<TrackId>& ids);
+void OnSendToPhoneMessage(WPARAM wp, LPARAM lp);
+void StopSendToPhone();
 // File > Export collection and Import collection (app_collection.cpp). Busy covers the
 // choices asked between steps; Running only the worker, which Cancel stops.
 void ExportCollection();

@@ -892,7 +892,7 @@ void ToggleQueue() {
         TogglePanel(kPanelUpNext);
     } else {
         if (g.size == ViewSize::Compact) SetViewSize(ViewSize::Normal);
-        g.layout.upNext = show;
+        g.defaultLayout.upNext = g.layout.upNext = show;
         ApplyMainLayout();
     }
     if (show) FocusQueue();

@@ -359,6 +359,7 @@ struct WaveDib {
         width = height = 0;
     }
 };
+WaveDib s_waveDib;
 
 // The same rectangles WaveFills receives, written straight into a top-down DIB. FillRect excludes
 // the right and bottom edges, so each span ends at r.right/r.bottom exactly. `width` and `height`
@@ -842,13 +843,12 @@ bool DrawWaveform(HDC dc, const RECT& rc, const RECT& channel, double frac) {
     if (const DibTarget target = DibTargetOf(dc); target != DibTarget::None) {
         const bool transposed = target == DibTarget::Transposed;
         const int w = rc.right - rc.left, h = rc.bottom - rc.top;
-        static WaveDib dib;
-        if (w > 0 && h > 0 && dib.Ready(dc, transposed ? h : w, transposed ? w : h)) {
+        if (w > 0 && h > 0 && s_waveDib.Ready(dc, transposed ? h : w, transposed ? w : h)) {
             GdiFlush();  // the previous frame's BitBlt may still be reading these bits
-            PixelFills pixels(dib.bits, w, h, rc.left, rc.top, bg, transposed);
+            PixelFills pixels(s_waveDib.bits, w, h, rc.left, rc.top, bg, transposed);
             columns(pixels);
             if (mood && !live) pixels.Add(MoodPlayhead(), head);
-            dib.Present(dc, rc, transposed);
+            s_waveDib.Present(dc, rc, transposed);
             return true;
         }
     }
@@ -915,6 +915,11 @@ Rgb PreferredWaveRest(Rgb played) {
 
 void OnListPeaksReady() {
     if (g.list && SubitemOf(kColMood) >= 0) InvalidateRect(g.list, nullptr, FALSE);
+}
+
+void ReleaseWaveformMemory() {
+    s_waveDib.Release();
+    TrimPeaksMemory();
 }
 
 }  // namespace app

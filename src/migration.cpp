@@ -283,6 +283,141 @@ bool RemapLibrary(LibraryArchive& data, const std::vector<PathMap>& maps, std::w
     return true;
 }
 
+namespace {
+bool SamePathPrefix(const std::wstring& a, const std::wstring& b) {
+    auto sa = Slashes(a), sb = Slashes(b);
+    if (sa.size() != sb.size()) return false;
+    bool ignoreCase = true;
+#ifndef _WIN32
+    ignoreCase = sa.size() > 1 && (sa[1] == L':' || sa.starts_with(L"\\\\"));
+#endif
+    return CompareStringOrdinal(sa.data(), (int)sa.size(), sb.data(), (int)sb.size(), ignoreCase) == CSTR_EQUAL;
+}
+
+bool DirExists(const std::wstring& path) {
+    DWORD a = GetFileAttributesW(path.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+bool MediaFileExists(const std::wstring& path) {
+    std::wstring file;
+    int sub = 0;
+    const std::wstring& target = SplitSubtrack(path, file, sub) ? file : path;
+    DWORD a = GetFileAttributesW(target.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+}  // namespace
+
+RelocateSummary PreviewRelocate(const Library& library, const std::vector<std::wstring>& folders,
+                                const std::wstring& from, const std::wstring& to) {
+    RelocateSummary s;
+    if (from.empty() || to.empty() || SamePathPrefix(from, to)) return s;
+    const std::vector<PathMap> maps{{from, to}};
+    for (TrackId id = 0; id < library.Count(); ++id) {
+        const std::wstring oldPath = library.Path(id);
+        const std::wstring newPath = RemapPath(oldPath, maps);
+        if (newPath == oldPath) continue;
+        TrackId existing = library.Find(newPath);
+        if (existing != kInvalidTrack && existing != id) {
+            ++s.conflicts;
+            continue;
+        }
+        ++s.tracks;
+        if ((library[id].flags & Track::kMissing) && MediaFileExists(newPath)) ++s.restored;
+    }
+    for (const auto& f : folders) {
+        if (RemapPath(f, maps) != f) ++s.folders;
+    }
+    return s;
+}
+
+RelocateSummary RelocateFolder(Library& library, std::map<AlbumId, AlbumMeasurement>& albums,
+                               std::vector<std::wstring>& folders, const std::wstring& from,
+                               const std::wstring& to) {
+    RelocateSummary s;
+    if (from.empty() || to.empty() || SamePathPrefix(from, to)) return s;
+    const std::vector<PathMap> maps{{from, to}};
+    bool anyDirChanged = false;
+    for (TrackId id = 0; id < library.Count(); ++id) {
+        const std::wstring oldPath = library.Path(id);
+        const std::wstring newPath = RemapPath(oldPath, maps);
+        if (newPath == oldPath) continue;
+        TrackId existing = library.Find(newPath);
+        if (existing != kInvalidTrack && existing != id) {
+            ++s.conflicts;
+            continue;
+        }
+        if (!library.Rename(id, newPath)) {
+            ++s.conflicts;
+            continue;
+        }
+        ++s.tracks;
+        anyDirChanged = true;
+        if ((library[id].flags & Track::kMissing) && MediaFileExists(newPath)) {
+            library[id].flags &= ~Track::kMissing;
+            ++s.restored;
+        }
+    }
+    if (anyDirChanged && !albums.empty()) {
+        std::map<AlbumId, AlbumMeasurement> rebuilt;
+        for (auto& [key, album] : albums)
+            if (!album.members.empty() && library.Contains(album.members.front()))
+                rebuilt[AlbumKeyOf(library[album.members.front()])] = std::move(album);
+        albums = std::move(rebuilt);
+    }
+    std::vector<std::wstring> updated;
+    updated.reserve(folders.size());
+    for (const auto& f : folders) {
+        std::wstring mapped = RemapPath(f, maps);
+        if (mapped != f) ++s.folders;
+        bool dup = false;
+        for (const auto& u : updated)
+            if (SamePathPrefix(u, mapped)) { dup = true; break; }
+        if (!dup) updated.push_back(std::move(mapped));
+    }
+    folders = std::move(updated);
+    return s;
+}
+
+std::vector<std::wstring> RelocateCandidates(const Library& library, const std::vector<std::wstring>& folders) {
+    std::vector<std::wstring> out;
+    auto pushUnique = [&](const std::wstring& p) {
+        if (p.empty()) return;
+        for (const auto& e : out)
+            if (SamePathPrefix(e, p)) return;
+        out.push_back(p);
+    };
+    // 1. Missing watched folders first (the common "unplugged / moved drive" case).
+    for (const auto& f : folders)
+        if (!DirExists(f)) pushUnique(f);
+    // 2. Top-level missing track folders not already covered by a missing watched folder.
+    for (TrackId id = 0; id < library.Count(); ++id) {
+        if (!(library[id].flags & Track::kMissing)) continue;
+        std::wstring dir = FromUtf8(library.View(library[id].dir));
+        if (dir.empty()) continue;
+        bool covered = false;
+        for (const auto& e : out) {
+            if (RemapPath(dir, {{e, L"__check__"}}) != dir) { covered = true; break; }
+        }
+        if (!covered && !DirExists(dir)) {
+            // Walk up while parent is also missing (stops at drive root or an existing folder).
+            std::wstring cur = dir;
+            for (;;) {
+                size_t slash = cur.find_last_of(L"\\/");
+                if (slash == std::wstring::npos || slash == 0) break;
+                if (slash == 2 && cur[1] == L':') break;  // keep e.g. D:\Music instead of bare D:
+                std::wstring parent = cur.substr(0, slash);
+                if (DirExists(parent)) break;
+                cur = std::move(parent);
+            }
+            pushUnique(cur);
+        }
+    }
+    // 3. Remaining watched folders (in case the user wants to remap a folder before removing the old one).
+    for (const auto& f : folders) pushUnique(f);
+    return out;
+}
+
 static std::string LibraryCsv(const Library& library) {
     std::string out = "\xEF\xBB\xBF";
     Row(out, {"path",       "title",       "artist",       "album",       "rating",        "play_count",

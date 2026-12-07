@@ -45,12 +45,13 @@ using ui::kColumns;
 inline constexpr float kItemH = ui::kRow + 3, kSeparatorH = 8, kMenuPad = 4, kLabelX = 37, kShortcutRight = 25;
 inline constexpr double kSpeeds[] = {0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 2.0};
 inline constexpr double kTempos[] = {0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0};
+inline constexpr double kTunings[] = {415.0, 432.0, 440.0, 442.0, 444.0, 452.0};
 
 // --- geometry ------------------------------------------------------------------------------------
 // The window's parts, from DoLayout. The names follow ui::kLayout.
 struct Layout {
     Rect player, colBody, upNext, menuBar, layoutBar, quickBar, grip, buttons[6], elapsed, seek, remaining, speaker, volume, cover, title, subtitle, chip, lyrics;
-    Rect tabs, onlineTab, radioTab, search, viewRow, filterRow, browser, splitter, sideSplit, list, header, rows, scrollbar, online, status, visuals[2];
+    Rect tabs, onlineTab, shelfTab, radioTab, search, viewRow, filterRow, browser, splitter, sideSplit, list, header, rows, scrollbar, online, status, visuals[2];
     Rect radioSaved, radioDiscover, radioGenre, radioCountry, radioState, radioSearch, radioGrid;
     std::vector<Rect> tabRects, barItems;
     std::vector<int> tabSlots;  // the playlist each of tabRects shows (TabSlots): auto-playlists can share one
@@ -103,6 +104,8 @@ struct Group {
     StringPool::Handle album = 0, artist = 0, date = 0;
     double seconds = 0;
     uint64_t collapseKey = 0;
+    uint16_t discCount = 1;
+    bool multiDisc = false;
     bool collapsed = false;
 };
 struct Line {
@@ -146,13 +149,13 @@ enum Action {
     kAddFiles, kAddFolder, kOpenPlaylistFile, kSavePlaylistFile, kExit,
     kBackup, kRestore, kStatistics, kExportCollection, kImportCollection, kCancelCollection,
     kSelectAll, kRemove, kKeepSelected, kClear, kReloadTags, kRemoveDuplicates, kRemoveDead, kCancelDead, kFind,
-    kPlayPause, kStopAction, kMute, kPrevAction, kNextAction, kShuffleAction, kShuffleAlbumsAction, kRadio, kTaste, kKeepDiscovery, kRepeatSet, kStopAfter, kSpots, kPlayHistory, kSpeed, kTempo, kReverb, kReverbMix, kNightMode, kBitcrush, kHeadphones, kShared, kExclusive,
+    kPlayPause, kStopAction, kMute, kPrevAction, kNextAction, kShuffleAction, kShuffleAlbumsAction, kRadio, kTaste, kKeepDiscovery, kRepeatSet, kStopAfter, kSpots, kPlayHistory, kSpeed, kTempo, kTuning, kReverb, kReverbMix, kNightMode, kBitcrush, kHeadphones, kShared, kExclusive,
     kNewPl, kRenamePl, kClosePl, kDuplicatePl, kReopenPl, kMovePlLeft, kMovePlRight, kNextPl, kPrevPl, kReveal,
-    kFolders, kRescan, kAcceptInbox, kAcceptAllInbox, kExcludeLibrary, kDuplicateAudio, kLintLibrary,
-    kSteam, kCancelSteam, kWebServer, kConvert, kConvertUndo, kCancelConvert, kOrganize, kOrganizeUndo, kWebFetch, kCopyTo, kCancelCopy,
+    kFolders, kRelocateFolder, kRescan, kAcceptInbox, kAcceptAllInbox, kExcludeLibrary, kDuplicateAudio, kLintLibrary,
+    kSteam, kCancelSteam, kWebServer, kConvert, kConvertUndo, kCancelConvert, kOrganize, kOrganizeUndo, kWebFetch, kCopyTo, kCancelCopy, kSendPhone, kCancelSendPhone,
     kIpodSync, kCancelIpodSync,
-    kTheme, kOpenRadio, kOpenOnline, kGroupAlbums, kAlwaysOnTop, kStartOnLogin, kNameThatTrack, kWhichCameFirst, kPoints, kReview, kPalette, kLyrics, kLayout, kViewSize, kBigPanel, kBigReset, kMini, kLightweight, kPickSong, kVolumeUp, kVolumeDown, kSeekBack, kSeekForward, kKeyboard, kPacks, kPackPlaylist, kHelpers, kHelperTool, kHelperCancel,
-    kAbout,
+    kTheme, kOpenRadio, kOpenOnline, kGroupAlbums, kAlwaysOnTop, kStartOnLogin, kNameThatTrack, kWhichCameFirst, kCirclePong, kPoints, kReview, kPalette, kLyrics, kLayout, kViewSize, kBigPanel, kBigReset, kMini, kLightweight, kPickSong, kVolumeUp, kVolumeDown, kSeekBack, kSeekForward, kKeyboard, kPacks, kPackPlaylist, kHelpers, kHelperTool, kHelperCancel,
+    kAbout, kDataCaches,
     kPlay, kPlayNext, kAddToQueue, kClearQueue, kAddToNowPlaying, kAddToPlaylist, kRemoveFromNowPlaying, kOpenFolder, kColumnToggle, kPackColumnSet,
     kSectionPlay, kSectionLoop, kSectionStart, kSectionEnd, kSectionClear,
     kRating, kFavorite, kEditTags, kUndoTags, kUndo, kRedo, kEqualizer, kPreferences, kListenBrainz, kRgEnable, kRgScanSel, kRgScanPl, kRgCancel, kRgClear, kRgWrite, kWriteStatistics,
@@ -169,6 +172,7 @@ enum Action {
     kPlayingShowArtist, kPlayingShowAlbum, kColumnBrowser, kRipCd, kCancelRip, kOnlineAction, kSyncFolder,
     kFollowUp, kFollowUpClear,
     kParseTags, kPasteChapters, kClearChapters, kChapterPrev, kChapterNext, kHideEmptyColumns, kFindChapters,
+    kOpenShelf, kShelfToTray, kShelfShow, kShelfClear, kShelfAssign,
 };
 extern std::function<void(int)> g_choicePick;  // the choice a panel's OpenChoice menu is for
 struct MenuItem {
@@ -249,6 +253,15 @@ void DrawRecentAdditions(const Palette& p);
 bool RecentAdditionsClick(float x, float y);
 void RecentAdditionsWheel(float dy);
 extern bool g_aboutOpen;
+extern bool g_dataCachesOpen;
+extern bool g_relocateOpen;
+void OpenDataCaches();
+void DrawDataCaches(const Palette& p);
+void DataCachesClick(float x, float y);
+void OpenRelocateFolder();
+void DrawRelocateDialog(const Palette& p);
+void RelocateClick(float x, float y);
+void OnRelocateFolderChosen(std::wstring* chosen);
 // The Web server window (File > Web server): its controls are 0 the port, 1 Start/Stop, 2 Start with cordinal,
 // 3 Pair device, 4 Remove all, 5 Close, 6 Open web player, 7 Copy phone address, 8 Copy code, 9 Listen away
 // from home, 10 Check again, 11 Copy internet address, 12 the fixed code and 13 Use this code.

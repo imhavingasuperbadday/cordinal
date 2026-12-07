@@ -180,6 +180,7 @@ void EnterLightweight() {
     }
     UpdateViewMemory();  // ReducedMemoryMode() is now true
     TrimMemory();
+    if (LightweightHidesWindow() && !MiniPlayerWindow()) ReleaseHiddenArt();
     if (LightweightHidesWindow()) SetTimer(g.hwnd, kUiTimer, kHiddenTick, nullptr);
     GiveMemoryBackSoon();
     RegisterGlobalKeys();  // cordinal's own keys from any program, held while the mode is on
@@ -202,6 +203,7 @@ void LeaveLightweight(bool show) {
     if (s.changedSize && g.size == ViewSize::Compact) SetSizeQuietly(s.sizeBefore);
     s.openedMini = s.changedSize = false;
     UpdateViewMemory();
+    EnsureVisibleArt();
     WaveformTrackChanged(true);  // its peaks were left for later while nothing showed them
     if (show && !MiniPlayerWindow()) {
         ShowWindow(g.hwnd, IsIconic(g.hwnd) ? SW_RESTORE : SW_SHOW);

@@ -38,6 +38,7 @@ constexpr FilterSpec kFilters[] = {
     {L"mix:", L"yes, no (1h+ mixes)"},
     {L"person:", L"artist or credit"},
     {L"missing:", L"genre, year, any"},
+    {L"shelf:", L"custom shelf name"},
 };
 
 // Finds the start offset of the trailing token in `query`, respecting double quotes.
@@ -98,8 +99,8 @@ void SuggestFromLibrary(const Library& library, std::wstring_view prefix, std::w
         }
         for (size_t c = 0; c < std::size(counts); ++c)
             if (counts[c]) add(CodecName((Codec)c), counts[c]);
-    } else if (which <= 2) {
-        // Interned StringPool handles repeat across every track on an album/artist/genre;
+    } else if (which <= 2 || which == 5) {
+        // Interned StringPool handles repeat across every track on an album/artist/genre/shelf;
         // open-addressing cache resolves each handle once without std::unordered_map bloat.
         constexpr uint32_t kRejected = ~uint32_t(0);
         struct Slot { uint32_t key = 0; uint32_t val = 0; };
@@ -119,7 +120,7 @@ void SuggestFromLibrary(const Library& library, std::wstring_view prefix, std::w
         for (TrackId id = 0; id < n; id += step) {
             const Track& t = library[id];
             if (!t.InLibrary()) continue;
-            const uint32_t h = which == 0 ? t.genre : (which == 1 ? t.artist : t.album);
+            const uint32_t h = which == 0 ? t.genre : (which == 1 ? t.artist : (which == 2 ? t.album : t.grouping));
             if (!h) continue;
             if ((used + 1) * 10 >= cache.size() * 7) grow();
             const size_t mask = cache.size() - 1;
@@ -339,6 +340,8 @@ std::vector<SearchSuggestion> SearchSuggestions(const Library& library, std::wst
         SuggestFromLibrary(library, prefix, val, 2, maxItems, out);
     } else if (key == L"edition") {
         SuggestFromLibrary(library, prefix, val, 3, maxItems, out);
+    } else if (key == L"shelf" || key == L"grouping") {
+        SuggestFromLibrary(library, prefix, val, 5, maxItems, out);
     }
     return out;
 }
@@ -373,6 +376,7 @@ bool SearchToAutoPlaylist(std::wstring_view query, AutoPlaylist& out) {
         {L"title", RuleField::Title},         {L"album", RuleField::Album},
         {L"genre", RuleField::Genre},         {L"composer", RuleField::Composer},
         {L"comment", RuleField::Comment},     {L"grouping", RuleField::Grouping},
+        {L"shelf", RuleField::Grouping},
         {L"label", RuleField::Label},         {L"path", RuleField::Path},
         {L"edition", RuleField::Edition},     {L"lyrics", RuleField::Lyrics},
         {L"format", RuleField::Codec},        {L"codec", RuleField::Codec},

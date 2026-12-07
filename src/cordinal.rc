@@ -1,9 +1,14 @@
 #include <windows.h>
 #include "resource.h"
 
+#ifdef CORDINAL_LITE
+IDI_APP ICON "cordinal-lite.ico"
+#else
 IDI_APP ICON "cordinal.ico"
+#endif
 1 24 "cordinal.manifest"
 
+#ifndef CORDINAL_LITE
 // The Apollo theme's icons, toolbar strip and rebar backgrounds (see resource.h).
 IDI_APOLLO ICON "apollo/apollo.ico"
 IDI_APOLLO_TRACK ICON "apollo/track.ico"
@@ -12,6 +17,7 @@ IDR_APOLLO_TOOLBAR RCDATA "apollo/toolbar.png"
 232 RCDATA "apollo/rebar_apollo.png"
 233 RCDATA "apollo/rebar_letters.png"
 234 RCDATA "apollo/rebar_notes.png"
+#endif
 
 // The other extra themes' art and sounds, embedded only in a build with them (build.bat themes).
 #ifdef CORDINAL_EXTRA_THEMES
@@ -34,8 +40,8 @@ IDR_SND_QUEEN_BITCRUSHLAUGH RCDATA "deltarune/snd_queen_bitcrushlaugh.flac"
 #endif
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0,1,21,0
-PRODUCTVERSION 0,1,21,0
+FILEVERSION 0,1,22,0
+PRODUCTVERSION 0,1,22,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -45,11 +51,19 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "imhavingasuperbadday"
             VALUE "LegalCopyright", "Copyright (C) 2026 imhavingasuperbadday. GPL-3.0-or-later."
+#ifdef CORDINAL_LITE
+            VALUE "FileDescription", "cordinal lite music player"
+            VALUE "FileVersion", "0.1.22"
+            VALUE "ProductName", "cordinal lite"
+            VALUE "ProductVersion", "0.1.22"
+            VALUE "OriginalFilename", "cordinal-lite.exe"
+#else
             VALUE "FileDescription", "cordinal music player"
             VALUE "FileVersion", "0.1.21"
             VALUE "ProductName", "cordinal"
             VALUE "ProductVersion", "0.1.21"
             VALUE "OriginalFilename", "cordinal.exe"
+#endif
         END
     END
     BLOCK "VarFileInfo"

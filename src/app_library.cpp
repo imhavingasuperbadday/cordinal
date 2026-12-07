@@ -2,6 +2,7 @@
 // Library folders window. Everything here runs on the UI thread; the scanner only posts
 // WM_APP_SCAN batches, which arrive here as ScanResult owners.
 #include "app.h"
+#include "migration.h"
 #include "steam.h"
 
 namespace app {
@@ -631,6 +632,234 @@ void ShowLibraryFolders() {
                                    owner.left + (owner.right - owner.left - w) / 2, owner.top + S(100), w, hgt, g.hwnd,
                                    nullptr, g.inst, nullptr);
     ShowWindow(g.foldersWnd, SW_SHOW);
+}
+
+namespace {
+
+enum {
+    IDC_REL_FROM = 401,
+    IDC_REL_TO,
+    IDC_REL_BROWSE,
+    IDC_REL_PREVIEW,
+    IDC_REL_APPLY,
+    IDC_REL_CLOSE,
+};
+
+struct RelocateCtrls {
+    HWND fromLabel = nullptr, fromCombo = nullptr;
+    HWND toLabel = nullptr, toEdit = nullptr, browse = nullptr;
+    HWND preview = nullptr, apply = nullptr, close = nullptr;
+} g_rel;
+
+std::wstring ControlText(HWND h) {
+    int len = GetWindowTextLengthW(h);
+    if (len <= 0) return {};
+    std::wstring s((size_t)len, L'\0');
+    GetWindowTextW(h, s.data(), len + 1);
+    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t')) s.pop_back();
+    size_t start = 0;
+    while (start < s.size() && (s[start] == L' ' || s[start] == L'\t')) ++start;
+    if (start) s.erase(0, start);
+    return s;
+}
+
+void RelocateUpdatePreview() {
+    std::wstring from = ControlText(g_rel.fromCombo);
+    std::wstring to = ControlText(g_rel.toEdit);
+    if (from.empty() || to.empty()) {
+        SetWindowTextW(g_rel.preview,
+                       L"Pick the old folder or drive path and the new location. Play counts, ratings, and playlists stay intact.");
+        EnableWindow(g_rel.apply, FALSE);
+        return;
+    }
+    auto s = migration::PreviewRelocate(g_lib, g.libraryFolders, from, to);
+    if (s.tracks == 0 && s.folders == 0) {
+        SetWindowTextW(g_rel.preview, s.conflicts
+                                          ? L"Those paths already belong to other tracks in the library."
+                                          : L"No tracks or library folders match that old folder.");
+        EnableWindow(g_rel.apply, FALSE);
+        return;
+    }
+    std::wstring msg = L"Will update " + std::to_wstring(s.tracks) + (s.tracks == 1 ? L" track" : L" tracks");
+    if (s.folders)
+        msg += L" and " + std::to_wstring(s.folders) + (s.folders == 1 ? L" library folder" : L" library folders");
+    if (s.restored)
+        msg += L" (" + std::to_wstring(s.restored) + L" found on disk)";
+    if (s.conflicts)
+        msg += L"; " + std::to_wstring(s.conflicts) + L" skipped (already in library)";
+    msg += L".";
+    SetWindowTextW(g_rel.preview, msg.c_str());
+    EnableWindow(g_rel.apply, TRUE);
+}
+
+void RelocateLayout(HWND h) {
+    RECT rc;
+    GetClientRect(h, &rc);
+    int pad = S(14), gap = S(8), w = rc.right - 2 * pad;
+    int lblH = S(18), ctlH = S(26), btnW = S(92), btnH = S(28);
+    int y = pad;
+    MoveWindow(g_rel.fromLabel, pad, y, w, lblH, TRUE);
+    y += lblH + S(4);
+    MoveWindow(g_rel.fromCombo, pad, y, w, S(200), TRUE);
+    y += ctlH + S(12);
+    MoveWindow(g_rel.toLabel, pad, y, w, lblH, TRUE);
+    y += lblH + S(4);
+    int browseW = S(88);
+    MoveWindow(g_rel.toEdit, pad, y, std::max(S(80), w - browseW - gap), ctlH, TRUE);
+    MoveWindow(g_rel.browse, pad + w - browseW, y, browseW, ctlH, TRUE);
+    y += ctlH + S(12);
+    int bottomY = rc.bottom - pad - btnH;
+    MoveWindow(g_rel.preview, pad, y, w, std::max(S(32), bottomY - y - gap), TRUE);
+    MoveWindow(g_rel.close, rc.right - pad - btnW, bottomY, btnW, btnH, TRUE);
+    MoveWindow(g_rel.apply, rc.right - pad - btnW * 2 - gap, bottomY, btnW, btnH, TRUE);
+}
+
+void RelocateBrowse(HWND owner) {
+    ComPtr<IFileOpenDialog> dlg;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return;
+    DWORD options = 0;
+    dlg->GetOptions(&options);
+    dlg->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    dlg->SetTitle(L"Choose the new folder location");
+    std::wstring current = ControlText(g_rel.toEdit);
+    if (current.empty()) current = MusicFolder();
+    ComPtr<IShellItem> initial;
+    if (!current.empty() && SUCCEEDED(SHCreateItemFromParsingName(current.c_str(), nullptr, IID_PPV_ARGS(&initial))))
+        dlg->SetDefaultFolder(initial.Get());
+    if (FAILED(dlg->Show(owner))) return;
+    ComPtr<IShellItem> item;
+    PWSTR path = nullptr;
+    if (SUCCEEDED(dlg->GetResult(&item)) && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        SetWindowTextW(g_rel.toEdit, path);
+        CoTaskMemFree(path);
+        RelocateUpdatePreview();
+    }
+}
+
+void RelocateApply(HWND h) {
+    std::wstring from = ControlText(g_rel.fromCombo);
+    std::wstring to = ControlText(g_rel.toEdit);
+    auto s = migration::RelocateFolder(g_lib, g_albumMeasurements, g.libraryFolders, from, to);
+    if (s.tracks == 0 && s.folders == 0) {
+        RelocateUpdatePreview();
+        return;
+    }
+    g.dirty = true;
+    if (s.folders) {
+        SaveLibrarySettings();
+        if (g.foldersWnd) FoldersFill();
+    }
+    SaveLibraryNow();
+    ResetScanState();
+    StartScanner();
+    RefreshViewKeepingSelection();
+    std::wstring msg = L"Relocated " + std::to_wstring(s.tracks) + (s.tracks == 1 ? L" track" : L" tracks");
+    if (s.folders)
+        msg += L" and " + std::to_wstring(s.folders) + (s.folders == 1 ? L" library folder" : L" library folders");
+    msg += L" to " + to + L".";
+    ShowMessage(msg);
+    DestroyWindow(h);
+}
+
+LRESULT CALLBACK RelocateProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE: {
+            auto make = [&](DWORD ex, const wchar_t* cls, const wchar_t* text, DWORD style, int id) {
+                HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, h,
+                                         (HMENU)(INT_PTR)id, g.inst, nullptr);
+                SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
+                return c;
+            };
+            g_rel.fromLabel = make(0, WC_STATICW, L"Old folder or drive prefix:", SS_LEFT | SS_NOPREFIX, 0);
+            g_rel.fromCombo = make(0, WC_COMBOBOXW, L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP,
+                                   IDC_REL_FROM);
+            g_rel.toLabel = make(0, WC_STATICW, L"New folder location:", SS_LEFT | SS_NOPREFIX, 0);
+            g_rel.toEdit = make(WS_EX_CLIENTEDGE, WC_EDITW, L"", ES_AUTOHSCROLL | WS_TABSTOP, IDC_REL_TO);
+            g_rel.browse = make(0, WC_BUTTONW, L"&Browse...", BS_PUSHBUTTON | WS_TABSTOP, IDC_REL_BROWSE);
+            g_rel.preview = make(0, WC_STATICW, L"", SS_LEFT | SS_NOPREFIX, IDC_REL_PREVIEW);
+            g_rel.apply = make(0, WC_BUTTONW, L"&Relocate", BS_DEFPUSHBUTTON | WS_TABSTOP, IDC_REL_APPLY);
+            g_rel.close = make(0, WC_BUTTONW, L"Close", BS_PUSHBUTTON | WS_TABSTOP, IDC_REL_CLOSE);
+            for (HWND c : {g_rel.fromCombo, g_rel.toEdit, g_rel.browse, g_rel.apply, g_rel.close})
+                ApplyControlTheme(c, g.dark);
+            ApplyWindowTheme(h, P());
+            auto candidates = migration::RelocateCandidates(g_lib, g.libraryFolders);
+            for (const auto& c : candidates) SendMessageW(g_rel.fromCombo, CB_ADDSTRING, 0, (LPARAM)c.c_str());
+            if (!candidates.empty()) SendMessageW(g_rel.fromCombo, CB_SETCURSEL, 0, 0);
+            RelocateUpdatePreview();
+            return 0;
+        }
+        case WM_SIZE:
+            RelocateLayout(h);
+            return 0;
+        case WM_ERASEBKGND: {
+            RECT rc;
+            GetClientRect(h, &rc);
+            FillRect((HDC)wp, &rc, g.surfaceBrush);
+            return 1;
+        }
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN:
+            return SurfaceControlColor((HDC)wp, (HWND)lp == g_rel.preview ? SubColor() : TextColor());
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX:
+            return FieldControlColor((HDC)wp);
+        case WM_COMMAND:
+            switch (LOWORD(wp)) {
+                case IDC_REL_FROM:
+                    if (HIWORD(wp) == CBN_EDITCHANGE || HIWORD(wp) == CBN_SELCHANGE) {
+                        if (HIWORD(wp) == CBN_SELCHANGE) {
+                            int sel = (int)SendMessageW(g_rel.fromCombo, CB_GETCURSEL, 0, 0);
+                            if (sel >= 0) {
+                                int len = (int)SendMessageW(g_rel.fromCombo, CB_GETLBTEXTLEN, sel, 0);
+                                if (len > 0) {
+                                    std::wstring text((size_t)len, L'\0');
+                                    SendMessageW(g_rel.fromCombo, CB_GETLBTEXT, sel, (LPARAM)text.data());
+                                    SetWindowTextW(g_rel.fromCombo, text.c_str());
+                                }
+                            }
+                        }
+                        RelocateUpdatePreview();
+                    }
+                    break;
+                case IDC_REL_TO:
+                    if (HIWORD(wp) == EN_CHANGE) RelocateUpdatePreview();
+                    break;
+                case IDC_REL_BROWSE: RelocateBrowse(h); break;
+                case IDC_REL_APPLY: RelocateApply(h); break;
+                case IDC_REL_CLOSE: DestroyWindow(h); break;
+            }
+            return 0;
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) DestroyWindow(h);
+            return 0;
+        case WM_DESTROY:
+            g.relocateWnd = nullptr;
+            return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+}  // namespace
+
+void ShowRelocateFolder() {
+#ifndef CORDINAL_NO_COLLECTIONS
+    if (g.relocateWnd) {
+        SetForegroundWindow(g.relocateWnd);
+        return;
+    }
+    RegisterAppClass(kRelocateClass, RelocateProc);
+    RECT r{0, 0, S(540), S(230)};
+    AdjustWindowRectExForDpi(&r, WS_CAPTION | WS_SYSMENU | WS_THICKFRAME, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
+    RECT owner;
+    GetWindowRect(g.hwnd, &owner);
+    int w = r.right - r.left, hgt = r.bottom - r.top;
+    g.relocateWnd = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kRelocateClass,
+                                    L"Relocate missing folder",
+                                    WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_POPUP | WS_CLIPCHILDREN,
+                                    owner.left + (owner.right - owner.left - w) / 2, owner.top + S(100), w, hgt,
+                                    g.hwnd, nullptr, g.inst, nullptr);
+    ShowWindow(g.relocateWnd, SW_SHOW);
+#endif
 }
 
 }  // namespace app

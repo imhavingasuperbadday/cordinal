@@ -148,7 +148,11 @@ constexpr bool kExtraThemes = true;
 constexpr bool kExtraThemes = false;
 #endif
 inline bool ThemeAvailable(ThemeMode mode) {
+#ifdef CORDINAL_LITE
+    return (int)mode <= (int)ThemeMode::Dark;
+#else
     return kExtraThemes || (int)mode <= (int)ThemeMode::Dark || mode == ThemeMode::Apollo || PackThemeMode(mode);
+#endif
 }
 // A saved theme this build leaves out opens as Light or Dark, whichever its palette is.
 inline ThemeMode AvailableTheme(ThemeMode mode) {

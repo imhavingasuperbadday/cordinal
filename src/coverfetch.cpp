@@ -65,10 +65,27 @@ std::wstring Album::Label() const {
     return a.empty() ? b : b.empty() ? a : a + L" \x2013 " + b;
 }
 
+std::vector<TrackId> CoverTracksOf(const std::vector<TrackId>& ids) {
+    std::vector<bool> take(g_lib.Count());
+    std::vector<TrackId> withAlbum;
+    for (TrackId id : ids) {
+        if (!g_lib.Contains(id)) continue;
+        take[id] = true;
+        if (g_lib[id].album) withAlbum.push_back(id);
+    }
+    if (!withAlbum.empty())
+        for (TrackId id : AlbumTracksOf(withAlbum))
+            if (id < take.size()) take[id] = true;
+    std::vector<TrackId> out;
+    for (TrackId id = 0; id < (TrackId)take.size(); ++id)
+        if (take[id]) out.push_back(id);
+    return out;
+}
+
 std::vector<Album> AlbumsOf(const std::vector<TrackId>& ids) { return Collect(ids, false); }
 
 std::vector<Album> AlbumTargets(const std::vector<TrackId>& ids) {
-    auto albums = Collect(AlbumTracksOf(ids), false);
+    auto albums = Collect(CoverTracksOf(ids), false);
     if (albums.size() <= 1) return albums;
     const std::string want = LowerAscii(albums.front().album);
     std::erase_if(albums, [&](const Album& a) { return LowerAscii(a.album) != want; });

@@ -48,6 +48,7 @@ bool TweakChanged(const Tweak& t);
 std::wstring TweakText(const Tweak& t, double value);
 void SetTweak(const Tweak& t, double value);
 void LoadTweaks();
+void SnapshotTweakBaseline();
 void SaveTweaks();
 // Opens Preferences, on `key`'s page with that setting selected when one is given.
 void ShowPreferences(const char* key = nullptr);

@@ -478,6 +478,61 @@ void EvaluateAutoPlaylist(const AutoPlaylist& a, const Library& library, const s
     if (a.pick == PickBy::Random) {
         std::mt19937 rng(seed);
         std::shuffle(out.begin(), out.end(), rng);
+    } else if (a.pick == PickBy::RecentlyAdded) {
+        // Group album tracks by the album's newest added timestamp so Recently added still lists
+        // the newest albums first while keeping each album's tracks in ascending disc/track order.
+        std::vector<uint32_t> albumAdded(out.size());
+        std::vector<uint32_t> slots;
+        slots.reserve(out.size());
+        for (uint32_t i = 0; i < (uint32_t)out.size(); ++i) {
+            const Track& t = library[out[i]];
+            albumAdded[i] = t.added;
+            if (t.album) slots.push_back(i);
+        }
+        SortRecords(slots.begin(), slots.end(), [&](uint32_t i, uint32_t j) {
+            const Track &tx = library[out[i]], &ty = library[out[j]];
+            if (tx.album != ty.album) return tx.album < ty.album;
+            const bool hx = tx.albumArtist != 0, hy = ty.albumArtist != 0;
+            if (hx != hy) return hx < hy;
+            return (hx ? tx.albumArtist : tx.dir) < (hy ? ty.albumArtist : ty.dir);
+        });
+        for (size_t i = 0; i < slots.size();) {
+            const Track& first = library[out[slots[i]]];
+            uint32_t newest = first.added;
+            size_t j = i + 1;
+            while (j < slots.size() && SameAlbum(first, library[out[slots[j]]])) {
+                if (library[out[slots[j]]].added > newest) newest = library[out[slots[j]]].added;
+                ++j;
+            }
+            for (size_t k = i; k < j; ++k) albumAdded[slots[k]] = newest;
+            i = j;
+        }
+        std::vector<uint32_t> order(out.size());
+        for (uint32_t i = 0; i < (uint32_t)out.size(); ++i) order[i] = i;
+        auto cmp = [&](uint32_t i, uint32_t j) {
+            if (albumAdded[i] != albumAdded[j]) return albumAdded[i] > albumAdded[j];
+            const Track &tx = library[out[i]], &ty = library[out[j]];
+            const bool ax = tx.album != 0, ay = ty.album != 0;
+            if (ax != ay) return ax > ay;
+            if (ax) {
+                if (tx.album != ty.album) return tx.album < ty.album;
+                const bool hx = tx.albumArtist != 0, hy = ty.albumArtist != 0;
+                if (hx != hy) return hx < hy;
+                const auto ox = hx ? tx.albumArtist : tx.dir, oy = hy ? ty.albumArtist : ty.dir;
+                if (ox != oy) return ox < oy;
+                const uint32_t kx = AlbumTrackOrderKey(tx), ky = AlbumTrackOrderKey(ty);
+                if (kx != ky) return kx < ky;
+            }
+            return out[i] < out[j];
+        };
+        if (a.limit && a.unit == LimitUnit::Tracks && order.size() > a.limit)
+            std::partial_sort(order.begin(), order.begin() + (ptrdiff_t)a.limit, order.end(), cmp);
+        else
+            SortRecords(order.begin(), order.end(), cmp);
+        std::vector<TrackId> sorted;
+        sorted.reserve(order.size());
+        for (uint32_t i : order) sorted.push_back(out[i]);
+        out.swap(sorted);
     } else if ((size_t)a.pick < std::size(orders)) {
         const PickOrder& order = orders[(size_t)a.pick];
         auto cmp = [&](TrackId x, TrackId y) {

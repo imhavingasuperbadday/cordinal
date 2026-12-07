@@ -464,6 +464,13 @@ double Equalizer::FilterDb(double hz) const {
     return db;
 }
 
+double Equalizer::BandDb(int index, double hz) const {
+    if (!chain_.enabled || !rate_ || index < 0 || index >= kParametricBands || !chain_.used[index]) return 0;
+    const double w = 2 * kPi * std::clamp(hz, 0.0, rate_ / 2.0) / rate_;
+    const Biquad& b = chain_.bands[index];
+    return 10 * std::log10(Power({b.b0, b.b1, b.b2, b.a1, b.a2}, w));
+}
+
 double Equalizer::PeakGainDb() const {
     const Chain& c = chain_;
     if (!c.enabled) return 0;

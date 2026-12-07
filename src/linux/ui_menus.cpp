@@ -2,9 +2,11 @@
 #include "alternate_ui.h"
 #include "big_ui.h"
 #include "chapters_user.h"
+#include "coverfetch.h"
 #include "headphones_ui.h"
 #include "peaks.h"
 #include "search_online_ui.h"
+#include "shelf_ui.h"
 #include "tag_parse.h"
 #include "ui_internal.h"
 #include "discover_ui.h"
@@ -125,7 +127,8 @@ std::vector<MenuItem> FullBarMenu(int m) {
                     Item("Export collection...", kExportCollection, {}, false, !CollectionBusy()),
                     Item("Import collection...", kImportCollection, {}, false, !CollectionBusy()), Separator(),
                     Item("Back up library and settings...",kBackup),Item("Restore backup...",kRestore),
-                    Item("Import playback statistics...",kStatistics),Separator(),
+                    Item("Import playback statistics...",kStatistics),
+                    Item("Relocate missing folder...", kRelocateFolder),Separator(),
                     Item("Web server...", kWebServer), Item("Scrobbling...", kListenBrainz),
                     Item("Preferences...", kPreferences, "Ctrl+,"), Item("Keyboard shortcuts...", kKeyboard), Separator(),
                     Item("Exit", kExit)};
@@ -223,6 +226,15 @@ std::vector<MenuItem> FullBarMenu(int m) {
                     Submenu("ReplayGain", ReplayGainMenu()),
                     Submenu("Speed (pitch follows)", RateItems(kSpeeds, std::size(kSpeeds), g.settings.speed, kSpeed)),
                     Submenu("Tempo (pitch stays)", RateItems(kTempos, std::size(kTempos), g.settings.tempo, kTempo)),
+                    Submenu("Tuning (A4 Hz)", [&] {
+                        std::vector<MenuItem> items;
+                        for (int i = 0; i < (int)std::size(kTunings); ++i) {
+                            char buf[32];
+                            snprintf(buf, sizeof(buf), kTunings[i] == 440.0 ? "Normal (440 Hz)" : "%g Hz", kTunings[i]);
+                            items.push_back(Radio(buf, kTuning, i, std::fabs(g.settings.tuningHz - kTunings[i]) < 0.05));
+                        }
+                        return items;
+                    }()),
                     Submenu("Reverb", std::move(reverb)),
                     Item("Night mode", kNightMode, {}, g.settings.nightMode),
                     Item("Bitcrush", kBitcrush, {}, g.settings.bitcrush.enabled),
@@ -278,6 +290,7 @@ std::vector<MenuItem> FullBarMenu(int m) {
         case 4: {
             std::vector<MenuItem> items{Item("Library folders...", kFolders),
                 Item("Rescan folders", kRescan, {}, false, !g.settings.folders.empty()),
+                Item("Shelf (3D library)...", kOpenShelf, "Ctrl+Shift+S", ShelfActive()),
                 Item("Sync with other PCs...", kSyncFolder), Separator(),
                 Item("Add everything in the Inbox", kAcceptAllInbox, {}, false,
                      std::any_of(g.playlists.begin(), g.playlists.end(), [](const Playlist& p) { return p.kind == PlaylistKind::Inbox; })), Separator(),
@@ -290,6 +303,7 @@ std::vector<MenuItem> FullBarMenu(int m) {
                 Item("Undo last conversion", kConvertUndo, {}, false, CanUndoConversion() && !ConvertBusy()),
                 Item("Rip CD...", kRipCd, {}, false, !RipBusy()), Separator(),
                 Item("Copy to folder or device...", kCopyTo, {}, false, !CopyBusy()),
+                Item("Send to phone...", kSendPhone),
                 Item("Sync to iPod...", kIpodSync, {}, false, !IpodBusy()), Separator(),
                 Submenu("Album editions", {Item("Group selected albums as editions", kGroupEditions, {}, false,
                                                CanvasSelectedAlbums().size() >= 2),
@@ -340,7 +354,8 @@ std::vector<MenuItem> FullBarMenu(int m) {
                     Submenu("Sort albums", std::move(albumSort)),
                     Item("Quick filter bar", kQuickFilterToggle, {}, g.settings.quickFilters),
                     Separator(), Item("Start on login", kStartOnLogin, {}, StartsOnLogin()), Separator(),
-                    Submenu("Games and stats", {Item("Name That Track...", kNameThatTrack), Item("Which Came First...", kWhichCameFirst), Separator(),
+                    Submenu("Games and stats", {Item("Name That Track...", kNameThatTrack), Item("Which Came First...", kWhichCameFirst),
+                                                Item("Circle Pong...", kCirclePong), Separator(),
                                                 Item("cordinal points...", kPoints), Item("Year in review...", kReview)})};
             if (!waybar::ConfigPath().empty())  // beside Start on login, only where Waybar is set up
                 view.insert(std::find_if(view.begin(), view.end(), [](const MenuItem& m) { return m.action == kStartOnLogin; }) + 1,
@@ -387,7 +402,7 @@ std::vector<MenuItem> FullBarMenu(int m) {
             items.push_back(Item("Mini player", kMini, "Ctrl+Shift+M"));
             return items;
         }
-        case 7: return {Item("About cordinal", kAbout)};
+        case 7: return {Item("Data and caches...", kDataCaches), Separator(), Item("About cordinal", kAbout)};
         default: return {};
     }
 }
@@ -526,10 +541,23 @@ void OpenRowMenu(float x, float y) {
     items.push_back(Item("Organize files...", kOrganize, {}, false, !OrganizeBusy()));
     items.push_back(Item("Convert...", kConvert, {}, false, !ConvertBusy() && !TagWriteBusy()));
     items.push_back(Item("Copy to folder or device...", kCopyTo, {}, false, !CopyBusy()));
+    items.push_back(Item("Send to phone...", kSendPhone));
     items.push_back(Item("Sync to iPod...", kIpodSync, {}, false, !IpodBusy()));
     items.push_back(Item("Edit tags...", kEditTags, "Alt+Enter"));
     items.push_back(Item("Edit album tags...", kEditAlbumTags));
     items.push_back(Item("Make album...", kMakeAlbum));
+    {
+        std::vector<MenuItem> sh = {Item("Send to Disc Tray", kShelfToTray), Item("Show on Shelf", kShelfShow), Separator()};
+        auto names = ShelfCustomNames();
+        for (size_t i = 0; i < names.size(); ++i) {
+            MenuItem it = Item(Utf8(names[i]), kShelfAssign);
+            it.arg = (int)i;
+            sh.push_back(std::move(it));
+        }
+        if (!names.empty()) sh.push_back(Separator());
+        sh.push_back(Item("Remove from shelf", kShelfClear));
+        items.push_back(Submenu("Shelf", std::move(sh)));
+    }
     items.push_back(Item("Guess tags from title / filename...", kParseTags, {}, false, !TagWriteBusy()));
     items.push_back(Item("Tag album from MusicBrainz...", kTagAlbum));
     // The cover as a submenu: a file or the clipboard's picture becomes the album's cover at once;
@@ -558,7 +586,7 @@ void OpenCoverMenu(float x, float y, TrackId id) {
         withTrack(Item("Choose image file...", kCoverFile)),
         withTrack(Item("Paste image from clipboard", kCoverPaste, {}, false, ClipboardMayHoldCover())),
     };
-    if (HasCustomCover(AlbumTracksOf({id}))) {
+    if (HasCustomCover(coverfetch::CoverTracksOf({id}))) {
         items.push_back(Separator());
         items.push_back(withTrack(Item("Restore original cover", kRestoreCover)));
     }
@@ -676,6 +704,9 @@ void RunAction(const MenuItem& item) {
         case kTempo:
             if (item.arg >= 0 && item.arg < (int)std::size(kTempos)) SetTempo(kTempos[item.arg]);
             break;
+        case kTuning:
+            if (item.arg >= 0 && item.arg < (int)std::size(kTunings)) SetTuning(kTunings[item.arg]);
+            break;
         case kReverb:
             g.settings.reverb.preset = (ReverbPreset)std::clamp(item.arg, 0, (int)ReverbPreset::Count - 1);
             ApplyEffects();
@@ -756,7 +787,7 @@ void RunAction(const MenuItem& item) {
             OpenCoverSearch(item.arg > 0 ? std::vector<TrackId>{(TrackId)(item.arg - 1)} : SelectedTracks());
             break;
         case kRestoreCover:
-            RestoreOriginalCovers(item.arg > 0 ? AlbumTracksOf({(TrackId)(item.arg - 1)}) : SelectedTracks());
+            RestoreOriginalCovers(item.arg > 0 ? coverfetch::CoverTracksOf({(TrackId)(item.arg - 1)}) : SelectedTracks());
             break;
         case kCoverFile:
             ChooseCoverFile(item.arg > 0 ? std::vector<TrackId>{(TrackId)(item.arg - 1)} : SelectedTracks());
@@ -794,6 +825,12 @@ void RunAction(const MenuItem& item) {
             break;
         }
         case kCancelCopy: CancelCopy(); break;
+        case kSendPhone: {
+            std::vector<TrackId> ids = SelectedTracks();
+            OpenSendToPhone(ids.empty() ? Active().items : ids);
+            break;
+        }
+        case kCancelSendPhone: CancelSendToPhone(); break;
         case kIpodSync: StartIpodSync(); break;
         case kCancelIpodSync: CancelIpodSync(); break;
         case kCancelConvert: CancelConversion(); break;
@@ -869,8 +906,11 @@ void RunAction(const MenuItem& item) {
         case kStartOnLogin: ToggleStartOnLogin(); break;
         case kTopBar: ToggleTopBar(); break;
         case kAbout: g_aboutOpen = true; break;
+        case kDataCaches: OpenDataCaches(); break;
+        case kRelocateFolder: OpenRelocateFolder(); break;
         case kNameThatTrack: OpenGames(0); break;
         case kWhichCameFirst: OpenGames(1); break;
+        case kCirclePong: OpenPong(); break;
         case kPoints: OpenPoints(); break;
         case kPalette: OpenPalette(); break;
         case kLyrics: ToggleLyrics(); break;
@@ -879,9 +919,23 @@ void RunAction(const MenuItem& item) {
         case kArtistInfo: OpenArtistInfo(); break;
         case kOpenRadio: OpenRadio(); break;
         case kOpenOnline: OpenOnlineBrowse(false); break;
+        case kOpenShelf: ToggleShelf(); break;
+        case kShelfToTray: ShelfSendToDiscTray(SelectedTracks(), false); break;
+        case kShelfShow: {
+            auto sel = SelectedTracks();
+            if (!sel.empty()) ShelfShowTrackOnShelf(sel.front());
+            else OpenShelf();
+            break;
+        }
+        case kShelfClear: ShelfAssignTracksToShelf(SelectedTracks(), L""); break;
+        case kShelfAssign: {
+            auto names = ShelfCustomNames();
+            if (item.arg >= 0 && item.arg < (int)names.size()) ShelfAssignTracksToShelf(SelectedTracks(), names[item.arg]);
+            break;
+        }
         case kBigPanel: ToggleBigPanel(item.arg); break;
         case kBigReset: ResetBigPanels(); break;
-        case kViewSize: SetViewSize((ViewSize)item.arg); break;
+        case kViewSize: SetViewSize((ViewSize)item.arg); g.settings.defaultSize = g.settings.size; SaveSettings(); break;
         case kLayout: OpenLayout(); break;
         case kLayoutPreset: case kLayoutBlank: case kLayoutSave: case kLayoutSaved: case kLayoutForget:
         case kLayoutDock: case kLayoutWave: case kLayoutWaveRow: case kLayoutSideVertical: case kLayoutPart: case kLayoutBar:
@@ -1187,7 +1241,7 @@ void AddToPlaylist(int index, const std::vector<TrackId>& ids) {
 
 void SetTheme(ThemeMode mode) {
     if (!ThemeAvailable(mode)) return;
-    g.settings.theme = mode;
+    g.settings.defaultTheme = g.settings.theme = mode;
     SaveSettings();
     ApplyTheme();
     RebuildRows();

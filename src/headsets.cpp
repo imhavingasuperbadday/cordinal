@@ -263,6 +263,7 @@ struct HeadsetController::Impl {
     std::condition_variable wake;
     std::thread worker;
     bool quit = false, refresh = false;
+    int intervalSec = 2;
     HeadsetInfo info;
     std::optional<std::pair<std::wstring, HeadsetChanges>> pending;
 
@@ -317,7 +318,9 @@ struct HeadsetController::Impl {
                 std::unique_lock<std::mutex> lock(mutex);
                 next.busy = pending.has_value() || refresh;
                 info = std::move(next);
-                wake.wait_for(lock, std::chrono::seconds(2), [&] { return quit || refresh || pending.has_value(); });
+                const int waitSec = std::clamp(intervalSec, 2, 300);
+                wake.wait_for(lock, std::chrono::seconds(waitSec),
+                              [&] { return quit || refresh || pending.has_value() || intervalSec < waitSec; });
             }
         }
         enumerator.Reset();
@@ -340,6 +343,16 @@ void HeadsetController::Stop() {
 void HeadsetController::Refresh() {
     { std::lock_guard<std::mutex> lock(impl_->mutex); impl_->refresh = true; impl_->info.busy = true; }
     impl_->wake.notify_all();
+}
+void HeadsetController::SetInterval(int seconds) {
+    seconds = std::clamp(seconds, 2, 300);
+    bool wake = false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        wake = seconds < impl_->intervalSec;
+        impl_->intervalSec = seconds;
+    }
+    if (wake) impl_->wake.notify_all();
 }
 HeadsetInfo HeadsetController::Snapshot() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);

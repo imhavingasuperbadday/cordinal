@@ -35,6 +35,8 @@ void WriteReplayGainTags(const std::vector<TrackId>& ids);
 void WriteStatisticsTags(const std::vector<TrackId>& ids);
 void AddPaths(const std::vector<std::wstring>& inputs, bool playFirst);
 void LoadArtFor(TrackId id, bool refresh = false);
+void ReleaseHiddenArt();  // Lightweight mode with no visible window: drops decoded cover pixels
+void EnsureVisibleArt();  // reloads cover pixels if they were dropped while hidden
 // The cover's change to the next one (cover_fade.h), app_art.cpp. PaintArtFade draws the cover square `r`
 // while a change is under way (the outgoing cover until the next arrives, then the frames) and returns
 // true; otherwise it draws nothing. `tile` names the placeholder the change ends on when there is no art.

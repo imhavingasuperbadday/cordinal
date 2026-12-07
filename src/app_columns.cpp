@@ -228,9 +228,11 @@ void SaveColumns() {
     IniWrite(Section(), L"Visible", JoinInts(g.columns));
     IniWrite(Section(), L"Widths", JoinInts(widths));
     IniWrite(Section(), L"Order", JoinInts(order));
+#ifndef CORDINAL_LITE
     std::wstring names;
     for (int t = kColumnCount; t < ColumnTotal(); ++t) names += (t > kColumnCount ? L"|" : L"") + PackColumnName(t);
     IniWrite(Section(), L"PackColumns", names);
+#endif
 }
 
 // Adds or removes one optional column, keeping the others' widths and places; an added column goes

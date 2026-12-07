@@ -339,9 +339,10 @@ struct Engine::Impl {
     unsigned waitDsdRate = 0;
     Resampler rs;
     std::vector<float> readBuf, rsOut, tsOut;
-    // Speed is the resampler's ratio (pitch follows); tempo is the stretch before it (pitch kept).
+    // Speed is the resampler's ratio (pitch follows); tempo is the stretch before it (pitch kept);
+    // pitch scales the resampler and divides the stretch so tempo stays exact.
     // Requested by the UI, applied by the decode thread when rates are set up (InitRates).
-    std::atomic<double> speedReq{1.0}, tempoReq{1.0};
+    std::atomic<double> speedReq{1.0}, tempoReq{1.0}, pitchReq{1.0};
     double speed = 1.0;
     TimeStretch stretch;
     unsigned stretchRate = 0;
@@ -365,6 +366,79 @@ struct Engine::Impl {
     std::mutex errMx;
     // Decode look-ahead can fail on several tracks before the UI handles their events.
     std::deque<std::pair<unsigned long long, std::wstring>> errors;
+
+    // Real-time DJ turntable scratch state (allocated ONLY while dragging the disc; freed on EndScratch).
+    std::atomic<bool> scratchActive{false};
+    std::atomic<double> scratchTargetSec{0.0};
+    std::atomic<double> scratchAudibleSec{0.0};
+    std::atomic<bool> scratchNeedRefill{false};
+    std::mutex scratchMx;
+    std::vector<float> scratchBuf;
+    double scratchWinStart = 0.0;
+    unsigned scratchRate = 48000;
+    size_t scratchFrames = 0;
+    PlayItem scratchItem;
+    double scratchDuration = 0.0;
+    // Render-thread-only scratch physics state (reset when scratchInit is false).
+    double scratchPlaySec = 0.0;
+    double scratchVel = 0.0;
+    float scratchGain = 0.0f;
+    std::atomic<bool> scratchInit{false};
+
+    void CancelScratch() {
+        scratchActive = false;
+        scratchNeedRefill = false;
+        scratchInit = false;
+        std::lock_guard<std::mutex> lock(scratchMx);
+        std::vector<float>().swap(scratchBuf);
+        scratchFrames = 0;
+        scratchItem = PlayItem{};
+    }
+
+    static inline float CatmullRom(float y0, float y1, float y2, float y3, float t) {
+        float t2 = t * t;
+        float t3 = t2 * t;
+        return 0.5f * ((2.0f * y1) + (-y0 + y2) * t +
+                       (2.0f * y0 - 5.0f * y1 + 4.0f * y2 - y3) * t2 +
+                       (-y0 + 3.0f * y1 - 3.0f * y2 + y3) * t3);
+    }
+
+    void FillScratchWindow(double centerSec) {
+        PlayItem item;
+        double dur = 0.0;
+        {
+            std::lock_guard<std::mutex> lock(scratchMx);
+            item = scratchItem;
+            dur = scratchDuration;
+        }
+        if (item.path.empty() || item.live) return;
+        std::wstring err;
+        std::unique_ptr<Decoder> sdec = OpenItem(item, rate.load(), 0, 0, err);
+        if (!sdec) return;
+        const unsigned srate = std::max(1u, sdec->Rate());
+        double winStart = std::max(0.0, centerSec - 6.0);
+        if (dur > 12.0 && winStart > dur - 12.0) winStart = std::max(0.0, dur - 12.0);
+        if (!sdec->Seek(winStart)) return;
+
+        const size_t wantFrames = (size_t)srate * 12;  // 12s stereo PCM window (~4.6 MB, freed on release)
+        std::vector<float> tmp;
+        tmp.reserve(wantFrames * 2);
+        std::vector<float> chunk(2048 * 2);
+        size_t got = 0;
+        while (got < wantFrames && scratchActive.load(std::memory_order_relaxed) && !quit.load()) {
+            size_t toRead = std::min<size_t>(2048, wantFrames - got);
+            size_t n = sdec->Read(chunk.data(), toRead);
+            if (!n) break;
+            tmp.insert(tmp.end(), chunk.begin(), chunk.begin() + n * 2);
+            got += n;
+        }
+        if (!scratchActive.load(std::memory_order_relaxed) || got < 4) return;
+        std::lock_guard<std::mutex> lock(scratchMx);
+        scratchBuf.swap(tmp);
+        scratchWinStart = winStart;
+        scratchRate = srate;
+        scratchFrames = got;
+    }
 
     // ---- helpers
 
@@ -431,9 +505,9 @@ struct Engine::Impl {
 
     void AllocateRing() {
         std::lock_guard<std::mutex> lock(ringMx);
-        // One second of decode look-ahead plus half a second retained behind playback for the
-        // clock-centered visualizers. FreeSpace keeps the queued-audio limit at one second.
-        cap = (size_t)rate.load() * 3 / 2;
+        // 0.65 s of decode look-ahead plus 0.35 s retained behind playback for the live waveform
+        // (0.25 s window plus device latency) and scope. RingSpace enforces the 0.65 s limit.
+        cap = (size_t)rate.load();
         std::vector<float>(cap * 2).swap(ring);
         readPos = writePos;
         waveMotion = {};
@@ -456,7 +530,8 @@ struct Engine::Impl {
     // it reaches 0 even when the ring is empty. It rises toward 1 per consumed frame, so new audio
     // fades in from its first sample. Outside the fades `ramp` is exactly 1, and the gain multiply
     // leaves the samples untouched. Nothing is consumed while paused at 0.
-    static constexpr double kRampSeconds = 0.012;
+    // Short enough to feel instantaneous on clicks/seeks while staying click-free.
+    static constexpr double kRampSeconds = 0.005;
     // An estimated ReplayGain moves at this many dB per second (see Render), and every other gain
     // or volume change follows over about kGainSeconds.
     static constexpr double kGlideDbPerSecond = 5, kGainSeconds = 1.0 / 96;
@@ -483,8 +558,81 @@ struct Engine::Impl {
         size_t n = 0;
         bool bits = false;  // this block carried DSD payload: no processing may touch it
         bool quiet = false;
-        {
+        if (scratchActive.load(std::memory_order_relaxed)) {
+            const unsigned outRate = std::max(1u, rate.load());
+            const double invOutRate = 1.0 / (double)outRate;
+            const double velSmooth = 1.0 - std::exp(-1.0 / (0.008 * (double)outRate));
+            const float fadeStep = (float)(1.0 / (0.006 * (double)outRate));
+            const float gain = playingGain.load() * vol;
+            bool needMore = false;
+            {
+                std::lock_guard<std::mutex> lock(scratchMx);
+                if (!scratchInit.exchange(true, std::memory_order_relaxed)) {
+                    scratchPlaySec = scratchTargetSec.load(std::memory_order_relaxed);
+                    scratchVel = 0.0;
+                    scratchGain = 0.0f;
+                }
+                const double target = scratchTargetSec.load(std::memory_order_relaxed);
+                const double srate = (double)std::max(1u, scratchRate);
+                const double maxDur = scratchDuration > 0.0 ? scratchDuration : 1e9;
+                for (size_t i = 0; i < frames; ++i) {
+                    double err = target - scratchPlaySec;
+                    double wantVel = std::clamp(err * 24.0, -7.5, 7.5);
+                    scratchVel += (wantVel - scratchVel) * velSmooth;
+                    scratchPlaySec += scratchVel * invOutRate;
+                    if (scratchPlaySec < 0.0) { scratchPlaySec = 0.0; scratchVel = 0.0; }
+                    else if (scratchPlaySec > maxDur) { scratchPlaySec = maxDur; scratchVel = 0.0; }
+                    scratchGain = StepFade(scratchGain, 1.0f, fadeStep);
+
+                    // Authentic turntable velocity-to-amplitude curve: holding the disc still smoothly silences it!
+                    float velEnv = std::clamp((float)(std::fabs(scratchVel) / 0.09), 0.0f, 1.0f);
+                    velEnv = velEnv * (2.0f - velEnv);
+                    float outL = 0.0f, outR = 0.0f;
+                    if (scratchFrames >= 4 && velEnv > 0.001f) {
+                        double fIdx = (scratchPlaySec - scratchWinStart) * srate;
+                        if (fIdx >= 1.0 && fIdx < (double)(scratchFrames - 2)) {
+                            size_t idx = (size_t)fIdx;
+                            float frac = (float)(fIdx - (double)idx);
+                            const float* p = scratchBuf.data();
+                            outL = CatmullRom(p[(idx - 1) * 2], p[idx * 2], p[(idx + 1) * 2], p[(idx + 2) * 2], frac);
+                            outR = CatmullRom(p[(idx - 1) * 2 + 1], p[idx * 2 + 1], p[(idx + 1) * 2 + 1], p[(idx + 2) * 2 + 1], frac);
+                            // Soft edge taper if scratching reaches the edge of the 12s buffer before refill finishes
+                            float edge = 1.0f;
+                            if (fIdx < 64.0) edge = std::min(edge, (float)(fIdx / 64.0));
+                            double rem = (double)(scratchFrames - 2) - fIdx;
+                            if (rem < 64.0) edge = std::min(edge, (float)(rem / 64.0));
+                            float amp = gain * scratchGain * velEnv * edge;
+                            outL *= amp;
+                            outR *= amp;
+                        }
+                    }
+                    dst[i * 2] = outL;
+                    dst[i * 2 + 1] = outR;
+                }
+                scratchAudibleSec.store(scratchPlaySec, std::memory_order_relaxed);
+                double winLen = scratchFrames > 0 ? (double)scratchFrames / srate : 0.0;
+                if ((scratchPlaySec < scratchWinStart + 2.2 && scratchWinStart > 0.05) ||
+                    (winLen > 0.0 && scratchPlaySec > scratchWinStart + winLen - 2.2 &&
+                     scratchWinStart + winLen + 0.1 < maxDur)) {
+                    needMore = true;
+                }
+            }
+            if (needMore && !scratchNeedRefill.exchange(true)) cv.notify_one();
+            {
+                std::lock_guard<std::mutex> lock(ringMx);
+                sourcePos = readPos;
+            }
+            n = frames;
+        } else {
             std::lock_guard<std::mutex> lock(ringMx);
+            // A device flush was armed under ringMx after swapping the ring; wait for
+            // AudioOutput to process it so we never consume the new track's first frames
+            // before the old WASAPI/PipeWire buffer is dropped.
+            if (out.FlushPending()) {
+                memset(dst, 0, frames * 2 * sizeof(float));
+                sourcePos = readPos;
+                return 0;
+            }
             unsigned long long segEnd = 0;
             const Marker* m = nullptr;
             for (size_t i = 0; i < frames; ++i) {
@@ -734,15 +882,19 @@ struct Engine::Impl {
     }
 
     unsigned Effective(unsigned inRate) const {
-        return std::max(1u, (unsigned)std::lround(inRate * speedReq.load()));
+        return std::max(1u, (unsigned)std::lround(inRate * speedReq.load() * pitchReq.load()));
     }
 
-    // Sets up the resampler and tempo stage for a source rate, at the requested speed and tempo.
+    double TargetStretch() const {
+        return std::clamp(tempoReq.load() / pitchReq.load(), 0.25, 4.0);
+    }
+
+    // Sets up the resampler and tempo stage for a source rate, at the requested speed, tempo and pitch.
     void InitRates(unsigned inRate) {
-        speed = speedReq.load();
+        speed = speedReq.load() * pitchReq.load();
         rs.Init(Effective(inRate), rate);
         inputRate = rs.InRate();
-        const double tempo = tempoReq.load();
+        const double tempo = TargetStretch();
         if (tempo != stretch.Tempo() || inRate != stretchRate) {
             stretch.Configure(inRate, tempo);
             stretchRate = inRate;
@@ -782,54 +934,84 @@ struct Engine::Impl {
 
     size_t RingSpace() const {
         std::lock_guard<std::mutex> lock(ringMx);
-        const size_t limit = cap - cap / 3;
+        const size_t limit = cap - cap * 7 / 20;
         const size_t used = (size_t)(writePos - readPos);
         return used >= limit ? 0 : limit - used;
     }
 
-    // Drops the buffered audio. The device isn't flushed: what it has queued was rendered before
-    // this, through the fade, so it plays out faded and the new audio follows it in order.
-    void FlushAll() {
+    // Drops the buffered audio and resets DSP/visual state. When `nextMarker` is provided (instant
+    // Play/Seek cut), pre-decodes one initial block (~32 ms) into the existing scratch buffers
+    // while the old audio keeps playing (unless paused or live), installs the new marker + audio
+    // under ringMx, arms a device flush race-freely, and wakes the output thread outside the lock.
+    void FlushAll(const Marker* nextMarker = nullptr, bool flushDevice = false) {
+        const float* preData = nullptr;
+        size_t preFrames = 0;
+        if (nextMarker && !pauseReq.load() && dec && !curItem.live) {
+            const size_t n = dec->Read(readBuf.data(), std::min<size_t>(readBuf.size() / 2, 1536u));
+            if (n) {
+                Estimate(readBuf.data(), n, false);
+                decodedTo += (double)n / dec->Rate();
+                preData = readBuf.data();
+                preFrames = n;
+                if (stretch.Active()) {
+                    stretch.Process(preData, preFrames, tsOut);
+                    preData = tsOut.data();
+                    preFrames = tsOut.size() / 2;
+                }
+                if (!rs.Passthrough()) {
+                    rs.Process(preData, preFrames, rsOut);
+                    preData = rsOut.data();
+                    preFrames = rsOut.size() / 2;
+                }
+            } else {
+                Estimate(nullptr, 0, true);
+                if (dec->Failed()) ReportDamage(dec->Problem());
+                dec.reset();
+            }
+        }
+        unsigned long long startPos = 0;
         {
             std::lock_guard<std::mutex> lock(ringMx);
             readPos = writePos;
+            startPos = writePos;
             markers.clear();
             waveMotion = {};
-            wavePos = waveStart = writePos;
+            wavePos = waveStart = startPos;
+            if (nextMarker) {
+                if (nextMarker->dsd == DsdTransport::None) ramp = 0.0f;
+                markers.push_back(*nextMarker);
+                Marker& installed = markers.back();
+                installed.pos = startPos;
+                auto g = gains.find(installed.token);
+                if (installed.dsd != DsdTransport::None) installed.gain = 1.0f;
+                else if (g != gains.end()) installed.gain = g->second;
+                const size_t n = preData ? std::min(preFrames, cap) : 0;
+                size_t done = 0, at = (size_t)(writePos % cap);
+                while (done < n) {
+                    const size_t count = std::min(n - done, cap - at);
+                    memcpy(ring.data() + at * 2, preData + done * 2, count * 2 * sizeof(float));
+                    done += count;
+                    at = 0;
+                }
+                writePos += n;
+            }
+            if (flushDevice) out.PrepareFlush(startPos);
         }
         {
             std::lock_guard<std::mutex> lock(scopeMx);
             std::fill(scope.begin(), scope.end(), 0.0f);
             scopeAt = 0;
         }
-        rs.Reset();
-        stretch.Reset();
+        if (!nextMarker) {
+            rs.Reset();
+            stretch.Reset();
+        }
         reverbClear = true;  // a new place in the music: the old tail ducks out
         audible = 0;
         waiting.reset();  // don't keep a held-back next track's file open
         xf.Reset();
+        if (flushDevice) out.Wake();
     }
-
-    // The decode thread changes what plays (seek, stop, a track started by hand) inside a Hold:
-    // the output fades to silence first, so the cut lands in silence. Waiting is bounded in case
-    // the device isn't rendering. Decode thread only.
-    void BeginHold() {
-        std::unique_lock<std::mutex> lock(ringMx);
-        holdReq = true;
-        held = out.Paused() || ramp <= 0.0f;
-        if (held) ramp = 0.0f;  // an idle endpoint is already silent; the next track fades in
-        rampCv.wait_for(lock, std::chrono::milliseconds(100), [&] { return held; });
-    }
-    void EndHold() {
-        std::lock_guard<std::mutex> lock(ringMx);
-        holdReq = false;
-        held = false;
-    }
-    struct Hold {
-        Impl& d;
-        explicit Hold(Impl& impl) : d(impl) { d.BeginHold(); }
-        ~Hold() { d.EndHold(); }
-    };
 
     void Fail(const PlayItem& item, const std::wstring& message) {
         {
@@ -864,7 +1046,7 @@ struct Engine::Impl {
     // payload (a live stream, a loop fade, speed or tempo).
     bool DsdItem(const PlayItem& item) const {
         if (!nativeDsd.load() || !Exclusive() || item.live || item.loopEnd > item.loopStart) return false;
-        if (speedReq.load() != 1.0 || tempoReq.load() != 1.0) return false;
+        if (speedReq.load() != 1.0 || tempoReq.load() != 1.0 || pitchReq.load() != 1.0) return false;
         std::wstring file;
         return DsdPath(item.path, file);
     }
@@ -967,7 +1149,6 @@ struct Engine::Impl {
         if (flush) {
             if (!cap) AllocateRing();
             if (readBuf.empty()) readBuf.resize(2048 * 2);
-            FlushAll();
             drained = false;
             endedPosted = false;
         }
@@ -977,14 +1158,17 @@ struct Engine::Impl {
         std::wstring error;
         DsdTransport dsd = opened ? openedDsd : DsdTransport::None;
         unsigned dsdRate = opened ? openedDsdRate : 0;
+        // Open and seek the new decoder while the old ring/device audio keeps playing (no silence gap).
         dec = opened ? std::move(opened) : OpenStream(item, dsd, dsdRate, flush, error);
         if (!dec) {
+            if (flush) FlushAll(nullptr, true);
             Fail(item, error);
             return;
         }
         if (item.loopEnd > item.loopStart)
             start = std::clamp(start, item.loopStart, std::max(item.loopStart, item.loopEnd - 1.0 / dec->Rate()));
         if (start > 0 && !dec->Seek(start)) {
+            if (flush) FlushAll(nullptr, true);
             Fail(item, L"Couldn't seek in the file. The audio is damaged or unreadable.");
             return;
         }
@@ -993,8 +1177,6 @@ struct Engine::Impl {
         unsigned inRate = dec->Rate();
         if (flush) {
             if (dsd != DsdTransport::None) {
-                // The DSD request already put the device at the payload's frame rate. Leaving a
-                // DSD stream behind (a failed request) needs RequestRate, which clears DSD mode.
                 const unsigned actual = out.Rate();
                 if (actual != rate) {
                     rate = actual;
@@ -1006,15 +1188,17 @@ struct Engine::Impl {
                 SwitchRate(inRate);
             }
         }
-        if (flush || Effective(inRate) != rs.InRate() || tempoReq.load() != stretch.Tempo()) {
-            // Finish the previous track's resampler tail into the held crossfade tail (if any)
-            // before switching to Mixing with the incoming track's gain ratio.
+        if (flush || Effective(inRate) != rs.InRate() || TargetStretch() != stretch.Tempo()) {
             if (!flush) WriteTail();
             InitRates(inRate);
         }
+        if (flush) {
+            rs.Reset();
+            stretch.Reset();
+        }
         estimator.reset();
         estimateToken = 0;
-        if (item.estimate && dsd == DsdTransport::None) {  // DSD payload isn't audio for a loudness meter
+        if (item.estimate && dsd == DsdTransport::None) {
             estimator = std::make_unique<LoudnessMeter>(inRate);
             estimateToken = item.token;
             estimateFrames = 0;
@@ -1022,12 +1206,18 @@ struct Engine::Impl {
         }
         double duration = dec->Duration() > 0 ? dec->Duration() : item.duration;
         curDuration = item.live ? 0 : duration;
-        {
+        curItem = item;
+        drained = false;
+        endedPosted = false;
+        if (flush) {
+            Marker m{0, item.token, start, item.gain, duration, item};
+            m.stretch = Stretch();
+            m.dsd = dsd;
+            FlushAll(&m, true);
+        } else {
             std::lock_guard<std::mutex> lock(ringMx);
             auto g = gains.find(item.token);
             const float gain = dsd != DsdTransport::None ? 1.0f : g != gains.end() ? g->second : item.gain;
-            // A crossfade's marker is where the mix starts: the renderer plays the whole overlap at the
-            // incoming track's gain, so the tail is scaled from the outgoing one's.
             unsigned long long pos = crossfade ? writePos : writePos + (unsigned long long)std::llround(PendingOutput());
             if (crossfade) {
                 const float before = markers.empty() ? gain : markers.back().gain;
@@ -1040,9 +1230,6 @@ struct Engine::Impl {
             markers.back().stretch = Stretch();
             markers.back().dsd = dsd;
         }
-        curItem = item;
-        drained = false;
-        endedPosted = false;
         Post(EngineEvent::NeedNext, item.token);
     }
 
@@ -1064,27 +1251,26 @@ struct Engine::Impl {
                                  std::max(m.item.loopStart, m.item.loopEnd - 1.0 / rate.load()));
         else if (m.duration > 0) seconds = std::min(seconds, std::max(0.0, m.duration - 0.05));
         seconds = std::max(0.0, seconds);
-        Hold hold(*this);
         if (!dec || m.token != curItem.token || changed || (m.dsd != DsdTransport::None) != DsdItem(m.item)) {
             OpenTrack(m.item, seconds, true);
             return;
         }
-        FlushAll();
+        // Seek and pre-decode while the old audio keeps playing, then swap the ring and flush
+        // the output device in one step so the jump is audible immediately.
         if (!dec->Seek(seconds)) {
+            FlushAll(nullptr, true);
             decodingToken = m.token;
             nextState = Next::Unknown;
             drained = endedPosted = idle = false;
             Fail(m.item, L"Couldn't seek in the file. The audio is damaged or unreadable.");
             return;
         }
+        rs.Reset();
+        stretch.Reset();
         decodedTo = seconds;
-        {
-            std::lock_guard<std::mutex> lock(ringMx);
-            markers.push_back({writePos, m.token, seconds, m.gain, m.duration, m.item});
-            markers.back().stretch = Stretch();
-            markers.back().glide = m.glide;
-            markers.back().dsd = m.dsd;
-        }
+        m.offset = seconds;
+        m.stretch = Stretch();
+        FlushAll(&m, true);
         drained = false;
         endedPosted = false;
         idle = false;
@@ -1153,15 +1339,16 @@ struct Engine::Impl {
                     Fail(c.item, error);
                     break;
                 }
-                Hold hold(*this);
-                OpenTrack(c.item, c.seconds, true);
-                // A paused start holds the track at its first sample: nothing is heard until Play.
-                if (c.paused && dec) {
+                if (c.paused) {
                     out.SetPaused(true);
                     pauseReq = true;
                 } else {
+                    pauseReq = false;
+                }
+                OpenTrack(c.item, c.seconds, true);
+                if (!c.paused || !dec) {
                     out.SetPaused(false);
-                    pauseReq = false;  // resumes with the new track, faded in
+                    pauseReq = false;
                 }
                 break;
             }
@@ -1170,7 +1357,13 @@ struct Engine::Impl {
                 break;
             case Command::Stop: {
                 havePendingNext = false;
-                Hold hold(*this);
+                {
+                    std::unique_lock<std::mutex> lock(ringMx);
+                    holdReq = true;
+                    held = out.Paused() || ramp <= 0.0f;
+                    if (held) ramp = 0.0f;
+                    rampCv.wait_for(lock, std::chrono::milliseconds(100), [&] { return held; });
+                }
                 FlushAll();
                 dec.reset();
                 curItem = nextItem = waitingItem = PlayItem{};
@@ -1182,6 +1375,8 @@ struct Engine::Impl {
                     cap = 0;
                     gains.clear();
                     estimates.clear();
+                    holdReq = false;
+                    held = false;
                 }
                 std::vector<float>().swap(readBuf);
                 std::vector<float>().swap(rsOut);
@@ -1215,7 +1410,6 @@ struct Engine::Impl {
                     if (a) { m = *a; any = true; }
                 }
                 if (c.newRate) rate = c.newRate;
-                Hold hold(*this);
                 AllocateRing();
                 rs = Resampler{};
                 eqDirty = true;
@@ -1242,7 +1436,8 @@ struct Engine::Impl {
         bool silent;
         {
             std::lock_guard<std::mutex> lock(ringMx);
-            silent = (idle || (pauseReq && ramp <= 0.0f)) && !reverbRinging;
+            silent = (idle || (pauseReq && ramp <= 0.0f)) && !reverbRinging &&
+                     !scratchActive.load(std::memory_order_relaxed);
         }
         if (!silent) {
             silentSince = 0;
@@ -1297,12 +1492,25 @@ struct Engine::Impl {
             }
             Housekeeping();
 
+            if (scratchActive.load(std::memory_order_relaxed)) {
+                if (scratchNeedRefill.exchange(false)) {
+                    FillScratchWindow(scratchTargetSec.load(std::memory_order_relaxed));
+                    busy = true;
+                }
+                if (!busy) {
+                    std::unique_lock<std::mutex> lock(cmdMx);
+                    cv.wait_for(lock, std::chrono::milliseconds(10),
+                                [&] { return quit || !cmds.empty() || scratchNeedRefill.load() || !scratchActive.load(); });
+                }
+                continue;
+            }
+
             size_t refillNeed = 0;
             if (dec) {
-                const size_t chunk = 2048;
                 double ratio = rs.InRate() ? (double)rate / rs.InRate() : 1.0;
                 // A slower tempo makes more frames, and one more segment can come out with them.
                 if (stretch.Active()) ratio /= stretch.Tempo();
+                const size_t chunk = ratio > 4.0 ? std::max<size_t>(256, (size_t)(8192.0 / ratio)) : 2048;
                 refillNeed = (size_t)(chunk * ratio) + (stretch.Active() ? rate / 20 : 0) + 64;
                 if (RingSpace() >= refillNeed) {
                     size_t n = dec->Read(readBuf.data(), chunk);
@@ -1398,7 +1606,10 @@ struct Engine::Impl {
                 // the end of a track and an exclusive rate switch stay on the short wait: those
                 // are not paced by how full the ring is, and a late rate switch would gap.
                 int waitMs = 10;
-                if (dec && refillNeed && !pauseReq.load()) {
+                if (!idle && dec && !pauseReq.load() && audible.load() != decodingToken) {
+                    // Track just started: poll briskly so TrackStarted reaches the UI within a few ms.
+                    waitMs = 5;
+                } else if (dec && refillNeed && !pauseReq.load()) {
                     const size_t space = RingSpace();
                     if (space < refillNeed) {
                         const unsigned outputRate = std::max(1u, rate.load());
@@ -1417,6 +1628,8 @@ struct Engine::Impl {
     // ---- queries
 
     double Position() const {
+        if (scratchActive.load(std::memory_order_relaxed))
+            return scratchAudibleSec.load(std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(ringMx);
         if (markers.empty()) return 0;
         unsigned long long played = out.PlayedPosition();
@@ -1575,6 +1788,7 @@ bool Engine::DecodeThreadStarted() {
 
 void Engine::Shutdown() {
     Impl& d = *impl_;
+    d.CancelScratch();
     {
         std::lock_guard<std::mutex> lock(d.liveMx);
         if (d.requestedLive) d.requestedLive->Abort();
@@ -1621,6 +1835,7 @@ void Engine::Shutdown() {
 }
 
 void Engine::Play(const PlayItem& item, double start, bool paused) {
+    impl_->CancelScratch();
     Command c{Command::Play};
     c.item = item;
     c.hasItem = true;
@@ -1642,7 +1857,10 @@ void Engine::SetNext(unsigned long long after, const PlayItem* next) {
     impl_->Enqueue(std::move(c));
 }
 
-void Engine::Stop() { impl_->Enqueue({Command::Stop}); }
+void Engine::Stop() {
+    impl_->CancelScratch();
+    impl_->Enqueue({Command::Stop});
+}
 
 // Pausing is a fade in Render, so the device never stops mid-wave; once the fade has played out,
 // Housekeeping stops the device.
@@ -1666,6 +1884,91 @@ void Engine::Seek(double seconds, const PlayItem* updated) {
     c.seconds = seconds;
     if (updated) { c.item = *updated; c.hasItem = true; }
     impl_->Enqueue(std::move(c));
+}
+
+bool Engine::BeginScratch(double startSeconds) {
+    Impl& d = *impl_;
+    if (!std::isfinite(startSeconds)) return false;
+    PlayItem item;
+    double dur = 0.0;
+    std::vector<float> seedBuf;
+    double seedStart = 0.0;
+    unsigned seedRate = std::max(1u, d.rate.load());
+    size_t seedFrames = 0;
+    {
+        std::lock_guard<std::mutex> lock(d.ringMx);
+        if (d.markers.empty()) return false;
+        unsigned long long played = d.out.PlayedPosition();
+        const Marker* m = d.MarkerAt(played);
+        if (!m) m = &d.markers.front();
+        if (m->item.path.empty() || m->item.live || m->dsd != DsdTransport::None) return false;
+        item = m->item;
+        dur = m->duration;
+        // Seed immediately from whatever PCM is already in the ring (0ms scratch latency!)
+        if (d.cap > 0 && d.writePos > m->pos) {
+            unsigned long long oldest = d.writePos > d.cap ? d.writePos - d.cap : 0;
+            unsigned long long begin = std::max(oldest, m->pos);
+            unsigned long long end = d.writePos;
+            if (end > begin + 4) {
+                seedFrames = (size_t)(end - begin);
+                seedBuf.resize(seedFrames * 2);
+                size_t slot = (size_t)(begin % d.cap);
+                size_t first = std::min(seedFrames, d.cap - slot);
+                memcpy(seedBuf.data(), d.ring.data() + slot * 2, first * 2 * sizeof(float));
+                if (first < seedFrames)
+                    memcpy(seedBuf.data() + first * 2, d.ring.data(), (seedFrames - first) * 2 * sizeof(float));
+                seedStart = m->offset + (double)(begin - m->pos) / (double)seedRate * m->stretch;
+            }
+        }
+    }
+    double clamped = std::max(0.0, dur > 0.0 ? std::min(startSeconds, dur) : startSeconds);
+    {
+        std::lock_guard<std::mutex> lock(d.scratchMx);
+        d.scratchItem = std::move(item);
+        d.scratchDuration = dur;
+        d.scratchBuf.swap(seedBuf);
+        d.scratchWinStart = seedStart;
+        d.scratchRate = seedRate;
+        d.scratchFrames = seedFrames;
+    }
+    d.scratchTargetSec.store(clamped, std::memory_order_relaxed);
+    d.scratchAudibleSec.store(clamped, std::memory_order_relaxed);
+    d.scratchInit.store(false, std::memory_order_relaxed);
+    d.scratchNeedRefill.store(true, std::memory_order_relaxed);
+    d.scratchActive.store(true, std::memory_order_release);
+
+    d.EnsureDecodeThread();
+    {
+        std::lock_guard<std::mutex> outputLock(d.outputMx);
+        d.out.SetPaused(false);
+    }
+    d.cv.notify_one();
+    return true;
+}
+
+void Engine::SetScratchPosition(double seconds) {
+    Impl& d = *impl_;
+    if (!d.scratchActive.load(std::memory_order_relaxed) || !std::isfinite(seconds)) return;
+    double dur = 0.0;
+    {
+        std::lock_guard<std::mutex> lock(d.scratchMx);
+        dur = d.scratchDuration;
+    }
+    double clamped = std::max(0.0, dur > 0.0 ? std::min(seconds, dur) : seconds);
+    d.scratchTargetSec.store(clamped, std::memory_order_relaxed);
+}
+
+void Engine::EndScratch(bool resumePlay) {
+    Impl& d = *impl_;
+    if (!d.scratchActive.load(std::memory_order_relaxed)) return;
+    double finalPos = d.scratchAudibleSec.load(std::memory_order_relaxed);
+    d.CancelScratch();
+    Seek(finalPos);
+    SetPaused(!resumePlay);
+}
+
+bool Engine::Scratching() const {
+    return impl_->scratchActive.load(std::memory_order_relaxed);
 }
 
 void Engine::SetVolume(float linear) { impl_->volume = std::clamp(linear, 0.0f, 1.0f); }
@@ -1694,6 +1997,10 @@ void Engine::SetOutputMode(OutputMode mode, const std::wstring& asioDriver) {
 }
 
 bool Engine::ShowAsioPanel() { return impl_->out.ShowAsioPanel(); }
+
+void Engine::OnPowerEvent(bool suspending) {
+    if (impl_ && impl_->outputStarted) impl_->out.PowerEvent(suspending);
+}
 
 void Engine::SetSpeaker(const std::string& id) {
     std::lock_guard<std::mutex> lock(impl_->outputMx);
@@ -1742,7 +2049,7 @@ Engine::OutputInfo Engine::Output() const {
     o.bitPerfect = o.dsdRate != 0 ||
                    ((o.exclusive || o.asio) && d.inputRate.load() == o.rate && d.volume.load() == 1.0f && d.playingGain.load() == 1.0f &&
                     !d.eqActive.load() && !d.limiterOn.load() && !d.effectsActive.load() && d.speedReq.load() == 1.0 &&
-                    d.tempoReq.load() == 1.0 && (o.floatFormat || o.bits >= 24));
+                    d.tempoReq.load() == 1.0 && d.pitchReq.load() == 1.0 && (o.floatFormat || o.bits >= 24));
     return o;
 }
 
@@ -1782,6 +2089,11 @@ void Engine::SetSpeed(double speed) {
 void Engine::SetTempo(double tempo) {
     tempo = std::isfinite(tempo) ? std::clamp(tempo, 0.25, 4.0) : 1.0;
     if (impl_->tempoReq.exchange(tempo) != tempo) impl_->Enqueue({Command::Retime});
+}
+
+void Engine::SetPitch(double pitch) {
+    pitch = std::isfinite(pitch) ? std::clamp(pitch, 0.25, 4.0) : 1.0;
+    if (impl_->pitchReq.exchange(pitch) != pitch) impl_->Enqueue({Command::Retime});
 }
 
 double Engine::TakeEstimate(unsigned long long token) {

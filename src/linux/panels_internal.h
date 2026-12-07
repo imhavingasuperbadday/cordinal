@@ -18,8 +18,8 @@
 
 namespace lx::panel {
 
-enum class Kind { None, Eq, Headphones, Tags, Prefs, Rules, Organize, Copy, ListenBrainz, Format, Device, Points, Review,
-                  Palette, Layout, Packs, Helpers, Games, Editions, Covers, Artist, Export, Album, Keys, Comeback, AlbumTag, Duplicates, Lint, Convert, Rip, WebFetch,
+enum class Kind { None, Eq, Headphones, Tags, Prefs, Rules, Organize, Copy, Send, ListenBrainz, Format, Device, Points, Review,
+                  Palette, Layout, Packs, Helpers, Games, Pong, Editions, Covers, Artist, Export, Album, Keys, Comeback, AlbumTag, Duplicates, Lint, Convert, Rip, WebFetch,
                   ReleaseRadar, Count };
 extern Kind g_kind;
 extern float g_mx, g_my;  // the mouse, for hover states
@@ -32,14 +32,15 @@ struct Ops {
     void (*mouseUp)() = nullptr;
     void (*wheel)(float x, float y, float dy) = nullptr;
     void (*key)(const SDL_KeyboardEvent& e) = nullptr;
+    void (*keyUp)(const SDL_KeyboardEvent& e) = nullptr;
     void (*text)(const char* utf8) = nullptr;  // typed text, never null
     void (*file)(int purpose, const std::wstring& path) = nullptr;  // a file chosen in a dialog it opened
     bool (*wantsText)(float x, float y) = nullptr;
     void (*close)() = nullptr;  // ClosePanel, while the panel is still current: let its state go
     bool typing = false;        // takes text input, which ClosePanel stops
 };
-extern const Ops kEqOps, kTagsOps, kPrefsOps, kRulesOps, kOrganizeOps, kCopyOps, kListenBrainzOps, kFormatOps,
-    kDeviceOps, kPointsOps, kReviewOps, kPaletteOps, kLayoutOps, kPacksOps, kHelpersOps, kAlbumOps, kKeysOps, kComebackOps, kAlbumTagOps, kDuplicatesOps, kLintOps, kConvertOps, kRipOps, kWebFetchOps,
+extern const Ops kEqOps, kTagsOps, kPrefsOps, kRulesOps, kOrganizeOps, kCopyOps, kSendOps, kListenBrainzOps, kFormatOps,
+    kDeviceOps, kPointsOps, kReviewOps, kPaletteOps, kLayoutOps, kPacksOps, kHelpersOps, kPongOps, kAlbumOps, kKeysOps, kComebackOps, kAlbumTagOps, kDuplicatesOps, kLintOps, kConvertOps, kRipOps, kWebFetchOps,
     kRadarOps;
 bool ConvertPanelDirty();  // the Convert panel's count waits to be redone once typing pauses
 

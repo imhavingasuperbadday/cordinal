@@ -921,6 +921,10 @@ void TestWeb(const std::wstring& scratch) {
         Check(audioAt != std::string::npos && playerPage.body.find("<audio ", audioAt + 1) == std::string::npos &&
               audioTag.find("preload=\"none\"") != std::string::npos && audioTag.find("src=") == std::string::npos,
               L"the page has one source-free audio element and tells the browser not to preload music");
+        Check(appJs.body.find("if(!state.current||state.blobAbort)return;") != std::string::npos &&
+              appJs.body.find("state.preferFetch") != std::string::npos &&
+              appJs.body.find("audio.readyState<3") != std::string::npos,
+              L"iOS fetch fallback detaches stalled media, ignores stray errors while fetching, and sticks for the session");
         auto themes = Request(port, L"/api/v1/themes");
         Check(themes.status == 200 && themes.body.find("DELTARUNE") != themes.body.npos &&
               themes.body.find("Midnight") != themes.body.npos && themes.body.find("Terminal") != themes.body.npos &&

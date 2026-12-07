@@ -887,6 +887,34 @@ bool AlbumHasCompany(TrackId playing, const std::vector<TrackId>& items) {
     return false;
 }
 
+std::wstring FormatAlbumTrackNo(const Track& t, bool multiDisc, bool pad) {
+    if (!t.trackNo) return {};
+    wchar_t buf[24];
+    if (multiDisc)
+        swprintf(buf, 24, pad ? L"%u.%02u" : L"%u.%u", (unsigned)EffectiveDisc(t), (unsigned)t.trackNo);
+    else
+        swprintf(buf, 24, pad ? L"%02u" : L"%u", (unsigned)t.trackNo);
+    return buf;
+}
+
+void CountAlbumDiscs(const TrackId* ids, size_t count, uint16_t& discCount, bool& multiDisc) {
+    uint64_t discMask = 0;
+    uint16_t maxDisc = 1;
+    bool multiTotal = false;
+    for (size_t i = 0; i < count; ++i) {
+        const Track& t = g_lib[ids[i]];
+        const uint16_t d = EffectiveDisc(t);
+        if (d > maxDisc) maxDisc = d;
+        if (d >= 1 && d <= 64) discMask |= 1ull << (d - 1);
+        if (t.discTotal > 1) multiTotal = true;
+    }
+    unsigned distinct = 0;
+    for (uint64_t m = discMask; m; m &= m - 1) ++distinct;
+    if (maxDisc > 64) distinct = std::max<unsigned>(distinct, 2u);
+    discCount = (uint16_t)std::max<unsigned>(1u, distinct);
+    multiDisc = distinct > 1 || multiTotal;
+}
+
 size_t CompleteAlbumInList(std::vector<TrackId>& items, TrackId playing, int after, std::vector<uint32_t>& oldToNew) {
     oldToNew.resize(items.size());
     for (size_t i = 0; i < items.size(); ++i) oldToNew[i] = (uint32_t)i;
@@ -901,9 +929,8 @@ size_t CompleteAlbumInList(std::vector<TrackId>& items, TrackId playing, int aft
     }
     if (missing.empty()) return 0;
     SortObjects(missing.begin(), missing.end(), [](TrackId a, TrackId b) {
-        const Track &x = g_lib[a], &y = g_lib[b];
-        if (x.disc != y.disc) return x.disc < y.disc;
-        return x.trackNo < y.trackNo;
+        const uint32_t ka = AlbumTrackOrderKey(g_lib[a]), kb = AlbumTrackOrderKey(g_lib[b]);
+        return ka != kb ? ka < kb : a < b;
     });
     size_t at = items.size();
     if (after >= 0 && (size_t)after < items.size()) at = (size_t)after + 1;

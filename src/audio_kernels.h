@@ -22,9 +22,14 @@ inline bool AllFinite(const float* v,size_t n) {
 }
 // x64's SSE2 path is always available. AVX2/FMA is entered only after checking
 // CPU support and Windows' preservation of the YMM register state.
+#ifdef CORDINAL_AUDIO_NO_AVX2
+inline bool FastAudioKernels() { return false; }
+inline bool FastCrcKernel() { return false; }
+#else
 bool FastAudioKernels();
 // FastAudioKernels() and carry-less multiplication (PCLMULQDQ), for AudioCrc16FoldAvx2.
 bool FastCrcKernel();
+#endif
 // CRC-16 (polynomial 0x8005, MSB first) of p's whole 16-byte blocks, n >= 64: folds them into
 // 16 bytes whose CRC, continued over the rest of p, is the CRC of all n bytes. Returns the
 // bytes folded.

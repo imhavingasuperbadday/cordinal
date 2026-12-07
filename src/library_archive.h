@@ -4,6 +4,7 @@
 #include "library.h"
 #include "playlog.h"
 #include "points.h"
+#include "sections.h"
 #include "taste.h"
 
 struct LibraryArchive {
@@ -17,6 +18,7 @@ struct LibraryArchive {
     std::vector<AlbumGroup> albumGroups;
     TrackMusicBrainzTable trackMusicBrainz;
     TasteState taste;
+    std::vector<std::string> unknownSections;
 };
 
 LibraryArchive CaptureLibraryArchive(const std::vector<Playlist>& playlists);

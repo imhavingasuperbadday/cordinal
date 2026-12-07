@@ -39,6 +39,8 @@ struct Album {
     std::wstring canonicalTitle;
     uint32_t maxAdded = 0, totalPlays = 0, ratingSum = 0, ratedCount = 0;
     Codec codec = Codec::Unknown;
+    uint16_t discCount = 1;
+    bool multiDisc = false;
 };
 
 // An album artist tile: their albums (indices into v.albums) and total track count.

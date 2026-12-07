@@ -89,10 +89,12 @@ void TestMetadata(const std::wstring& media, const std::wstring& scratch) {
         std::wstring albumDir = scratch + L"\\album-targets";
         DeleteTestFolder(albumDir);
         CreateDirectoryW(albumDir.c_str(), nullptr);
-        std::wstring p1 = albumDir + L"\\01.mp3", p2 = albumDir + L"\\02.mp3", p3 = albumDir + L"\\other.mp3";
+        std::wstring p1 = albumDir + L"\\01.mp3", p2 = albumDir + L"\\02.mp3", p3 = albumDir + L"\\other.mp3",
+                     p4 = albumDir + L"\\loose2.mp3";
         WriteTestBytes(p1, "x");
         WriteTestBytes(p2, "x");
         WriteTestBytes(p3, "x");
+        WriteTestBytes(p4, "x");
         Library prevLib = std::move(g_lib);
         g_lib = Library{};
         auto addTrack = [](const std::wstring& path, const char* artist, const char* album) {
@@ -105,10 +107,16 @@ void TestMetadata(const std::wstring& media, const std::wstring& scratch) {
         TrackId t1 = addTrack(p1, "Daft Punk", "Discovery");
         TrackId t2 = addTrack(p2, "Daft Punk", "Discovery");
         TrackId t3 = addTrack(p3, "Daft Punk", "");
+        TrackId t4 = addTrack(p4, "", "");
         auto targets = coverfetch::AlbumTargets({t1});
         group.Add(targets.size() == 1 && targets[0].tracks.size() == 2 &&
                       targets[0].tracks[0] == t1 && targets[0].tracks[1] == t2,
                   "selecting one track expands to all tracks in the album");
+        auto looseTargets = coverfetch::AlbumTargets({t3});
+        group.Add(coverfetch::CoverTracksOf({t3}) == std::vector<TrackId>{t3} &&
+                      coverfetch::CoverTracksOf({t3, t4}) == std::vector<TrackId>{t3, t4} &&
+                      looseTargets.size() == 1 && looseTargets[0].tracks == std::vector<TrackId>{t3},
+                  "a track without an album tag never expands to other untagged tracks in its folder");
         std::vector<coverfetch::Album> autoAlbums;
         std::string missKey;
         group.Add(!coverfetch::AutoCoverTarget(t3, autoAlbums, missKey), "a track without an album tag is skipped");
@@ -122,6 +130,11 @@ void TestMetadata(const std::wstring& media, const std::wstring& scratch) {
                       !customcover::ImageFor(p1).empty() &&
                       customcover::ImageFor(p1) == customcover::ImageFor(p2),
                   "saving a cover applies to all tracks in the album and clears the miss");
+        auto looseSaved = coverfetch::SaveCustom({{looseTargets[0], metadata_checks::Png(), {}}});
+        group.Add(looseSaved.written == 1 && looseSaved.changed == std::vector<TrackId>{t3} &&
+                      !customcover::ImageFor(p3).empty() && customcover::ImageFor(p4).empty() &&
+                      customcover::ImageFor(p1) != customcover::ImageFor(p3),
+                  "saving a custom cover on an untagged track leaves sibling untagged tracks untouched");
         customcover::Start(L"");
         online::Start(L"");
         g_lib = std::move(prevLib);

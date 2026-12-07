@@ -16,7 +16,11 @@ std::optional<int> RunTestMode(const std::vector<std::wstring>& args) {
     DWORD n = GetModuleFileNameW(nullptr, exe.data(), (DWORD)exe.size());
     if (!n || n >= exe.size()) return ERROR_BAD_PATHNAME;
     exe.resize(n);
+#ifdef CORDINAL_LITE
+    std::wstring companion = DirectoryOf(exe) + L"\\cordinal-lite-test.exe";
+#else
     std::wstring companion = DirectoryOf(exe) + L"\\cordinal-test.exe";
+#endif
     std::wstring command = QuoteArg(companion);
     for (const auto& arg : args) command += L" " + QuoteArg(arg);
     STARTUPINFOW si{sizeof(si)};

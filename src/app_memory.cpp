@@ -71,9 +71,12 @@ void MemoryTick() {
     // Startup's own pages (the unpacked program, the library load, the first scan) are most of
     // what a fresh start holds and are never touched again; the scan's leftovers go at its end.
     if (gb.first) {
-        if (now - gb.started >= kStartupSettle && !g.scanner.Busy() && !ScanInProgress() && !g.importRunning &&
-            !InUse())
-            GiveBack();
+        // A detached image starts with its unpacked pages private. Release them at the first quiet
+        // sample. Native code is file-backed and can wait for the first library save.
+        if (now - gb.started < kWatchTick || g.scanner.Busy() || ScanInProgress() || g.importRunning || InUse()) return;
+        uintptr_t loader;
+        size_t bytes;
+        if (now - gb.started >= kStartupSettle || PackedLoaderImage(loader, bytes)) GiveBack();
         return;
     }
     // The figure is one system call that reads none of the process's pages.

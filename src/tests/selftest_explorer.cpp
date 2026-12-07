@@ -1,7 +1,9 @@
 // Explorer's folder verbs: the command lines Explorer will run, and a registry round trip under a
 // scratch key, so a check never touches the user's real folder menu.
 #include "selftest_common.h"
+#include "audio_output.h"
 #include "command_line.h"
+#include <audioclient.h>
 
 namespace {
 
@@ -113,6 +115,60 @@ void TestExplorerMenu() {
     quoted.Add(RepairTrailingQuote(L"--add") == L"--add", L"an ordinary switch is left alone");
     Check(quoted.Passed(), L"Explorer: a quoted drive root keeps its backslash and a stray trailing quote is "
           L"removed, other arguments untouched%ls", quoted.failed.c_str());
+
+    batch.Next(L"safe-mode switch, INI isolation, cache measurement/cleanup, and audio recovery error classification");
+    {
+        std::vector<std::wstring> sa{L"--safe-mode", L"C:\\Music\\One.flac"};
+        const bool tookLong = TakeSafeModeSwitch(sa) && sa.size() == 1 && sa[0] == L"C:\\Music\\One.flac";
+        sa = {L"--SAFE"};
+        const bool tookShort = TakeSafeModeSwitch(sa) && sa.empty();
+        sa = {L"C:\\Music\\One.flac"};
+        const bool ignored = !TakeSafeModeSwitch(sa) && sa.size() == 1;
+        // Safe mode bypasses settings.ini reads and writes without touching disk.
+        const std::wstring prevIni = g.iniPath;
+        const bool prevSafe = g.safeMode;
+        const std::wstring safeIni = g.dataDir + L"\\safe-test.ini";
+        g.iniPath = safeIni;
+        g.safeMode = false;
+        IniWrite(L"Theme", L"Mode", L"99");
+        IniFlush();
+        g.safeMode = true;
+        const bool safeReadDefault = IniRead(L"Theme", L"Mode", L"0") == L"0";
+        IniWrite(L"Theme", L"Mode", L"1");
+        IniFlush();
+        g.safeMode = false;
+        IniRefresh();
+        const bool diskUntouched = IniRead(L"Theme", L"Mode", L"0") == L"99";
+        g.safeMode = prevSafe;
+        g.iniPath = prevIni;
+        DeleteFileW(safeIni.c_str());
+        Check(tookLong && tookShort && ignored && safeReadDefault && diskUntouched,
+              L"Safe mode: --safe / --safe-mode strip cleanly and isolate settings.ini reads and writes");
+    }
+    {
+        const std::wstring cacheDir = g.dataDir + L"\\cache-clean-test";
+        CreateDirectoryW(cacheDir.c_str(), nullptr);
+        CreateDirectoryW((cacheDir + L"\\sub").c_str(), nullptr);
+        WriteTestBytes(cacheDir + L"\\a.jpg", "12345");
+        WriteTestBytes(cacheDir + L"\\sub\\b.pk", "1234567890");
+        const DirUsage before = MeasureDirectory(cacheDir);
+        const uint64_t freed = ClearDirectoryFiles(cacheDir);
+        const DirUsage after = MeasureDirectory(cacheDir);
+        RemoveDirectoryW(cacheDir.c_str());
+        Check(before.files == 2 && before.bytes == 15 && freed == 15 && after.files == 0 && after.bytes == 0,
+              L"Data & caches: MeasureDirectory and ClearDirectoryFiles count and remove nested cache files");
+    }
+    {
+        const bool svc = AudioOutput::IsServiceError(AUDCLNT_E_SERVICE_NOT_RUNNING) &&
+                         AudioOutput::IsServiceError(RPC_E_DISCONNECTED) &&
+                         AudioOutput::IsServiceError(HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE)) &&
+                         !AudioOutput::IsServiceError(AUDCLNT_E_DEVICE_INVALIDATED);
+        const bool rec = AudioOutput::IsRecoverableError(AUDCLNT_E_DEVICE_INVALIDATED) &&
+                         AudioOutput::IsRecoverableError(AUDCLNT_E_SERVICE_NOT_RUNNING) &&
+                         AudioOutput::IsRecoverableError(AUDCLNT_E_RESOURCES_INVALIDATED) &&
+                         !AudioOutput::IsRecoverableError(E_INVALIDARG);
+        Check(svc && rec, L"Audio recovery: WASAPI device loss and Audio service errors are classified cleanly");
+    }
 
     RegDeleteTreeW(HKEY_CURRENT_USER, (base + L"\\Directory").c_str());
     RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Cordinal\\Test\\ExplorerMenu");

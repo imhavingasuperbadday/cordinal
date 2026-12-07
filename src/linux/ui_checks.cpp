@@ -30,7 +30,7 @@ int CheckLayout() {
                  {"shuffle", L.buttons[kBtnShuffle]}, {"repeat", L.buttons[kBtnRepeat]}, {"resume", L.buttons[kBtnResume]},
                  {"elapsed", L.elapsed}, {"seek", L.seek}, {"remaining", L.remaining}, {"speaker", L.speaker},
                  {"volume", L.volume}, {"cover", L.cover}, {"title", L.title}, {"subtitle", L.subtitle},
-                 {"tabs", L.tabs}, {"radio_tab", L.radioTab}, {"search", L.search}, {"list", L.list}, {"status", L.status}};
+                 {"tabs", L.tabs}, {"shelf_tab", L.shelfTab}, {"radio_tab", L.radioTab}, {"search", L.search}, {"list", L.list}, {"status", L.status}};
     int off = 0;
     if (!UiSymbolsAvailable()) {
         fprintf(stderr, "FAIL fonts: rating stars or the auto-playlist symbol have no glyph\n");

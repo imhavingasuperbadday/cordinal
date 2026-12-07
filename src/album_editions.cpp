@@ -83,11 +83,8 @@ bool VisibleLibraryTrack(const Track& track) {
 }
 
 bool TrackOrderLess(TrackId a, TrackId b) {
-    const Track& x = g_lib[a];
-    const Track& y = g_lib[b];
-    if (x.disc != y.disc) return x.disc < y.disc;
-    if (x.trackNo != y.trackNo) return x.trackNo < y.trackNo;
-    return a < b;
+    const uint32_t ka = AlbumTrackOrderKey(g_lib[a]), kb = AlbumTrackOrderKey(g_lib[b]);
+    return ka != kb ? ka < kb : a < b;
 }
 
 void SortTracks(std::vector<TrackId>& tracks) {
@@ -583,6 +580,9 @@ void SetTrackMusicBrainz(TrackId id, std::string_view releaseGroup, std::string_
 }
 
 bool AutoGroupAlbums() {
+#ifdef CORDINAL_NO_LIBEXTRAS
+    return false;
+#else
     if (g_lib.Count() == 0) return false;
     std::vector<Candidate> candidates = BuildCandidates();
     bool changed = Reconcile(g_albumGroups, candidates, false);
@@ -659,11 +659,16 @@ bool AutoGroupAlbums() {
     for (const auto& [key, bucket] : byKey) { (void)key; add_bucket(bucket, {}); }
     if (changed) AlbumGroupsChanged();
     return changed;
+#endif
 }
 
 bool ReconcileAlbumGroups() {
+#ifdef CORDINAL_NO_LIBEXTRAS
+    return false;
+#else
     std::vector<Candidate> candidates = BuildCandidates();
     return Reconcile(g_albumGroups, candidates, true);
+#endif
 }
 
 void MarkAlbumTracks(std::vector<bool>& retained) {

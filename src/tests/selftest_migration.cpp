@@ -120,6 +120,41 @@ void TestMigration(const std::wstring& scratch) {
                              L"\\Music\\Two.flac|2\r\nVolume=73\r\n");
     auto remappedIni = backup::RemapSettings(settings, maps);
 
+    batch.Next(L"live folder relocation remaps tracks and watched folders in place without losing stats");
+    {
+        const std::wstring newDir = scratch + L"\\relocated-music";
+        CreateDirectoryW(newDir.c_str(), nullptr);
+        const std::wstring liveFile = newDir + L"\\one.flac";
+        WriteTestBytes(liveFile, "fLaC");
+        Library live;
+        TrackId idA = live.Add(L"Z:\\OldMusic\\one.flac");
+        TrackId idB = live.Add(L"Z:\\OldMusic\\sub\\two.flac|2");
+        TrackId idC = live.Add(L"Z:\\Other\\stay.flac");
+        live[idA].playCount = 17;
+        live[idA].rating = 80;
+        live[idA].flags = Track::kInLibrary | Track::kMissing;
+        live[idB].playCount = 5;
+        live[idB].flags = Track::kInLibrary | Track::kMissing;
+        live[idC].flags = Track::kInLibrary;
+        std::map<AlbumId, AlbumMeasurement> liveAlbums;
+        liveAlbums[AlbumKeyOf(live[idA])] = {-450, 18000, 0, {idA}};
+        std::vector<std::wstring> watched{L"Z:\\OldMusic", L"Z:\\Other"};
+        auto cands = migration::RelocateCandidates(live, watched);
+        auto preview = migration::PreviewRelocate(live, watched, L"Z:\\OldMusic", newDir);
+        auto done = migration::RelocateFolder(live, liveAlbums, watched, L"Z:\\OldMusic", newDir);
+        Check(!cands.empty() && cands[0] == L"Z:\\OldMusic" &&
+                  preview.tracks == 2 && preview.folders == 1 && preview.restored == 1 && preview.conflicts == 0 &&
+                  done.tracks == 2 && done.folders == 1 && done.restored == 1 && done.conflicts == 0 &&
+                  live.Find(liveFile) == idA && live[idA].playCount == 17 && live[idA].rating == 80 &&
+                  !(live[idA].flags & Track::kMissing) &&
+                  live.Find(newDir + L"\\sub\\two.flac|2") == idB && (live[idB].flags & Track::kMissing) &&
+                  live.Find(L"Z:\\Other\\stay.flac") == idC &&
+                  watched.size() == 2 && watched[0] == newDir &&
+                  liveAlbums.count(AlbumKeyOf(live[idA])) == 1,
+              L"live folder relocation preserves TrackIds, play counts, ratings, album gain keys and clears kMissing "
+              L"for found files");
+    }
+
     batch.Next(L"statistics import is idempotent, keeps existing ratings and becomes FMPS tags");
     std::vector<migration::Statistics> stats;
     if (!Ready(migration::ReadStatisticsCsv(migration::StatisticsCsv(source.library), stats, error),

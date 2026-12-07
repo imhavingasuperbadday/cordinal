@@ -6,10 +6,8 @@
 #include <intrin.h>
 #endif
 
+#ifndef CORDINAL_AUDIO_NO_AVX2
 bool nativeaudio::FastAudioKernels() {
-#if defined(CORDINAL_AUDIO_NO_AVX2)
-    return false; // Standalone verification of the baseline path on AVX2 machines.
-#else
     // All three flags are tested together before any YMM state is touched; the
     // result is cached for the process lifetime.
     static const bool fast = [] {
@@ -28,7 +26,6 @@ bool nativeaudio::FastAudioKernels() {
 #endif
     }();
     return fast;
-#endif
 }
 bool nativeaudio::FastCrcKernel() {
     static const bool fast = [] {
@@ -43,3 +40,4 @@ bool nativeaudio::FastCrcKernel() {
     }();
     return fast;
 }
+#endif

@@ -364,9 +364,9 @@ const Pref kPrefs[] = {
      PrefType::Choice, 0, discord::kShowChoices - 1, 0, 1, [] { return (double)discord::Mode(); },
      [](double v) { discord::SetMode((discord::Show)v); Saved(); }, kDiscordNames},
     {"discord_upload", "Scrobbling", "Upload covers for Discord",
-     "Sends the cover cordinal shows for the playing track to litterbox.catbox.moe, so your Discord status shows "
-     "it: embedded covers, cover files, and covers chosen or made in cordinal. Anyone with the address can see the "
-     "image, and the host deletes it after three days. Each cover is sent once and reused while it lasts.",
+     "Sends the cover cordinal shows for the playing track to litterbox.catbox.moe (or catbox.moe if litterbox is "
+     "unavailable), so your Discord status shows it: embedded covers, cover files, and covers chosen or made in "
+     "cordinal. Anyone with the address can see the image. Each cover is sent once and reused while it lasts.",
      PrefType::Bool, 0, 1, 0, 1, [] { return (double)coverupload::HostEnabled(); },
      [](double v) { coverupload::SetHostEnabled(v != 0); Saved(); }},
     {"musicbrainz_lookup", "Library", "Look up missing album editions online",
@@ -575,6 +575,11 @@ const Pref kPrefs[] = {
          Saved();
          GiveMemoryBackSoon();  // turned on: what has built up goes now
      }},
+    {"pong_collision", "Games", "Circle Pong paddle collision",
+     "When on, your paddle and the AI paddle collide along the circle so you can push your opponent. When off, "
+     "paddles pass through each other freely.", PrefType::Bool, 0, 1, 0, 1,
+     [] { return (double)Cfg().pongCollision; },
+     [](double v) { Cfg().pongCollision = v != 0; Saved(); }},
     {"inbox_enabled", "Library", "New music from library folders",
      "Add new music automatically, or review it in the Inbox first. Existing Inbox tracks stay there.",
      PrefType::Choice, 0, 1, 0, 1, [] { return (double)Cfg().inboxEnabled; },
@@ -653,15 +658,18 @@ const PrefPage kPrefPages[] = {
        [] { return Cfg().layout != Cfg().defaultLayout; }, nullptr, true},
       {"Startup defaults...", OpenStartupDefaults}}},
     {"Library", "New music, sizes in the library views, and the web server.",
-     {{"Library folders...", OpenLibraryFolders}, {"Sync with other PCs...", OpenSync}, {"Web server...", OpenWebServer}},
+     {{"Library folders...", OpenLibraryFolders}, {"Relocate missing folder...", OpenRelocateFolder},
+      {"Sync with other PCs...", OpenSync}, {"Web server...", OpenWebServer}},
      "Collection"},
     {"Conversion", "Converting to .cord, and putting the originals back.", {}},
     {"Online", "Covers, lyrics and artist info from the web. Each says what it sends, and all start off.",
      {{"Fetch missing covers...", FetchMissingCovers, [] { return !CoverFetchBusy(); }}}},
     {"Scrobbling", "Listens sent to connected services, and your Discord status.", {{"Scrobbling...", OpenListenBrainz}}},
-    {"Startup", "How cordinal opens, and what it keeps for next time.", {{"Startup defaults...", OpenStartupDefaults}}, "General"},
+    {"Startup", "How cordinal opens, and what it keeps for next time.",
+     {{"Startup defaults...", OpenStartupDefaults}, {"Data and caches...", OpenDataCaches}}, "General"},
     {"Lightweight mode", "Music in the background on little memory and CPU (Ctrl+Shift+L).",
      {{"Lightweight mode", ToggleLightweight}}},
+    {"Games", "Circle Pong and the built-in games.", {{"Play Circle Pong...", OpenPong}}},
 };
 
 // Headings inside a page, each above the setting it names and the ones after it on that page.

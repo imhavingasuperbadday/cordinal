@@ -59,32 +59,70 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
     LocalFree(argv);
     // Explorer's Add verb appends without playing; strip the switch before anything reads paths.
     const bool addOnly = TakeAddSwitch(args);
-    // Safe mode starts without packs and helpers: --safe, or Shift held while cordinal starts.
-    const bool safe = std::erase(args, std::wstring(L"--safe")) > 0 || GetAsyncKeyState(VK_SHIFT) < 0;
+    // Safe mode starts without packs, helpers, custom theme, saved settings, or auto-resume:
+    // --safe, --safe-mode, or Shift held while cordinal starts.
+    const bool safe = TakeSafeModeSwitch(args) || GetAsyncKeyState(VK_SHIFT) < 0;
     // Diagnostics run in this same exe (or forward to cordinal-test.exe) and must
     // win over single-instance forwarding so they work while the player is open.
     if (auto testExit = RunTestMode(args)) return *testExit;
     if (auto commandExit = ForwardTransportCommand(args)) return *commandExit;
     bool openWeb = args.size() == 1 && args[0] == L"--web";
     if (openWeb) args.clear();
+#ifndef CORDINAL_LITE
+    bool forceLauncher = false;
+    bool noLauncher = GetEnvironmentVariableW(L"CORDINAL_NO_LAUNCHER", nullptr, 0) > 0;
+    for (auto it = args.begin(); it != args.end(); ) {
+        if (*it == L"--launcher") { forceLauncher = true; it = args.erase(it); }
+        else if (*it == L"--no-launcher") { noLauncher = true; it = args.erase(it); }
+        else ++it;
+    }
+#endif
     if (ForwardToRunningInstance(args, addOnly)) return 0;
 
     HeapSetInformation(nullptr, HeapEnableTerminationOnCorruption, nullptr, 0);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    g.inst = inst;
+    g.safeMode = safe;
+    InitDataPaths();
+#ifndef CORDINAL_LITE
+    // Pop up cordinal-launcher.exe on launch unless a default is saved, bypassed
+    // (--no-launcher / CORDINAL_NO_LAUNCHER), or opened in safe/web mode. Holding Ctrl
+    // (or passing --launcher) reopens the picker to switch or change the default.
+    if (!noLauncher && !safe && !openWeb) {
+        if (GetAsyncKeyState(VK_CONTROL) < 0) forceLauncher = true;
+        wchar_t def[8]{}, self[MAX_PATH]{};
+        GetPrivateProfileStringW(L"launcher", L"Default", L"", def, 8, (g.dataDir + L"\\launcher.ini").c_str());
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        std::wstring dir = DirectoryOf(self), target, param;
+        if (!forceLauncher && !_wcsicmp(def, L"lite")) {
+            target = dir + L"\\cordinal-lite.exe";
+            if (GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES) target = dir + L"\\lite\\cordinal-lite.exe";
+            if (GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES) { target.clear(); forceLauncher = true; }
+        }
+        if (target.empty() && (forceLauncher || _wcsicmp(def, L"full") != 0)) {
+            target = dir + L"\\cordinal-launcher.exe";
+            if (GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES) target.clear();
+            else if (forceLauncher) param = L"--choose";
+        }
+        if (!target.empty()) {
+            for (const auto& a : args) param += (param.empty() ? L"\"" : L" \"") + a + L"\"";
+            if ((INT_PTR)ShellExecuteW(nullptr, L"open", target.c_str(), param.empty() ? nullptr : param.c_str(), nullptr, SW_SHOWNORMAL) > 32)
+                return 0;
+        }
+    }
+#endif
     // Rich edit / list view / tab / status controls are used throughout, so register
     // their classes once up front.
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_WIN95_CLASSES | ICC_BAR_CLASSES | ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES |
                                               ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
-    g.inst = inst;
-    InitDataPaths();
     InstallCrashReports();
     // Packs come first: their themes, fonts and functions are part of the first frame. Helpers come
     // before the menu bar, which lists them, and before the scanner, which counts their files as audio.
     LoadPacks(safe);
     LoadHelpers(safe);
     // Theme is read before the window exists; invalid values clamp to Light.
-    g.themeMode = ReadSavedTheme();
+    g.themeMode = safe ? ThemeMode::Light : ReadSavedTheme();
     ApplyTheme();  // brushes and menu theme before any window exists
 
     // Main window class; the equalizer is a separate top-level class (app_window.cpp).
@@ -111,7 +149,8 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
     // The bar above was built before WM_CREATE loaded the preferences; RebuildMenuBar builds the keys too.
     if (g.essentialMenus) RebuildMenuBar();
     else g.accel = BuildAccelerators();
-    RestoreWindowPlacement(showCmd);
+    if (g.safeMode) ShowWindow(hwnd, showCmd);
+    else RestoreWindowPlacement(showCmd);
     UpdateWindow(hwnd);
     if (!args.empty()) {
         g.startupPaths = true;
@@ -134,6 +173,7 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
         if (WebDialogMessage(&msg)) continue;
         if (TagEditorDialogMessage(&msg)) continue;
         if (AlbumMakerDialogMessage(&msg)) continue;
+        if (ShelfDialogMessage(&msg)) continue;
         if (TagParseDialogMessage(&msg)) continue;
         if (AlbumTaggerDialogMessage(&msg)) continue;
         if (DuplicatesDialogMessage(&msg)) continue;
@@ -144,6 +184,7 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
         if (ListenBrainzDialogMessage(&msg)) continue;
         if (OrganizeDialogMessage(&msg)) continue;
         if (CopyDialogMessage(&msg)) continue;
+        if (SendToPhoneDialogMessage(&msg)) continue;
         if (ConvertDialogMessage(&msg)) continue;
         if (RipDialogMessage(&msg)) continue;
         if (IpodDialogMessage(&msg)) continue;

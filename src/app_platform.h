@@ -12,6 +12,13 @@ void InstallCrashReports();
 // A per-machine cache folder (thumbnails, waveforms, crash reports) under %LOCALAPPDATA%\cordinal,
 // or inside the profile when CORDINAL_DATA names one, so a throwaway profile keeps its caches too.
 std::wstring LocalCacheDir(const wchar_t* name);
+struct DirUsage {
+    uint64_t bytes = 0;
+    size_t files = 0;
+};
+DirUsage MeasureDirectory(const std::wstring& dir);
+uint64_t ClearDirectoryFiles(const std::wstring& dir);
+void ShowDataCaches();
 void InitPlatform(HWND hwnd);
 void ShutdownPlatform();
 bool OnPlatformMessage(UINT msg, WPARAM wp, LPARAM lp);
@@ -24,6 +31,8 @@ void RunTransportCommand(std::wstring_view command);
 // `--add` (Explorer's Add verb) makes command-line paths append without playing; it is removed
 // from `args` before anything else reads them. Returns whether it was there.
 bool TakeAddSwitch(std::vector<std::wstring>& args);
+// `--safe` or `--safe-mode` starts without packs, helpers, custom theme, saved settings, or auto-resume.
+bool TakeSafeModeSwitch(std::vector<std::wstring>& args);
 // The Explorer folder menu (app_platform.cpp): per-user verbs under HKCU\Software\Classes so
 // right-clicking a folder offers Play with cordinal and Add to cordinal, without elevation.
 // `base` is the key below HKCU; tests pass a scratch one.

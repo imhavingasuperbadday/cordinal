@@ -9,6 +9,9 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
+
+struct Chapter;
 
 namespace discord {
 
@@ -21,10 +24,15 @@ struct NowPlaying {
     bool radio = false;   // title is the stream's song (may be empty), artist the station
     std::string title, artist, album, albumArtist;  // UTF-8
     std::string release;                            // MusicBrainz release id from the tags, if any
+    std::string chapter;                            // current chapter label ("Chapter 7/12: ..."), UTF-8
     std::wstring path;                              // the track's path as the library names it, for its custom cover
     std::string cover;  // the JPEG or PNG the player shows for the track; empty when it has none or it isn't decoded yet
     double position = 0, duration = 0, rate = 1;    // seconds; rate is playback speed
+    double chapterStart = 0, chapterEnd = 0;        // current chapter bounds in seconds (0 when no chapter)
 };
+
+// Fills `now.chapter`, `chapterStart`, and `chapterEnd` from `chapters` at `now.position` (clears them when empty).
+void SetChapter(NowPlaying& now, const std::vector<Chapter>& chapters);
 
 // False until this build carries a Discord application id: Preferences then hides the setting and Update
 // sends nothing, whatever settings.ini says.

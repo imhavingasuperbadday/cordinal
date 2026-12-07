@@ -35,10 +35,10 @@ public:
     void Start();
     void Stop();
     void Refresh();
-#ifndef _WIN32
-    void SelectOutput(std::string node);  // copied PipeWire preference; empty follows the desktop
     // Seconds between passes when nothing asks for one sooner (Refresh, SelectOutput, Apply).
     void SetInterval(int seconds);
+#ifndef _WIN32
+    void SelectOutput(std::string node);  // copied PipeWire preference; empty follows the desktop
 #endif
     HeadsetInfo Snapshot() const;
     bool Apply(const std::wstring& outputId, const HeadsetChanges& changes);

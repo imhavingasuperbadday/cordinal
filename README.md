@@ -9,7 +9,7 @@ No installer, no runtime, no codec packs, no telemetry. Just drop it anywhere an
 
 <div align="center">
 
-Current release: **0.1.21** · `cordinal.exe`, 2,279,424 bytes<br>
+Current release: **0.1.22** · `cordinal.exe`, 2,279,424 bytes<br>
 **[Download](https://github.com/imhavingasuperbadday/cordinal/releases/latest)** ·
 [Quick start](#quick-start) · [Guide](#guide) · [Linux](#linux-preview) · [Building](#building) ·
 [Issues](https://github.com/imhavingasuperbadday/cordinal/issues)
@@ -39,21 +39,22 @@ leaves your music right where you keep it.
 ## What's inside
 
 - **Playback:** Gapless playback or crossfade. Bit-perfect Exclusive and ASIO output, plus native DSD
-  for DACs that take it. Independent speed and tempo control (phase-locked vocoder). ReplayGain with a
-  built-in loudness scanner. 10-band EQ with headphone (AutoEq) profiles, crossfeed, reverb, night mode,
-  bitcrusher, and 5.1/7.1 stereo upmixing. Internet radio, a browser player for your phone, and
-  UPnP/DLNA network speakers.
+  for DACs that take it. Independent speed, tempo (phase-locked vocoder), and concert-pitch tuning
+  (`A4 Hz`). ReplayGain with a built-in loudness scanner. 10-band graphic and parametric EQ with custom
+  presets, headphone (AutoEq) profiles, crossfeed, reverb, night mode, bitcrusher, and 5.1/7.1 stereo
+  upmixing. Internet radio, a browser player for your phone, and UPnP/DLNA network speakers.
 - **30+ built-in formats:** FLAC (including Ogg FLAC), WAV, AIFF, MP3, MP4/M4A, Ogg Vorbis, Opus, AAC
   (including HE-AAC v1/v2), ALAC, WMA, APE, WavPack, Musepack, AC-3/E-AC-3, TTA, Matroska audio, DSD, Apple CAF, Sun AU, Creative
   VOC, Amiga 8SVX, CRI ADX, GSM 06.10, G.722, G.726, ComputerCraft DFPWM, CUE sheets, tracker modules,
   MIDI, retro game music (NES, SNES, Game Boy, Genesis, C64), and cordinal's own lossless `.cord`
   format.
-- **Library & playlists:** Watched folders that track new and moved files without losing history. Track
-  list, cover grid, albums, artists, and column browser. Album editions (remasters, deluxe releases, etc.)
-  grouped under one cover. Playlists, rule-based auto-playlists, drag-to-reorder queue, M3U/M3U8/PLS,
-  Steam soundtrack import, device copying, and classic iPod / Rockbox sync. Search ignores accents and takes
-  inline filters with autocomplete (`year:1990..1999 format:flac rating:>=4 played:never lyrics:...`),
-  and **Playlist ▸ Save search as auto-playlist** keeps one.
+- **Library & playlists:** Watched folders that track new and moved files without losing history (plus
+  one-step folder relocation). Track list, cover grid, albums, artists, column browser, and a 3D **Shelf**
+  bookcase with Crate and Disc Tray. Album editions (remasters, deluxe releases, etc.) grouped under one
+  cover. Playlists, rule-based auto-playlists, drag-to-reorder queue, M3U/M3U8/PLS, Steam soundtrack
+  import, device copying, LAN **Send to phone** (Quick Drop QR & LocalSend), and classic iPod / Rockbox
+  sync. Search ignores accents and takes inline filters with autocomplete (`year:1990..1999 format:flac
+  rating:>=4 played:never lyrics:...`), and **Playlist ▸ Save search as auto-playlist** keeps one.
 - **Tags, ripping & conversion:** Edit tags, covers, and lyrics for one song or hundreds with undo.
   Rename and organize files from tags. Convert to 18 built-in formats — lossless (`.cord`, FLAC, WAV,
   AIFF, ALAC, TTA, WavPack, APE) and lossy (MP3, AAC, HE-AAC v1/v2, Ogg Opus, WebM/Opus, Ogg Vorbis,
@@ -349,7 +350,12 @@ Playlists always point at exact files, and `%edition%` works in title formats.
 <summary><strong>Devices, classic iPod sync &amp; network speakers</strong></summary>
 
 - **Devices, iPod &amp; Rockbox:** **Copy to folder or device** copies music to SD cards, DAPs, and
-  phones. **Library ▸ Sync to iPod...** syncs MP3, AAC, ALAC, WAV, AIFF, and audiobooks to classic iPods
+  phones. **Library ▸ Send to phone...** (or right-click any selection or playlist tab) beams songs to
+  an iPhone or other phone over local Wi-Fi two ways: **Quick Drop QR** (scan with the phone camera to
+  grab individual songs or a streaming ZIP, plus optional PIN-protected Apple Shortcut / NFC links — no
+  phone app needed) and a built-in native **LocalSend v2.1** sender (multi-interface discovery, TLS
+  certificate fingerprint pinning, SHA-256 verification, and parallel streaming uploads). **Library ▸
+  Sync to iPod...** syncs MP3, AAC, ALAC, WAV, AIFF, and audiobooks to classic iPods
   while backing up the previous iPod database (no iPhones/iPads or DRM files). Rockbox players are
   detected automatically for folder and `.m3u8` playlist sync plus `.scrobbler.log` play-history import.
 - **Network speakers:** **Preferences ▸ Output ▸ Network speaker...** (Linux: **Output device...**)
@@ -388,7 +394,8 @@ Playlists always point at exact files, and `%edition%` works in title formats.
 
 - **Layouts:** Use the **Layout** menu to pick a preset (Classic, Player at the bottom, Player on the
   side, Waveform studio, Minimal, or pack presets), start from a blank canvas, dock the player on any
-  edge, toggle individual parts, or save up to 8 custom layouts (**My layout 1–8**). **Layout ▸ Window
+  edge, toggle individual parts, or save up to 8 custom layouts (**My layout 1–8**). The player remembers
+  your layout edits the next time you open it. **Layout ▸ Window
   size** switches between Compact, Big mode, Big mode plus, and Mini player (`Ctrl+Shift+M`). In Big
   mode, drag/split/dock panels freely (`F6` switches panel groups, `Ctrl+Up`/`Ctrl+Down` moves panels).
 - **Packs (`.cordpack` or folders):** Pure data — nothing in a pack executes code. Install via

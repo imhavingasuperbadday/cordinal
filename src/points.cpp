@@ -259,6 +259,10 @@ const wchar_t* PointsKindName(PointsKind k) { return kKindNames[(int)k]; }
 
 // Awards one logged listen (counted or skipped) and books it. The caller logs the play first.
 PointsAward AwardListenAt(uint32_t now, TrackId id, double seconds, bool counted, bool skip, uint32_t previousLastPlayed) {
+#ifdef CORDINAL_NO_GAMES
+    (void)now; (void)id; (void)seconds; (void)counted; (void)skip; (void)previousLastPlayed;
+    return {};
+#else
     PointsAward a = NewAward();
     if ((!counted && !skip) || id >= g_lib.Count()) return a;
     seconds = seconds > 0 ? seconds : 0;
@@ -281,6 +285,7 @@ PointsAward AwardListenAt(uint32_t now, TrackId id, double seconds, bool counted
     UpdateStreak(now, seconds);
     Commit(a, now);
     return a;
+#endif
 }
 
 PointsAward AwardListen(TrackId id, double seconds, bool counted, bool skip, uint32_t previousLastPlayed) {
@@ -289,6 +294,10 @@ PointsAward AwardListen(TrackId id, double seconds, bool counted, bool skip, uin
 
 // Awards the tracks that just entered the library; each track pays once, ever (the kCollected flag).
 PointsAward AwardLibraryAddsAt(uint32_t now, const std::vector<TrackId>& ids) {
+#ifdef CORDINAL_NO_GAMES
+    (void)now; (void)ids;
+    return {};
+#else
     PointsAward a = NewAward();
     EnsureAlbums();
     for (TrackId id : ids) {
@@ -302,6 +311,7 @@ PointsAward AwardLibraryAddsAt(uint32_t now, const std::vector<TrackId>& ids) {
     }
     Commit(a, now);
     return a;
+#endif
 }
 
 PointsAward AwardLibraryAdds(const std::vector<TrackId>& ids) { return AwardLibraryAddsAt(UnixNow(), ids); }
@@ -309,6 +319,10 @@ PointsAward AwardLibraryAdds(const std::vector<TrackId>& ids) { return AwardLibr
 // One-time back pay for a library that predates points: what its existing play counts and
 // durations would have earned, without multipliers, fatigue or album/streak bonuses.
 PointsAward GrantBackPayAt(uint32_t now) {
+#ifdef CORDINAL_NO_GAMES
+    (void)now;
+    return {};
+#else
     PointsAward a = NewAward();
     if (g_initialized) return a;
     EnsureAlbums();
@@ -333,6 +347,7 @@ PointsAward GrantBackPayAt(uint32_t now) {
     g_initialized = true;
     Commit(a, now);
     return a;
+#endif
 }
 
 PointsAward GrantBackPayIfNeeded() { return GrantBackPayAt(UnixNow()); }

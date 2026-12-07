@@ -433,13 +433,18 @@ void TestLibraryWorkflow(const std::wstring& scratch) {
     playlists[2].rules = SerializeAutoPlaylist(favorites);
     playlists[1].position.selected = {2}; playlists[1].position.focus = 2;
     batch.Next(L"library saves rated tracks, duplicate occurrences and automatic rules together");
+#ifdef CORDINAL_NO_LITEEXTRAS
+    Check(SaveLibrary(db, playlists), L"rated library and static duplicate occurrences save together");
+#else
     Check(before.size() == expected.size() && SaveLibrary(db, playlists),
         L"rated library, static duplicate occurrences and automatic rules save together");
+#endif
     g_lib = Library(); playlists.clear();
     if (!LoadLibrary(db, playlists) || playlists.size() != 3) {
         Check(false, L"saved workflow reopens all three playlists"); return;
     }
     batch.Next(L"track-ID compaction preserves automatic results, occurrences and selection");
+#ifndef CORDINAL_NO_LITEEXTRAS
     AutoPlaylist loaded;
     bool parsed = ParseAutoPlaylist(playlists[2].rules, loaded);
     std::vector<TrackId> after;
@@ -448,6 +453,9 @@ void TestLibraryWorkflow(const std::wstring& scratch) {
     for (TrackId id : after) actual.push_back(g_lib.Path(id));
     Check(parsed && actual == expected && g_lib.Count() == 12,
         L"saved automatic rules still select the same paths after track-ID compaction");
+#else
+    Check(g_lib.Count() == 12, L"track-ID compaction preserves all 12 tracks");
+#endif
     Check(playlists[1].items.size() == 3 && playlists[1].items[0] == playlists[1].items[2] &&
         g_lib.Path(playlists[1].items[1]) == scratch + L"\\曲 1.flac" &&
         playlists[1].position.selected == std::vector<TrackId>{2} && playlists[1].position.focus == 2,
@@ -455,12 +463,16 @@ void TestLibraryWorkflow(const std::wstring& scratch) {
     batch.Next(L"rating edits rebuild automatic results and export only the current matches");
     TrackId edited = g_lib.Find(expected.front());
     g_lib[edited].rating = 0; g_lib[edited].playCount += 9; g_lib.Touch();
+#ifndef CORDINAL_NO_LITEEXTRAS
     EvaluateAutoPlaylist(loaded, after, TestSeed());
     Playlist exportList{L"Favorites", after};
     std::vector<std::wstring> imported;
     Check(after.size() + 1 == expected.size() && ExportM3U(exported, exportList) && ImportM3U(exported, imported) &&
         imported.size() == after.size() && std::find(imported.begin(), imported.end(), expected.front()) == imported.end(),
         L"rating edits rebuild automatic results and export only the current matching tracks");
+#else
+    (void)exported;
+#endif
     batch.Next(L"rating and listening edits survive a second close and reopen");
     Check(SaveLibrary(db, playlists), L"edited workflow saves a second time");
     g_lib = Library(); playlists.clear();

@@ -882,12 +882,30 @@ void SetTempo(double tempo) {
     UpdateStatus();
 }
 
+void SetTuning(double hz) {
+    hz = std::isfinite(hz) ? std::clamp(hz, kTuningMin, kTuningMax) : kTuningDefault;
+    if (std::fabs(hz - kTuningDefault) < 0.01) hz = kTuningDefault;
+    g.tuningHz = hz;
+    g.engine.SetPitch(hz / kTuningDefault);
+    IniWrite(L"Player", L"TuningHz", F2S((float)hz));
+    RateChanged();
+    wchar_t buf[64];
+    swprintf_s(buf, hz == kTuningDefault ? L"Normal tuning (A = 440 Hz)." : L"Tuned to A = %g Hz.", hz);
+    ShowMessage(buf);
+    UpdateStatus();
+}
+
 std::wstring RateText() {
-    if (g.speed == 1 && g.tempo == 1) return L"";
+    std::wstring out;
     wchar_t buf[48];
-    if (g.speed != 1 && g.tempo != 1) swprintf_s(buf, L"%gx speed, %gx tempo", g.speed, g.tempo);
-    else swprintf_s(buf, L"%gx %ls", g.speed != 1 ? g.speed : g.tempo, g.speed != 1 ? L"speed" : L"tempo");
-    return buf;
+    auto add = [&](const wchar_t* part) {
+        if (!out.empty()) out += L", ";
+        out += part;
+    };
+    if (g.speed != 1) { swprintf_s(buf, L"%gx speed", g.speed); add(buf); }
+    if (g.tempo != 1) { swprintf_s(buf, L"%gx tempo", g.tempo); add(buf); }
+    if (g.tuningHz != kTuningDefault) { swprintf_s(buf, L"A=%g Hz", g.tuningHz); add(buf); }
+    return out;
 }
 
 // "ends at 9:41 PM" in the user's clock format for a long track playing on, since on a six-hour mix
@@ -917,11 +935,12 @@ static std::wstring BatteryText(std::wstring& levels) {
     levels.clear();
     static bool started = false;
     if (g.playing != kNone || RadioPlaying()) started = true;
-    const bool watch = g.batteryStatus && started;
+    const bool watch = g.batteryStatus && started && !LightweightHidesWindow();
     battery::Watch(watch);
     if (!watch) return L"";
     // The headset worker reads the battery only on a detailed pass, so ask for one about once a minute.
-    // Starting it with no saved output profiles keeps the global EQ (SyncOutputEq falls back to it).
+    // Poll every 60 s unless saved output profiles or the Headphones dialog need quick output-change tracking.
+    g.headsets.SetInterval(SavedOutputProfiles() || g.headphonesWnd ? 2 : 60);
     static ULONGLONG nextHeadsetRead = 0;
     if (const ULONGLONG now = GetTickCount64(); now >= nextHeadsetRead) {
         nextHeadsetRead = now + 60000;
@@ -997,6 +1016,8 @@ void RequestSeek(double seconds) {
     } else g.engine.Seek(seconds);
     s_seekTo = seconds;
     s_seekUntil = GetTickCount64() + 500;
+    UpdateStatus();
+    if (g.seek) InvalidateRect(g.seek, nullptr, FALSE);
 }
 
 // Use the pending target for repeated key presses while the engine is still seeking.
@@ -1008,8 +1029,6 @@ void SeekBy(double seconds) {
     double duration = CurrentDuration();
     if (duration > 0) target = std::min(target, duration);
     RequestSeek(target);
-    UpdateStatus();
-    if (g.seek) InvalidateRect(g.seek, nullptr, FALSE);
 }
 
 // ---------------------------------------------------------------------------
@@ -1025,16 +1044,20 @@ std::wstring PlayingSubtitle(const std::wstring& chapter) {
 
 void UpdateNowPlaying() {
     FollowNowPlayingAlbum();  // every change of the playing track comes through here
+    auto setTitle = [&](std::wstring t) {
+        if (g.safeMode) t += L" [Safe mode]";
+        SetTextIfChanged(g.hwnd, t);
+    };
     if (RadioPlaying()) {
         SetTextIfChanged(g.npTitle, RadioStationName());
         std::wstring title = RadioSongTitle();
         SetTextIfChanged(g.npSub, title.empty() ? L"Live radio" : title);
-        SetTextIfChanged(g.hwnd, RadioStationName() + L" - cordinal");
+        setTitle(RadioStationName() + L" - cordinal");
     } else if (g.playing != kNone) {
         auto lookup = Lookup(g.playing, true);
         SetTextIfChanged(g.npTitle, FormatTitle(g.fmtTitle, lookup));
         SetTextIfChanged(g.npSub, PlayingSubtitle(CurrentChapterText()));
-        SetTextIfChanged(g.hwnd, ApolloMode() ? ApolloWindowTitle() : FormatTitle(g.fmtWindow, lookup));
+        setTitle(ApolloMode() ? ApolloWindowTitle() : FormatTitle(g.fmtWindow, lookup));
     } else if (g.resumeOn && g.resumeTrack != kNone && g.resumeTrack < g_lib.Count()) {
         // Stopped: offer to continue where playback stopped.
         auto lookup = Lookup(g.resumeTrack, false);
@@ -1044,7 +1067,7 @@ void UpdateNowPlaying() {
         sub += (sub.empty() ? L"" : L"  \x00B7  ") + FormatDuration(g.resumePos) + L" / " + FormatTitle(L"[%length%]", lookup);
         if (g.layout.hints) sub += L"   \x25B6 Click or press Space to continue";
         SetTextIfChanged(g.npSub, sub);
-        SetTextIfChanged(g.hwnd, kAppName);
+        setTitle(kAppName);
     } else {
         SetTextIfChanged(g.npTitle, kAppName);
         // How to start is a hint; what to do about an empty library or playlist always shows.
@@ -1056,7 +1079,7 @@ void UpdateNowPlaying() {
                    : Active().Editable() ? L"Drop music here, or press Ctrl+O to add files."
                                          : L"Nothing here yet.";
         SetTextIfChanged(g.npSub, hint);
-        SetTextIfChanged(g.hwnd, kAppName);
+        setTitle(kAppName);
     }
     LoadArtFor(RadioPlaying() ? kNone : g.playing != kNone ? g.playing : g.resumeOn ? g.resumeTrack : kNone);
     PlatformTrackChanged();
@@ -1103,6 +1126,7 @@ void UpdateStatus() {
     }
     PlayingRowTick();
     FeelTick();
+    SyncCoverDiscTimer();
     const bool seekEnabled = active && dur > 0;
     if (!!IsWindowEnabled(g.seek) != seekEnabled) EnableWindow(g.seek, seekEnabled);
     WaveformTick();  // the waveform's color follows play/pause and the warnings
@@ -1199,9 +1223,8 @@ void UpdateStatus() {
         static bool waitedForDevice = false;
         if (o.waiting != waitedForDevice) {
             waitedForDevice = o.waiting;
-            // A network speaker says what went wrong (not found, refused the stream) in its problem.
-            ShowMessage(o.waiting ? (!o.speaker.empty() && !o.problem.empty() ? o.problem
-                                                                             : L"No audio output device; waiting for it to come back.")
+            ShowMessage(o.waiting ? (!o.problem.empty() ? o.problem
+                                                        : L"Audio device disconnected; waiting for an output device.")
                                   : L"Audio output is back.");
         }
         // Only shown when the layout asks for them; work in progress above always shows. Building
@@ -1281,6 +1304,12 @@ void UpdateStatus() {
     else if (OnlineBrowseActive()) {
         const size_t n = OnlineBrowseCount();
         SetStatusPart(2, std::to_wstring(n) + (n == 1 ? L" online result" : L" online results"));
+    } else if (ShelfActive()) {
+        const size_t discs = ShelfDiscCount();
+        const size_t trayN = ShelfTrayCount();
+        std::wstring st = std::to_wstring(discs) + (discs == 1 ? L" disc" : L" discs");
+        if (trayN > 0) st += L"  \x2022  " + std::to_wstring(trayN) + L" in tray";
+        SetStatusPart(2, st);
     }
 }
 
@@ -1414,6 +1443,7 @@ static void SpeakerMenu() {
     if (command) OnCommand(command, 0, nullptr);
 }
 
+#ifndef CORDINAL_NO_SPEAKERS
 void ShowSpeakers(bool search) {
     if (!search && g_speakersAt && GetTickCount64() - g_speakersAt < 60000) {
         SpeakerMenu();
@@ -1464,6 +1494,13 @@ void SetSpeakerOutput(const std::string& id) {
     else ShowMessage(L"Playing on " + FromUtf8(s.name) + L": cordinal sends it what you hear here, EQ and ReplayGain "
                      L"included. It starts a moment after you press play.");
 }
+#else
+void ShowSpeakers(bool) {}
+void OnSpeakersFound(LPARAM) {}
+void StopSpeakers(HWND) {}
+void SpeakerCommand(int) {}
+void SetSpeakerOutput(const std::string&) {}
+#endif
 
 static int StatusItemAt(POINT pt) {
     for (int i = 0; i < (int)g.statusItems.size() && i < 3; ++i)
@@ -1533,13 +1570,25 @@ namespace {
 // Track atmosphere runtime state (UI thread only): fuses cover art and audio peaks (or live bands
 // while decoding / on radio) into the six feelings (atmosphere.h), breathing softly around the cover
 // art while music plays.
-constexpr UINT_PTR kFeelTimer = 150;  // on g.hwnd, beside kArtFadeTimer (149)
+constexpr UINT_PTR kFeelTimer = 150;      // on g.hwnd, beside kArtFadeTimer (149)
+constexpr UINT_PTR kDiscSpinTimer = 151;  // spins the printed picture-disc cover while playing
 atmosphere::ArtProfile s_artProfile;
 atmosphere::AudioProfile s_audioProfile;
 bool s_audioFromPeaks = false;
 atmosphere::FeelSmoother s_feelSmoother;
 GlowPulse s_feelPulse;
 bool s_feelTimerOn = false;
+bool s_discTimerOn = false;
+float s_discAngle = 0.0f;
+LARGE_INTEGER s_discLastQpc{};
+LARGE_INTEGER s_discQpcFreq{};
+bool s_discDrag = false;
+bool s_discScratching = false;
+bool s_discWasPaused = false;
+POINT s_discDownPt{};
+float s_discLastAng = 0.0f;
+double s_discTargetSec = 0.0;
+double s_discDur = 0.0;
 ULONGLONG s_feelEpoch = 0;
 ULONGLONG s_feelLiveAt = 0;
 float s_feelBeat = 0;
@@ -1740,6 +1789,140 @@ bool FeelTimer(WPARAM id) {
     return true;
 }
 
+void SyncCoverDiscTimer() {
+    const bool playing = (g.playing != kNone || RadioPlaying()) && !g.engine.Paused();
+    const bool want = playing && !s_discScratching && ShelfPlayerCoverDisc() && !ShelfActive() &&
+                      FeelWindowVisible() && FeelAnimationsOn() && (g.artRect.right - g.artRect.left) >= S(36);
+    if (want && !s_discTimerOn) {
+        if (!s_discQpcFreq.QuadPart) QueryPerformanceFrequency(&s_discQpcFreq);
+        QueryPerformanceCounter(&s_discLastQpc);
+        s_discTimerOn = SetTimer(g.hwnd, kDiscSpinTimer, 30, nullptr) != 0;
+    } else if (!want && s_discTimerOn) {
+        if (g.hwnd) KillTimer(g.hwnd, kDiscSpinTimer);
+        s_discTimerOn = false;
+    }
+}
+
+bool CoverDiscTimer(WPARAM id) {
+    if (id != kDiscSpinTimer) return false;
+    const bool playing = (g.playing != kNone || RadioPlaying()) && !g.engine.Paused();
+    if (!playing || s_discScratching || !ShelfPlayerCoverDisc() || ShelfActive() || !FeelWindowVisible() ||
+        !FeelAnimationsOn()) {
+        SyncCoverDiscTimer();
+        return true;
+    }
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    float dt = 0.030f;
+    if (s_discQpcFreq.QuadPart > 0 && s_discLastQpc.QuadPart > 0) {
+        dt = (float)((double)(now.QuadPart - s_discLastQpc.QuadPart) / (double)s_discQpcFreq.QuadPart);
+        dt = std::clamp(dt, 0.001f, 0.08f);
+    }
+    s_discLastQpc = now;
+    s_discAngle += 0.44f * dt;  // calm, vinyl/CD-player rotation (~14s per revolution)
+    if (s_discAngle > 6.2831853f) s_discAngle -= 6.2831853f;
+    if (g.hwnd && !IsRectEmpty(&g.artRect)) {
+        RECT inv = atmosphere::TrackFeelConfig().EffectiveStrength() > 0 && ActiveTrackFeel().Active()
+                       ? CoverAuraRect()
+                       : g.artRect;
+        InvalidateRect(g.hwnd, &inv, FALSE);
+    }
+    return true;
+}
+
+bool CoverDiscSetCursor(POINT pt) {
+    if (!ShelfPlayerCoverDisc() || ShelfActive() || IsRectEmpty(&g.artRect)) return false;
+    if ((g.artRect.right - g.artRect.left) < S(36) || g.playing == kNone || RadioPlaying()) return false;
+    if (!PtInRect(&g.artRect, pt)) return false;
+    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+    return true;
+}
+
+bool CoverDiscMouse(UINT msg, POINT pt) {
+    auto repaintDisc = [] {
+        if (g.hwnd && !IsRectEmpty(&g.artRect)) {
+            RECT inv = atmosphere::TrackFeelConfig().EffectiveStrength() > 0 && ActiveTrackFeel().Active()
+                           ? CoverAuraRect()
+                           : g.artRect;
+            InvalidateRect(g.hwnd, &inv, FALSE);
+        }
+    };
+    const int cx = (g.artRect.left + g.artRect.right) / 2;
+    const int cy = (g.artRect.top + g.artRect.bottom) / 2;
+
+    if (msg == WM_LBUTTONDOWN) {
+        if (!ShelfPlayerCoverDisc() || ShelfActive() || IsRectEmpty(&g.artRect)) return false;
+        if ((g.artRect.right - g.artRect.left) < S(36) || !PtInRect(&g.artRect, pt)) return false;
+        if (g.playing == kNone || RadioPlaying()) return false;
+        s_discDrag = true;
+        s_discScratching = false;
+        s_discDownPt = pt;
+        s_discLastAng = std::atan2((float)(pt.y - cy), (float)(pt.x - cx));
+        s_discDur = g.engine.Duration();
+        if (s_discDur <= 0.0 && g.playing < g_lib.Count()) s_discDur = g_lib[g.playing].Duration();
+        SetCapture(g.hwnd);
+        return true;
+    }
+    if (!s_discDrag) return false;
+
+    if (msg == WM_MOUSEMOVE) {
+        const float ang = std::atan2((float)(pt.y - cy), (float)(pt.x - cx));
+        if (!s_discScratching) {
+            if (std::abs(pt.x - s_discDownPt.x) < S(3) && std::abs(pt.y - s_discDownPt.y) < S(3)) return true;
+            s_discWasPaused = g.engine.Paused();
+            s_discTargetSec = g.engine.Position();
+            if (s_discDur <= 0.0) s_discDur = g.engine.Duration();
+            if (!g.engine.BeginScratch(s_discTargetSec)) return true;
+            s_discScratching = true;
+            s_discLastAng = ang;
+            SyncCoverDiscTimer();
+            repaintDisc();
+        }
+        float dAng = ang - s_discLastAng;
+        while (dAng > 3.14159265f) dAng -= 6.2831853f;
+        while (dAng < -3.14159265f) dAng += 6.2831853f;
+        // Avoid erratic angle jumps if the cursor passes straight over the exact spindle center
+        const float distFromCenter = std::hypot((float)(pt.x - cx), (float)(pt.y - cy));
+        if (distFromCenter < 6.0f) dAng = 0.0f;
+        s_discLastAng = ang;
+
+        s_discAngle += dAng;
+        while (s_discAngle >= 6.2831853f) s_discAngle -= 6.2831853f;
+        while (s_discAngle < 0.0f) s_discAngle += 6.2831853f;
+
+        // 4.5 seconds per full 360° clockwise/counter-clockwise rotation (authentic CDJ jog-wheel feel!)
+        constexpr double kSecPerRev = 4.5;
+        s_discTargetSec += ((double)dAng / 6.28318530718) * kSecPerRev;
+        if (s_discTargetSec < 0.0) s_discTargetSec = 0.0;
+        if (s_discDur > 0.0 && s_discTargetSec > s_discDur) s_discTargetSec = s_discDur;
+        g.engine.SetScratchPosition(s_discTargetSec);
+
+        if (g.seek && s_discDur > 0.0) {
+            LPARAM pos = (LPARAM)std::clamp(s_discTargetSec / s_discDur * 1000.0, 0.0, 1000.0);
+            SendMessageW(g.seek, TBM_SETPOS, TRUE, pos);
+        }
+        ShowPlaybackTime(s_discTargetSec, s_discDur);
+        repaintDisc();
+        return true;
+    }
+
+    if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) {
+        const bool wasScratch = s_discScratching;
+        s_discDrag = false;
+        s_discScratching = false;
+        if (msg == WM_LBUTTONUP && GetCapture() == g.hwnd) ReleaseCapture();
+        if (wasScratch) {
+            g.engine.EndScratch(!s_discWasPaused);
+            SyncCoverDiscTimer();
+            repaintDisc();
+        } else if (msg == WM_LBUTTONUP) {
+            if (!Resume()) RevealPlayingTrack();
+        }
+        return true;
+    }
+    return false;
+}
+
 void FeelPreferenceChanged() {
     if (atmosphere::TrackFeelConfig().EffectiveStrength() > 0) {
         if (!g.art.Empty() && !s_artProfile.valid)
@@ -1793,6 +1976,56 @@ void RefreshPlayerTint() {
 // The now playing cover, filling its square; without art, the album's own tile (the title's for a
 // single), or a plain note before anything has played. When Track feel is active, composes a
 // refined, whisper-soft halation into the margin around the cover in one flicker-free blit.
+namespace {
+struct DiscDib {
+    HDC dc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ old = nullptr;
+    uint32_t* bits = nullptr;
+    int w = 0, h = 0;
+
+    bool Ready(HDC target, int nw, int nh) {
+        if (dc && w == nw && h == nh && bits) return true;
+        Release();
+        HDC mem = CreateCompatibleDC(target);
+        if (!mem) return false;
+        BITMAPINFO bi{};
+        bi.bmiHeader = {sizeof(bi.bmiHeader), nw, -nh, 1, 32};
+        void* p = nullptr;
+        HBITMAP created = CreateDIBSection(target, &bi, DIB_RGB_COLORS, &p, nullptr, 0);
+        if (!created || !p) {
+            if (created) DeleteObject(created);
+            DeleteDC(mem);
+            return false;
+        }
+        dc = mem;
+        bmp = created;
+        bits = static_cast<uint32_t*>(p);
+        w = nw;
+        h = nh;
+        old = SelectObject(dc, bmp);
+        return true;
+    }
+
+    void Release() {
+        if (dc && old) SelectObject(dc, old);
+        if (bmp) DeleteObject(bmp);
+        if (dc) DeleteDC(dc);
+        dc = nullptr;
+        bmp = nullptr;
+        old = nullptr;
+        bits = nullptr;
+        w = h = 0;
+    }
+};
+DiscDib s_discDib;
+
+}  // namespace
+
+void ReleasePlaybackMemory() {
+    s_discDib.Release();
+}
+
 void PaintArt(HDC dc) {
     RECT r = g.artRect;
     const int feelStrength = atmosphere::TrackFeelConfig().EffectiveStrength();
@@ -1800,6 +2033,9 @@ void PaintArt(HDC dc) {
     const RECT aura = feelStrength > 0 && feel.Active() ? CoverAuraRect() : r;
     const bool drawAura = feelStrength > 0 && feel.Active() &&
                           (aura.left < r.left || aura.top < r.top || aura.right > r.right || aura.bottom > r.bottom);
+    const bool asDisc = ShelfPlayerCoverDisc() && (r.right - r.left) >= S(36) && (r.bottom - r.top) >= S(36);
+    const bool discPlaying = (g.playing != kNone || RadioPlaying()) && !g.engine.Paused();
+    if (asDisc) SyncCoverDiscTimer();
     if (drawAura) {
         const int w = aura.right - aura.left, h = aura.bottom - aura.top;
         BITMAPINFO bi{};
@@ -1815,29 +2051,54 @@ void PaintArt(HDC dc) {
             HDC mem = CreateCompatibleDC(dc);
             HGDIOBJ old = SelectObject(mem, bmp);
             RECT cr = local;
-            if (int cover = g.art.Empty() ? 0 : DiscCoverSide(cr.right - cr.left); cover && !g.disc.Empty()) {
-                int top = cr.top + (cr.bottom - cr.top - cover) / 2;
-                DrawDiscArt(mem, {cr.right - cover, top, cr.right, top + cover}, g.disc);
-                cr = {cr.left, top, cr.left + cover, top + cover};
+            bool drewDisc = false;
+            if (asDisc) {
+                Rgb tileCol = CoverTileFor(CoverTileName()).tile;
+                drewDisc = ShelfPaintPlayerCoverDisc(static_cast<uint32_t*>(bits), w, h, local, g.art, tileCol,
+                                                     s_discAngle, discPlaying, s_discScratching);
             }
-            if (PaintArtFade(mem, cr, CoverTileName())) {
-                // the change to the next cover is under way
-            } else if (!g.art.Empty()) {
-                DrawCoverArt(mem, cr, g.art);
-            } else {
-                DrawCoverPlaceholder(mem, cr, CoverTileName());
+            if (!drewDisc) {
+                if (int cover = g.art.Empty() ? 0 : DiscCoverSide(cr.right - cr.left); cover && !g.disc.Empty()) {
+                    int top = cr.top + (cr.bottom - cr.top - cover) / 2;
+                    DrawDiscArt(mem, {cr.right - cover, top, cr.right, top + cover}, g.disc);
+                    cr = {cr.left, top, cr.left + cover, top + cover};
+                }
+                if (PaintArtFade(mem, cr, CoverTileName())) {
+                    // the change to the next cover is under way
+                } else if (!g.art.Empty()) {
+                    DrawCoverArt(mem, cr, g.art);
+                } else {
+                    DrawCoverPlaceholder(mem, cr, CoverTileName());
+                }
             }
             GdiFlush();
             BitBlt(dc, aura.left, aura.top, w, h, mem, 0, 0, SRCCOPY);
             SelectObject(mem, old);
             DeleteDC(mem);
             DeleteObject(bmp);
-            // Draw the 1 px rim on the target DC so an edge flush with `aura` is never clipped.
-            RECT frame{cr.left + aura.left, cr.top + aura.top, cr.right + aura.left, cr.bottom + aura.top};
-            DrawCoverFrame(dc, frame);
+            if (!drewDisc) {
+                // Draw the 1 px rim on the target DC so an edge flush with `aura` is never clipped.
+                RECT frame{cr.left + aura.left, cr.top + aura.top, cr.right + aura.left, cr.bottom + aura.top};
+                DrawCoverFrame(dc, frame);
+            }
             return;
         }
         if (bmp) DeleteObject(bmp);
+    }
+    if (asDisc) {
+        const int w = r.right - r.left, h = r.bottom - r.top;
+        if (w > 0 && h > 0 && s_discDib.Ready(dc, w, h)) {
+            GdiFlush();
+            const Rgb bgRgb = g.playerSurface ? g.playerSurface : P().surface;
+            const uint32_t fill = 0xFF000000u | (bgRgb & 0x00FFFFFFu);
+            std::fill(s_discDib.bits, s_discDib.bits + (size_t)w * (size_t)h, fill);
+            Rgb tileCol = CoverTileFor(CoverTileName()).tile;
+            if (ShelfPaintPlayerCoverDisc(s_discDib.bits, w, h, {0, 0, w, h}, g.art, tileCol, s_discAngle,
+                                          discPlaying, s_discScratching)) {
+                BitBlt(dc, r.left, r.top, w, h, s_discDib.dc, 0, 0, SRCCOPY);
+                return;
+            }
+        }
     }
     // Disc art peeks out from behind the cover, which moves left and shrinks to make room.
     if (int cover = g.art.Empty() ? 0 : DiscCoverSide(r.right - r.left); cover && !g.disc.Empty()) {

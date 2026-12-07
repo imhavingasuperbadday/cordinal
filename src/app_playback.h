@@ -79,7 +79,8 @@ void ToggleMute();
 void ApplyEffects();  // reverb, bitcrush and smart volume to the engine
 void SetSpeed(double speed);
 void SetTempo(double tempo);
-std::wstring RateText();  // "1.25x speed", empty at normal speed and tempo
+void SetTuning(double hz);
+std::wstring RateText();  // "1.25x speed, A=432 Hz", empty at normal speed, tempo and tuning
 void RevealPlayingTrack();
 void PlaySfx(Sfx sound, int arg = 0, bool evenWhenOff = false);
 double CurrentDuration();
@@ -96,6 +97,8 @@ void DrawListAtmosphere(HDC dc, const RECT& clip, COLORREF background);
 void PaintListBlank(HDC dc);  // the list's space past its rows and columns, with the 2.5D circles
 LONG ListColumnsRight();      // the list's last column's right edge, in list client coordinates
 void PaintArt(HDC dc);
+void ReleasePlaybackMemory();
+void ReleaseWaveformMemory();
 // Track atmosphere (atmosphere.h): current smoothed feeling, target feeling for palette updates,
 // audio peak/live refresh hooks, subtle breathing timer, and preference-change refresh.
 const atmosphere::TrackFeel& ActiveTrackFeel();
@@ -105,6 +108,10 @@ float FeelBeat();
 void RefreshAtmosphereAudio(const Peaks* peaks);
 void RefreshAtmosphereFromWaveform();
 bool FeelTimer(WPARAM id);
+bool CoverDiscTimer(WPARAM id);
+void SyncCoverDiscTimer();
+bool CoverDiscMouse(UINT msg, POINT pt);
+bool CoverDiscSetCursor(POINT pt);
 void FeelPreferenceChanged();
 void ListAtmosphereWake();
 void ListAtmosphereChanged();

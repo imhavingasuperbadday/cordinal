@@ -3,11 +3,13 @@
 #include "selftest_common.h"
 
 #include "app_mystery.h"
+#include "app_pong.h"
 #include "app_ui.h"
 #include "atmosphere.h"
 #include "battery.h"
 #include "metadata_fetch.h"
 #include "mystery_door.h"
+#include "pong.h"
 
 namespace {
 HWND ProcessWindow(const wchar_t* className) {
@@ -947,9 +949,38 @@ void TestSettingsFile(const std::wstring& scratch) {
     WritePrivateProfileStringW(L"Player", L"Volume", L"12", profile.c_str());
     IniRefresh();
     Check(IniInt(L"Player", L"Volume", 0) == 12, L"IniRefresh picks up a change another program made");
+
+    batch.Next(L"merge-on-save preserves external edits alongside unsaved in-memory edits");
+    IniWrite(L"Player", L"Volume", L"77");
+    {
+        // Simulate another process editing settings.ini on disk before our flush runs.
+        std::wstring external = L"; kept\r\n[Player]\r\nVolume=12\r\nName=edited-elsewhere\r\n[External]\r\nKeep=yes\r\n";
+        std::string raw("\xFF\xFE", 2);
+        raw.append((const char*)external.data(), external.size() * 2);
+        Ready(WriteTestBytes(profile, raw), L"external edit fixture");
+    }
+    Check(IniFlush() && api(L"Player", L"Volume") == L"77" && api(L"External", L"Keep") == L"yes" &&
+              api(L"Player", L"Name") == L"edited-elsewhere" && IniRead(L"External", L"Keep", L"") == L"yes" &&
+              IniRead(L"Player", L"Name", L"") == L"edited-elsewhere",
+          L"Save merges only our changed keys onto disk without overwriting external edits");
+
+    batch.Next(L"diff-aware SavePreferences only writes changed keys and preserves unknown/untouched keys");
+    const std::wstring diffProfile = scratch + L"\\settings-diff.ini";
+    Ready(WriteTestBytes(diffProfile, "; user note\r\n[Player]\r\nVolume=50\r\nFun=42\r\n[FutureFeature]\r\nFlag=1\r\n"),
+          L"diff settings fixture");
+    g.iniPath = diffProfile;
+    LoadPreferences();
+    g.volumePercent = 65;
+    SavePreferences();
+    Check(IniFlush() && IniInt(L"Player", L"Volume", 0) == 65 && IniInt(L"Player", L"Fun", 0) == 42 &&
+              IniRead(L"FutureFeature", L"Flag", L"") == L"1" && !IniHasKey(L"Player", L"ResumeInSong") &&
+              !IniHasKey(L"ReplayGain", L"Preamp"),
+          L"SavePreferences writes only changed keys and leaves unknown, default, and untouched keys alone");
+    DeleteFileW(diffProfile.c_str());
+
     batch.End();
     g.iniPath = original;
-    IniRead(L"Player", L"Volume", L"");  // back to the original profile
+    LoadPreferences();  // restore the original profile's state and baseline
 }
 
 void TestPreferenceSavingModes(const std::wstring& scratch) {
@@ -1082,6 +1113,7 @@ void TestTweaks(const std::wstring& scratch) {
     } else {
         Check(false, L"Preferences lists the reverb preset");
     }
+#ifndef CORDINAL_NO_ONLINE
     {
         // Online sources stay off until chosen; each row names what it sends, and choices survive a reload.
         // A chosen cover is shown in cordinal only unless asked otherwise, so no file changes by default.
@@ -1107,6 +1139,7 @@ void TestTweaks(const std::wstring& scratch) {
         Check(rows >= 8 && off && named && kept && !online::AnyCoverSource(),
               L"online sources default to off, each names what it sends, and choices round-trip settings.ini");
     }
+#endif
     // Seek bar and Seek bar shows each keep two of the [Window] keys earlier versions wrote, so a
     // profile reads the same in every version. Every choice must round-trip through them.
     const Tweak* seekBar = FindTweak("view.seek_bar");
@@ -1559,11 +1592,13 @@ void TestTweaks(const std::wstring& scratch) {
             SetTweak(*dock, 2);
             SetTweak(*transport, 0);
             const bool liveLayout = g.layout.player == Dock::Left && !g.layout.transport;
-            const bool notApproved = g.defaultLayout == MainLayout{};
+            LoadMainLayout();
+            const bool restoredLayout = g.layout.player == Dock::Left && !g.layout.transport;
             SetTweak(*cover, 220);
             SetTweak(*height, 240);
-            const bool sizes = g.coverSize == 220 && g.browserHeight == 240 && g.defaultCoverSize == 160 &&
-                               g.defaultBrowserHeight == 150;
+            const bool sizes = g.coverSize == 220 && g.browserHeight == 240 && g.defaultCoverSize == 220 &&
+                               g.defaultBrowserHeight == 240 && IniInt(L"Library", L"CoverSize", -1) == 220 &&
+                               IniInt(L"Library", L"BrowserHeight", -1) == 240;
             SetTweak(*speed, 5);
             const bool rate = std::fabs(g.speed - 1.25) < 1e-9 && IniRead(L"Player", L"Speed", L"") == L"1.25";
             SetTweak(*apollo, 0);
@@ -1571,9 +1606,9 @@ void TestTweaks(const std::wstring& scratch) {
             const bool apolloKeys = IniInt(L"Apollo", L"Analyzer", -1) == 0 && IniInt(L"Apollo", L"RebarOpacity", -1) == 100;
             SetTweak(*foobarView, 2);
             const bool foobarKey = IniInt(L"Foobar", L"AlbumListView", -1) == 2;
-            batch.Next(L"the layout, library size and per-theme rows change the session or their own keys");
-            Check(words && liveLayout && notApproved && sizes && rate && apolloKeys && foobarKey,
-                  L"layout rows stay in the session, size rows stay unapproved, and theme rows write their keys");
+            batch.Next(L"the layout, library size and per-theme rows save their keys");
+            Check(words && liveLayout && restoredLayout && sizes && rate && apolloKeys && foobarKey,
+                  L"layout, library size, and theme rows survive a reload and write their keys");
             SetTweak(*dock, (double)(int)live.player);
             SetTweak(*transport, live.transport);
             SetTweak(*cover, liveCover);
@@ -1755,7 +1790,7 @@ void TestTweaks(const std::wstring& scratch) {
         if (HMENU sub = GetSubMenu(view, i); sub && Holds(sub, IDM_POINTS)) extras = sub;
     batch.Next(L"menus hold actions while settings live in Preferences, each with a row or a window there");
     Check(GetMenuItemCount(menus) == (int)std::size(ui::kMenuBar) && extras && Holds(extras, IDM_GAME_NAME_THAT_TRACK) &&
-              Holds(extras, IDM_GAME_WHICH_CAME_FIRST) && Holds(extras, IDM_REVIEW),
+              Holds(extras, IDM_GAME_WHICH_CAME_FIRST) && Holds(extras, IDM_GAME_CIRCLE_PONG) && Holds(extras, IDM_REVIEW),
           L"no Games menu: the games, points and Year in review share one View submenu");
     Check(Holds(GetSubMenu(menus, 0), IDM_WEB_SERVER) && !Holds(GetSubMenu(menus, 4), IDM_WEB_SERVER) &&
               Holds(GetSubMenu(menus, 0), IDM_LISTENBRAINZ) && !Holds(GetSubMenu(menus, 4), IDM_LISTENBRAINZ),
@@ -2109,6 +2144,7 @@ void TestThemes() {
     // Secret Grey Door (Fun == 66): only manifests on the 1-in-10 hallway roll (or whisper) when
     // Fun == 66, draws distinct closed/open door and calm/startled Mystery Man frames, synthesizes
     // bounded stereo audio, opens/closes cleanly over the main window, and consumes Fun on exit.
+#ifndef CORDINAL_NO_GAMES
     {
         const int savedFun = mystery::FunValue();
         mystery::LoadFun(66, 1);
@@ -2147,14 +2183,145 @@ void TestThemes() {
         }
         mystery::ConsumeEncounter(777);
         const bool consumed = mystery::FunValue() != 66 && !mystery::DoorVisible() && mystery::Encountered();
+
+        // Upgraded Fun distribution: sequential seeds cover almost all 1..100 values without
+        // clustering, non-66 saved Fun avoids repeating back-to-back, and FunDifficulty scales cleanly.
+        bool funBuckets[101]{};
+        int funUnique = 0;
+        for (uint32_t s = 1; s <= 1000; ++s) {
+            mystery::LoadFun(0, s);
+            const int fv = mystery::FunValue();
+            if (fv >= 1 && fv <= 100 && !funBuckets[fv]) {
+                funBuckets[fv] = true;
+                ++funUnique;
+            }
+        }
+        bool noRepeat = true;
+        for (uint32_t s = 1; s <= 40; ++s) {
+            mystery::LoadFun(42, s);
+            if (mystery::FunValue() == 42) noRepeat = false;
+        }
+        mystery::SetFunForTest(66);
+        const float diff66 = mystery::FunDifficulty(1);
+        mystery::SetFunForTest(17);
+        const float diff17 = mystery::FunDifficulty(1);
+        mystery::SetFunForTest(83);
+        const float diff83 = mystery::FunDifficulty(1);
+        const bool funBetter = funUnique >= 95 && noRepeat && diff66 >= 0.90f && diff66 <= 1.0f &&
+                               diff17 >= 0.0f && diff17 <= 1.0f && diff83 >= 0.0f && diff83 <= 1.0f &&
+                               (std::fabs(diff17 - diff83) > 0.01f || std::fabs(diff66 - diff17) > 0.05f);
+
+        // Circle Pong: 360-degree movement with no team sides, optional collision pushing, 5 rounds,
+        // smart AI intercept randomized by Fun value, preference persistence, and clean close.
+        pong::Game pg{};
+        mystery::SetFunForTest(25);
+        pg.NewMatch(false, 101);
+        const float aiDiff25 = pg.aiProfile.difficulty;
+        mystery::SetFunForTest(66);
+        pg.NewMatch(false, 101);
+        const float aiDiff66 = pg.aiProfile.difficulty;
+        const bool startPos = std::fabs(pong::AngleDiff(pg.player.angle, pong::kBottomAngle)) < 1e-4f &&
+                              std::fabs(pong::AngleDiff(pg.ai.angle, pong::kTopAngle)) < 1e-4f &&
+                              aiDiff66 > aiDiff25;
+
+        // Collision OFF: player can pass right onto/through the opponent's spot at the top edge.
+        pg.NewMatch(false, 202);
+        pg.phase = pong::Phase::Playing;
+        pg.ballX = 0; pg.ballY = 0; pg.ballVx = 0; pg.ballVy = 0;
+        pg.player.angle = pong::kTopAngle - 0.15f;
+        pg.ai.angle = pong::kTopAngle;
+        pg.aiTargetAngle = pong::kTopAngle;
+        pg.aiReactTimer = 10.0f;
+        const float aiBeforePass = pg.ai.angle;
+        pong::Input passIn{};
+        passIn.hasPointer = true;
+        passIn.pointerAngle = pong::kTopAngle;
+        for (int i = 0; i < 40; ++i) pg.Step(0.016f, passIn);
+        const bool passThrough = std::fabs(pong::AngleDiff(pg.player.angle, pg.ai.angle)) < pong::kPaddleHalfArc * 0.5f &&
+                                 std::fabs(pong::AngleDiff(pg.ai.angle, aiBeforePass)) < 0.08f;
+
+        // Collision ON: player pushing into the opponent keeps separation and shoves them along the rim.
+        pg.NewMatch(true, 203);
+        pg.phase = pong::Phase::Playing;
+        pg.ballX = 0; pg.ballY = 0; pg.ballVx = 0; pg.ballVy = 0;
+        pg.player.angle = pong::kTopAngle - pong::kPaddleHalfArc * 2.05f;
+        pg.ai.angle = pong::kTopAngle;
+        pg.aiTargetAngle = pong::kTopAngle;
+        pg.aiReactTimer = 10.0f;
+        const float aiBeforePush = pg.ai.angle;
+        pong::Input pushIn{};
+        pushIn.left = true;  // positive angular velocity toward kTopAngle
+        for (int i = 0; i < 45; ++i) pg.Step(0.016f, pushIn);
+        const float sepAfterPush = std::fabs(pong::AngleDiff(pg.player.angle, pg.ai.angle));
+        const float aiShoved = pong::AngleDiff(aiBeforePush, pg.ai.angle);
+        const bool pushed = sepAfterPush >= pong::kPaddleHalfArc * 2.0f - 0.01f && aiShoved > 0.35f;
+
+        // Smart AI defense: ball launched toward rim with Player as lastHitter -> AI moves and returns it.
+        pg.NewMatch(false, 204);
+        pg.phase = pong::Phase::Playing;
+        pg.lastHitter = pong::Hitter::Player;
+        pg.player.angle = pong::kBottomAngle;
+        pg.ai.angle = pong::kTopAngle;
+        pg.ballX = 0.0f; pg.ballY = 0.0f;
+        pg.ballVx = std::cos(-0.65f) * 0.95f;
+        pg.ballVy = std::sin(-0.65f) * 0.95f;
+        bool aiReturned = false;
+        for (int i = 0; i < 160 && !aiReturned; ++i) {
+            if (pg.Step(0.016f, {}).aiHit) aiReturned = true;
+        }
+
+        // Five rounds total: escaping the circle ends each round until roundsPlayed == 5 (MatchOver).
+        pg.NewMatch(false, 205);
+        for (int r = 0; r < pong::kTotalRounds; ++r) {
+            pg.phase = pong::Phase::Playing;
+            pg.lastHitter = (r & 1) ? pong::Hitter::Ai : pong::Hitter::Player;
+            pg.ballX = 1.06f; pg.ballY = 0.0f;
+            pg.ballVx = 1.0f; pg.ballVy = 0.0f;
+            pg.Step(0.016f, {});
+            if (r + 1 < pong::kTotalRounds) {
+                for (int t = 0; t < 80 && pg.phase == pong::Phase::RoundOver; ++t) pg.Step(0.02f, {});
+            }
+        }
+        const bool fiveRounds = pg.phase == pong::Phase::MatchOver && pg.roundsPlayed == pong::kTotalRounds &&
+                                pg.playerScore == 3 && pg.aiScore == 2;
+
+        // Smooth catch-up: holding a direction across a wide gap accelerates above base cruising speed.
+        pg.NewMatch(false, 206);
+        pg.phase = pong::Phase::Playing;
+        pg.ballX = 0; pg.ballY = 0; pg.ballVx = 0; pg.ballVy = 0;
+        pong::Input sprintIn{};
+        sprintIn.left = true;
+        float peakOmega = 0.0f;
+        for (int i = 0; i < 30; ++i) {
+            pg.Step(0.016f, sprintIn);
+            peakOmega = std::max(peakOmega, std::fabs(pg.player.omega));
+        }
+        const bool catchupOk = peakOmega > 5.8f;
+
+        // Preference & Windows lifecycle: default off, toggles cleanly, window opens and frees on close.
+        const Tweak* pongPref = FindTweak("games.pong_collision");
+        const bool prefOk = pongPref && pongPref->def == 0 && !g.pongCollision;
+        bool pongWinOk = true;
+        if (g.hwnd && g.size == ViewSize::Normal) {
+            ShowCirclePong();
+            pongWinOk = CirclePongOpen() && ProcessWindow(L"CordinalPong") != nullptr;
+            CloseCirclePong();
+            pongWinOk = pongWinOk && !CirclePongOpen() && ProcessWindow(L"CordinalPong") == nullptr;
+        }
+
         mystery::SetFunForTest(savedFun);
         mystery::HideDoor();
         batch.Next(L"the secret Grey Door only opens at Fun 66, synthesizes audio, and consumes Fun on exit");
         Check(kept66 && rolled && blocked && miss && hit && vanishedOnStep && whispered && sprites && audioOk &&
-                  overlayOk && consumed,
-              L"secret Grey Door: fun66=%d roll=%d blocked=%d miss=%d hit=%d step=%d whisper=%d sprites=%d audio=%d overlay=%d consumed=%d",
-              kept66, rolled, blocked, miss, hit, vanishedOnStep, whispered, sprites, audioOk, overlayOk, consumed);
+                  overlayOk && consumed && funBetter,
+              L"secret Grey Door & Fun value: fun66=%d roll=%d blocked=%d miss=%d hit=%d step=%d whisper=%d sprites=%d audio=%d overlay=%d consumed=%d better=%d (uniq=%d)",
+              kept66, rolled, blocked, miss, hit, vanishedOnStep, whispered, sprites, audioOk, overlayOk, consumed, funBetter, funUnique);
+        batch.Next(L"Circle Pong plays 5 rounds around one circle with optional pushing and Fun-driven AI");
+        Check(startPos && passThrough && pushed && aiReturned && fiveRounds && catchupOk && prefOk && pongWinOk,
+              L"Circle Pong: start=%d pass=%d push=%d (sep=%.2f shoved=%.2f) ai=%d rounds=%d catchup=%d (%.2f) pref=%d win=%d",
+              startPos, passThrough, pushed, sepAfterPush, aiShoved, aiReturned, fiveRounds, catchupOk, peakOmega, prefOk, pongWinOk);
     }
+#endif
 
     const ThemeMode original = g.themeMode;
     auto face = [] {
@@ -2272,8 +2439,63 @@ void TestPersonalization(const std::wstring& scratch) {
     OnCommand(IDM_LAYOUT_PANELS_LEFT, 0, nullptr);
     OnCommand(IDM_LAYOUT_PART_BASE + 8, 0, nullptr);  // playlist tabs
     OnCommand(IDM_LAYOUT_PART_BASE + 11, 0, nullptr);  // up next
-    MainLayout expected = g.layout;
+    const MainLayout explicitLayout = g.layout;
+    g.iniPath = empty;
+    LoadMainLayout();
+    g.iniPath = profile;
+    LoadMainLayout();
+    batch.Next(L"layout menu edits survive switching profiles without a startup review");
+    Check(g.layout == explicitLayout && g.layout.player == Dock::Left && g.layout.waveSize == 2 &&
+              g.layout.waveOwnRow && g.layout.panelsLeft && !g.layout.tabs && g.layout.upNext,
+          L"the saved layout restores the dock, waveform, panels and visible parts");
+    // Explicit theme, library view, browser toggle, and window size edits save immediately too.
     OnCommand(IDM_THEME_BASE + (int)chosen, 0, nullptr);
+    SetLibraryMode(LibraryMode::Tracks);
+    ToggleBrowser();
+    OnCommand(IDM_SIZE_BASE + (int)ViewSize::Compact, 0, nullptr);
+    g.iniPath = empty;
+    reload();
+    g.iniPath = profile;
+    reload();
+    batch.Next(L"explicit theme, library view, browser, and window size edits survive reloading");
+    Check(g.themeMode == chosen && g.libMode == LibraryMode::Tracks && !g.browserVisible &&
+              g.defaultSize == ViewSize::Compact,
+          L"explicit theme, library view, browser, and window size choices persist across restarts");
+#ifdef CORDINAL_LITE
+    {
+        // Lite preserves Follow Windows, preserves Full's PackTheme/Full-only theme when unchanged,
+        // and clears PackTheme when the user explicitly switches theme in Lite.
+        IniWrite(L"Window", L"Theme", std::to_wstring((int)ThemeMode::System));
+        IniDelete(L"Window", L"PackTheme");
+        Check(ReadSavedTheme() == ThemeMode::System, L"Lite keeps Follow Windows theme from settings.ini");
+        IniWrite(L"Window", L"Theme", std::to_wstring((int)ThemeMode::Apollo));
+        IniWrite(L"Window", L"PackTheme", L"pack/custom");
+        ThemeMode fallback = ReadSavedTheme();
+        WriteSavedTheme(fallback);
+        Check(IniInt(L"Window", L"Theme", -1) == (int)ThemeMode::Apollo &&
+                  IniRead(L"Window", L"PackTheme", L"") == L"pack/custom",
+              L"Lite leaves Full-only theme and PackTheme intact when theme is unchanged");
+        ThemeMode other = fallback == ThemeMode::Dark ? ThemeMode::Light : ThemeMode::Dark;
+        WriteSavedTheme(other);
+        Check(IniInt(L"Window", L"Theme", -1) == (int)other && IniRead(L"Window", L"PackTheme", L"").empty(),
+              L"changing theme in Lite writes the new theme and clears stale PackTheme for Full");
+        // Restore chosen theme for the rest of TestPersonalization.
+        g.defaultTheme = g.themeMode = chosen;
+        SavePreferences();
+    }
+#endif
+    // Reset to baseline defaults to test session-only presentation changes through Startup defaults review.
+    g.defaultTheme = g.themeMode = ThemeMode::Light;
+    g.defaultLibraryMode = g.libMode = LibraryMode::Albums;
+    g.defaultBrowserVisible = g.browserVisible = true;
+    g.defaultSize = ViewSize::Normal;
+    SetViewSize(ViewSize::Normal);
+    SavePreferences();
+    SaveBrowserSettings();
+    ResetPreferenceSuggestions();
+    g.layout.hints = !g.layout.hints;  // A session-only change still needs review.
+    MainLayout expected = g.layout;
+    g.themeMode = chosen;
     OnCommand(IDM_SHUFFLE_ALBUMS, 0, nullptr);
     OnCommand(IDM_SKIP_SHUFFLE, 0, nullptr);
     OnCommand(IDM_RADIO, 0, nullptr);
@@ -2301,8 +2523,8 @@ void TestPersonalization(const std::wstring& scratch) {
     g.convertMemory = 1;  // set directly: the menu command also prunes the conversion logs
     SetVolumePercent(37);
     ToggleMute();
-    SetLibraryMode(LibraryMode::Tracks);
-    ToggleBrowser();
+    g.libMode = LibraryMode::Tracks;
+    g.browserVisible = false;
     g.browserHeight = 213;
     g.coverSize = 200;
     g.panes[0].field = BrowseField::Composer;
@@ -2337,7 +2559,7 @@ void TestPersonalization(const std::wstring& scratch) {
     Check(g.defaultSize == ViewSize::Normal && IniInt(L"Window", L"DefaultSize", -1) == (int)ViewSize::Normal &&
               IniInt(L"Window", L"Theme", -1) == (int)ThemeMode::Light &&
               IniInt(L"Library", L"View", -1) == (int)LibraryMode::Albums &&
-              IniInt(L"Layout", L"Player", -1) == (int)Dock::Top,
+              IniInt(L"Layout", L"Player", -1) == (int)Dock::Left,
           L"unchecked choices retain approved defaults through all session-save paths");
     g.browserVisible = true;
     ObservePreferenceChanges(changed + 200000);
@@ -2349,7 +2571,7 @@ void TestPersonalization(const std::wstring& scratch) {
     SaveStartupDefaults(choices, kDefaultWindowSize | kDefaultTheme);
     batch.Next(L"saving from a review writes only checked defaults, keeps its snapshot and saves explicit preferences");
     Check(g.defaultSize == ViewSize::Compact && g.defaultTheme == chosen &&
-              g.defaultLibraryMode == LibraryMode::Albums && g.defaultBrowserVisible && g.defaultLayout == MainLayout{} &&
+              g.defaultLibraryMode == LibraryMode::Albums && g.defaultBrowserVisible && g.defaultLayout == explicitLayout &&
               g.libMode == LibraryMode::Tracks && !g.browserVisible && g.layout == expected,
           L"selecting some defaults leaves unchecked defaults and the current session untouched");
     g.themeMode = ThemeMode::Dark;
@@ -2385,9 +2607,10 @@ void TestPersonalization(const std::wstring& scratch) {
     reload();
     batch.Next(L"player position, layout, theme, playback, ReplayGain, equalizer, reverb and conversion "
                L"choices survive reloading");
-    Check(g.layout == expected && g.themeMode == chosen && g.shuffle == kShuffleAlbums && g.repeat == Repeat::One &&
+    Check(g.layout == expected, L"player position and layout parts survive reloading");
+    Check(g.themeMode == chosen && g.shuffle == kShuffleAlbums && g.repeat == Repeat::One &&
               !g.timeRemaining && !g.groupAlbums && g.alwaysOnTop && !g.taskbarProgress && g.loops == 3,
-          L"player position, layout parts, theme and playback/display choices survive reloading");
+          L"theme and playback/display choices survive reloading");
     Check(!g.rgOn && !g.rgAutoScan && g.rgPreamp == 3 && g.rgMode == ReplayGainMode::PlaybackOrder && g.eq.enabled && g.eq.preamp == -2.5f && g.eq.gains[2] == 4.5f,
           L"ReplayGain and equalizer choices survive reloading");
     Check(g.reverb.preset == ReverbPreset::Hall && std::fabs(g.reverb.mix - kReverbMixes[2]) < 1e-4f && g.loudnessComp && g.nightMode &&
@@ -2517,9 +2740,52 @@ void TestPersonalization(const std::wstring& scratch) {
             SendMessageW(graph, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), 0);
             const bool narrowed = g.eq.filters[0].q > kGraphicQ;
             SendMessageW(graph, WM_KEYDOWN, VK_DELETE, 0);
-            batch.Next(L"the EQ curve sets bands and adds, reshapes and deletes filters; closing drops the headphone page");
+            batch.Next(L"the EQ curve sets bands and adds, reshapes and deletes filters; parametric controls edit filters directly");
             Check(bandSet && added && narrowed && g.eq.filterCount == 0,
                   L"the EQ curve sets graphic bands, and adds, reshapes and deletes parametric filters");
+            // Direct parametric controls: + Add, Type, Freq/Gain/Q edits, On toggle, Delete, and fit check.
+            SendMessageW(g.eqWnd, WM_COMMAND, IDC_EQ_P_ADD, 0);
+            bool pFits = true;
+            for (int id : {IDC_EQ_P_FILTER, IDC_EQ_P_ADD, IDC_EQ_P_DEL, IDC_EQ_P_ON, IDC_EQ_P_TYPE,
+                           IDC_EQ_P_FREQ, IDC_EQ_P_FREQ_EDIT, IDC_EQ_P_GAIN, IDC_EQ_P_GAIN_EDIT, IDC_EQ_P_Q, IDC_EQ_P_Q_EDIT}) {
+                RECT control{};
+                GetWindowRect(GetDlgItem(g.eqWnd, id), &control);
+                MapWindowPoints(nullptr, g.eqWnd, (POINT*)&control, 2);
+                pFits &= control.left >= 0 && control.top >= 0 && control.right <= client.right &&
+                         control.bottom <= client.bottom && control.right > control.left && control.bottom > control.top;
+            }
+            SendDlgItemMessageW(g.eqWnd, IDC_EQ_P_TYPE, CB_SETCURSEL, (WPARAM)EqFilterType::LowShelf, 0);
+            SendMessageW(g.eqWnd, WM_COMMAND, MAKEWPARAM(IDC_EQ_P_TYPE, CBN_SELCHANGE), (LPARAM)GetDlgItem(g.eqWnd, IDC_EQ_P_TYPE));
+            SetDlgItemTextW(g.eqWnd, IDC_EQ_P_FREQ_EDIT, L"120");
+            SetDlgItemTextW(g.eqWnd, IDC_EQ_P_GAIN_EDIT, L"-4.5");
+            SetDlgItemTextW(g.eqWnd, IDC_EQ_P_Q_EDIT, L"0.85");
+            const bool pEdited = g.eq.filterCount == 1 && g.eq.filters[0].type == EqFilterType::LowShelf &&
+                                 std::fabs(g.eq.filters[0].frequency - 120) < 0.5f &&
+                                 std::fabs(g.eq.filters[0].gain + 4.5f) < 0.05f &&
+                                 std::fabs(g.eq.filters[0].q - 0.85f) < 0.02f &&
+                                 (GetWindowLongPtrW(GetDlgItem(g.eqWnd, IDC_EQ_P_FREQ), GWL_STYLE) & WS_VISIBLE) &&
+                                 !(GetWindowLongPtrW(GetDlgItem(g.eqWnd, IDC_EQ_SLIDER0 + 1), GWL_STYLE) & WS_VISIBLE);
+            SendMessageW(g.eqWnd, WM_COMMAND, IDC_EQ_P_DEL, 0);
+            Check(pFits && pEdited && g.eq.filterCount == 0,
+                  L"parametric controls fit inside the window, hide graphic sliders, and add/edit/delete filters live");
+            // Custom EQ presets (both graphic and parametric) persist through settings.ini and load from the preset combo.
+            const auto savedCustomPresets = g.customEqPresets;
+            EqSettings pPreset{};
+            pPreset.enabled = pPreset.parametric = true;
+            pPreset.preamp = -3.5f;
+            pPreset.filterCount = 1;
+            pPreset.filters[0] = {EqFilterType::HighShelf, 6000, 4.0f, 0.71f, true};
+            g.customEqPresets = {{L"Warm Night", pPreset}};
+            SaveCustomEqPresets();
+            g.customEqPresets.clear();
+            LoadCustomEqPresets();
+            const bool customRoundTrip = g.customEqPresets.size() == 1 && g.customEqPresets[0].name == L"Warm Night" &&
+                                         g.customEqPresets[0].eq.parametric && g.customEqPresets[0].eq.filterCount == 1 &&
+                                         std::fabs(g.customEqPresets[0].eq.preamp + 3.5f) < 0.05f &&
+                                         g.customEqPresets[0].eq.filters[0].type == EqFilterType::HighShelf;
+            g.customEqPresets = savedCustomPresets;
+            SaveCustomEqPresets();
+            Check(customRoundTrip, L"custom graphic and parametric EQ presets round trip through settings.ini");
             DestroyWindow(g.eqWnd);
             Check(!g.headphonesWnd, L"closing the EQ window also destroys its embedded headphone page");
         }
@@ -2617,8 +2883,10 @@ void TestPersonalization(const std::wstring& scratch) {
     TestTabOverflow();
     TestThemes();
     TestCustomThemeColors();
+#ifndef CORDINAL_NO_PACKS
     TestPackIntegration(scratch);
     TestHelperIntegration(scratch);
+#endif
 
     {
         testlog::Group outputGroup(L"per-output sound profiles");
@@ -2747,6 +3015,7 @@ void TestPersonalization(const std::wstring& scratch) {
     DeleteFileW(empty.c_str());
 }
 
+#ifndef CORDINAL_NO_WEB
 void TestWebPreferences(const std::wstring& scratch) {
     using namespace app;
     testlog::Group group(L"web server controls and shared listening");
@@ -2823,3 +3092,4 @@ void TestWebPreferences(const std::wstring& scratch) {
           L"browser listens use normal thresholds without changing the desktop playback session");
     g.iniPath = original; LoadPreferences(); DeleteFileW(profile.c_str());
 }
+#endif

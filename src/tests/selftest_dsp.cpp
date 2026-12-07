@@ -306,6 +306,34 @@ void TestEqualizer() {
     Check(std::fabs(20 * std::log10(low) - 6) < 0.05 && std::fabs(lowFlat - 1) < 0.01 &&
               std::fabs(20 * std::log10(high) - 6) < 0.05 && std::fabs(highFlat - 1) < 0.01,
           L"shelves reach specified bass/treble gain and leave the opposite end flat");
+    // Verify negative (cut) gains for parametric Peak, LowShelf and HighShelf at multiple rates,
+    // plus BandDb single-band response reporting.
+    bool cuts = true;
+    for (unsigned rate : {44100u, 48000u, 96000u}) {
+        EqSettings cut;
+        cut.enabled = cut.parametric = true;
+        cut.filterCount = 1;
+        cut.filters[0] = {EqFilterType::Peak, 1000, -12, 1.41f, true};
+        cuts &= std::fabs(20 * std::log10(response(cut, 1000, rate).first) + 12) < 0.05;
+        cut.filters[0] = {EqFilterType::LowShelf, 1000, -12, 0.707f, true};
+        cuts &= std::fabs(20 * std::log10(response(cut, 40, rate).first) + 12) < 0.05 &&
+                std::fabs(response(cut, 10000, rate).first - 1) < 0.01;
+        cut.filters[0] = {EqFilterType::HighShelf, 1000, -12, 0.707f, true};
+        cuts &= std::fabs(20 * std::log10(response(cut, 10000, rate).first) + 12) < 0.05 &&
+                std::fabs(response(cut, 40, rate).first - 1) < 0.01;
+    }
+    {
+        EqSettings two;
+        two.enabled = two.parametric = true;
+        two.filterCount = 2;
+        two.filters[0] = {EqFilterType::Peak, 250, 6, 1.41f, true};
+        two.filters[1] = {EqFilterType::Peak, 4000, -9, 1.41f, true};
+        Equalizer bandEq;
+        bandEq.Configure(two, 48000);
+        cuts &= std::fabs(bandEq.BandDb(0, 250) - 6) < 0.05 && std::fabs(bandEq.BandDb(1, 4000) + 9) < 0.05 &&
+                std::fabs((bandEq.BandDb(0, 1000) + bandEq.BandDb(1, 1000)) - bandEq.FilterDb(1000)) < 1e-6;
+    }
+    Check(cuts, L"parametric Peak, LowShelf and HighShelf reach negative cut gains at multiple rates and BandDb matches FilterDb");
     settings.filters[0].enabled = false;
     settings.preamp = -6;
     Check(std::fabs(20 * std::log10(response(settings, 1000).first) + 6) < 0.01,
@@ -939,46 +967,43 @@ void TestReplayGainModel() {
     g.eq.enabled = true;
     g.eq.gains[5] = 6;
     const double boosted = db(peaky);
-    batch.Next(L"RG budgets EQ boosts, AutoEq preamp, negative net gain, headphone headroom, off bypass and "
-               L"unmeasured tracks");
-    Check(std::fabs(boosted - (peakyGain - 6)) < 0.06 && std::fabs(db(single) + 6) < 0.06,
-          L"RG budgets EQ boosts before the limiter while retaining the track's existing limiting allowance");
+    batch.Next(L"RG leaves software EQ boosts to the limiter while still budgeting explicit headset headroom");
+    Check(std::fabs(boosted - peakyGain) < 0.06 && std::fabs(db(single) + 4.8) < 0.06,
+          L"software EQ boosts do not pull ReplayGain track gain down (pushing a slider up boosts instead of quieting)");
     g.eq.preamp = -6;
     Check(std::fabs(db(peaky) - peakyGain) < 0.06 && g.eq.preamp == -6,
-          L"AutoEq preamp that offsets its boost needs no second headroom cut and remains unchanged");
-    g.eq.preamp = -12;
-    Check(std::fabs(db(peaky) - std::min(10.0, peakyGain + 6)) < 0.06,
-          L"negative net EQ gain makes its available headroom usable for the requested ReplayGain lift");
+          L"EQ preamp changes apply directly in the EQ without ReplayGain counter-adjusting them");
     g.eq = {};
     g.rgHeadphoneHeadroom = 6;
     Check(std::fabs(db(peaky) - (peakyGain - 6)) < 0.06,
           L"explicit headphone headroom shares the ReplayGain peak budget for onboard EQ");
     g.rgOn = false;
-    Check(app::RgGainFor(peaky) == 1, L"turning ReplayGain off bypasses its EQ/headphone headroom adjustments");
+    Check(app::RgGainFor(peaky) == 1, L"turning ReplayGain off bypasses its headphone headroom adjustments");
     g.rgOn = true;
     g.rgHeadphoneHeadroom = 0;
     g.eq.enabled = true;
     g.eq.gains[5] = 6;
     g.rgPreampNoInfo = -3;
-    Check(std::fabs(db(unknown) + 9) < 0.06, L"unmeasured tracks keep their fallback preamp and reserve positive EQ boost");
+    Check(std::fabs(db(unknown) + 3) < 0.06, L"unmeasured tracks keep their fallback preamp without subtracting software EQ boosts");
     g.rgPreampNoInfo = 0;
 
     // Exercise real renderer markers: track gain, EQ/preamp and crossfeed precede a single limiter.
-    // Conservative measured peaks leave enough room that the limiter should only add its delay.
+    // With AutoEq/Auto preamp offsetting the boost, the limiter adds only its delay; without it,
+    // boosting 1 kHz actually boosts 1 kHz while leaving an untouched frequency (100 Hz) at its level,
+    // and cutting 1 kHz cuts it by the requested dB.
     TrackId combined = make(L"combined", 600, kNoGain, 0.6f);
-    bool transparent = true;
+    bool transparent = true, directional = true;
     std::vector<float> source(48000 * 2);
     for (size_t i = 0; i < source.size() / 2; ++i)
         source[i * 2] = source[i * 2 + 1] = (float)(0.5 * std::sin(2 * 3.14159265358979 * 1000 * i / 48000));
     PeakLimiter delay;
     delay.Configure(48000);
-    for (bool parametric : {false, true}) for (float eqPreamp : {0.0f, -6.0f})
-        for (bool crossfeed : {false, true}) for (float headroom : {0.0f, 6.0f}) {
+    for (bool parametric : {false, true}) for (bool crossfeed : {false, true}) for (float headroom : {0.0f, 6.0f}) {
         g.eq = {};
         g.eq.enabled = true;
         g.eq.parametric = parametric;
         g.eq.crossfeed = crossfeed;
-        g.eq.preamp = eqPreamp;
+        g.eq.preamp = -6.0f;
         g.eq.gains[5] = 6;
         g.eq.filterCount = 1;
         g.eq.filters[0] = {EqFilterType::Peak, 1000, 6, 1.41f, true};
@@ -995,9 +1020,44 @@ void TestReplayGainModel() {
             transparent &= std::isfinite(rendered[i * 2 + ch]) &&
                 std::fabs(rendered[i * 2 + ch] - expected[(i - delay.Latency()) * 2 + ch]) < 1e-5f;
     }
-    batch.Next(L"production ReplayGain with EQ preamps, crossfeed and a headset reserve avoids extra "
-               L"limiting and double gain");
-    Check(transparent, L"production ReplayGain + graphic/AutoEq preamps + crossfeed + headset reserve avoid extra limiting and double gain");
+    {
+        g.rgHeadphoneHeadroom = 0;
+        auto rmsOf = [](const std::vector<float>& pcm) {
+            double s = 0;
+            for (size_t i = pcm.size() / 2; i < pcm.size(); i += 2) s += pcm[i] * pcm[i];
+            return std::sqrt(s / (pcm.size() / 4));
+        };
+        std::vector<float> tone1k(48000 * 2), tone100(48000 * 2);
+        for (size_t i = 0; i < 48000; ++i) {
+            tone1k[i * 2] = tone1k[i * 2 + 1] = (float)(0.2 * std::sin(2 * 3.14159265358979 * 1000 * i / 48000));
+            tone100[i * 2] = tone100[i * 2 + 1] = (float)(0.2 * std::sin(2 * 3.14159265358979 * 100 * i / 48000));
+        }
+        for (bool parametric : {false, true}) {
+            g.eq = {};
+            const float flatGain = app::RgGainFor(single);
+            const double flat1k = rmsOf(RenderPlayerPcm(tone1k.data(), 48000, 48000, g.eq, true, flatGain, 0));
+            const double flat100 = rmsOf(RenderPlayerPcm(tone100.data(), 48000, 48000, g.eq, true, flatGain, 0));
+            g.eq.enabled = true;
+            g.eq.parametric = parametric;
+            g.eq.gains[5] = 6;
+            g.eq.filterCount = 1;
+            g.eq.filters[0] = {EqFilterType::Peak, 1000, 6, 1.41f, true};
+            const float upGain = app::RgGainFor(single);
+            const double up1k = rmsOf(RenderPlayerPcm(tone1k.data(), 48000, 48000, g.eq, true, upGain, 0));
+            const double up100 = rmsOf(RenderPlayerPcm(tone100.data(), 48000, 48000, g.eq, true, upGain, 0));
+            g.eq.gains[5] = -12;
+            g.eq.filters[0].gain = -12;
+            const float downGain = app::RgGainFor(single);
+            const double down1k = rmsOf(RenderPlayerPcm(tone1k.data(), 48000, 48000, g.eq, true, downGain, 0));
+            directional &= std::fabs(20 * std::log10(up1k / flat1k) - 6) < 0.15 &&
+                           std::fabs(20 * std::log10(up100 / flat100)) < 0.3 &&
+                           std::fabs(20 * std::log10(down1k / flat1k) + 12) < 0.15;
+        }
+    }
+    batch.Next(L"production ReplayGain with EQ boosts, cuts, preamps, crossfeed and a headset reserve works "
+               L"in the expected direction");
+    Check(transparent && directional,
+          L"production ReplayGain + graphic/parametric boosts and cuts boost/cut the target band without quieting the track");
     g.eq = {};
     g.rgHeadphoneHeadroom = 0;
     g.rgKeep = 0;

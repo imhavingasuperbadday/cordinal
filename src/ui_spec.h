@@ -246,6 +246,7 @@ inline constexpr QuickBarWidget kQuickBarWidgets[] = {
     {"palette",    "Commands",              "View > Command palette..."},
     {"search",     "Search",                "Edit > Search"},
     {"layout_bar", "Customize",             "Layout > Customize layout bar"},
+    {"shelf",      "Shelf",                 "Library > Shelf (3D library)..."},
 };
 inline constexpr const char* kDefaultQuickBarItems =
     "favorite,equalizer,replaygain,|,lyrics,up_next,browser,|,theme,palette,layout_bar";
@@ -329,6 +330,7 @@ constexpr int kLargeLineHeight = 18, kLargeLineGap = 2;  // the two lines beside
 // The title's distance below the cover's top: the title and artist lines centred beside it.
 constexpr int NowPlayingTextTop(int cover, int line, int gap) { return (cover - 2 * line - gap) / 2; }
 constexpr int kTabRow = 24;        // the tab strip
+constexpr int kShelfTabWidth = 74;  // Shelf (3D library studio) beside Radio
 constexpr int kRadioTabWidth = 84;  // Radio and its close box at the right end of the tab strip
 constexpr int kOnlineTabWidth = 86; // Online browse tab and its close box beside Radio
 constexpr int kSearchWidth = 200;  // the search box (at most a third of the window)
@@ -387,7 +389,8 @@ inline constexpr LayoutRect kLayout[] = {
     {"cover", 4, 33, 48, 48},
     {"title", 60, 41, 1040, 16},
     {"subtitle", 60, 57, 1040, 16},
-    {"tabs", 0, 85, 810, 24},
+    {"tabs", 0, 85, 736, 24},
+    {"shelf_tab", 736, 85, 74, 24},
     {"radio_tab", 810, 85, 84, 24},
     {"search", 900, 86, 200, 22},
     {"list", 0, 139, 1104, 478},

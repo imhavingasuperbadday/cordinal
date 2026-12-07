@@ -95,7 +95,7 @@ function storedTheme(){try{return localStorage.getItem('cordinal.theme')||'serve
 function storedQuality(){try{const q=localStorage.getItem('cordinal.quality');return q==='aac'||q==='balanced'?q:'original';}catch(e){return 'original';}}
 const state={tab:'library',view:'tracks',group:'',album:'',artist:'',date:'',items:[],total:0,queue:[],index:-1,current:null,
 shuffle:false,deck:[],seen:new Set(),past:[],repeat:0,history:[],themes:null,theme:storedTheme(),quality:storedQuality(),peaks:[],
-mode:'original',offset:0,sequence:0,session:'',mediaToken:'',blobUrl:'',blobTried:false,blobAbort:null,heard:0,lastTime:0,lastWall:0,playing:false,seeking:false,started:false,
+mode:'original',offset:0,sequence:0,session:'',mediaToken:'',blobUrl:'',blobTried:false,blobAbort:null,preferFetch:false,heard:0,lastTime:0,lastWall:0,playing:false,seeking:false,started:false,
 wanted:false,loadingAt:null,resumeAt:0,lastAdvance:0,waitSince:0,loadTicket:0,pendingSource:false,
 lastReport:0,reportChain:Promise.resolve(),load:0,source:0,notice:'',action:null,actionIndex:-1,actionQueue:false};
 function message(text){state.notice=text;$('notice').textContent=text;}
@@ -218,20 +218,22 @@ const ahead=state.shuffle?state.deck[0]:state.index+1;if(ahead>=0&&ahead<state.q
 $('cover').onload=()=>{$('cover').dataset.ready='true';};$('cover').onerror=()=>{$('cover').dataset.ready='false';$('cover').hidden=true;$('emptyCover').hidden=false;};
 function dropBlob(){if(state.blobAbort){state.blobAbort.abort();state.blobAbort=null;}if(state.blobUrl){URL.revokeObjectURL(state.blobUrl);state.blobUrl='';}}
 function loadViaFetch(ticket){if(!ios||state.blobTried||!state.current||state.mode==='kept'||ticket!==state.loadTicket)return false;
-const t=state.current;if(t.duration>1200)return false;
-state.blobTried=true;dropBlob();const ac=new AbortController();state.blobAbort=ac;
+const t=state.current;if(t.duration>1800)return false;
+state.blobTried=true;dropBlob();audio.removeAttribute('src');audio.load();const ac=new AbortController();state.blobAbort=ac;
 const mode=state.mode==='wav'&&state.dataSaver?'aac':state.mode;
 const bitrate=state.quality==='balanced'||state.mode==='wav'?128:96;
 const query={id:t.id,format:mode,start:state.offset};if(mode==='aac')query.bitrate=bitrate;if(state.mediaToken)query.token=state.mediaToken;
 message('Loading track…');
 fetch('/api/v1/audio?'+new URLSearchParams(query),{credentials:'same-origin',signal:ac.signal}).then(async r=>{
 if(!r.ok){const d=await r.json().catch(()=>({}));throw Error(d.error||'HTTP '+r.status);}
-const blob=await r.blob();if(ticket!==state.loadTicket)return;
-state.mode=mode;state.blobUrl=URL.createObjectURL(blob);audio.src=state.blobUrl;
+const blob=await r.blob();if(state.blobAbort===ac)state.blobAbort=null;if(ticket!==state.loadTicket)return;
+state.mode=mode;state.lastAdvance=performance.now();state.waitSince=0;
+if(mode==='aac')$('format').textContent='AAC · '+bitrate+' kb/s · '+(bitrate===128?'balanced':'low data');
+state.blobUrl=URL.createObjectURL(blob);audio.src=state.blobUrl;
 const p=audio.play();if(p)p.catch(e=>{if(ticket!==state.loadTicket)return;
 if(e.name==='NotAllowedError'){state.wanted=false;showPlay(false);message('Tap Play to continue playback.');}
 else if(e.name!=='AbortError')message('Could not play this track. Tap Play to retry.');});
-}).catch(e=>{if(e.name==='AbortError'||ticket!==state.loadTicket)return;state.wanted=false;showPlay(false);message(e.message||'Could not load this track.');});
+}).catch(e=>{if(state.blobAbort===ac)state.blobAbort=null;if(e.name==='AbortError'||ticket!==state.loadTicket)return;state.wanted=false;showPlay(false);message(e.message||'Could not load this track.');});
 return true;}
 function loadSource(at,resume=state.wanted){cancelRetry();dropBlob();state.blobTried=false;const ticket=++state.loadTicket;state.wanted=resume;state.loadingAt=state.resumeAt=at;state.lastAdvance=performance.now();state.waitSince=0;
 state.offset=state.mode==='aac'?Math.max(0,at):state.mode==='wav'?Math.floor(Math.max(0,at)/3600)*3600:0;const local=Math.max(0,at-state.offset);
@@ -241,6 +243,7 @@ $('format').textContent=state.mode==='kept'?'Kept on this phone · '+(kept.track
 audio.onloadedmetadata=()=>{if(local>0)audio.currentTime=Math.min(local,Math.max(0,audio.duration-.01));state.loadingAt=null;state.lastTime=audio.currentTime;state.lastWall=performance.now();state.lastAdvance=state.lastWall;state.seeking=false;updatePosition();};
 // A paused seek or quality change must not give the browser a new URL to preload.
 state.pendingSource=!resume;if(!resume){audio.removeAttribute('src');audio.load();showPlay(false);updatePosition();return;}
+if(ios&&state.preferFetch&&loadViaFetch(ticket))return;
 audio.src=state.mode==='kept'?'/offline/audio/'+state.current.id:'/api/v1/audio?'+new URLSearchParams(query);const promise=audio.play();if(promise)promise.catch(e=>{if(ticket!==state.loadTicket)return;
 if(e.name==='NotAllowedError'){state.wanted=false;showPlay(false);message('Tap Play to continue playback.');}else if(e.name!=='AbortError'&&e.name!=='NotSupportedError')message('Could not play this track. Tap Play to retry.');});}
 function seek(at){if(!state.current)return;sample();state.seeking=true;at=Math.max(0,Math.min(at,state.current.duration-.01));
@@ -267,8 +270,8 @@ audio.onseeking=()=>{state.seeking=true;};audio.onseeked=()=>{state.seeking=fals
 audio.ontimeupdate=()=>{sample();if(state.started&&performance.now()-state.lastReport>=5000)report('progress');updatePosition();};
 audio.onended=()=>{sample();if(state.mode==='aac'&&position()+.1<Math.min(state.current.duration,state.offset+3600)){reconnect();return;}
 if((state.mode==='wav'||state.mode==='aac')&&state.offset+3600<state.current.duration-.05){loadSource(state.offset+3600);return;}next(false);};
-audio.onerror=()=>{if(!state.current)return;
-if(ios&&!state.blobTried&&audio.readyState===0&&state.mode!=='kept'&&loadViaFetch(state.loadTicket))return;
+audio.onerror=()=>{if(!state.current||state.blobAbort)return;
+if(ios&&!state.blobTried&&state.mode!=='kept'&&(!state.started||audio.readyState<3)&&loadViaFetch(state.loadTicket))return;
 if(state.mode==='original'&&audio.error&&(audio.error.code===3||audio.error.code===4)){const at=position();state.mode='wav';loadSource(at);}
 else if(state.mode==='aac'&&audio.error&&(audio.error.code===3||audio.error.code===4)){state.wanted=false;cancelRetry();showPlay(false);message('Compressed audio could not play. Try again, or choose Original quality.');}
 else if(state.mode==='kept'){state.wanted=false;showPlay(false);message('This kept track could not play. Remove it from this phone and keep it again.');}
@@ -280,9 +283,9 @@ if(!state.waitSince)state.waitSince=performance.now();if(navigator.onLine===fals
 message(retries>=8?'Waiting for cordinal…':'Reconnecting…');const source=state.source;
 const delay=immediate?0:retries>=8?60000:Math.min(15000,1000*2**retries);retries=Math.min(8,retries+1);
 retryTimer=setTimeout(()=>{retryTimer=0;if(source===state.source&&state.current&&state.session&&state.wanted)loadSource(position());},delay);}
-audio.onplaying=()=>{cancelRetry();retries=0;state.waitSince=0;state.lastAdvance=performance.now();if(['Reconnecting…','Buffering…','Loading track…','Waiting for a connection…','Waiting for cordinal…'].includes(state.notice))message('');};
+audio.onplaying=()=>{cancelRetry();retries=0;state.waitSince=0;state.lastAdvance=performance.now();if(state.blobUrl)state.preferFetch=true;if(['Reconnecting…','Buffering…','Loading track…','Waiting for a connection…','Waiting for cordinal…'].includes(state.notice))message('');};
 audio.onwaiting=audio.onstalled=()=>{if(state.wanted&&audio.readyState<3){if(!state.waitSince)state.waitSince=performance.now();message('Buffering…');}};
-addEventListener('online',()=>{if(state.wanted&&(retryTimer||state.waitSince||audio.error)){cancelRetry();retries=0;reconnect(true);}});
+addEventListener('online',()=>{state.preferFetch=false;if(state.wanted&&(retryTimer||state.waitSince||audio.error)){cancelRetry();retries=0;reconnect(true);}});
 addEventListener('offline',()=>{if(state.wanted&&audio.readyState<3)reconnect();});
 )js" R"js(let waveColors={surface:'',accent:'',faint:''},waveFrame=0;
 function readWaveColors(){const colors=getComputedStyle(document.documentElement);waveColors={surface:colors.getPropertyValue('--surface').trim(),accent:colors.getPropertyValue('--accent').trim(),faint:colors.getPropertyValue('--faint').trim()};}
@@ -385,11 +388,11 @@ await loadKept();await refreshThemes();try{await refreshLibrary();if(revision<0)
 // No connection: what is kept on this phone still plays.
 if(e instanceof TypeError&&Object.keys(kept.sets).length){state.offline=true;$('tabs').replaceChildren(makeTab('kept','On this phone'),makeTab('queue','Now Playing'));
 state.tab='kept';state.keptSet='';state.group='';loadView();message('No connection to cordinal: playing music kept on this phone.');}else if(!$('pairing').open)message(e.message);}}
-init();setInterval(()=>{refreshLibrary();
-// On iOS over cellular/HTTPS, AppleCoreMedia can stall with readyState===0 even when Safari fetch works.
-if(ios&&state.wanted&&!state.blobTried&&state.loadingAt!==null&&audio.readyState===0&&state.mode!=='kept'&&performance.now()-state.lastAdvance>7000&&loadViaFetch(state.loadTicket))return;
+init();setInterval(refreshLibrary,5000);setInterval(()=>{
+// On iOS over cellular/VPN/HTTPS, AppleCoreMedia can stall before playing even when Safari fetch works.
+if(ios&&state.wanted&&!state.blobTried&&!state.blobAbort&&!state.playing&&audio.readyState<3&&state.mode!=='kept'&&performance.now()-state.lastAdvance>4000&&loadViaFetch(state.loadTicket))return;
 // Preparing a long compressed track precedes its metadata; normal playback still recovers promptly.
-if(state.wanted&&state.waitSince&&performance.now()-state.lastAdvance>(state.loadingAt===null?25000:120000))reconnect();},5000);
+if(state.wanted&&!state.blobAbort&&state.waitSince&&performance.now()-state.lastAdvance>(state.loadingAt===null?25000:120000))reconnect();},2000);
 )js";
 }
 // Network first for the page and its theme list, kept in a cache for when there is none; artwork

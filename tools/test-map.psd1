@@ -32,6 +32,8 @@
         @{ Paths = @('src/sort.*'); Suites = @('sorting') }
         @{ Paths = @('src/album_editions*', 'src/app_editions.*', 'src/app_groups.*'); Suites = @('album-editions', 'ui') }
         @{ Paths = @('src/album_maker.*', 'src/app_albummaker.*'); Suites = @('album-maker', 'ui') }
+        @{ Paths = @('src/shelf.*', 'src/shelf_render.*', 'src/app_shelf.*', 'src/linux/shelf_ui.*'); Suites = @('shelf', 'ui')
+           Note = 'Shared with Linux: also run .\linux.bat.' }
         @{ Paths = @('src/album_tagger.*', 'src/app_albumtag.*'); Suites = @('metadata', 'cd-rip', 'ui') }
         @{ Paths = @('src/cdrip.*'); Suites = @('cd-rip') }
         @{ Paths = @('src/app_rip.*'); Suites = @('cd-rip', 'ui') }
@@ -59,7 +61,7 @@
         @{ Paths = @('src/tags*', 'src/tag_suggest.*', 'src/tag_values.*', 'src/tag_parse.*', 'src/chapters_user.*',
                      'src/app_tageditor.*', 'src/app_tagparse.*')
            Suites = @('tags', 'chapters-lyrics', 'replaygain-tags', 'steam', 'ui') }
-        @{ Paths = @('src/tagwriter*'); Suites = @('tag-writing-mp4', 'tag-writing-ogg', 'replaygain-tags', 'tag-undo') }
+        @{ Paths = @('src/tagwriter*', 'src/ebml.cpp'); Suites = @('tag-writing-mp4', 'tag-writing-ogg', 'replaygain-tags', 'tag-undo') }
         @{ Paths = @('src/tagundo.*'); Suites = @('tag-undo') }
         @{ Paths = @('src/steam.*'); Suites = @('steam') }
         @{ Paths = @('src/cue.*'); Suites = @('cue') }
@@ -93,6 +95,8 @@
         # Radio, web, online services and helpers.
         @{ Paths = @('src/radio*', 'src/app_radio.*', 'src/audio_live.*'); Suites = @('radio', 'live-audio') }
         @{ Paths = @('src/web_*', 'src/qr.*', 'src/app_web.*', 'src/third_party/bearssl/*'); Suites = @('web') }
+        @{ Paths = @('src/send_phone.*', 'src/app_send.*', 'src/linux/send_ui.cpp')
+           Suites = @('send', 'ui'); Note = 'Send to phone core is shared with Linux: also run .\linux.bat.' }
         @{ Paths = @('src/soundcloud.*', 'src/ytaudio.*', 'src/spotifylink.*', 'src/webfetch.*',
                      'src/chapters_online.*', 'src/app_chapters_online.*', 'src/linux/chapters_online_ui.cpp',
                      'src/app_webfetch.*', 'src/tests/selftest_soundcloud.cpp', 'src/tests/selftest_ytaudio.cpp',
@@ -122,7 +126,8 @@
         @{ Paths = @('src/listenbrainz.*', 'src/discord.*'); Suites = @('listenbrainz') }
         @{ Paths = @('src/helpers.*', 'src/app_helpers.*'); Suites = @('helpers') }
         # settings.ini: read by nearly every feature, and backed up with the profile.
-        @{ Paths = @('src/app_ini.*', 'src/app_settings.*'); Suites = @('ui', 'migration', 'headsets', 'helpers') }
+        @{ Paths = @('src/ini_doc.h', 'src/app_ini.*', 'src/app_settings.*'); Suites = @('ui', 'migration', 'headsets', 'helpers')
+           Note = 'ini_doc.h is shared with Linux settings.cpp: also run .\linux.bat.' }
         @{ Paths = @('src/packs.*', 'src/app_packs.*', 'src/app_packfiles.*'); Suites = @('packs') }
         @{ Paths = @('src/crashdump.*'); Suites = @('crash-dumps') }
         @{ Paths = @('src/memory_report.*', 'src/packed_image.*', 'src/delayload.*', 'src/background_cpu.*',
@@ -130,7 +135,7 @@
            Suites = @('memory', 'memory-budget') }
 
         # Window, menus, preferences, themes and drawing: the native UI suite, which needs a window.
-        @{ Paths = @('src/app*', 'src/ui_spec.h', 'src/theme_*', 'src/atmosphere.*', 'src/mystery_door.*', 'src/libview*', 'src/art.*', 'src/thumbs.*',
+        @{ Paths = @('src/app*', 'src/ui_spec.h', 'src/theme_*', 'src/atmosphere.*', 'src/mystery_door.*', 'src/pong.*', 'src/libview*', 'src/art.*', 'src/thumbs.*',
                      'src/discart.*', 'src/soft_canvas.*', 'src/cover_fade.*', 'src/smtc.*',
                      'src/keymap.*', 'src/apollo/*', 'src/deltarune/*')
            Suites = @('ui') }
@@ -144,7 +149,7 @@
         @{ Paths = @('src/linux/*', 'CMakeLists.txt', 'linux/*', 'linux.bat', 'tools/linux.ps1',
                      'tools/audio-check.sh', 'tools/platform-gui-test.sh', 'tools/wl-inject.py')
            Suites = @(); Note = 'Linux sources: run .\linux.bat (and .\linux.bat test -Suite e2e for UI changes).' }
-        @{ Paths = @('tools/test.ps1', 'tools/test-runner.ps1', 'tools/test-map.psd1', 'tools/verify.ps1', 'test.bat')
+        @{ Paths = @('tools/test.ps1', 'tools/test-runner.ps1', 'tools/test-map.psd1', 'tools/verify.ps1', 'tools/dev.ps1', 'test.bat', 'dev.bat')
            Suites = @('harness'); Note = 'Test runner changed: also run pwsh -File tools\test-runner.ps1.' }
         @{ Paths = @('tools/make-fixtures.ps1'); Suites = @('*') }
         @{ Paths = @('tools/generate-*', 'tools/test-native-decoders.*')
@@ -159,5 +164,13 @@
            Suites = @(); Note = 'Packer: run build.bat cdpack and py -3 cdpack\tests\verify.py.' }
         @{ Paths = @('tools/make-code-profile.py', 'tools/code-profile.txt')
            Suites = @(); Note = 'Code profile and link order: run build.bat cdpack, then cordinal-test --memory-report on build\cordinal.exe.' }
+        @{ Paths = @('tools/features.txt', 'tools/feature-size.ps1', 'tools/check-lite-offline.ps1', 'src/cordinal-lite.ico')
+           Suites = @(); Note = 'Lite build config: run build.bat lite cdpack, test.bat -Lite -NoBuild -Headless, and pwsh -File tools\check-lite-offline.ps1.' }
+        @{ Paths = @('src/launcher/*', 'tools/build-launcher.ps1')
+           Suites = @(); Note = 'Launcher: run build.bat launcher cdpack and build\cordinal-launcher.exe --selftest.' }
+        @{ Paths = @('tools/decide.py', 'docs/decision-model.json', 'docs/decision-model.md')
+           Suites = @(); Note = 'Decision model: run py -3 tools\decide.py --selftest and dev.bat decide validate.' }
+        @{ Paths = @('tools/dm.py', 'tools/dm_data.py', 'tools/dm_weights.npz', 'docs/dm-feedback.jsonl')
+           Suites = @(); Note = 'Neural decision model (Cordinal-DM): run py -3 tools\dm.py --selftest and dev.bat dm eval.' }
     )
 }

@@ -13,6 +13,7 @@ struct Suite {
     const wchar_t *id, *name, *source;
     unsigned fixtures, needs;
     std::function<void(const std::wstring&)> run;
+    const wchar_t* omittedFeature = nullptr;
 };
 
 std::vector<Suite> Suites(const std::wstring& root) {
@@ -30,72 +31,200 @@ std::vector<Suite> Suites(const std::wstring& root) {
         {L"playlist-files", L"playlist import/export and failed writes", L"src/tests/selftest_workflows.cpp", 0, 0,
             [](const auto& s) { TestPlaylistFiles(s); TestPlaylistUndo(); }},
         {L"library-workflow", L"library edits across save and reopen", L"src/tests/selftest_workflows.cpp", 0, 0,
-            [](const auto& s) { TestLibraryWorkflow(s); TestImportedFolders(s); TestDiscArt(s); }},
+            [](const auto& s) { TestLibraryWorkflow(s); TestImportedFolders(s);
+#ifndef CORDINAL_NO_LITEEXTRAS
+                TestDiscArt(s);
+#endif
+            }},
         {L"web", L"browser library, HTTP and HTTPS, streaming, pairing and away access", L"src/tests/selftest_web.cpp", 0, 0,
-            [](const auto& s) { TestWeb(s); }},
+#ifndef CORDINAL_NO_WEB
+            [](const auto& s) { TestWeb(s); }
+#else
+            {}, L"web"
+#endif
+        },
+        {L"send", L"Send to phone: Quick Drop QR, Shortcut/NFC PIN lockout and certificate-pinned LocalSend", L"src/tests/selftest_send.cpp", 0, 0,
+#ifndef CORDINAL_NO_WEB
+            [](const auto& s) { TestSendPhone(s + L"\\send"); }
+#else
+            {}, L"web"
+#endif
+        },
         {L"storage", L"storage and playlist protections", L"src/tests/port_regressions.cpp", 0, 0,
             [](const auto& s) { TestPortedStorage(s); }},
         {L"library-db", L"library.cdb and audio hash sections", L"src/tests/selftest_library.cpp", 0, 0,
             [](const auto& s) { TestLibraryDb(s + L"\\library"); TestAudioHashSection(s + L"\\hash"); TestFavoritesSection(s + L"\\favorites"); }},
         {L"album-editions", L"album groups, editions, correspondence and migration", L"src/tests/selftest_albums.cpp", 0, 0,
-            [](const auto& s) { TestAlbumEditions(s + L"\\albums"); }},
+#ifndef CORDINAL_NO_LIBEXTRAS
+            [](const auto& s) { TestAlbumEditions(s + L"\\albums"); }
+#else
+            {}, L"libextras"
+#endif
+        },
         {L"album-maker", L"making an album from tracks: starting values, order and tag edits", L"src/tests/selftest_albums.cpp", 0, 0,
-            [](const auto& s) { TestAlbumMaker(s + L"\\albums"); }},
+#ifndef CORDINAL_NO_LIBEXTRAS
+            [](const auto& s) { TestAlbumMaker(s + L"\\albums"); }
+#else
+            {}, L"libextras"
+#endif
+        },
+        {L"shelf", L"3D bookshelf, crate, disc tray, tag superpowers and shelf: search", L"src/tests/selftest_shelf.cpp", 0, 0,
+#ifndef CORDINAL_NO_LIBEXTRAS
+            [](const auto& s) { TestShelf(s + L"\\shelf"); }
+#else
+            {}, L"libextras"
+#endif
+        },
         {L"library-lint", L"library linter: split albums, near-duplicate artists, mojibake and cover audit", L"src/tests/selftest_lint.cpp", Media, 0,
-            [root](const auto& s) { TestLibraryLint(root + L"\\media", s + L"\\lint"); }},
+#ifndef CORDINAL_NO_LIBEXTRAS
+            [root](const auto& s) { TestLibraryLint(root + L"\\media", s + L"\\lint"); }
+#else
+            {}, L"libextras"
+#endif
+        },
         {L"play-log", L"play log and listening statistics", L"src/tests/selftest_library.cpp", 0, 0,
             [](const auto& s) { TestPlayLog(s + L"\\plays"); }},
         {L"migration", L"backups, path remapping and playback statistics import", L"src/tests/selftest_migration.cpp", 0, 0,
-            [](const auto& s) { TestMigration(s); }},
+#ifndef CORDINAL_NO_COLLECTIONS
+            [](const auto& s) { TestMigration(s); }
+#else
+            {}, L"collections"
+#endif
+        },
         {L"listening-model", L"listening model", L"src/tests/selftest_library.cpp", 0, 0,
-            [](const auto& s) { TestListeningModel(); TestTaste(s); }},
+            [](const auto& s) {
+                TestListeningModel();
+#ifndef CORDINAL_NO_GAMES
+                TestTaste(s);
+#else
+                (void)s;
+#endif
+            }},
         {L"headsets", L"headphone recognition and protocol", L"src/tests/selftest_headsets.cpp", 0, 0,
-            [](const auto&) { TestHeadsets(); }},
+#ifndef CORDINAL_NO_LITEEXTRAS
+            [](const auto&) { TestHeadsets(); }
+#else
+            {}, L"liteextras"
+#endif
+        },
         {L"explorer", L"Explorer folder menu and its command line", L"src/tests/selftest_explorer.cpp", 0, 0,
             [](const auto&) { TestExplorerMenu(); }},
         {L"points", L"cordinal points", L"src/tests/selftest_library.cpp", 0, 0,
-            [](const auto&) { TestPoints(); }},
+#ifndef CORDINAL_NO_GAMES
+            [](const auto&) { TestPoints(); }
+#else
+            {}, L"games"
+#endif
+        },
         {L"memory", L"memory and worker lifetimes", L"src/tests/memorytest.cpp", 0, 0,
             [](const auto& s) { TestMemoryBehavior(s, g_log); }},
         {L"packs", L"packs: readers, $define functions and theme contrast", L"src/tests/selftest_packs.cpp", 0, 0,
-            [](const auto& s) { TestPacks(s); }},
+#ifndef CORDINAL_NO_PACKS
+            [](const auto& s) { TestPacks(s); }
+#else
+            {}, L"packs"
+#endif
+        },
         {L"helpers", L"helpers: manifests, child processes, decoding, tags, trust and the visual feed",
-            L"src/tests/selftest_helpers.cpp", 0, 0, [](const auto& s) { TestHelpers(s); }},
+            L"src/tests/selftest_helpers.cpp", 0, 0,
+#ifndef CORDINAL_NO_PACKS
+            [](const auto& s) { TestHelpers(s); }
+#else
+            {}, L"packs"
+#endif
+        },
         {L"auto-playlists", L"auto-playlist rules and limits", L"src/tests/selftest_library.cpp", 0, 0,
-            [](const auto&) { TestAutoPlaylists(); }},
+#ifndef CORDINAL_NO_LITEEXTRAS
+            [](const auto&) { TestAutoPlaylists(); }
+#else
+            {}, L"liteextras"
+#endif
+        },
         {L"tags", L"tag reading and extended metadata", L"src/tests/selftest_tags.cpp", Media | Tags, 0,
-            [root](const auto& s) { TestShortTagHeaders(s); TestTags(root + L"\\media"); TestExtendedTags(root + L"\\tags2"); TestMp4Metadata(s); TestId3ReadPaths(s); TestTagSuggestions(); }},
+            [root](const auto& s) {
+                TestShortTagHeaders(s); TestTags(root + L"\\media"); TestExtendedTags(root + L"\\tags2");
+                TestMp4Metadata(s); TestId3ReadPaths(s);
+#ifndef CORDINAL_NO_LIBEXTRAS
+                TestTagSuggestions();
+#endif
+            }},
         {L"native-codecs", L"native codecs without fallback", L"src/tests/native_codecs.cpp", Media | Native, 0,
             [root](const auto& s) { TestNativeCodecs(root, s); }},
         {L"live-audio", L"sequential radio audio decoding", L"src/tests/selftest_live_audio.cpp", Media, 0,
-            [root](const auto&) { TestLiveAudio(root + L"\\media"); }},
+#ifndef CORDINAL_NO_RADIO
+            [root](const auto&) { TestLiveAudio(root + L"\\media"); }
+#else
+            {}, L"radio"
+#endif
+        },
         {L"metadata", L"online covers: replies, scoring, images, folder writes, review and undo, offline",
-            L"src/tests/selftest_metadata.cpp", Media, 0, [root](const auto& s) { TestMetadata(root + L"\\media", s); }},
+            L"src/tests/selftest_metadata.cpp", Media, 0,
+#ifndef CORDINAL_NO_ONLINE
+            [root](const auto& s) { TestMetadata(root + L"\\media", s); }
+#else
+            {}, L"online"
+#endif
+        },
         {L"radio", L"radio directory and favorites", L"src/tests/selftest_radio.cpp", 0, 0,
-            [](const auto& s) { TestRadioDirectory(s); TestRadioStream(); TestHls(); }},
+#ifndef CORDINAL_NO_RADIO
+            [](const auto& s) { TestRadioDirectory(s); TestRadioStream(); TestHls(); }
+#else
+            {}, L"radio"
+#endif
+        },
         {L"webfetch", L"web links into your library: SoundCloud, YouTube, Spotify matching and the queue",
             L"src/tests/selftest_webfetch.cpp", Media, 0,
+#ifndef CORDINAL_NO_ONLINE
             [root](const auto& s) {
                 TestSoundCloud();
                 TestYtAudio();
                 TestSpotifyLink();
                 TestWebFetch(s, root + L"\\media");
                 TestPlaylistImport();
-            }},
+            }
+#else
+            {}, L"online"
+#endif
+        },
         {L"discovery", L"discover outside my library: related artists, unowned songs and keeping a preview",
             L"src/tests/selftest_discovery.cpp", 0, 0,
-            [](const auto& s) { TestDiscovery(s + L"\\discovery"); }},
+#ifndef CORDINAL_NO_ONLINE
+            [](const auto& s) { TestDiscovery(s + L"\\discovery"); }
+#else
+            {}, L"online"
+#endif
+        },
         {L"speakers", L"network speakers: descriptions, control and the stream", L"src/tests/selftest_speakers.cpp", 0, 0,
-            [](const auto&) { TestSpeakers(); }},
+#ifndef CORDINAL_NO_SPEAKERS
+            [](const auto&) { TestSpeakers(); }
+#else
+            {}, L"speakers"
+#endif
+        },
         {L"exact-pcm", L"exact PCM and MD5", L"src/tests/selftest_exact.cpp", Media | Gap | Rg | Tags | Native, 0,
             [root](const auto& s) { TestMd5(); TestExactPcm(root, s); }},
         {L"cord", L"cordinal format", L"src/tests/selftest_cord.cpp", Media, 0,
-            [root](const auto& s) { TestCordFormat(root, s); }},
+#ifndef CORDINAL_NO_CONVERT
+            [root](const auto& s) { TestCordFormat(root, s); }
+#else
+            {}, L"convert"
+#endif
+        },
         {L"cord-conversion", L"Convert: .cord, FLAC, WAV, MP3 and AAC copies and replacements", L"src/tests/selftest_cord.cpp",
             Media | Tags | Rg | Native, 0,
-            [root](const auto& s) { TestCordConversion(root, s); }},
+#ifndef CORDINAL_NO_CONVERT
+            [root](const auto& s) { TestCordConversion(root, s); }
+#else
+            {}, L"convert"
+#endif
+        },
         {L"cd-rip", L"Rip CD: disc ids, CD-Text, verified reads and rips into FLAC and .cord", L"src/tests/selftest_cdrip.cpp", 0, 0,
-            [](const auto& s) { TestCdRip(s + L"\\cdrip"); }},
+#ifndef CORDINAL_NO_CDRIP
+            [](const auto& s) { TestCdRip(s + L"\\cdrip"); }
+#else
+            {}, L"cdrip"
+#endif
+        },
         {L"gapless", L"gapless decoder joins", L"src/tests/selftest_audio.cpp", Gap, 0,
             [root](const auto&) { TestGapless(root + L"\\gap2"); }},
         {L"ranges", L"source ranges", L"src/tests/selftest_audio.cpp", Gap, 0,
@@ -123,17 +252,42 @@ std::vector<Suite> Suites(const std::wstring& root) {
         {L"scanner", L"folder scanning and watching", L"src/tests/selftest_library_files.cpp", Media, 0,
             [root](const auto& s) { TestLibraryFolders(s); TestScanner(root + L"\\media", s + L"\\scan"); }},
         {L"organize", L"organize files and rollback", L"src/tests/selftest_library_files.cpp", Media, 0,
-            [root](const auto& s) { TestOrganize(root + L"\\media", s + L"\\organize"); }},
+#ifndef CORDINAL_NO_LIBEXTRAS
+            [root](const auto& s) { TestOrganize(root + L"\\media", s + L"\\organize"); }
+#else
+            {}, L"libextras"
+#endif
+        },
         {L"copy", L"copy to folder or device", L"src/tests/selftest_copy.cpp", Media | Tags, 0,
-            [root](const auto& s) { TestDeviceCopy(root + L"\\media", s + L"\\copy"); }},
+#ifndef CORDINAL_NO_SYNC
+            [root](const auto& s) { TestDeviceCopy(root + L"\\media", s + L"\\copy"); }
+#else
+            {}, L"sync"
+#endif
+        },
         {L"collection", L"collection export and import", L"src/tests/selftest_collection.cpp", 0, 0,
-            [](const auto& s) { TestCollection(s + L"\\collection"); }},
+#ifndef CORDINAL_NO_COLLECTIONS
+            [](const auto& s) { TestCollection(s + L"\\collection"); }
+#else
+            {}, L"collections"
+#endif
+        },
         {L"ipod", L"classic iPod detection and iTunesDB sync", L"src/tests/selftest_ipod.cpp", 0, 0,
-            [](const auto& s) { TestIpod(s + L"\\ipod-test"); }},
+#ifndef CORDINAL_NO_IPOD
+            [](const auto& s) { TestIpod(s + L"\\ipod-test"); }
+#else
+            {}, L"ipod"
+#endif
+        },
         {L"tag-undo", L"tag undo", L"src/tests/selftest_library_files.cpp", Media, 0,
             [root](const auto& s) { TestTagUndo(root + L"\\media", s); }},
         {L"duplicates", L"Find duplicates", L"src/tests/selftest_library_files.cpp", Media, 0,
-            [root](const auto& s) { TestAudioHash(root + L"\\media", s); }},
+#ifndef CORDINAL_NO_LIBEXTRAS
+            [root](const auto& s) { TestAudioHash(root + L"\\media", s); }
+#else
+            {}, L"libextras"
+#endif
+        },
         {L"cue", L"CUE sheets", L"src/tests/selftest_audio.cpp", Media, 0,
             [root](const auto& s) { TestCue(root + L"\\media", s); }},
         {L"gzip", L"gzip parsing", L"src/tests/selftest_gamemusic.cpp", 0, 0,
@@ -151,13 +305,28 @@ std::vector<Suite> Suites(const std::wstring& root) {
         {L"tag-writing-ogg", L"tag writing: FLAC, Ogg and Opus", L"src/tests/tagwriter_test.cpp", Media | Tags | Rg, 0,
             [root](const auto& s) { TestTagWriterFlacOgg(root, s, g_log); }},
         {L"steam", L"Steam soundtracks", L"src/tests/selftest_tags.cpp", 0, 0,
-            [](const auto& s) { TestSteam(s); }},
+#ifndef CORDINAL_NO_SCROBBLE
+            [](const auto& s) { TestSteam(s); }
+#else
+            {}, L"scrobble"
+#endif
+        },
         {L"chapters-lyrics", L"chapters and lyrics", L"src/tests/selftest_tags.cpp", 0, 0,
-            [](const auto& s) { TestChapters(s); TestLyrics(s); }},
+            [](const auto& s) {
+                TestChapters(s);
+#ifndef CORDINAL_NO_LITEEXTRAS
+                TestLyrics(s);
+#endif
+            }},
         {L"crash-dumps", L"crash dumps", L"src/tests/selftest_tags.cpp", 0, 0,
             [](const auto& s) { TestCrashDump(s); }},
         {L"listenbrainz", L"native scrobbling, queues, privacy and the Discord status", L"src/tests/selftest_scrobbling.cpp", 0, 0,
-            [](const auto& s) { TestListenBrainz(s); TestScrobbling(s); TestDiscord(); }},
+#ifndef CORDINAL_NO_SCROBBLE
+            [](const auto& s) { TestListenBrainz(s); TestScrobbling(s); TestDiscord(); }
+#else
+            {}, L"scrobble"
+#endif
+        },
         {L"sample-conversion", L"sample conversion (WASAPI and ASIO), DSD payloads and click-free fades",
          L"src/tests/selftest_engine.cpp", 0, 0,
             [](const auto&) { TestSampleConversion(); TestAsioConversion(); TestNativeDsdRender(); TestFadeRamp(); }},
@@ -178,7 +347,12 @@ std::vector<Suite> Suites(const std::wstring& root) {
         {L"scan-merge", L"scan merging and offline roots", L"src/tests/selftest_library_files.cpp", 0, 0,
             [](const auto&) { TestScanMerge(); }},
         {L"sync", L"library sync between PCs through a shared folder", L"src/tests/selftest_sync.cpp", 0, 0,
-            [](const auto& s) { TestSync(s + L"\\sync"); }}
+#ifndef CORDINAL_NO_SYNC
+            [](const auto& s) { TestSync(s + L"\\sync"); }
+#else
+            {}, L"sync"
+#endif
+        }
     };
 }
 
@@ -296,7 +470,12 @@ int RunSelfTest(const std::vector<std::wstring>& args) {
         const int checks = state.checks, failures = state.failures, skipped = state.skipped;
         const size_t details = state.details.size(), skips = state.skips.size();
         const ULONGLONG started = GetTickCount64();
-        if (headless && s.needs) {
+        if (s.omittedFeature) {
+            current.status = L"skipped";
+            current.reason = std::wstring(L"this build leaves out ") + s.omittedFeature;
+            fwprintf(g_log, L"SKIP %ls: %ls\n", s.id, current.reason.c_str());
+            fwprintf(stdout, L"SKIP %ls: %ls\n", s.id, current.reason.c_str());
+        } else if (headless && s.needs) {
             current.status = L"skipped";
             current.reason = s.needs & Window ? L"requires native Windows UI; rerun without --headless" :
                 L"requires a physical audio device; rerun without --headless";

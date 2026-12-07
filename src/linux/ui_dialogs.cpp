@@ -1,5 +1,10 @@
 // The Linux window's dialogs: library folders, the exclude confirmation, the web server window and About.
 #include "ui_internal.h"
+#include "migration.h"
+#include "peaks.h"
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace lx {
 
@@ -332,7 +337,7 @@ void DrawAbout(const Palette& p) {
         SDL_RenderTexture(g.renderer, g_about.texture, nullptr, &dst);
     }
     float x = g_about.icon.R() + S(18), y = panel.y + S(18);
-    DrawText(Font::Title, "cordinal 0.1.21", x, y, p.text);
+    DrawText(Font::Title, "cordinal 0.1.22", x, y, p.text);
     y += S(34);
     for (const std::string& line : lines) {
         if (y + lineH > panel.B() - S(30)) break;
@@ -481,6 +486,284 @@ bool RecentAdditionsClick(float x, float y) {
 void RecentAdditionsWheel(float dy) {
     const int maxScroll = std::max(0, (int)g_recent.ids.size() - g_recent.visible);
     g_recent.scroll = std::clamp(g_recent.scroll - (int)std::lround(dy * 3), 0, maxScroll);
+    g.redraw = true;
+}
+
+// ---------------------------------------------------------------------------
+// Help > Data and caches
+
+namespace {
+
+struct LinuxDirUsage {
+    uint64_t bytes = 0;
+    size_t files = 0;
+};
+
+LinuxDirUsage MeasureDirLinux(const std::string& dir) {
+    LinuxDirUsage u;
+    DIR* d = opendir(dir.c_str());
+    if (!d) return u;
+    while (struct dirent* e = readdir(d)) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        std::string p = dir + "/" + e->d_name;
+        struct stat st{};
+        if (lstat(p.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            auto sub = MeasureDirLinux(p);
+            u.bytes += sub.bytes;
+            u.files += sub.files;
+        } else if (S_ISREG(st.st_mode)) {
+            u.bytes += (uint64_t)st.st_size;
+            ++u.files;
+        }
+    }
+    closedir(d);
+    return u;
+}
+
+uint64_t ClearDirLinux(const std::string& dir) {
+    uint64_t freed = 0;
+    DIR* d = opendir(dir.c_str());
+    if (!d) return 0;
+    while (struct dirent* e = readdir(d)) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        std::string p = dir + "/" + e->d_name;
+        struct stat st{};
+        if (lstat(p.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            freed += ClearDirLinux(p);
+            rmdir(p.c_str());
+        } else if (S_ISREG(st.st_mode)) {
+            if (unlink(p.c_str()) == 0) freed += (uint64_t)st.st_size;
+        }
+    }
+    closedir(d);
+    return freed;
+}
+
+std::string FormatBytesLinux(uint64_t b) {
+    char buf[64];
+    if (b >= 1024ull * 1024 * 1024) snprintf(buf, sizeof(buf), "%.2f GB", b / (1024.0 * 1024.0 * 1024.0));
+    else if (b >= 1024ull * 1024) snprintf(buf, sizeof(buf), "%.1f MB", b / (1024.0 * 1024.0));
+    else if (b >= 1024ull) snprintf(buf, sizeof(buf), "%.1f KB", b / 1024.0);
+    else snprintf(buf, sizeof(buf), "%llu B", (unsigned long long)b);
+    return buf;
+}
+
+std::string CacheBaseLinux() {
+    const char* cache = getenv("XDG_CACHE_HOME");
+    const char* home = getenv("HOME");
+    return (cache && *cache == '/' ? std::string(cache) : std::string(home ? home : "/tmp") + "/.cache") + "/cordinal";
+}
+
+struct DataCachesDialogState {
+    Rect panel, openData, openCache, clearBtn, closeBtn;
+    std::string dataDir, dbPath, cacheRoot, thumbsDir, peaksDir, crashesDir;
+    uint64_t dbBytes = 0;
+    bool dbExists = false;
+    LinuxDirUsage thumbs, peaks, crashes;
+} g_dc;
+
+void RefreshDataCachesLinux() {
+    g_dc.dataDir = compat::Narrow(g.dataDir.c_str());
+    g_dc.dbPath = compat::Narrow(g.libraryPath.c_str());
+    g_dc.cacheRoot = CacheBaseLinux();
+    g_dc.thumbsDir = g_dc.cacheRoot + "/thumbs";
+    g_dc.peaksDir = g_dc.cacheRoot + "/peaks";
+    g_dc.crashesDir = g_dc.cacheRoot + "/crashes";
+    struct stat st{};
+    g_dc.dbExists = stat(g_dc.dbPath.c_str(), &st) == 0;
+    g_dc.dbBytes = g_dc.dbExists ? (uint64_t)st.st_size : 0;
+    g_dc.thumbs = MeasureDirLinux(g_dc.thumbsDir);
+    g_dc.peaks = MeasureDirLinux(g_dc.peaksDir);
+    g_dc.crashes = MeasureDirLinux(g_dc.crashesDir);
+}
+
+void OpenDirExternally(const std::string& path) {
+    mkdir(path.c_str(), 0755);
+    pid_t pid = fork();
+    if (pid == 0) {
+        execlp("xdg-open", "xdg-open", path.c_str(), (char*)nullptr);
+        _exit(1);
+    }
+}
+
+struct RelocateDialogState {
+    Rect panel, closeBtn;
+    std::vector<std::wstring> candidates;
+    std::vector<Rect> buttons;
+    std::wstring pendingFrom;
+} g_rel;
+
+void RelocateDialogCallback(void*, const char* const* files, int) {
+    if (!files || !files[0] || !*files[0]) return;
+    PostMessageW(reinterpret_cast<HWND>(&g), WM_APP + 95, 0,
+                 reinterpret_cast<LPARAM>(new std::wstring(compat::Widen(files[0]))));
+}
+
+}  // namespace
+
+void OpenDataCaches() {
+    RefreshDataCachesLinux();
+    g_dataCachesOpen = true;
+    g.redraw = true;
+}
+
+void DrawDataCaches(const Palette& p) {
+    int pw = 0, ph = 0;
+    SDL_GetRenderOutputSize(g.renderer, &pw, &ph);
+    Fill({0, 0, (float)pw, (float)ph}, 0x000000, 110);
+    float w = std::min((float)pw - S(40), S(560)), h = S(310);
+    Rect panel{((float)pw - w) / 2, std::max(S(20), ((float)ph - h) / 2), w, h};
+    g_dc.panel = panel;
+    Fill(panel, p.surface);
+    Frame(panel, p.border);
+    float x = panel.x + S(16), y = panel.y + S(14), textW = panel.w - S(32);
+    DrawText(Font::Title, "Data and caches", x, y, p.text);
+    y += S(32);
+    auto row = [&](const char* label, const std::string& sizeText, const std::string& path) {
+        DrawText(Font::Normal, std::string(label) + ": " + sizeText, x, y, p.text, textW);
+        y += S(18);
+        DrawText(Font::Small, path, x + S(8), y, p.sub, textW - S(8));
+        y += S(24);
+    };
+    row("Library database (library.cdb)", g_dc.dbExists ? FormatBytesLinux(g_dc.dbBytes) : "not saved yet", g_dc.dbPath);
+    row("Thumbnails cache",
+        FormatBytesLinux(g_dc.thumbs.bytes) + " (" + std::to_string(g_dc.thumbs.files) + " files)", g_dc.thumbsDir);
+    row("Waveform peaks cache",
+        FormatBytesLinux(g_dc.peaks.bytes) + " (" + std::to_string(g_dc.peaks.files) + " files)", g_dc.peaksDir);
+    row("Crash dumps",
+        FormatBytesLinux(g_dc.crashes.bytes) + " (" + std::to_string(g_dc.crashes.files) + " files)", g_dc.crashesDir);
+    uint64_t totalBytes = g_dc.thumbs.bytes + g_dc.peaks.bytes + g_dc.crashes.bytes;
+    size_t totalFiles = g_dc.thumbs.files + g_dc.peaks.files + g_dc.crashes.files;
+    DrawText(Font::Small,
+             "Total caches: " + FormatBytesLinux(totalBytes) + " (" + std::to_string(totalFiles) +
+                 " files). Clearing caches leaves library.cdb and music untouched.",
+             x, y, p.faint, textW);
+    float by = panel.B() - S(42);
+    g_dc.openData = {x, by, S(124), S(28)};
+    g_dc.openCache = {x + S(132), by, S(128), S(28)};
+    g_dc.clearBtn = {x + S(268), by, S(108), S(28)};
+    g_dc.closeBtn = {panel.R() - S(16) - S(80), by, S(80), S(28)};
+    for (auto [r, label, accent] : {std::tuple{g_dc.openData, "Open data folder", false},
+                                    std::tuple{g_dc.openCache, "Open cache folder", false},
+                                    std::tuple{g_dc.clearBtn, "Clear caches", totalFiles > 0},
+                                    std::tuple{g_dc.closeBtn, "Close", false}}) {
+        bool hover = r.In(g_mouseX, g_mouseY);
+        Fill(r, accent ? p.accent : (hover ? p.hover : p.surface2));
+        if (!accent) Frame(r, p.border);
+        DrawText(Font::Normal, label, r.x, r.y + (r.h - LineHeight(Font::Normal)) / 2,
+                 accent ? TextOn(p.accent) : p.text, r.w, 1);
+    }
+}
+
+void DataCachesClick(float x, float y) {
+    if (!g_dc.panel.In(x, y) || g_dc.closeBtn.In(x, y)) {
+        g_dataCachesOpen = false;
+    } else if (g_dc.openData.In(x, y)) {
+        OpenDirExternally(g_dc.dataDir);
+    } else if (g_dc.openCache.In(x, y)) {
+        OpenDirExternally(g_dc.cacheRoot);
+    } else if (g_dc.clearBtn.In(x, y)) {
+        ClearPeaksCache();
+        for (auto& [k, t] : g_thumbs)
+            if (t.texture) SDL_DestroyTexture(t.texture);
+        g_thumbs.clear();
+        g_thumbBytes = 0;
+        uint64_t freed = 0;
+        freed += ClearDirLinux(g_dc.thumbsDir);
+        freed += ClearDirLinux(g_dc.peaksDir);
+        freed += ClearDirLinux(g_dc.crashesDir);
+        ShowMessage(compat::Widen(("Cleared " + FormatBytesLinux(freed) + " of cached thumbnails, peaks, and crash dumps.").c_str()));
+        RefreshDataCachesLinux();
+    }
+    g.redraw = true;
+}
+
+void OpenRelocateFolder() {
+    g_rel.candidates = migration::RelocateCandidates(g_lib, g.settings.folders);
+    g_rel.pendingFrom.clear();
+    g_relocateOpen = true;
+    g.redraw = true;
+}
+
+void DrawRelocateDialog(const Palette& p) {
+    int pw = 0, ph = 0;
+    SDL_GetRenderOutputSize(g.renderer, &pw, &ph);
+    Fill({0, 0, (float)pw, (float)ph}, 0x000000, 110);
+    float w = std::min((float)pw - S(40), S(560)), rowH = S(32);
+    size_t shown = std::min<size_t>(g_rel.candidates.size(), 8);
+    float h = S(130) + std::max<size_t>(1, shown) * rowH;
+    Rect panel{((float)pw - w) / 2, std::max(S(20), ((float)ph - h) / 2), w, h};
+    g_rel.panel = panel;
+    Fill(panel, p.surface);
+    Frame(panel, p.border);
+    float x = panel.x + S(16), y = panel.y + S(14), textW = panel.w - S(32);
+    DrawText(Font::Title, "Relocate missing folder", x, y, p.text);
+    y += S(30);
+    DrawText(Font::Small, "Pick a moved or renamed folder to remap its tracks while keeping play counts, ratings, and playlists.",
+             x, y, p.sub, textW);
+    y += S(24);
+    g_rel.buttons.clear();
+    if (g_rel.candidates.empty()) {
+        DrawText(Font::Normal, "No library folders or missing tracks to relocate.", x, y + S(4), p.sub);
+        y += rowH;
+    } else {
+        for (size_t i = 0; i < shown; ++i) {
+            Rect btn{panel.R() - S(16) - S(96), y + S(3), S(96), rowH - S(6)};
+            DrawText(Font::Normal, Utf8(g_rel.candidates[i]), x, y + (rowH - LineHeight(Font::Normal)) / 2, p.text,
+                     btn.x - x - S(8));
+            bool hover = btn.In(g_mouseX, g_mouseY);
+            Fill(btn, hover ? p.hover : p.surface2);
+            Frame(btn, p.border);
+            DrawText(Font::Normal, "Relocate...", btn.x, btn.y + (btn.h - LineHeight(Font::Normal)) / 2, p.text, btn.w, 1);
+            g_rel.buttons.push_back(btn);
+            y += rowH;
+        }
+    }
+    g_rel.closeBtn = {panel.R() - S(16) - S(80), panel.B() - S(42), S(80), S(28)};
+    bool hover = g_rel.closeBtn.In(g_mouseX, g_mouseY);
+    Fill(g_rel.closeBtn, hover ? p.hover : p.surface2);
+    Frame(g_rel.closeBtn, p.border);
+    DrawText(Font::Normal, "Close", g_rel.closeBtn.x,
+             g_rel.closeBtn.y + (g_rel.closeBtn.h - LineHeight(Font::Normal)) / 2, p.text, g_rel.closeBtn.w, 1);
+}
+
+void RelocateClick(float x, float y) {
+    if (!g_rel.panel.In(x, y) || g_rel.closeBtn.In(x, y)) {
+        g_relocateOpen = false;
+        g.redraw = true;
+        return;
+    }
+    for (size_t i = 0; i < g_rel.buttons.size(); ++i) {
+        if (g_rel.buttons[i].In(x, y)) {
+            g_rel.pendingFrom = g_rel.candidates[i];
+            std::string music = MusicFolder();
+            SDL_ShowOpenFolderDialog(RelocateDialogCallback, nullptr, g.window, music.c_str(), false);
+            return;
+        }
+    }
+}
+
+void OnRelocateFolderChosen(std::wstring* chosenPtr) {
+    std::unique_ptr<std::wstring> chosen(chosenPtr);
+    if (!chosen || chosen->empty() || g_rel.pendingFrom.empty()) return;
+    auto s = migration::RelocateFolder(g_lib, g_albumMeasurements, g.settings.folders, g_rel.pendingFrom, *chosen);
+    g_rel.pendingFrom.clear();
+    if (s.tracks == 0 && s.folders == 0) {
+        ShowMessage(L"No tracks or library folders matched that folder.");
+        return;
+    }
+    if (s.folders) SaveSettings();
+    SaveLibraryFile(true);
+    StartScanner();
+    RebuildRows();
+    std::wstring msg = L"Relocated " + std::to_wstring(s.tracks) + (s.tracks == 1 ? L" track" : L" tracks");
+    if (s.folders)
+        msg += L" and " + std::to_wstring(s.folders) + (s.folders == 1 ? L" library folder" : L" library folders");
+    msg += L" to " + *chosen + L".";
+    ShowMessage(msg);
+    g_relocateOpen = false;
     g.redraw = true;
 }
 

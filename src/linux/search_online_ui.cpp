@@ -2,6 +2,7 @@
 // Runs debounced intent-aware search on a cancellable worker, renders album-cover Grid/List browse
 // with fullscreen expand, and frees every decoded cover texture whenever you leave or hide the tab.
 #include "search_online_ui.h"
+#include "shelf_ui.h"
 
 #include "cover.h"
 #include "discover_ui.h"
@@ -738,6 +739,7 @@ void OnlineBrowseUnloadVisuals() {
 
 void OpenOnlineBrowse(bool expand) {
     LeaveRadio();
+    LeaveShelf();
     s.browseTabOpen = true;
     if (expand) s.browseExpanded = true;
     if (s.browseOpen) {

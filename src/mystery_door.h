@@ -20,11 +20,18 @@ constexpr int kManW = 24;
 constexpr int kManH = 50;
 
 // Initializes the session's Fun value from `savedFun` (0 if unset). Keeps 66 when saved as 66;
-// otherwise rolls a fresh 1..100 value using `seed`.
+// otherwise rolls a fresh, unbiased 1..100 value using SplitMix32 over `seed` and `savedFun`.
 void LoadFun(int savedFun, uint32_t seed);
+void RerollFun(uint32_t seed);
 int FunValue();
 int FunToSave();
 void SetFunForTest(int fun);
+
+// Unbiased deterministic mixing derived from the current Fun value (1..100) and `salt`.
+// Used by features that vary quietly with the session's Fun value (such as Circle Pong's AI).
+uint32_t FunMix(uint32_t salt);
+float FunUnit(uint32_t salt);       // uniform in [0, 1)
+float FunDifficulty(uint32_t matchSalt);  // well-spread [0, 1] difficulty anchored to FunValue()
 
 // True while the Grey Door has manifested in the current hallway.
 bool DoorVisible();

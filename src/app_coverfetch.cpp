@@ -1335,15 +1335,15 @@ void EnsureOle() {
     (void)ole;
 }
 
-// Gives every album of `ids`, whole, the image. A cover belongs to the album, so one selected track
-// is enough; an album spread over disc folders gets it in each.
+// Gives every tagged album of `ids`, whole, the image; tracks without an album tag stay on their
+// own so loose singles in one folder don't overwrite each other's covers.
 void UseImageFor(const std::vector<TrackId>& ids, std::string image) {
     int w = 0, h = 0;
     if (online::InspectImage(image, w, h) == online::ImageType::None) {
         ShowMessage(L"Covers have to be complete JPEG or PNG images of at most 20 MB.");
         return;
     }
-    auto albums = coverfetch::AlbumsOf(AlbumTracksOf(ids));
+    auto albums = coverfetch::AlbumsOf(coverfetch::CoverTracksOf(ids));
     if (albums.empty()) {
         ShowMessage(L"Select an album or one of its tracks first.");
         return;
@@ -1448,7 +1448,7 @@ void PasteCover(const std::vector<TrackId>& ids) {
         std::wstring text(reinterpret_cast<const wchar_t*>(bytes.data()), bytes.size() / sizeof(wchar_t));
         text.resize(wcsnlen(text.c_str(), text.size()));
         if (text.starts_with(L"https://") || text.starts_with(L"http://")) {
-            ShowCoverSearch(AlbumTracksOf(ids));
+            ShowCoverSearch(coverfetch::CoverTracksOf(ids));
             if (pk.hwnd) PasteImage();
             return;
         }
@@ -1597,19 +1597,30 @@ void ShowCoverMenuForTrack(TrackId id, POINT pt) {
     AppendMenuW(m, MF_STRING, 1, L"&Find cover...");
     AppendMenuW(m, MF_STRING, 2, L"Choose &image file...");
     AppendMenuW(m, MF_STRING | (ClipboardMayHoldCover() ? MF_ENABLED : MF_GRAYED), 3, L"&Paste image from clipboard");
-    const auto albumTracks = AlbumTracksOf({id});
-    if (HasCustomCover(albumTracks)) {
+    const auto coverTracks = coverfetch::CoverTracksOf({id});
+    if (HasCustomCover(coverTracks)) {
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, 4, L"Restore origi&nal cover");
     }
+    if (ShelfTabOpen()) {
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING | (ShelfPlayerCoverDisc() ? MF_CHECKED : MF_UNCHECKED), 5,
+                    L"Spinning cover &disc");
+    }
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
     DestroyMenu(m);
+    if (cmd == 5) {
+        ShelfSetPlayerCoverDisc(!ShelfPlayerCoverDisc());
+        SyncCoverDiscTimer();
+        if (g.hwnd && !IsRectEmpty(&g.artRect)) InvalidateRect(g.hwnd, &g.artRect, FALSE);
+        return;
+    }
     if (!g_lib.Contains(id)) return;
     switch (cmd) {
         case 1: ShowCoverSearch({id}); break;
         case 2: ChooseCoverFile({id}); break;
         case 3: PasteCover({id}); break;
-        case 4: RestoreOriginalCovers(AlbumTracksOf({id})); break;
+        case 4: RestoreOriginalCovers(coverfetch::CoverTracksOf({id})); break;
     }
 }
 
@@ -1618,7 +1629,20 @@ bool CoverContextMenu(HWND target, POINT pt) {
     POINT client = pt;
     ScreenToClient(g.hwnd, &client);
     if (IsRectEmpty(&g.artRect) || !PtInRect(&g.artRect, client)) return false;
-    if (g.artFor == kNone || !g_lib.Contains(g.artFor)) return false;
+    if (g.artFor == kNone || !g_lib.Contains(g.artFor)) {
+        if (!ShelfTabOpen()) return false;
+        HMENU m = CreatePopupMenu();
+        AppendMenuW(m, MF_STRING | (ShelfPlayerCoverDisc() ? MF_CHECKED : MF_UNCHECKED), 1,
+                    L"Spinning cover &disc");
+        int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
+        DestroyMenu(m);
+        if (cmd == 1) {
+            ShelfSetPlayerCoverDisc(!ShelfPlayerCoverDisc());
+            SyncCoverDiscTimer();
+            if (g.hwnd && !IsRectEmpty(&g.artRect)) InvalidateRect(g.hwnd, &g.artRect, FALSE);
+        }
+        return true;
+    }
     ShowCoverMenuForTrack(g.artFor, pt);
     return true;
 }

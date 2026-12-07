@@ -5,6 +5,8 @@
 #include "cover_fade.h"
 #include "thumbs.h"
 
+#include <chrono>
+
 namespace app {
 
 namespace {
@@ -20,6 +22,7 @@ struct ArtFade {
     int side = 0;
 } s_fade;
 bool s_artLoaded = false;
+bool s_artWorkerActive = false;  // guarded by g.artMx
 
 bool AnimationsOn() {
     BOOL on = TRUE;
@@ -85,16 +88,23 @@ bool PaintArtFade(HDC dc, const RECT& r, const std::wstring& tile) {
     return true;
 }
 
-// Worker thread. Sets up its own COM apartment for WIC decoding, idles until a request is ready
-// and no earlier result is still pending, then posts an owned ArtResult for the UI to take.
+// Worker thread. Sets up its own COM apartment for WIC decoding, idles briefly for consecutive
+// track changes, then exits cleanly so steady playback doesn't keep an idle WIC thread around.
 void ArtWorker(HWND hwnd) {
     HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     for (;;) {
         ArtRequest request;
         {
             std::unique_lock<std::mutex> lock(g.artMx);
-            g.artCv.wait(lock, [] { return g.artQuit || (g.artReady && !g.artOutstanding); });
-            if (g.artQuit) break;
+            if (!g.artCv.wait_for(lock, std::chrono::seconds(4),
+                                  [] { return g.artQuit || (g.artReady && !g.artOutstanding); })) {
+                s_artWorkerActive = false;
+                break;
+            }
+            if (g.artQuit) {
+                s_artWorkerActive = false;
+                break;
+            }
             request = std::move(g.artRequest);
             g.artReady = false;
         }
@@ -137,7 +147,20 @@ void LoadArtFor(TrackId id, bool refresh) {
     } else if (g.artFor != id) {
         EndFade();
     }
-    if (id != kNone && !g.closing && !g.artWorker.joinable()) g.artWorker = std::thread(ArtWorker, g.hwnd);
+    if (id != kNone && !g.closing) {
+        bool needSpawn = false;
+        {
+            std::lock_guard<std::mutex> lock(g.artMx);
+            if (!s_artWorkerActive) {
+                s_artWorkerActive = true;
+                needSpawn = true;
+            }
+        }
+        if (needSpawn) {
+            if (g.artWorker.joinable()) g.artWorker.join();
+            g.artWorker = std::thread(ArtWorker, g.hwnd);
+        }
+    }
     g.artFor = id;
     s_artLoaded = false;
     g.art = g.disc = ArtImage{};
@@ -164,8 +187,14 @@ void OnArtResult(LPARAM lp) {
     { std::lock_guard<std::mutex> lock(g.artMx); g.artOutstanding = false; }
     g.artCv.notify_one();
     if (!result || result->generation != g.artGeneration || g.closing) return;
-    g.art = std::move(result->image);
-    g.disc = std::move(result->disc);
+    const bool hidden = LightweightHidesWindow() && !MiniPlayerWindow();
+    const bool hadImage = !result->image.Empty();
+    if (hidden) {
+        g.art = g.disc = ArtImage{};
+    } else {
+        g.art = std::move(result->image);
+        g.disc = std::move(result->disc);
+    }
     g.artJpeg = std::move(result->jpeg);
     s_artLoaded = true;
     if (s_fade.waiting) {
@@ -180,7 +209,18 @@ void OnArtResult(LPARAM lp) {
     PlatformArtChanged();
     MiniPlayerTick();
     PanelsTick();
-    if (g.art.Empty()) AutoCoverMaybe();
+    if (!hadImage) AutoCoverMaybe();
+}
+
+void ReleaseHiddenArt() {
+    EndFade();
+    g.art = ArtImage{};
+    g.disc = ArtImage{};
+}
+
+void EnsureVisibleArt() {
+    if (g.closing || RadioPlaying() || g.playing == kNone || !g.art.Empty()) return;
+    LoadArtFor(g.playing, true);
 }
 
 bool ArtLoaded() { return s_artLoaded; }

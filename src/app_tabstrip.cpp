@@ -283,7 +283,7 @@ LRESULT CALLBACK TabsSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
         IntersectClipRect(dc, content.left, content.top, content.right, content.bottom);
         SetBkMode(dc, TRANSPARENT);
         HGDIOBJ old = SelectObject(dc, g.font);
-        int sel = RadioActive() ? -1 : TabCtrl_GetCurSel(h);
+        int sel = (RadioActive() || OnlineBrowseActive() || ShelfActive()) ? -1 : TabCtrl_GetCurSel(h);
         for (int i = 0; i < TabCtrl_GetItemCount(h); ++i) {
             RECT r;
             if (!TabCtrl_GetItemRect(h, i, &r) || r.right <= rc.left || r.left >= rc.right) continue;

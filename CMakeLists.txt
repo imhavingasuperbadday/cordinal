@@ -9,7 +9,7 @@
 # D-Bus is spoken by its own client (src/linux/dbus.cpp), and sound goes to PipeWire or PulseAudio
 # through their native protocols (src/linux/pw_native.cpp, pulse_native.cpp), not a library.
 cmake_minimum_required(VERSION 3.20)
-project(cordinal VERSION 0.1.21 LANGUAGES C CXX)
+project(cordinal VERSION 0.1.22 LANGUAGES C CXX)
 
 if(WIN32)
     message(FATAL_ERROR "On Windows, build with build.bat")
@@ -79,15 +79,15 @@ set_source_files_properties(src/audio_avx.cpp PROPERTIES COMPILE_OPTIONS "-mavx2
 
 # The portable core, compiled against the Windows API subset in src/linux/compat.
 add_library(cordinal_core STATIC
-    src/album_editions.cpp src/album_editions_db.cpp src/album_editions_edit.cpp src/album_editions_title.cpp src/album_maker.cpp src/album_tagger.cpp src/library_lint.cpp src/archive.cpp src/autoplaylist.cpp src/column_layout.cpp src/cue.cpp src/decoder.cpp src/duplicates.cpp src/dsp.cpp src/upmix.cpp src/engine.cpp src/game_music.cpp src/inflate.cpp src/musicbrainz.cpp src/metadata_fetch.cpp src/coverfetch.cpp src/customcover.cpp src/cover_fade.cpp src/coverupload.cpp src/discart.cpp
+    src/album_editions.cpp src/album_editions_db.cpp src/album_editions_edit.cpp src/album_editions_title.cpp src/album_maker.cpp src/album_tagger.cpp src/library_lint.cpp src/shelf.cpp src/shelf_render.cpp src/archive.cpp src/autoplaylist.cpp src/column_layout.cpp src/cue.cpp src/decoder.cpp src/duplicates.cpp src/dsp.cpp src/upmix.cpp src/engine.cpp src/game_music.cpp src/inflate.cpp src/musicbrainz.cpp src/metadata_fetch.cpp src/coverfetch.cpp src/customcover.cpp src/cover_fade.cpp src/coverupload.cpp src/discart.cpp
     src/discord.cpp src/library.cpp src/librarydb.cpp src/listenbrainz.cpp src/lyrics.cpp src/migration.cpp src/migration_importers.cpp src/backup.cpp src/playlog.cpp src/points.cpp src/taste.cpp src/radio.cpp src/radio_browser.cpp src/radio_stream.cpp src/radio_hls.cpp src/rediscover.cpp src/scanner.cpp src/sfx.cpp src/sort.cpp src/steam.cpp src/syncfolder.cpp
     src/headsets.cpp src/helpers.cpp src/streamfile.cpp src/tag_parse.cpp src/chapters_user.cpp src/chapters_online.cpp src/tag_values.cpp src/status_line.cpp src/tags.cpp src/tags_fields.cpp src/tags_flacogg.cpp src/tags_id3.cpp src/tags_mp4.cpp src/tags_riff.cpp src/tagwriter.cpp src/tagwriter_flacogg.cpp src/tagwriter_matroska.cpp src/tagwriter_mp3mp4.cpp
-    src/tagwriter_cord.cpp src/tagundo.cpp src/playlist_files.cpp src/playlist.cpp src/search_query.cpp src/md5.cpp src/cord_encode.cpp src/cord_export.cpp
+    src/tagwriter_cord.cpp src/tagundo.cpp src/ebml.cpp src/playlist_files.cpp src/playlist.cpp src/search_query.cpp src/md5.cpp src/cord_encode.cpp src/cord_export.cpp
     src/trimwatch.cpp src/convert.cpp src/cdrip.cpp src/organize.cpp src/devicecopy.cpp src/collection.cpp src/linux/recycle.cpp src/linux/fontmatch.cpp
     src/linux/typeface.cpp src/linux/raster.cpp src/linux/shaper.cpp src/linux/textlayout.cpp
-    src/titleformat.cpp src/peaks.cpp src/tempo.cpp src/theme_palette.cpp src/atmosphere.cpp src/mystery_door.cpp src/replaygain.cpp src/eq_profile.cpp
+    src/titleformat.cpp src/peaks.cpp src/tempo.cpp src/theme_palette.cpp src/atmosphere.cpp src/mystery_door.cpp src/pong.cpp src/replaygain.cpp src/eq_profile.cpp
     src/tag_suggest.cpp src/keymap.cpp src/packs.cpp src/web_audio.cpp src/web_catalog.cpp src/web_http.cpp src/web_library.cpp src/web_server.cpp src/web_ui.cpp
-    src/web_aac.cpp src/web_acme.cpp src/web_dlna.cpp src/web_reach.cpp src/web_remote.cpp src/qr.cpp src/speakers.cpp src/linux/tls_bearssl.cpp src/linux/tls_der.cpp
+    src/web_aac.cpp src/web_acme.cpp src/web_dlna.cpp src/web_reach.cpp src/web_remote.cpp src/qr.cpp src/send_phone.cpp src/speakers.cpp src/linux/tls_bearssl.cpp src/linux/tls_der.cpp
     src/soundcloud.cpp src/ytaudio.cpp src/spotifylink.cpp src/webfetch.cpp src/mp4_remux.cpp
     src/playlist_import.cpp src/release_radar.cpp src/discovery.cpp src/online_search.cpp
     ${AUDIO} ${CHIPS} ${ENCODE} ${IPOD} src/linux/compat/compat.cpp src/linux/audio_linux.cpp src/linux/sfx_linux.cpp
@@ -98,6 +98,29 @@ target_compile_definitions(cordinal_core PUBLIC UNICODE _UNICODE NOMINMAX)
 option(CORDINAL_EXTRA_THEMES "Include the themes beyond Light and Dark" OFF)
 if(CORDINAL_EXTRA_THEMES)
     target_compile_definitions(cordinal_core PUBLIC CORDINAL_EXTRA_THEMES)
+endif()
+# cordinal lite reads the same tools/features.txt manifest as the Windows build (docs/lite-build.md).
+option(CORDINAL_LITE "Build cordinal lite (offline, core playback and codecs)" OFF)
+if(CORDINAL_LITE)
+    target_compile_definitions(cordinal_core PUBLIC CORDINAL_LITE)
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/tools/features.txt" _lite_feature_lines)
+    foreach(_line IN LISTS _lite_feature_lines)
+        string(STRIP "${_line}" _trimmed)
+        if(_trimmed STREQUAL "" OR _trimmed MATCHES "^#")
+            continue()
+        endif()
+        string(REPLACE "|" ";" _parts "${_trimmed}")
+        list(LENGTH _parts _nparts)
+        if(_nparts GREATER_EQUAL 3)
+            list(GET _parts 1 _def)
+            list(GET _parts 2 _in_lite)
+            string(STRIP "${_def}" _def)
+            string(STRIP "${_in_lite}" _in_lite)
+            if(_in_lite STREQUAL "no" AND NOT _def STREQUAL "")
+                target_compile_definitions(cordinal_core PUBLIC "${_def}")
+            endif()
+        endif()
+    endforeach()
 endif()
 target_compile_definitions(cordinal_core PUBLIC "__forceinline=inline __attribute__((always_inline))")
 target_compile_options(cordinal_core PRIVATE -Wall -Wno-unused-parameter -Wno-sign-compare -Wno-unknown-pragmas)
@@ -131,7 +154,7 @@ add_executable(cordinal
     src/linux/tagwrite.cpp src/linux/panels.cpp src/linux/panel_album.cpp src/linux/albumtag_ui.cpp src/linux/duplicates_ui.cpp src/linux/lint_ui.cpp src/linux/panel_eq.cpp src/linux/panel_organize.cpp
     src/linux/panel_comeback.cpp src/linux/panel_palette.cpp src/linux/panel_points.cpp src/linux/panel_prefs.cpp src/linux/panel_rules.cpp src/linux/panel_setup.cpp
     src/linux/panel_tags.cpp src/linux/panel_convert.cpp src/linux/panel_rip.cpp src/linux/convert_run.cpp src/linux/expand.cpp
-    src/linux/organize_run.cpp src/linux/copy_run.cpp src/linux/collection_run.cpp src/linux/ipod_run.cpp src/linux/libview.cpp src/linux/libview_canvas.cpp src/linux/scrobble.cpp src/linux/sync.cpp src/linux/sounds.cpp src/linux/points_ui.cpp src/linux/lyrics.cpp src/linux/mini.cpp src/linux/lightweight.cpp src/linux/memory.cpp src/linux/keys.cpp src/linux/panel_keys.cpp src/linux/packs_ui.cpp src/linux/helpers_ui.cpp src/linux/preferences_ui.cpp src/linux/games.cpp src/linux/editions_ui.cpp src/linux/coverfetch_ui.cpp src/linux/artistinfo_ui.cpp src/linux/webfetch_ui.cpp src/linux/panel_radar.cpp
+    src/linux/organize_run.cpp src/linux/copy_run.cpp src/linux/send_ui.cpp src/linux/collection_run.cpp src/linux/ipod_run.cpp src/linux/libview.cpp src/linux/libview_canvas.cpp src/linux/scrobble.cpp src/linux/sync.cpp src/linux/sounds.cpp src/linux/points_ui.cpp src/linux/lyrics.cpp src/linux/mini.cpp src/linux/lightweight.cpp src/linux/memory.cpp src/linux/keys.cpp src/linux/panel_keys.cpp src/linux/packs_ui.cpp src/linux/helpers_ui.cpp src/linux/preferences_ui.cpp src/linux/games.cpp src/linux/pong_ui.cpp src/linux/editions_ui.cpp src/linux/coverfetch_ui.cpp src/linux/artistinfo_ui.cpp src/linux/webfetch_ui.cpp src/linux/panel_radar.cpp
     src/linux/ui_model.cpp src/linux/ui_layout.cpp src/linux/ui_menus.cpp src/linux/ui_dialogs.cpp
     src/linux/discover_ui.cpp src/linux/chapters_online_ui.cpp src/linux/search_online_ui.cpp
     src/linux/ui_draw.cpp src/linux/icons.cpp src/linux/ui_input.cpp src/linux/ui_files.cpp src/linux/ui_checks.cpp src/linux/queue_ui.cpp
@@ -140,7 +163,7 @@ add_executable(cordinal
     src/linux/platform/video.cpp src/linux/platform/render.cpp src/linux/platform/image_write.cpp src/linux/platform/keys.cpp
     src/linux/platform/desktop.cpp src/linux/platform/ime.cpp src/linux/platform/overlay.cpp src/linux/platform/x11.cpp src/linux/platform/x11_wire.cpp src/linux/platform/xkb_keymap.cpp src/linux/platform/wayland_wire.cpp src/linux/platform/wayland.cpp
     src/linux/helper_feed.cpp src/tests/selftest_linux_helpers.cpp)
-target_sources(cordinal PRIVATE src/linux/migration.cpp src/linux/fountain.cpp src/linux/alternate_ui.cpp src/tests/selftest_linux_alternate.cpp)
+target_sources(cordinal PRIVATE src/linux/migration.cpp src/linux/fountain.cpp src/linux/alternate_ui.cpp src/linux/shelf_ui.cpp src/tests/selftest_linux_alternate.cpp)
 target_sources(cordinal PRIVATE src/linux/big_ui.cpp src/tests/selftest_linux_big.cpp src/tests/selftest_linux_queue.cpp
     src/tests/selftest_linux_lightweight.cpp src/tests/selftest_linux_memory.cpp)
 

@@ -24,21 +24,21 @@ struct Budget {
     double memory;
 };
 constexpr Budget kBudgets[] = {
-    // Start-up states, measured after empty album view stopped starting Direct2D/WARP/ThumbLoader
-    // and comdlg32/d2d1/dwrite/windowscodecs moved to /DELAYLOAD (December 1, 2026, docs/memory.md):
-    // 3.99, 4.51 and 7.51 MB, against 4.91, 4.62 and 7.52 MB before.
-    {L"empty", L"first start: no library, album view", 4.5},
-    {L"tracks", L"2,000-track library, track list", 5.0},
-    // The album view idle and playing: 7.51 and 9.75 MB on December 1, 2026, once audio_file.h
-    // unified its read window to 64 KiB on Windows (192 KiB less per open decoder).
-    {L"albums", L"2,000-track library, album view with covers", 8.3},
-    {L"playing", L"2,000-track library, album view, playing", 10.75},
-    // Lightweight mode (app_lightweight.cpp): 3.91 MB on December 1, 2026 (with 64 KiB decoder read).
-    {L"lightweight", L"2,000-track library, playing in Lightweight mode", 4.35},
+    // Start-up states, tightened December 7, 2026 after lazy-loading dbghelp.dll, trimming the
+    // engine ring to 1.0 s (384 KB), idle-exiting ThumbLoader/PeakService/ArtWorker threads,
+    // slowing idle headset polling, and releasing hidden art/waveform/disc surfaces (docs/memory.md):
+    // 3.87, 4.42 and 7.34 MB, against 4.01, 4.52 and 7.47 MB before.
+    {L"empty", L"first start: no library, album view", 4.35},
+    {L"tracks", L"2,000-track library, track list", 4.9},
+    // The album view idle and playing: 7.34 and 9.25 MB on December 7, 2026.
+    {L"albums", L"2,000-track library, album view with covers", 8.1},
+    {L"playing", L"2,000-track library, album view, playing", 10.25},
+    // Lightweight mode (app_lightweight.cpp): 3.71 MB on December 7, 2026 (hidden cover art released).
+    {L"lightweight", L"2,000-track library, playing in Lightweight mode", 4.15},
     // The mini player (app_mini.cpp) opened over the playing album view, and from Lightweight mode:
-    // 7.46 and 4.62 MB on December 1, 2026.
-    {L"mini", L"2,000-track library, playing in the mini player", 8.25},
-    {L"mini-lightweight", L"2,000-track library, playing in the mini player in Lightweight mode", 5.15},
+    // 7.05 and 4.14 MB on December 7, 2026.
+    {L"mini", L"2,000-track library, playing in the mini player", 7.85},
+    {L"mini-lightweight", L"2,000-track library, playing in the mini player in Lightweight mode", 4.75},
 };
 
 // A packed build expands the whole native image into private memory, so every byte of program
@@ -81,7 +81,15 @@ constexpr Budget kBudgets[] = {
 // Raised from 5.70 to 5.80 on December 1, 2026: intent-aware online discovery search (curated
 // playlist consensus, charts, artist top tracks) and the dedicated Online browse tab (album-cover
 // Grid/List, fullscreen expand, background cover decode with strict unload; docs/memory.md).
-constexpr double kProgramBudget = 5.80;
+// Raised from 5.80 to 5.90 on December 3, 2026: Send to phone (Quick Drop QR + Apple Shortcut/NFC
+// /drop server and native multi-NIC, certificate-pinned LocalSend v2.1 sender with SChannel TLS
+// client and streaming SHA-256; all state is lazily created and all code sits in cold cdpack chunks,
+// docs/memory.md).
+// Raised from 5.90 to 6.15 on December 7, 2026, with the maintainer's agreement: Shelf (3D Bookshelf,
+// Crate, optical Disc Tray, Tag Doctor superpowers, and lightweight 32-bit BGRA 3D software renderer;
+// all 3D surfaces and thumbnail caches are allocated only while Shelf is active and freed on leave,
+// keeping all runtime working-set scenarios within their existing budgets; docs/memory.md).
+constexpr double kProgramBudget = 6.15;
 
 // Where the budgets are heading: what the packed release player should show in Task Manager while
 // playing. docs/memory.md has the plan; the log reports the distance on every run.
@@ -186,6 +194,7 @@ bool Launch(Player& player, const std::wstring& exe, const std::wstring& profile
         FreeEnvironmentStringsW(block);
     }
     environment.append(L"CORDINAL_DATA=" + profile).push_back(L'\0');
+    environment.append(L"CORDINAL_NO_LAUNCHER=1").push_back(L'\0');
     environment.append(L"__COMPAT_LAYER=RunAsInvoker").push_back(L'\0');
     environment.push_back(L'\0');
     std::wstring line = QuoteArg(exe) + (args.empty() ? L"" : L" " + args);
@@ -218,7 +227,7 @@ struct Measured {
 // uses those features never maps them; each one mapped costs private pages and heap.
 constexpr const wchar_t* kOnDemandDlls[] = {L"winhttp.dll", L"ws2_32.dll", L"iphlpapi.dll", L"bcrypt.dll",
                                             L"hid.dll", L"setupapi.dll", L"xmllite.dll", L"comdlg32.dll",
-                                            L"d2d1.dll"};
+                                            L"d2d1.dll", L"dbghelp.dll"};
 
 std::vector<std::wstring> ModulesOf(DWORD pid) {
     std::vector<std::wstring> names;
@@ -431,17 +440,33 @@ int RunMemoryReport(const std::vector<std::wstring>& args) {
 }
 
 void TestMemoryBudget(const std::wstring& root, const std::wstring& scratch) {
+#ifdef CORDINAL_LITE
+    const std::wstring exe = DirectoryOf(ExePath()) + L"\\cordinal-lite.exe";
+#else
     const std::wstring exe = DirectoryOf(ExePath()) + L"\\cordinal.exe";
+#endif
     if (!Ready(GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES, L"the player is built beside the test companion"))
         return;
     const size_t image = NativeImageSize(exe);
-    // Only a native player measures what the code itself holds; a packed one adds its whole image.
-    // The packed pair (build.bat cdpack) runs every other suite on the packed layout; its budgets
-    // are the native player's, so a packed one is skipped, not measured against them. UPX builds
-    // (build.bat, stock-nrv) have no CDPX section but declare an image far larger than their file.
     if (!Ready(image > 0, L"the player beside the companion is a readable executable")) return;
-    if (PackedByCdpack(exe) || image >= 2 * ReadTestBytes(exe).size()) {
-        testlog::Skip(L"memory-budget: the player beside the companion is packed; its budgets are a native build's");
+    // Detached builds can release startup pages before the playing sample. Keep the native
+    // pre-trim budgets separate so a larger allocation still shows up there.
+    if (PackedByCdpack(exe)) {
+        const bool ran = RunScenarios(exe, root + L"\\media\\sine.flac", scratch + L"\\memory-budget",
+                                      [](const Budget& budget, const Measured& measured) {
+            fwprintf(g_log, L"memory-budget %ls (packed):\n%ls", budget.scenario, measured.report.c_str());
+            if (!Ready(measured.memory > 0, L"the packed player answered a memory report")) return;
+            if (wcscmp(budget.scenario, L"playing")) return;
+            const double program = Field(measured.report, L"  program ");
+            Check(measured.memory / kMiB <= kTarget && program > 0 && program <= 2.0,
+                  L"packed playback after startup: %.2f MB total, %.2f MB program (limits %.1f and 2.0 MB)",
+                  measured.memory / kMiB, program, kTarget);
+        });
+        Ready(ran, L"packed memory-budget profile and private desktop");
+        return;
+    }
+    if (image >= 2 * ReadTestBytes(exe).size()) {
+        testlog::Skip(L"memory-budget: UPX builds have no detached image");
         return;
     }
     const double imageMb = image / kMiB;

@@ -12,6 +12,54 @@ namespace app {
 
 namespace {
 bool preferencesPending = false;
+
+// Loaded/last-saved snapshot for diff-aware SavePreferences(): untouched preferences (and stubbed
+// ones such as Fun in Lite) are never written back to settings.ini.
+struct PrefBaseline {
+    std::wstring path;
+    bool valid = false;
+    bool preferenceSavingChosen = false;
+    ViewSize defaultSize = ViewSize::Normal;
+    bool defaultMiniPlayer = false;
+    ThemeMode defaultTheme = ThemeMode::Light;
+    int defaultCoverSize = 160;
+    int defaultBrowserHeight = 150;
+    int volumePercent = 80;
+    int lastAudibleVolume = 80;
+    int shuffle = 0;
+    Repeat repeat = Repeat::Off;
+    int fun = 0;
+    bool rememberOutputEq = false;
+    std::wstring eqOutputId;
+    EqSettings eq{};
+} s_prefBaseline;
+
+void CapturePrefBaseline() {
+    s_prefBaseline.path = g.iniPath;
+    s_prefBaseline.valid = true;
+    s_prefBaseline.preferenceSavingChosen = g.preferenceSavingChosen;
+    s_prefBaseline.defaultSize = g.defaultSize;
+    s_prefBaseline.defaultMiniPlayer = g.defaultMiniPlayer;
+    s_prefBaseline.defaultTheme = g.defaultTheme;
+    s_prefBaseline.defaultCoverSize = g.defaultCoverSize;
+    s_prefBaseline.defaultBrowserHeight = g.defaultBrowserHeight;
+    s_prefBaseline.volumePercent = g.volumePercent;
+    s_prefBaseline.lastAudibleVolume = g.lastAudibleVolume;
+    s_prefBaseline.shuffle = g.shuffle;
+    s_prefBaseline.repeat = g.repeat;
+    s_prefBaseline.fun = mystery::FunToSave();
+    s_prefBaseline.rememberOutputEq = g.rememberOutputEq;
+    s_prefBaseline.eqOutputId = g.eqOutputId;
+    s_prefBaseline.eq = g.eq;
+}
+
+void SyncEqBaseline() {
+    if (s_prefBaseline.valid && s_prefBaseline.path == g.iniPath) {
+        s_prefBaseline.eq = g.eq;
+        s_prefBaseline.rememberOutputEq = g.rememberOutputEq;
+        s_prefBaseline.eqOutputId = g.eqOutputId;
+    }
+}
 }
 
 // IniRead, IniInt, IniWrite and the rest of settings.ini's accessors are in app_ini.cpp.
@@ -173,6 +221,34 @@ void SaveEq() {
         g.globalEq = g.eq;
         WriteEqSettings(L"Equalizer", g.eq);
     }
+    SyncEqBaseline();
+}
+
+void LoadCustomEqPresets() {
+    g.customEqPresets.clear();
+    int count = std::clamp(IniInt(L"EqualizerPresets", L"Count", 0), 0, 64);
+    for (int i = 1; i <= count; ++i) {
+        std::wstring name = IniRead(L"EqualizerPresets", (L"Name" + std::to_wstring(i)).c_str(), L"");
+        if (name.empty()) continue;
+        EqSettings eq = ReadEqSettings((L"EqPreset-" + std::to_wstring(i)).c_str());
+        eq.enabled = true;
+        g.customEqPresets.push_back({std::move(name), eq});
+    }
+}
+
+void SaveCustomEqPresets() {
+    if (g.customEqPresets.size() > 64) g.customEqPresets.resize(64);
+    // Clear any stale sections left behind when presets were deleted.
+    for (const std::wstring& sec : IniSectionNames())
+        if (sec.size() > 9 && !sec.compare(0, 9, L"EqPreset-")) IniDelete(sec.c_str(), nullptr);
+    IniDelete(L"EqualizerPresets", nullptr);
+    if (g.customEqPresets.empty()) return;
+    IniWrite(L"EqualizerPresets", L"Count", std::to_wstring(g.customEqPresets.size()));
+    for (size_t i = 0; i < g.customEqPresets.size(); ++i) {
+        const std::wstring idx = std::to_wstring(i + 1);
+        IniWrite(L"EqualizerPresets", (L"Name" + idx).c_str(), g.customEqPresets[i].name);
+        WriteEqSettings((L"EqPreset-" + idx).c_str(), g.customEqPresets[i].eq);
+    }
 }
 
 bool SavedOutputProfiles() {
@@ -193,6 +269,7 @@ void SyncOutputEq(const std::wstring& id) {
         IniRead(section.c_str(), L"OutputId", L"") == id;
     g.eq = g.rememberOutputEq ? ReadEqSettings(section.c_str()) : g.globalEq;
     EqApply();
+    SyncEqBaseline();
 }
 
 void SaveOutputReplayGainHeadroom(float db) {
@@ -214,6 +291,7 @@ void RememberOutputEq(bool remember) {
     } else IniWrite(section.c_str(), L"Remember", L"0");
     g.rememberOutputEq = remember;
     if (!remember) { g.eq = g.globalEq; EqApply(); }
+    SyncEqBaseline();
 }
 
 // library.cdb when LoadState could neither read it nor move it aside (a sync client or scanner held it):
@@ -371,22 +449,41 @@ void SaveState() {
 }
 
 // Save preferences as they change, without rewriting the library or capturing a session.
+// Only keys whose value changed since LoadPreferences() (or the last save) are written.
 void SavePreferences() {
     preferencesPending = false;
     if (g.hwnd) KillTimer(g.hwnd, kPrefsTimer);
-    IniWrite(L"Suggestions", L"SavingModeChosen", g.preferenceSavingChosen ? L"1" : L"0");
-    IniWrite(L"Window", L"DefaultSize", std::to_wstring((int)g.defaultSize));
-    IniWrite(L"Window", L"DefaultMiniPlayer", g.defaultMiniPlayer ? L"1" : L"0");
-    WriteSavedTheme(g.defaultTheme);  // a pack theme by name, beside its built-in fallback
-    IniWrite(L"Library", L"CoverSize", std::to_wstring(g.defaultCoverSize));
-    IniWrite(L"Library", L"BrowserHeight", std::to_wstring(g.defaultBrowserHeight));
-    IniWrite(L"Player", L"Volume", std::to_wstring(g.volumePercent));
-    IniWrite(L"Player", L"LastAudibleVolume", std::to_wstring(g.lastAudibleVolume));
-    IniWrite(L"Player", L"Shuffle", std::to_wstring(g.shuffle));
-    IniWrite(L"Player", L"Repeat", std::to_wstring((int)g.repeat));
-    IniWrite(L"Player", L"Fun", std::to_wstring(mystery::FunToSave()));
+    const bool force = !s_prefBaseline.valid || s_prefBaseline.path != g.iniPath;
+    if (force) {
+        s_prefBaseline.path = g.iniPath;
+        s_prefBaseline.valid = true;
+    }
+    auto boolStr = [](bool b) -> std::wstring { return b ? L"1" : L"0"; };
+    auto intStr = [](int v) -> std::wstring { return std::to_wstring(v); };
+    auto enumStr = [](auto v) -> std::wstring { return std::to_wstring((int)v); };
+    IniWriteIfChanged(L"Suggestions", L"SavingModeChosen", g.preferenceSavingChosen,
+                      s_prefBaseline.preferenceSavingChosen, force, boolStr);
+    IniWriteIfChanged(L"Window", L"DefaultSize", g.defaultSize, s_prefBaseline.defaultSize, force, enumStr);
+    IniWriteIfChanged(L"Window", L"DefaultMiniPlayer", g.defaultMiniPlayer, s_prefBaseline.defaultMiniPlayer, force,
+                      boolStr);
+    if (force || g.defaultTheme != s_prefBaseline.defaultTheme) {
+        s_prefBaseline.defaultTheme = g.defaultTheme;
+        WriteSavedTheme(g.defaultTheme);  // a pack theme by name, beside its built-in fallback
+    }
+    IniWriteIfChanged(L"Library", L"CoverSize", g.defaultCoverSize, s_prefBaseline.defaultCoverSize, force, intStr);
+    IniWriteIfChanged(L"Library", L"BrowserHeight", g.defaultBrowserHeight, s_prefBaseline.defaultBrowserHeight, force,
+                      intStr);
+    IniWriteIfChanged(L"Player", L"Volume", g.volumePercent, s_prefBaseline.volumePercent, force, intStr);
+    IniWriteIfChanged(L"Player", L"LastAudibleVolume", g.lastAudibleVolume, s_prefBaseline.lastAudibleVolume, force,
+                      intStr);
+    IniWriteIfChanged(L"Player", L"Shuffle", g.shuffle, s_prefBaseline.shuffle, force, intStr);
+    IniWriteIfChanged(L"Player", L"Repeat", g.repeat, s_prefBaseline.repeat, force, enumStr);
+    const int fun = mystery::FunToSave();
+    IniWriteIfChanged(L"Player", L"Fun", fun, s_prefBaseline.fun, force, intStr);
     SaveTweaks();  // everything listed in the Tweaks registry (app_tweaks.cpp)
-    SaveEq();
+    if (force || g.eq != s_prefBaseline.eq || g.rememberOutputEq != s_prefBaseline.rememberOutputEq ||
+        g.eqOutputId != s_prefBaseline.eqOutputId)
+        SaveEq();
     SaveMainLayout();
 }
 
@@ -534,7 +631,13 @@ void LoadPreferences() {
     g.volumePercent = std::clamp(IniInt(L"Player", L"Volume", 80), 0, 100);
     g.lastAudibleVolume = g.volumePercent > 0 ? g.volumePercent :
         std::clamp(IniInt(L"Player", L"LastAudibleVolume", 80), 1, 100);
-    mystery::LoadFun(IniInt(L"Player", L"Fun", 0), (uint32_t)GetTickCount64() ^ (uint32_t)GetCurrentProcessId());
+    {
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        const uint32_t funSeed = (uint32_t)GetTickCount64() ^ (uint32_t)qpc.LowPart ^
+                                 ((uint32_t)qpc.HighPart * 0x9E3779B1u) ^ (uint32_t)GetCurrentProcessId() ^ g.rng();
+        mystery::LoadFun(IniInt(L"Player", L"Fun", 0), funSeed);
+    }
     // Skip-aware shuffle, radio, output, ReplayGain, effects, conversion and the view toggles.
     LoadTweaks();
     g.asioDriver = IniRead(L"Player", L"AsioDriver", L"");
@@ -550,8 +653,11 @@ void LoadPreferences() {
     };
     g.speed = savedRate(L"Speed", kSpeeds);
     g.tempo = savedRate(L"Tempo", kTempos);
+    g.tuningHz = std::clamp((double)IniFloat(L"Player", L"TuningHz", (float)kTuningDefault), kTuningMin, kTuningMax);
+    if (std::fabs(g.tuningHz - kTuningDefault) < 0.01) g.tuningHz = kTuningDefault;
     g.engine.SetSpeed(g.speed);
     g.engine.SetTempo(g.tempo);
+    g.engine.SetPitch(g.tuningHz / kTuningDefault);
     // The LibView cover size and the column browser's height: the live copies start from the
     // approved startup defaults in the profile. A change stays in the session until the startup
     // review keeps it, exactly as a layout change does.
@@ -563,6 +669,7 @@ void LoadPreferences() {
     // Settings from before the single model kept a Mode (0 = off); any other mode means on.
     g.rgOn = IniInt(L"ReplayGain", L"Enabled", IniInt(L"ReplayGain", L"Mode", 1) != 0) != 0;
     g.globalEq = g.eq = ReadEqSettings(L"Equalizer");
+    LoadCustomEqPresets();
     g.rgHeadphoneHeadroom = 0;
     g.eqOutputId.clear();
     g.rememberOutputEq = false;
@@ -581,6 +688,8 @@ void LoadPreferences() {
         }
     }
     LoadMainLayout();
+    SnapshotTweakBaseline();  // capture kTweakLegacyLoad rows (e.g. g.rgOn) after LoadPreferences finishes
+    CapturePrefBaseline();
 }
 
 // Applies the saved window placement only if it is plausibly usable: both dimensions

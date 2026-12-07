@@ -515,6 +515,13 @@ std::wstring PartKey(const MainLayout& layout) {
 // off by default (October 19 to November 19, 2026) show them once.
 constexpr int kLayoutRevision = 2;
 
+static struct {
+    std::wstring path;
+    bool valid = false;
+    MainLayout layout{};
+    std::string quickBarItems;
+} s_layoutBaseline;
+
 void LoadMainLayout() {
     MainLayout& l = g.layout;
     l = MainLayout{};  // missing/new parts retain their defaults when reloading a profile
@@ -531,6 +538,7 @@ void LoadMainLayout() {
     if (revision < 2) l.statusDetails = true;
     g.defaultLayout = l;
     g.quickBarItems = ToUtf8(IniRead(L"Layout", L"QuickBarItems", L""));
+    s_layoutBaseline = {g.iniPath, true, g.defaultLayout, g.quickBarItems};
     LoadWaveLook();
 }
 
@@ -550,16 +558,34 @@ std::wstring LayoutIniText(const MainLayout& l) {
 
 void SaveMainLayout() {
     const MainLayout& l = g.defaultLayout;
-    IniWrite(L"Layout", L"Player", std::to_wstring((int)l.player));
-    IniWrite(L"Layout", L"Wave", std::to_wstring(l.waveSize));
-    IniWrite(L"Layout", L"WaveRow", l.waveOwnRow ? L"1" : L"0");
-    IniWrite(L"Layout", L"PanelsLeft", l.panelsLeft ? L"1" : L"0");
-    IniWrite(L"Layout", L"SideWidth", std::to_wstring(l.sideWidth));
-    IniWrite(L"Layout", L"Pad", std::to_wstring(l.pad));
-    IniWrite(L"Layout", L"Parts", PartKey(l));
-    IniWrite(L"Layout", L"Revision", std::to_wstring(kLayoutRevision));
-    if (g.quickBarItems.empty()) IniDelete(L"Layout", L"QuickBarItems");
-    else IniWrite(L"Layout", L"QuickBarItems", FromUtf8(g.quickBarItems));
+    const bool force = !s_layoutBaseline.valid || s_layoutBaseline.path != g.iniPath;
+    if (!force && l == s_layoutBaseline.layout && g.quickBarItems == s_layoutBaseline.quickBarItems) return;
+    if (force) {
+        s_layoutBaseline.path = g.iniPath;
+        s_layoutBaseline.valid = true;
+    }
+    auto boolStr = [](bool b) -> std::wstring { return b ? L"1" : L"0"; };
+    auto intStr = [](auto v) -> std::wstring { return std::to_wstring((int)v); };
+    MainLayout& b = s_layoutBaseline.layout;
+    bool anyLayout = force;
+    if (force || l.player != b.player) { IniWriteIfChanged(L"Layout", L"Player", l.player, b.player, force, intStr); anyLayout = true; }
+    if (force || l.waveSize != b.waveSize) { IniWriteIfChanged(L"Layout", L"Wave", l.waveSize, b.waveSize, force, intStr); anyLayout = true; }
+    if (force || l.waveOwnRow != b.waveOwnRow) { IniWriteIfChanged(L"Layout", L"WaveRow", l.waveOwnRow, b.waveOwnRow, force, boolStr); anyLayout = true; }
+    if (force || l.panelsLeft != b.panelsLeft) { IniWriteIfChanged(L"Layout", L"PanelsLeft", l.panelsLeft, b.panelsLeft, force, boolStr); anyLayout = true; }
+    if (force || l.sideWidth != b.sideWidth) { IniWriteIfChanged(L"Layout", L"SideWidth", l.sideWidth, b.sideWidth, force, intStr); anyLayout = true; }
+    if (force || l.pad != b.pad) { IniWriteIfChanged(L"Layout", L"Pad", l.pad, b.pad, force, intStr); anyLayout = true; }
+    const std::wstring parts = PartKey(l);
+    if (force || parts != PartKey(b)) {
+        IniWrite(L"Layout", L"Parts", parts);
+        anyLayout = true;
+    }
+    if (anyLayout) IniWrite(L"Layout", L"Revision", std::to_wstring(kLayoutRevision));
+    b = l;
+    if (force || g.quickBarItems != s_layoutBaseline.quickBarItems) {
+        s_layoutBaseline.quickBarItems = g.quickBarItems;
+        if (g.quickBarItems.empty()) IniDelete(L"Layout", L"QuickBarItems");
+        else IniWrite(L"Layout", L"QuickBarItems", FromUtf8(g.quickBarItems));
+    }
 }
 
 // A layout setting changed: the menu bar, the seek bar's orientation and every place follow.
@@ -575,7 +601,7 @@ void ApplyMainLayout() {
 
 // The normal window, inside `r` (the client area above the status bar).
 void LayoutNormal(HDWP& dwp, RECT r) {
-    if (OnlineBrowseExpanded()) {
+    if (OnlineBrowseExpanded() || ShelfActive()) {
         for (int i = 0; i < 6; ++i) Show(g.buttons[i], false);
         for (HWND h : {g.seek, g.elapsed, g.time, g.speaker, g.volume, g.npTitle, g.npSub, g.pointsChip}) Show(h, false);
         g.artRect = g.playerRect = g.gripRect = {};
@@ -751,7 +777,7 @@ void ShowAccentPopup(POINT pt) {
         const AccentPreset& p = kAccentPresets[cmd - 100];
         CustomThemeColors(g.dark).accent = g.dark ? p.darkAccent : p.lightAccent;
         if (g.themeMode != ThemeMode::Light && g.themeMode != ThemeMode::Dark && g.themeMode != ThemeMode::System)
-            g.themeMode = g.dark ? ThemeMode::Dark : ThemeMode::Light;
+            g.defaultTheme = g.themeMode = g.dark ? ThemeMode::Dark : ThemeMode::Light;
         ApplyTheme();
         SavePreferences();
     } else if (cmd == 200) {
@@ -761,7 +787,7 @@ void ShowAccentPopup(POINT pt) {
             CustomThemeColors(g.dark).accent =
                 ((Rgb)GetRValue(cc.rgbResult) << 16) | ((Rgb)GetGValue(cc.rgbResult) << 8) | (Rgb)GetBValue(cc.rgbResult);
             if (g.themeMode != ThemeMode::Light && g.themeMode != ThemeMode::Dark && g.themeMode != ThemeMode::System)
-                g.themeMode = g.dark ? ThemeMode::Dark : ThemeMode::Light;
+                g.defaultTheme = g.themeMode = g.dark ? ThemeMode::Dark : ThemeMode::Light;
             ApplyTheme();
             SavePreferences();
         }
@@ -789,7 +815,7 @@ void RunBarItem(const BarItem& item) {
             OnCommand(IDM_LAYOUT_DOCK_BASE + (item.id - kBarDock0), 0, nullptr);
             break;
         case kBarWave0: case kBarWave1: case kBarWave2:
-            if (!g.layout.wave) g.layout.wave = true;
+            g.defaultLayout.wave = g.layout.wave = true;
             if (!Side() && g.bandWaveSize != 0) {
                 g.bandWaveSize = 0;
                 IniWrite(L"Window", L"BandWaveSize", L"0");
@@ -1555,7 +1581,7 @@ bool LayoutMouse(UINT msg, LPARAM lp) {
                 ClientToScreen(g.hwnd, &at);
                 ShowLayoutMenu(at);
             } else if (target != g.layout.player && target < Dock::Count) {
-                g.layout.player = target;
+                g.defaultLayout.player = g.layout.player = target;
                 ApplyMainLayout();
             }
             return true;
@@ -1773,12 +1799,13 @@ void UpdateLayoutMenu(HMENU m) {
 bool LayoutCommand(int id) {
     if (id == IDM_LAYOUT_WAVE_SIZE) { ShowPreferences("view.band_wave_size"); return true; }
     MainLayout& l = g.layout;
+    MainLayout& savedLayout = g.defaultLayout;
     if (id >= IDM_LAYOUT_DOCK_BASE && id < IDM_LAYOUT_DOCK_BASE + (int)Dock::Count) {
-        l.player = (Dock)(id - IDM_LAYOUT_DOCK_BASE);
+        savedLayout.player = l.player = (Dock)(id - IDM_LAYOUT_DOCK_BASE);
     } else if (id >= IDM_LAYOUT_WAVE_BASE && id <= IDM_LAYOUT_WAVE_BASE + 2) {
-        l.waveSize = (uint8_t)(id - IDM_LAYOUT_WAVE_BASE);
+        savedLayout.waveSize = l.waveSize = (uint8_t)(id - IDM_LAYOUT_WAVE_BASE);
     } else if (id == IDM_LAYOUT_WAVE_ROW) {
-        l.waveOwnRow = !l.waveOwnRow;
+        savedLayout.waveOwnRow = l.waveOwnRow = !l.waveOwnRow;
     } else if (id == IDM_LAYOUT_SIDE_VERTICAL) {
         g.sideVerticalWave = !g.sideVerticalWave;
         IniWrite(L"Window", L"SideVerticalWave", g.sideVerticalWave ? L"1" : L"0");
@@ -1787,20 +1814,20 @@ bool LayoutCommand(int id) {
         WaveformTick();
         return true;
     } else if (id == IDM_LAYOUT_PANELS_LEFT) {
-        l.panelsLeft = !l.panelsLeft;
+        savedLayout.panelsLeft = l.panelsLeft = !l.panelsLeft;
     } else if (id >= IDM_LAYOUT_PART_BASE && id < IDM_LAYOUT_PART_BASE + kPartCount) {
         bool& on = l.*kLayoutParts[id - IDM_LAYOUT_PART_BASE].on;
-        on = !on;
+        savedLayout.*kLayoutParts[id - IDM_LAYOUT_PART_BASE].on = on = !on;
         if (&on == &l.menuBar && !on) ShowMessage(L"Menu bar hidden. Press Alt, or right-click the player, for the menus.");
     } else if (id >= IDM_LAYOUT_PRESET_BASE && id < IDM_LAYOUT_PRESET_BASE + kPresetCount) {
-        l = PresetLayouts()[id - IDM_LAYOUT_PRESET_BASE];
+        savedLayout = l = PresetLayouts()[id - IDM_LAYOUT_PRESET_BASE];
     } else if (id >= IDM_LAYOUT_PRESET_BASE + kPresetCount && id < IDM_LAYOUT_PRESET_BASE + kMaxPresets) {
         auto packs = PackPresetsInMenu();
         size_t i = id - IDM_LAYOUT_PRESET_BASE - kPresetCount;
         if (i >= packs.size()) return true;
-        l = LayoutOfPack(packs[i]->values);
+        savedLayout = l = LayoutOfPack(packs[i]->values);
     } else if (id == IDM_LAYOUT_BLANK) {
-        l = BlankCanvas();
+        savedLayout = l = BlankCanvas();
         ShowMessage(L"A blank canvas. Add the parts you want from Layout > Show.");
     } else if (id == IDM_LAYOUT_SAVE) {
         int slot = -1;
@@ -1822,7 +1849,7 @@ bool LayoutCommand(int id) {
         bool qb = g.quickBar, hasQ = false;
         std::string qi = g.quickBarItems;
         if (!SavedLayout(id - IDM_LAYOUT_SAVED_BASE, saved, &qb, &qi, &hasQ)) return true;
-        l = saved;
+        savedLayout = l = saved;
         if (hasQ) {
             g.quickBar = qb;
             g.quickBarItems = qi;

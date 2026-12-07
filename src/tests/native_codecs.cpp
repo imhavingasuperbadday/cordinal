@@ -257,6 +257,7 @@ void TestMp4TimeScales(const std::wstring& root, const std::wstring& scratch) {
         }
         testlog::Check(matches, L"fragmented MP4 (moof/trun runs, empty sample tables) decodes exactly like its plain copy");
 
+#ifndef CORDINAL_NO_CONVERT
         // The save queue's rewrite turns that fragmented file into one standard M4A with a
         // full sample table; the same bytes must decode exactly like the plain original.
         const std::wstring remuxPath = scratch + L"\\mp4-fragments-remux.m4a";
@@ -275,6 +276,7 @@ void TestMp4TimeScales(const std::wstring& root, const std::wstring& scratch) {
         } else {
             testlog::Check(false, L"the rewrite refused its own fixture: %ls", remuxError.c_str());
         }
+#endif
     }
 }
 

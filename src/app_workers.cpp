@@ -161,31 +161,17 @@ ReplayGainOptions Options() {
     return {g.rgOn, g.rgPreamp, g.rgPreampNoInfo, g.rgKeep, g.rgHeadphoneHeadroom,
             g.rgMode, g.shuffle == kShuffleTracks};
 }
-
-// Whether the EQ settings or the output rate changed since the gains were last worked out.
-EqSettings g_rgEqSettings;
-unsigned g_rgEqRate = 0;
-bool UpdateEqBudget() {
-    const unsigned rate = g.engine.Rate();
-    if (rate == g_rgEqRate && g.eq == g_rgEqSettings) return false;
-    g_rgEqRate = rate;
-    g_rgEqSettings = g.eq;
-    return true;
-}
-double EqPeak() {
-    UpdateEqBudget();
-    return replaygain::EqPeakDb(g.eq, g.engine.Rate());
-}
 }  // namespace
 
-void ReplayGainEqTick() {
-    if (UpdateEqBudget() && g.rgOn) RefreshGains();
-}
+// Software EQ runs before the output peak limiter and has its own preamp / Auto preamp control, so
+// ReplayGain only reserves explicit hardware headset headroom (o.headroom), never software EQ boosts.
+// Otherwise pushing any EQ slider up turns the whole track down by the same amount.
+void ReplayGainEqTick() {}
 
-float RgGainFor(TrackId id) { return replaygain::Gain(g_lib[id], Options(), g.rgOn ? EqPeak() : 0); }
+float RgGainFor(TrackId id) { return replaygain::Gain(g_lib[id], Options(), 0); }
 
 float RgGainForEstimate(TrackId id, double lufs) {
-    return replaygain::GainForEstimate(g_lib[id], lufs, Options(), g.rgOn ? EqPeak() : 0);
+    return replaygain::GainForEstimate(g_lib[id], lufs, Options(), 0);
 }
 
 void ForgetAlbumDynamics(bool keepMeasurements) {

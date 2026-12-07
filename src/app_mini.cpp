@@ -23,6 +23,7 @@ struct Mini {
     int hot = -1;
     bool seeking = false;
     double seekFrac = 0;
+    double seekDownFrac = -1;
     // The 32-bit premultiplied picture UpdateLayeredWindow shows, and a strip as wide, as tall as
     // the largest label, the glyphs are drawn into first. Lightweight mode lets go of both between
     // frames: the window keeps its own copy of the picture, and it is redrawn once a second.
@@ -363,6 +364,8 @@ LRESULT CALLBACK MiniProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 double dur = CurrentDuration();
                 m.seeking = true;
                 m.seekFrac = RingFracAt(pt, std::clamp(g.engine.Position() / dur, 0.0, 1.0));
+                m.seekDownFrac = m.seekFrac;
+                g.engine.Seek(m.seekFrac * dur);
                 SetCapture(h);
                 Render();
             }
@@ -373,7 +376,9 @@ LRESULT CALLBACK MiniProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (m.seeking) {
                 m.seeking = false;
                 ReleaseCapture();
-                g.engine.Seek(m.seekFrac * CurrentDuration());
+                if (std::fabs(m.seekFrac - m.seekDownFrac) > 1e-4)
+                    g.engine.Seek(m.seekFrac * CurrentDuration());
+                m.seekDownFrac = -1;
                 Render();
                 return 0;
             }
@@ -474,6 +479,7 @@ void ToggleMiniPlayer() {
     if (!m.hwnd) return;
     ShowWindow(g.hwnd, SW_HIDE);
     UpdateViewMemory();
+    EnsureVisibleArt();
     MiniPlayerTick();  // a layered window shows nothing until it's given its picture
     ShowWindow(m.hwnd, SW_SHOW);
     SetForegroundWindow(m.hwnd);
@@ -500,6 +506,7 @@ void CloseMiniPlayer(bool showMain) {
     DetachStartupDefaultsFromMiniPlayer();
     DestroyWindow(m.hwnd);
     UpdateViewMemory();
+    if (!showMain && LightweightHidesWindow()) ReleaseHiddenArt();
     LightweightMiniChanged();
     if (!showMain) return;
     ShowWindow(g.hwnd, IsIconic(g.hwnd) ? SW_RESTORE : SW_SHOW);

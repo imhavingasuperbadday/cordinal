@@ -25,12 +25,18 @@ int RunWebFetchLive(const std::vector<std::wstring>& args);
 // --pipeline-benchmark deliberately shares RunDecodeBenchmark, which switches on args[0] itself.
 std::optional<int> RunTestMode(const std::vector<std::wstring>& args) {
     if (!args.empty() && args[0] == L"--list-tests") return ListSelfTests();
+#ifndef CORDINAL_NO_PACKS
     if (!args.empty() && args[0] == L"--fake-helper") return RunFakeHelper(args);  // the helpers suite's program
+#endif
+#ifndef CORDINAL_NO_WEB
     if (!args.empty() && args[0] == L"--web-preview") return RunWebPreview(args);
     if (!args.empty() && args[0] == L"--away-probe") return RunAwayProbe();
+#endif
     if (!args.empty() && args[0] == L"--memory-profile") return RunMemoryProfile(args);  // the memory-budget library
     if (!args.empty() && args[0] == L"--memory-report") return RunMemoryReport(args);
+#ifndef CORDINAL_NO_ONLINE
     if (!args.empty() && args[0] == L"--webfetch-live") return RunWebFetchLive(args);
+#endif
     if (!args.empty() && args[0] == L"--runtime-benchmark") return RunRuntimeBenchmark(args);
     if (!args.empty() && args[0] == L"--performance-benchmark") return RunPerformanceBenchmark(args);
     if (!args.empty() && args[0] == L"--selftest") return RunSelfTest(args);

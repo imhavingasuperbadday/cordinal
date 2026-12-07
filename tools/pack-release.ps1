@@ -1,6 +1,6 @@
 # Pack the linked binaries without changing their machine code, resources or command surface.
 param([string]$BuildDir, [switch]$Experimental, [switch]$ExperimentalAddresses,
-      [switch]$Cdpack, [switch]$StockNrv)
+      [switch]$Cdpack, [switch]$StockNrv, [switch]$Lite)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'packing-mode.ps1')
 $mode = Resolve-PackingMode -Experimental:$Experimental `
@@ -8,7 +8,7 @@ $mode = Resolve-PackingMode -Experimental:$Experimental `
 $Experimental = $mode -eq 'experimental'
 $ExperimentalAddresses = $mode -eq 'experimental-addresses'
 if ($Cdpack) {
-    & (Join-Path $PSScriptRoot 'pack-cdpack.ps1') -BuildDir $BuildDir
+    & (Join-Path $PSScriptRoot 'pack-cdpack.ps1') -BuildDir $BuildDir -Lite:$Lite
     return
 }
 $useResearch = $Experimental -or $ExperimentalAddresses

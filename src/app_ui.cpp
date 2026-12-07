@@ -2,6 +2,7 @@
 // menu bar, the player bars and the control subclasses live in app_ui_menu.cpp,
 // app_ui_trackbar.cpp and app_ui_controls.cpp.
 #include "app.h"
+#include "app_pong.h"
 #include "app_ui_internal.h"
 
 namespace app {
@@ -131,6 +132,7 @@ void ApplyFonts() {
     for (HWND b : g.buttons) SendMessageW(b, WM_SETFONT, (WPARAM)g.fontSymbol, TRUE);
     RadioFonts();
     OnlineBrowseFonts();
+    ShelfFonts();
 }
 
 void FillSolid(HDC dc, const RECT& r, COLORREF c) {
@@ -311,6 +313,7 @@ void ApplyTheme() {
     LibViewTheme();
     LyricsTheme();
     FoobarTheme();
+    CirclePongTheme();
     MiniPlayerTick();
     ApplyControlTheme(g.list, g.dark);
     ApplyControlTheme(g.header, g.dark);
@@ -328,6 +331,7 @@ void ApplyTheme() {
     }
     SendMessageW(g.status, SB_SETBKCOLOR, 0, (LPARAM)SurfaceColor());
     ApolloTheme();
+    ShelfThemeChanged();
     // Player arrangements can change even when both themes use the system font; an album's colour
     // changes neither the arrangement nor the frame.
     if (fontsChanged || (!g.startupTheme && !s_albumOnly)) Layout();
@@ -456,10 +460,11 @@ bool TranslateMainKey(MSG* msg) {
         wchar_t cls[32]{};
         GetClassNameW(msg->hwnd, cls, (int)std::size(cls));
         bool editing = _wcsicmp(cls, WC_EDITW) == 0 || _wcsnicmp(cls, L"RichEdit", 8) == 0;
-        if (RadioActive() && msg->hwnd == RadioView() && !ctrl && !alt && !shift &&
-            (msg->wParam == VK_LEFT || msg->wParam == VK_RIGHT)) return false;
+        if (((RadioActive() && msg->hwnd == RadioView()) || (ShelfActive() && msg->hwnd == ShelfView())) &&
+            !ctrl && !alt && !shift && (msg->wParam == VK_LEFT || msg->wParam == VK_RIGHT)) return false;
         if (!ctrl && !alt && !shift && msg->wParam == VK_SPACE &&
-            (msg->hwnd == RadioTab() || (RadioActive() && IsChild(RadioView(), msg->hwnd) && !editing))) return false;
+            (msg->hwnd == RadioTab() || (RadioActive() && IsChild(RadioView(), msg->hwnd) && !editing) ||
+             (ShelfActive() && (msg->hwnd == ShelfView() || IsChild(ShelfView(), msg->hwnd)) && !editing))) return false;
         // Editing a query or playlist name must keep the normal edit-control shortcuts.
         if (editing &&
             ((ctrl && (msg->wParam == 'Z' || msg->wParam == VK_LEFT || msg->wParam == VK_RIGHT ||
@@ -552,6 +557,8 @@ PaintSurface paintSurface;
 void TrimMemory() {
     ReleaseGroupArt();
     OnlineSearchTrimMemory();
+    ReleaseWaveformMemory();
+    ReleasePlaybackMemory();
     paintSurface.Reset();  // sized for the largest panel that last painted; a paint makes a new one
     CompactLibrary();
 }

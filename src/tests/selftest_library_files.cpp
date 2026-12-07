@@ -9,6 +9,7 @@
 #include "replaygain.h"
 
 // Organize: planned paths, sanitizing, collisions, covers moving along, cleanup, and undo.
+#ifndef CORDINAL_NO_LIBEXTRAS
 void TestOrganize(const std::wstring& media, const std::wstring& scratch) {
     testlog::Batch batch;
     batch.Next(L"ORGANIZE plans safe paths and refuses without an undo log");
@@ -117,6 +118,7 @@ void TestOrganize(const std::wstring& media, const std::wstring& scratch) {
 
 // Folder scanner: the first listing, then watched changes (a new file, a deleted file and a
 // new subfolder) arriving as debounced re-lists of just the changed folders.
+#endif
 void TestScanner(const std::wstring& media, const std::wstring& scratch) {
     testlog::Batch batch;
     batch.Next(L"SCANNER initial listing and watched changes arrive without duplicates");
@@ -406,6 +408,7 @@ void TestTagUndo(const std::wstring& media, const std::wstring& scratch) {
 // Find duplicates (duplicates.h): identical audio by a FLAC's stored MD5 and, for every other format,
 // by the hash measuring computes; the same song in other encodes; the copy suggested to keep; and a
 // clean-up that carries plays, ratings, play log entries and playlist places over and back again.
+#ifndef CORDINAL_NO_LIBEXTRAS
 void TestAudioHash(const std::wstring& media, const std::wstring& scratch) {
     testlog::Batch batch(L"DUPLICATES FLAC copies with different tags share the stored MD5");
     const std::wstring a = scratch + L"\\hash_a.flac", b = scratch + L"\\hash_b.flac", w = scratch + L"\\hash_c.wav",
@@ -549,6 +552,7 @@ void TestAudioHash(const std::wstring& media, const std::wstring& scratch) {
 // behave exactly as with one result per folder. Synthetic chunks drive OnScanResult directly:
 // moves found across chunks, files still listed later, missing tracks, the Inbox, and the
 // first-scan fast path that does not defer new files.
+#endif
 void TestScanMerge() {
     using namespace app;
     testlog::Batch batch;

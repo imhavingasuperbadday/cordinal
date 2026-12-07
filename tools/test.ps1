@@ -14,6 +14,8 @@ param(
     [switch]$NoBuild,
     # Fast non-LTCG dev build (build\fast\cordinal-test.exe): skips /GL, /LTCG, and linking cordinal.exe.
     [switch]$Fast,
+    # Build and test cordinal lite (build\lite\cordinal-lite-test.exe).
+    [switch]$Lite,
     # Runs the suites that cover the files changed since -Since (default HEAD, so uncommitted and
     # untracked work), chosen by tools\test-map.psd1. With -List it prints the choice and its reasons.
     [switch]$Changed,
@@ -50,18 +52,26 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 if (!$NoBuild) {
-    if ($Fast) { & (Join-Path $PSScriptRoot 'build.ps1') -Fast -TestOnly }
-    else { & (Join-Path $PSScriptRoot 'build.ps1') -Unpacked }
+    if ($Fast) { & (Join-Path $PSScriptRoot 'build.ps1') -Fast -TestOnly -Lite:$Lite }
+    else { & (Join-Path $PSScriptRoot 'build.ps1') -Unpacked -Lite:$Lite }
 }
-$exe = if ($Fast) {
+$exe = if ($Lite) {
+    if ($Fast) {
+        @('build\lite-fast\cordinal-lite-test.exe') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    } else {
+        @('build\lite\unpacked\cordinal-lite-test.exe', 'build\lite\cordinal-lite-test.exe') |
+            Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    }
+} elseif ($Fast) {
     @('build\fast\cordinal-test.exe') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 } else {
     @('build\unpacked\cordinal-test.exe', 'build\cordinal-test.exe') |
         Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 }
 if (!$exe) {
-    $hint = if ($Fast) { 'build.bat fast test-only' } else { 'build.bat unpacked' }
-    throw "cordinal-test.exe is missing. Run $hint first."
+    $liteArg = if ($Lite) { 'lite ' } else { '' }
+    $hint = if ($Fast) { "build.bat ${liteArg}fast test-only" } else { "build.bat ${liteArg}unpacked" }
+    throw "Test companion is missing. Run $hint first."
 }
 $exe = (Resolve-Path -LiteralPath $exe).Path
 

@@ -388,6 +388,7 @@ void TestWorkers(const std::wstring& scratch) {
     newest=PumpUntil([&] { auto result=thumbs.TakeResult(); return result && result->key==900003 && !result->image.Empty(); });
     Check(newest,L"reduced thumbnail workers discard old work and accept a fresh request");
     thumbs.Stop();
+#ifndef CORDINAL_NO_LITEEXTRAS
     {
         using namespace app;
         auto oldHwnd=g.hwnd;
@@ -448,6 +449,7 @@ void TestWorkers(const std::wstring& scratch) {
         g.hwnd=oldHwnd; g.playlists=std::move(playlists); g.view=std::move(view); g.active=oldActive;
         g_lib=Library();
     }
+#endif
     DestroyWindow(hwnd);
     DeleteTestFolder(scratch + L"\\thumbs");
     DeleteFileW((scratch + L"\\cover.png").c_str());

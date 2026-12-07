@@ -79,6 +79,7 @@ constexpr UINT WM_APP_ONLINE_SEARCH = WM_APP + 52;     // online search results 
 constexpr UINT WM_APP_ONLINE_RESOLVE = WM_APP + 53;    // a resolved online song (lParam owns it, search_online_ui.cpp)
 constexpr UINT WM_APP_PICKER_ONLINE = WM_APP + 54;     // picker online results (lParam owns them, panel_palette.cpp)
 constexpr UINT WM_APP_LINT = WM_APP + 55;              // library lint scan finished (lint_ui.cpp)
+constexpr UINT WM_APP_SEND = WM_APP + 58;              // Send to phone updates & completion (send_ui.cpp)
 
 // How long a conversion can be undone, in days; the Windows build's kConvertMemoryDays.
 constexpr unsigned kConvertMemoryDays[] = {1, 3, 7, 49};
@@ -211,6 +212,7 @@ struct Settings {
     // length and then missed, and both games' current and best streaks.
     std::vector<int> nttGuesses;
     int nttStreak = 0, nttBest = 0, wcfStreak = 0, wcfBest = 0;
+    bool pongCollision = false;  // Circle Pong: paddles collide and push each other along the circle
     // Title formatting (panel_setup.cpp): the now-playing lines, the status bar and the window title.
     std::wstring fmtTitle = L"%title%";
     std::wstring fmtSub = L"[%artist%][  \x2022  %album%][  \x2022  %date%]";
@@ -226,7 +228,7 @@ struct Settings {
     float volume = 1;
     // Playback rates (Playback > Speed and Tempo), remembered as the menu's own values like the
     // Windows build's [Player] Speed and Tempo.
-    double speed = 1, tempo = 1;
+    double speed = 1, tempo = 1, tuningHz = 440;
     int shuffle = kShuffleOff;
     bool skipAwareShuffle = false;
     bool radio = false;
@@ -302,6 +304,7 @@ struct Settings {
     bool rgAutoScan = true;  // measure tracks without ReplayGain in the background
     bool rgEstimate = true;  // unmeasured tracks get a quick estimate from their first seconds
     EqSettings eq;
+    std::vector<SavedEqPreset> customEqPresets;
     // Effects after the EQ, and game-music loop points (the engine's, as on Windows).
     ReverbSettings reverb;
     BitcrushSettings bitcrush;
@@ -332,6 +335,7 @@ struct App {
     SDL_Renderer* renderer = nullptr;
     float scale = 1;  // display scale (HiDPI)
     bool redraw = true, quit = false;
+    bool safeMode = false;     // started with --safe / --safe-mode
     bool lightweight = false;  // Lightweight mode is on (lightweight.cpp)
 
     std::vector<Playlist> playlists;
@@ -480,6 +484,7 @@ void CycleRepeat();
 void SetExclusive(bool exclusive);
 void SetSpeed(double speed);
 void SetTempo(double tempo);
+void SetTuning(double hz);
 void ToggleStopAfterCurrent();
 void ApplyEffects();  // reverb, bitcrush, loudness compensation, night mode and loop points to the engine
 void OnEngineEvent(EngineEvent e, unsigned long long token);

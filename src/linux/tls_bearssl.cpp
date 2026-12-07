@@ -255,6 +255,26 @@ bool CertificateInfo(const std::string& der, uint64_t& notBefore, uint64_t& notA
 
 std::string Sha256(std::string_view data) { return Hash(data); }
 
+Sha256Hasher::Sha256Hasher() {
+    auto* ctx = new br_sha256_context();
+    br_sha256_init(ctx);
+    state_ = ctx;
+}
+Sha256Hasher::~Sha256Hasher() { delete (br_sha256_context*)state_; }
+bool Sha256Hasher::Update(const void* data, size_t size) {
+    if (!state_) return false;
+    br_sha256_update((br_sha256_context*)state_, data, size);
+    return true;
+}
+std::string Sha256Hasher::Finish() {
+    if (!state_) return {};
+    std::string hash(br_sha256_SIZE, '\0');
+    br_sha256_out((br_sha256_context*)state_, hash.data());
+    delete (br_sha256_context*)state_;
+    state_ = nullptr;
+    return hash;
+}
+
 std::shared_ptr<TlsIdentity> TlsIdentity::Create(const std::vector<std::string>& chain, const std::wstring& keyName,
                                                  std::string& error) {
     if (chain.empty()) { error = "There is no certificate."; return {}; }
@@ -362,6 +382,159 @@ void TlsSession::Shutdown(std::string& output) {
     if (!engine || !established_) return;
     br_ssl_engine_close(&engine->server.eng);
     Drain(&engine->server.eng, output);
+    established_ = false;
+}
+
+namespace {
+// BearSSL X.509 verifier that captures the peer's leaf DER certificate and extracts its public key
+// so the caller can enforce exact SHA-256 fingerprint pinning on self-signed LocalSend certs.
+struct PinChecker {
+    const br_x509_class* vtable = nullptr;
+    br_x509_decoder_context decoder{};
+    std::string* peerCert = nullptr;
+    unsigned certIndex = 0;
+    bool overflow = false;
+
+    static void StartChain(const br_x509_class** ctx, const char*) {
+        auto* self = (PinChecker*)ctx;
+        self->certIndex = 0;
+        self->overflow = false;
+        if (self->peerCert) self->peerCert->clear();
+    }
+    static void StartCert(const br_x509_class** ctx, uint32_t length) {
+        auto* self = (PinChecker*)ctx;
+        if (self->certIndex == 0) {
+            br_x509_decoder_init(&self->decoder, nullptr, nullptr);
+            if (length > 65536) self->overflow = true;
+            else if (self->peerCert) self->peerCert->reserve(length);
+        }
+    }
+    static void Append(const br_x509_class** ctx, const unsigned char* buf, size_t len) {
+        auto* self = (PinChecker*)ctx;
+        if (self->certIndex == 0 && !self->overflow) {
+            if (self->peerCert && self->peerCert->size() + len <= 65536)
+                self->peerCert->append((const char*)buf, len);
+            else self->overflow = true;
+            br_x509_decoder_push(&self->decoder, buf, len);
+        }
+    }
+    static void EndCert(const br_x509_class** ctx) {
+        auto* self = (PinChecker*)ctx;
+        ++self->certIndex;
+    }
+    static unsigned EndChain(const br_x509_class** ctx) {
+        auto* self = (PinChecker*)ctx;
+        if (self->certIndex == 0 || self->overflow || !self->peerCert || self->peerCert->empty())
+            return BR_ERR_X509_EMPTY_CHAIN;
+        int err = br_x509_decoder_last_error(&self->decoder);
+        if (err != 0) return (unsigned)err;
+        return br_x509_decoder_get_pkey(&self->decoder) ? BR_ERR_OK : BR_ERR_X509_BAD_SERVER_NAME;
+    }
+    static const br_x509_pkey* Key(const br_x509_class* const* ctx, unsigned* usages) {
+        auto* self = (const PinChecker*)ctx;
+        if (usages) *usages = BR_KEYTYPE_KEYX | BR_KEYTYPE_SIGN;
+        return br_x509_decoder_get_pkey((br_x509_decoder_context*)&self->decoder);
+    }
+};
+const br_x509_class kPinChecker = {sizeof(PinChecker), PinChecker::StartChain, PinChecker::StartCert,
+                                   PinChecker::Append, PinChecker::EndCert, PinChecker::EndChain, PinChecker::Key};
+struct ClientPinEngine {
+    br_ssl_client_context client;
+    br_x509_minimal_context unusedMinimal;  // only for init_full; replaced by PinChecker below
+    PinChecker checker;
+    unsigned char buffer[BR_SSL_BUFSIZE_BIDI];
+};
+}  // namespace
+
+TlsClientSession::TlsClientSession() {
+    auto engine = std::make_unique<ClientPinEngine>();
+    br_ssl_client_init_full(&engine->client, &engine->unusedMinimal, nullptr, 0);
+    br_ssl_engine_context* e = &engine->client.eng;
+    br_ssl_engine_set_versions(e, BR_TLS12, BR_TLS12);
+    br_ssl_engine_set_suites(e, kClientSuites, sizeof(kClientSuites) / sizeof(kClientSuites[0]));
+    br_ssl_engine_add_flags(e, BR_OPT_NO_RENEGOTIATION);
+    br_ssl_engine_set_buffer(e, engine->buffer, sizeof(engine->buffer), 1);
+    engine->checker.vtable = &kPinChecker;
+    engine->checker.peerCert = &peerCert_;
+    br_ssl_engine_set_x509(e, &engine->checker.vtable);
+    if (br_ssl_client_reset(&engine->client, nullptr, 0)) engine_ = engine.release();
+}
+TlsClientSession::~TlsClientSession() { delete (ClientPinEngine*)engine_; }
+
+int TlsClientSession::Handshake(std::string& input, std::string& output) {
+    auto* engine = (ClientPinEngine*)engine_;
+    if (!engine) return -1;
+    if (established_) return 1;
+    br_ssl_engine_context* e = &engine->client.eng;
+    size_t used = 0;
+    int result = 0;
+    for (;;) {
+        unsigned state = br_ssl_engine_current_state(e);
+        if (state & BR_SSL_CLOSED) { result = -1; break; }
+        if (state & BR_SSL_SENDREC) { Drain(e, output); continue; }
+        if (state & BR_SSL_SENDAPP) {
+            if (peerCert_.empty()) { result = -1; break; }
+            established_ = true; result = 1; break;
+        }
+        size_t before = used;
+        if (state & BR_SSL_RECVREC) Feed(e, input, used);
+        if (used == before) break;
+    }
+    input.erase(0, used);
+    return result;
+}
+int TlsClientSession::Decrypt(std::string& input, std::string& plain, std::string& output) {
+    auto* engine = (ClientPinEngine*)engine_;
+    if (!engine) return -1;
+    if (!established_) {
+        int result = Handshake(input, output);
+        if (result <= 0) return result < 0 ? -1 : 1;
+    }
+    br_ssl_engine_context* e = &engine->client.eng;
+    size_t used = 0;
+    int status = 1;
+    for (;;) {
+        unsigned state = br_ssl_engine_current_state(e);
+        if (state & BR_SSL_SENDREC) { Drain(e, output); continue; }
+        size_t size = 0;
+        if (unsigned char* bytes = (state & BR_SSL_RECVAPP) ? br_ssl_engine_recvapp_buf(e, &size) : nullptr) {
+            plain.append((const char*)bytes, size);
+            br_ssl_engine_recvapp_ack(e, size);
+            continue;
+        }
+        if (state & BR_SSL_CLOSED) { status = br_ssl_engine_last_error(e) == BR_ERR_OK ? 0 : -1; break; }
+        size_t before = used;
+        if (state & BR_SSL_RECVREC) Feed(e, input, used);
+        if (used == before) break;
+    }
+    input.erase(0, used);
+    return status;
+}
+bool TlsClientSession::Encrypt(std::string_view data, std::string& output) {
+    auto* engine = (ClientPinEngine*)engine_;
+    if (!engine || !established_) return false;
+    br_ssl_engine_context* e = &engine->client.eng;
+    while (!data.empty()) {
+        unsigned state = br_ssl_engine_current_state(e);
+        if (state & BR_SSL_CLOSED) return false;
+        if (state & BR_SSL_SENDREC) { Drain(e, output); continue; }
+        size_t size = 0;
+        unsigned char* room = (state & BR_SSL_SENDAPP) ? br_ssl_engine_sendapp_buf(e, &size) : nullptr;
+        if (!room || !size) return false;
+        size = std::min(size, data.size());
+        memcpy(room, data.data(), size);
+        br_ssl_engine_sendapp_ack(e, size);
+        data.remove_prefix(size);
+    }
+    br_ssl_engine_flush(e, 0);
+    Drain(e, output);
+    return !(br_ssl_engine_current_state(e) & BR_SSL_CLOSED);
+}
+void TlsClientSession::Shutdown(std::string& output) {
+    auto* engine = (ClientPinEngine*)engine_;
+    if (!engine || !established_) return;
+    br_ssl_engine_close(&engine->client.eng);
+    Drain(&engine->client.eng, output);
     established_ = false;
 }
 
@@ -886,7 +1059,7 @@ bool RadioHttpStream(const std::string& initial, const std::atomic<bool>& cancel
         }
         // A live stream has no end, so curl gets no overall time limit; the reads below keep theirs.
         if (viaCurl) {
-            if (!stream.Curl(url, "GET", "User-Agent: cordinal/0.1.21\r\nIcy-MetaData: 1\r\n" + requestHeaders, {}, 0))
+            if (!stream.Curl(url, "GET", "User-Agent: cordinal/0.1.22\r\nIcy-MetaData: 1\r\n" + requestHeaders, {}, 0))
                 return false;
         } else {
             std::string request = "GET " + target + " HTTP/1.1\r\nHost: " + authority +

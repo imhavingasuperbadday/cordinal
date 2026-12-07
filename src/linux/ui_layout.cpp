@@ -2,6 +2,7 @@
 #include "alternate_ui.h"
 #include "big_ui.h"
 #include "search_online_ui.h"
+#include "shelf_ui.h"
 #include "ui_internal.h"
 
 namespace lx {
@@ -215,7 +216,8 @@ void DoLayout() {
     Rect content;
     const bool presentation = LayoutPresentation(bounds, content);
     const bool onlineFull = !presentation && !InternetRadio().active && OnlineBrowseExpanded();
-    if (onlineFull) {
+    const bool shelfFull = !presentation && !InternetRadio().active && !OnlineBrowseActive() && ShelfActive();
+    if (onlineFull || shelfFull) {
         L.player = L.colBody = L.grip = L.elapsed = L.seek = L.remaining = L.speaker = L.volume = L.cover = L.title =
             L.subtitle = L.chip = {};
         for (auto& b : L.buttons) b = {};
@@ -232,7 +234,7 @@ void DoLayout() {
         content.h -= S(ui::kFoobarButton) + S(ui::kBandGap);
     }
     if (presentation && (content.w <= 0 || content.h <= 0)) {
-        L.tabs = L.onlineTab = L.radioTab = L.search = L.viewRow = L.filterRow = L.sideSplit = L.browser = L.splitter = L.list = {};
+        L.tabs = L.onlineTab = L.shelfTab = L.radioTab = L.search = L.viewRow = L.filterRow = L.sideSplit = L.browser = L.splitter = L.list = {};
         L.header = L.rows = L.scrollbar = L.online = L.radioGrid = L.radioSaved = L.radioDiscover = {};
         L.radioGenre = L.radioCountry = L.radioState = L.radioSearch = {};
         L.tabRects.clear();
@@ -246,10 +248,12 @@ void DoLayout() {
     L.search = search ? Rect{content.R() - pad - searchW, y + S(1), searchW, S(ui::kTabRow) - S(2)} : Rect{};
     float tabsW = search ? content.w - pad - searchW - S(ui::kSearchGap) : content.w;
     float radioW = tabs && InternetRadio().tabOpen ? std::min(S(ui::kRadioTabWidth), std::max(0.f, tabsW)) : 0;
-    float onlineW = tabs && OnlineBrowseTabOpen() ? std::min(S(ui::kOnlineTabWidth), std::max(0.f, tabsW - radioW)) : 0;
-    L.tabs = {content.x, y, tabsW - radioW - onlineW, search || tabs ? tabH : 0};
+    float shelfW = tabs && ShelfTabOpen() ? std::min(S(ui::kShelfTabWidth), std::max(0.f, tabsW - radioW)) : 0;
+    float onlineW = tabs && OnlineBrowseTabOpen() ? std::min(S(ui::kOnlineTabWidth), std::max(0.f, tabsW - radioW - shelfW)) : 0;
+    L.tabs = {content.x, y, tabsW - radioW - shelfW - onlineW, search || tabs ? tabH : 0};
     L.onlineTab = {L.tabs.R(), y, onlineW, L.tabs.h};
-    L.radioTab = {L.onlineTab.R(), y, radioW, L.tabs.h};
+    L.shelfTab = {L.onlineTab.R(), y, shelfW, L.tabs.h};
+    L.radioTab = {L.shelfTab.R(), y, radioW, L.tabs.h};
     L.tabRects.clear();
     L.tabSlots = tabs ? CurrentTabSlots() : std::vector<int>{};
     // The tabs share the strip (ui::FitTabPadding, app_tabstrip.cpp FitTabs): roomy, then tight
@@ -275,7 +279,16 @@ void DoLayout() {
     const bool onlineBrowse = !presentation && !InternetRadio().active && OnlineBrowseActive();
     const bool onlineFocus = onlineBrowse && OnlineBrowseExpanded();
     if (!onlineBrowse) OnlineBrowseUnloadVisuals();
-    const bool lyricsFocus = !presentation && normal && !InternetRadio().active && !onlineBrowse && LyricsShown() && LyricsExpanded();
+    const bool shelfOpen = !presentation && !InternetRadio().active && !onlineBrowse && ShelfActive();
+    if (!shelfOpen) ShelfUnloadVisuals();
+    const bool lyricsFocus = !presentation && normal && !InternetRadio().active && !onlineBrowse && !shelfOpen && LyricsShown() && LyricsExpanded();
+    if (shelfOpen) {
+        L.lyrics = L.upNext = L.sideSplit = L.viewRow = L.filterRow = L.browser = L.splitter = L.online = L.header = L.rows =
+            L.scrollbar = {};
+        L.list = {content.x, y, content.w, sideH};
+        ApplyAlternateLayout();
+        return;
+    }
     if (lyricsFocus) {
         L.lyrics = {content.x, y, content.w, sideH};
         L.upNext = L.sideSplit = L.viewRow = L.filterRow = L.browser = L.splitter = L.online = L.list = L.header = L.rows =

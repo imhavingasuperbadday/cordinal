@@ -7,6 +7,7 @@
 // puts back what the window changed, Apply and OK keep it. Pages also list the windows and actions that
 // hold the rest of their area's settings.
 #include "app.h"
+#include "app_pong.h"
 #include "sort.h"
 #include <commdlg.h>
 
@@ -287,6 +288,7 @@ const Tweak kTweaks[] = {
      L"turns amber, or the text colour when your waveform colour is itself amber or yellow.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.pauseFade; }, [](double v) { g.pauseFade = v != 0; },
      0, [] { WaveformTick(); if (g.seek) InvalidateRect(g.seek, nullptr, FALSE); }},
+#ifndef CORDINAL_LITE
     {"view.live_fountain", L"Window", L"LiveFountain", L"Live audio for Dark Fountain",
      L"In the DELTARUNE theme, the selected fountain style follows the audio being heard, including Radio. "
      L"Song seeking still works.", TweakType::Bool, 0, 1, 0,
@@ -297,6 +299,13 @@ const Tweak kTweaks[] = {
      TweakType::Choice, 0, 2, 0, [] { return (double)g.coverFade; },
      [](double v) { g.coverFade = std::clamp((int)v, 0, 2); }, 0,
      [] { if (g.hwnd) InvalidateRect(g.hwnd, &g.artRect, FALSE); }, kCoverFadeNames},
+    {"view.cover_disc", L"Window", L"CoverDisc", L"Spinning cover disc",
+     L"Shows the playing track's artwork printed onto a spinning optical disc in the player instead of a square cover. "
+     L"Left-click and rotate the disc to scrub forward or in reverse like a DJ; turn off to go back to standard album cover art.",
+     TweakType::Bool, 0, 1, 1, [] { return (double)g.coverDisc; },
+     [](double v) { g.coverDisc = v != 0; }, 0,
+     [] { SyncCoverDiscTimer(); if (g.hwnd) InvalidateRect(g.hwnd, &g.artRect, FALSE); }},
+#endif
     {"view.band_wave_size", L"Window", L"BandWaveSize", L"Waveform height in the top or bottom bar",
      L"Sets the waveform's height only in the normal top or bottom player bar. "
      L"Big, compact and side players keep their own sizes.", TweakType::Choice, 0, 5, 0,
@@ -386,6 +395,7 @@ const Tweak kTweaks[] = {
      L"Off draws the classic full-height vivid stripe.", TweakType::Bool, 0, 1, 1,
      [] { return (double)g.calmMood; }, [](double v) { g.calmMood = v != 0; }, 0,
      [] { if (g.list) InvalidateRect(g.list, nullptr, FALSE); }},
+#ifndef CORDINAL_LITE
     {"view.battery_status", L"Window", L"BatteryStatus", L"Battery levels in the status bar",
      L"Shows how much charge connected Bluetooth headphones and speakers have left, next to what's playing.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.batteryStatus; }, [](double v) { g.batteryStatus = v != 0; }, 0,
@@ -393,6 +403,7 @@ const Tweak kTweaks[] = {
     {"view.group_albums", L"Window", L"GroupAlbums", L"Group tracks by album",
      L"The track list shows a header with the cover above each album's tracks.", TweakType::Bool, 0, 1, 1,
      [] { return (double)g.groupAlbums; }, [](double v) { g.groupAlbums = v != 0; }, IDM_GROUP_ALBUMS},
+#endif
     {"view.title_spill", L"Window", L"TitleSpill", L"Spill long titles over empty columns",
      L"Lets long titles run across blank adjacent text columns instead of clipping early.", TweakType::Bool, 0, 1, 1,
      [] { return (double)g.titleSpill; }, [](double v) { g.titleSpill = v != 0; }, 0,
@@ -458,10 +469,12 @@ const Tweak kTweaks[] = {
      L"Small, quiet sounds for things that otherwise happen silently, such as saving tags or dropping files.",
      TweakType::Bool, 0, 1, 0, [] { return (double)g.soundEffects; }, [](double v) { g.soundEffects = v != 0; },
      IDM_SOUND_EFFECTS},
+#ifndef CORDINAL_LITE
     {"view.robotic_sounds", L"Window", L"RoboticSounds", L"Robotic sounds in the DELTARUNE theme",
      L"The theme's sounds come bitcrushed, in Chapter 2's Cyber World voice, and messages are spoken in Queen's blip.",
      TweakType::Bool, 0, 1, 1, [] { return (double)RoboticSounds(); }, [](double v) { SetRoboticSounds(v != 0); },
      IDM_THEME_ROBOTIC},
+#endif
     {"startup.with_windows", nullptr, nullptr, L"Start with Windows", L"Opens cordinal when you sign in to Windows.",
      TweakType::Bool, 0, 1, 0, [] { return (double)StartWithWindows(); }, [](double) {}, IDM_START_WITH_WINDOWS,
      nullptr, nullptr, nullptr, kTweakOutside},
@@ -494,6 +507,12 @@ const Tweak kTweaks[] = {
      L"shows what cordinal is actually using.", TweakType::Bool, 0, 1, 1,
      [] { return (double)g.lightweightTrim; }, [](double v) { g.lightweightTrim = v != 0; }, 0,
      GiveMemoryBackSoon},  // turned on: what has built up goes now
+#ifndef CORDINAL_LITE
+    {"games.pong_collision", L"Games", L"PongCollision", L"Circle Pong paddle collision",
+     L"When on, your paddle and the AI paddle collide along the circle so you can push your opponent. When off, "
+     L"paddles pass through each other freely.", TweakType::Bool, 0, 1, 0,
+     [] { return (double)g.pongCollision; }, [](double v) { g.pongCollision = v != 0; }, 0,
+     CirclePongSyncSettings},
     {"convert.recycle", L"Convert", L"Recycle", L"Send converted originals to the Recycle Bin",
      L"When Convert replaces songs, their original files go to the Recycle Bin instead of staying where they are.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.convertRecycle; }, [](double v) { g.convertRecycle = v != 0; },
@@ -535,20 +554,22 @@ const Tweak kTweaks[] = {
      },
      kDiscordNames},
     {"scrobbling.discord_upload", L"Scrobbling", L"DiscordCoverHost", L"Upload covers for Discord",
-     L"Sends the cover cordinal shows for the playing track to litterbox.catbox.moe, so your Discord status shows "
-     L"it: embedded covers, cover files, and covers chosen or made in cordinal. Anyone with the address can see the "
-     L"image, and the host deletes it after three days. Each cover is sent once and reused while it lasts.",
+     L"Sends the cover cordinal shows for the playing track to litterbox.catbox.moe (or catbox.moe if litterbox is "
+     L"unavailable), so your Discord status shows it: embedded covers, cover files, and covers chosen or made in "
+     L"cordinal. Anyone with the address can see the image. Each cover is sent once and reused while it lasts.",
      TweakType::Bool, 0, 1, 0, [] { return (double)coverupload::HostEnabled(); },
      [](double v) { coverupload::SetHostEnabled(v != 0); }, 0,
      [] {
          ShowMessage(coverupload::HostEnabled() ? L"Covers will be uploaded for your Discord status."
                                                 : L"Covers won't be uploaded for your Discord status.");
      }},
+#endif
     {"library.new_music", L"Library", L"Inbox", L"New music from library folders",
      L"Add music automatically or send it to the Inbox; existing Inbox tracks stay.",
      TweakType::Choice, 0, 1, 0, [] { return (double)g.inboxEnabled; }, [](double v) { g.inboxEnabled = v != 0; },
      0, [] { ShowMessage(g.inboxEnabled ? L"New music will wait in the Inbox." : L"New music will be added to the library."); },
      kNewMusicNames},
+#ifndef CORDINAL_LITE
     {"library.musicbrainz", L"Library", L"MusicBrainz", L"Look up missing album editions online",
      L"Asks MusicBrainz for a release-group id when two local albums share an artist and base title and their tags "
      L"carry none. Results are cached; browsing and playback never wait for or require the network.",
@@ -654,14 +675,17 @@ const Tweak kTweaks[] = {
        L"Whether playing a song from online search keeps it as a temporary preview until you save it, or saves it straight into your library folder.",
        TweakType::Choice, 0, 1, 0, [] { return (double)online::Config().searchSave; },
        [](double v) { online::Config().searchSave = std::clamp((int)v, 0, 1); }, 0, [] {}, kSearchSaveNames},
+#endif
     {"library.explorer_menu", L"Explorer", L"FolderMenu", L"Play folders from Explorer",
      L"Right-clicking a folder offers Play with cordinal and Add to cordinal; a folder plays its tracks like a "
      L"command line does.", TweakType::Bool, 0, 1, 1, [] { return (double)g.explorerMenu; },
      [](double v) { g.explorerMenu = v != 0; }, 0, ApplyExplorerMenu},
+#ifndef CORDINAL_LITE
     {"library.web_start", L"Web", L"Start", L"Start the web server with cordinal",
      L"Turns on the web server whenever cordinal starts, so a paired phone or browser can play your library.",
      TweakType::Bool, 0, 1, 0, [] { return (double)WebStartsWithCordinal(); },
      [](double v) { SetWebStartsWithCordinal(v != 0); }, 0, ApplyWebStart},
+#endif
     // Non-tweak features: rates, sizes and menu-only windows, exposed as preferences so every
     // persistent choice is one home (Preferences). Speed and tempo write their own [Player] keys as
     // they change (SetSpeed/SetTempo); the reverb-mix preset is a session rate and never reaches the
@@ -678,6 +702,11 @@ const Tweak kTweaks[] = {
      [] { return (double)std::max(0, IndexOf(kTempos, g.tempo)); },
      [](double v) { if (int i = (int)v; i >= 0 && i < (int)std::size(kTempoNames)) SetTempo(kTempos[i]); },
      IDM_TEMPO_BASE, nullptr, kTempoNames, nullptr, kTweakRadio | kTweakLegacyLoad},
+    {"playback.tuning", L"Player", L"TuningHz", L"Tuning (A4)",
+     L"Concert pitch in Hz (440 Hz is standard). Shifts pitch without changing tempo; kept for the next start.",
+     TweakType::Float, (float)kTuningMin, (float)kTuningMax, (float)kTuningDefault,
+     [] { return g.tuningHz; }, [](double v) { SetTuning(v); },
+     0, nullptr, nullptr, L"Hz", kTweakLegacyLoad},
     {"playback.time_remaining", L"Player", L"TimeRemaining", L"Show the time remaining",
      L"The time beside the seek bar counts down to the end of the track instead of up from its start.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.timeRemaining; }, [](double v) { g.timeRemaining = v != 0; }, 0,
@@ -708,14 +737,15 @@ const Tweak kTweaks[] = {
      L"width, up to twice this.", TweakType::Float, 4, 48, 16, [] { return (double)g.coverGap; },
      [](double v) { g.coverGap = std::clamp((int)std::lround(v), 4, 48); }, 0, LibViewRelayout, nullptr, L"px"},
     {"library.browser_height", L"Library", L"BrowserHeight", L"Column browser height",
-     L"The column browser's height in pixels. Drag the splitter under it to change it, too. "
-     L"Startup defaults offers to keep it for the next start.",
+     L"The column browser's height in pixels. Drag the splitter under it to change it, too.",
      TweakType::Float, 60, 2000, 150, [] { return (double)g.browserHeight; },
-     [](double v) { g.browserHeight = std::clamp((int)std::lround(v), 60, 2000); }, 0,
+     [](double v) { g.defaultBrowserHeight = g.browserHeight = std::clamp((int)std::lround(v), 60, 2000); }, 0,
      [] {
+         SaveBrowserSettings();
          if (g.hwnd) Layout();
      },
      nullptr, L"px"},
+#ifndef CORDINAL_LITE
     {"view.wave_style", L"Waveform", L"Left", L"Waveform style",
      L"How the seek bar draws: plain bars, the fountain's bars, or the Dark Fountain itself. "
      L"Only drawn in the DELTARUNE theme.",
@@ -758,95 +788,96 @@ const Tweak kTweaks[] = {
      L"How the Album List panel groups the library: by folder, by artist and album, by album, or by genre.",
      TweakType::Choice, 0, 3, 0, [] { return (double)FoobarView(); },
      [](double v) { SetFoobarView((int)v); }, 0, [] { FoobarSync(); }, kFoobarViewNames, nullptr, kTweakLegacyLoad},
+#endif
     // Window layout: each choice shows or hides one part of the normal window's player, or sets
-    // where it docks and how the waveform fills it. They change the live layout (g.layout) and are
-    // kept for startup by the review, like the layout menu. The section/key fields name where the
-    // same choice lives in the saved layout; SaveTweaks skips them because [Layout] Parts is one
-    // string (SaveMainLayout), not one key per part.
+    // where it docks and how the waveform fills it. They update the live and startup layouts.
+    // SaveMainLayout writes all visible parts as one string, so SaveTweaks skips these rows.
     {"window.player_dock", L"Layout", L"Player", L"Player position",
      L"Where the player sits in the normal window: top, bottom, left or right.",
      TweakType::Choice, 0, 3, 0, [] { return (double)(int)g.layout.player; },
-     [](double v) { g.layout.player = (Dock)(int)v; }, 0, ApplyMainLayout, kDockNames},
+     [](double v) { g.defaultLayout.player = g.layout.player = (Dock)(int)v; }, 0, ApplyMainLayout, kDockNames},
     {"window.wave_size", L"Layout", L"Wave", L"Waveform size",
      L"How tall the waveform band is, or how wide the column: slim, medium or tall.",
      TweakType::Choice, 0, 2, 0, [] { return (double)g.layout.waveSize; },
-     [](double v) { g.layout.waveSize = (uint8_t)v; }, 0, ApplyMainLayout, kWaveSizeNames},
+     [](double v) { g.defaultLayout.waveSize = g.layout.waveSize = (uint8_t)v; }, 0, ApplyMainLayout, kWaveSizeNames},
     {"window.wave_own_row", L"Layout", L"WaveRow", L"Waveform on its own row",
      L"At the top or bottom, the waveform on a line of its own under the buttons.",
      TweakType::Bool, 0, 1, 0, [] { return (double)g.layout.waveOwnRow; },
-     [](double v) { g.layout.waveOwnRow = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.waveOwnRow = g.layout.waveOwnRow = v != 0; }, 0, ApplyMainLayout},
     {"window.panels_left", L"Layout", L"PanelsLeft", L"Side panels on the left",
      L"The side panels (Up next, lyrics) take the left side instead of the right.",
      TweakType::Bool, 0, 1, 0, [] { return (double)g.layout.panelsLeft; },
-     [](double v) { g.layout.panelsLeft = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.panelsLeft = g.layout.panelsLeft = v != 0; }, 0, ApplyMainLayout},
     {"window.transport", L"Layout", L"PartsTransport", L"Show previous, play and next",
      L"The transport buttons in the player.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.layout.transport; },
-     [](double v) { g.layout.transport = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.transport = g.layout.transport = v != 0; }, 0, ApplyMainLayout},
     {"window.order", L"Layout", L"PartsOrder", L"Show shuffle and repeat",
      L"The shuffle and repeat buttons in the player.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.layout.order; },
-     [](double v) { g.layout.order = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.order = g.layout.order = v != 0; }, 0, ApplyMainLayout},
     {"window.wave", L"Layout", L"PartsWaveform", L"Show waveform seek bar",
      L"The waveform seek bar in the player.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.layout.wave; },
-     [](double v) { g.layout.wave = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.wave = g.layout.wave = v != 0; }, 0, ApplyMainLayout},
     {"window.times", L"Layout", L"PartsTimes", L"Show times",
      L"The elapsed and remaining times beside the waveform.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.layout.times; },
-     [](double v) { g.layout.times = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.times = g.layout.times = v != 0; }, 0, ApplyMainLayout},
     {"window.volume", L"Layout", L"PartsVolume", L"Show volume",
      L"The volume control in the player.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.layout.volume; },
-     [](double v) { g.layout.volume = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.volume = g.layout.volume = v != 0; }, 0, ApplyMainLayout},
     {"window.now_playing", L"Layout", L"PartsNowPlaying", L"Show now playing",
      L"The now playing line: cover, title and artist.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.layout.nowPlaying; },
-     [](double v) { g.layout.nowPlaying = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.nowPlaying = g.layout.nowPlaying = v != 0; }, 0, ApplyMainLayout},
     {"window.large_cover", L"Layout", L"PartsLargeCover", L"Show large cover",
      L"A larger cover in the now playing line.",
      TweakType::Bool, 0, 1, 0, [] { return (double)g.layout.largeCover; },
-     [](double v) { g.layout.largeCover = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.largeCover = g.layout.largeCover = v != 0; }, 0, ApplyMainLayout},
+#ifndef CORDINAL_LITE
     {"window.points", L"Layout", L"PartsPoints", L"Show level and points",
      L"The level and points chip beside now playing.",
      TweakType::Bool, 0, 1, 0, [] { return (double)g.layout.points; },
-     [](double v) { g.layout.points = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.points = g.layout.points = v != 0; }, 0, ApplyMainLayout},
+#endif
     {"window.tabs", L"Layout", L"PartsTabs", L"Show playlist tabs",
      L"The playlist tabs above the track list.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.layout.tabs; },
-     [](double v) { g.layout.tabs = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.tabs = g.layout.tabs = v != 0; }, 0, ApplyMainLayout},
     {"window.search", L"Layout", L"PartsSearch", L"Show search box",
      L"The search box beside the playlist tabs.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.layout.search; },
-     [](double v) { g.layout.search = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.search = g.layout.search = v != 0; }, 0, ApplyMainLayout},
     {"window.views", L"Layout", L"PartsViews", L"Show library view buttons",
      L"The Library's view buttons above the track list.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.layout.views; },
-     [](double v) { g.layout.views = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.views = g.layout.views = v != 0; }, 0, ApplyMainLayout},
     {"window.up_next", L"Layout", L"PartsUpNext", L"Show up next panel",
      L"The Up next panel beside the track list.",
      TweakType::Bool, 0, 1, 0, [] { return (double)g.layout.upNext; },
-     [](double v) { g.layout.upNext = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.upNext = g.layout.upNext = v != 0; }, 0, ApplyMainLayout},
     {"window.status", L"Layout", L"PartsStatus", L"Show status bar",
      L"The status bar at the bottom of the window.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.layout.status; },
-     [](double v) { g.layout.status = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.status = g.layout.status = v != 0; }, 0, ApplyMainLayout},
     {"window.menu_bar", L"Layout", L"PartsMenuBar", L"Show menu bar",
      L"The menu bar. When hidden, Alt or a right-click on the player still opens the menus.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.layout.menuBar; },
-     [](double v) { g.layout.menuBar = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.menuBar = g.layout.menuBar = v != 0; }, 0, ApplyMainLayout},
     {"window.tab_counts", L"Layout", L"PartsTabCounts", L"Show track counts on tabs",
      L"The item count after each tab's name.",
      TweakType::Bool, 0, 1, 0, [] { return (double)g.layout.tabCounts; },
-     [](double v) { g.layout.tabCounts = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.tabCounts = g.layout.tabCounts = v != 0; }, 0, ApplyMainLayout},
     {"window.status_details", L"Layout", L"PartsStatusDetails", L"Show audio details in the status bar",
      L"ReplayGain, equalizer and output details in the status bar.",
      TweakType::Bool, 0, 1, 1, [] { return (double)g.layout.statusDetails; },
-     [](double v) { g.layout.statusDetails = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.statusDetails = g.layout.statusDetails = v != 0; }, 0, ApplyMainLayout},
     {"window.hints", L"Layout", L"PartsHints", L"Show playback hints",
      L"How-to hints in the now playing line.",
      TweakType::Bool, 0, 1, 0, [] { return (double)g.layout.hints; },
-     [](double v) { g.layout.hints = v != 0; }, 0, ApplyMainLayout},
+     [](double v) { g.defaultLayout.hints = g.layout.hints = v != 0; }, 0, ApplyMainLayout},
     {"window.layout_bar", L"Layout", L"LayoutBar", L"Show layout top bar",
      L"Shows a live customization bar at the top of the normal window for presets, docking, parts and colours.",
      TweakType::Bool, 0, 1, 0, [] { return (double)g.layoutBar; },
@@ -858,11 +889,11 @@ const Tweak kTweaks[] = {
     {"window.side_panel_width", L"Layout", L"SideWidth", L"Side panel width",
      L"Width of the Up next and lyrics side panels in 96-DPI pixels.",
      TweakType::Float, 180, 480, 300, [] { return (double)g.layout.sideWidth; },
-     [](double v) { g.layout.sideWidth = std::clamp((int)std::lround(v), 180, 480); }, 0, ApplyMainLayout, nullptr, L"px"},
+     [](double v) { g.defaultLayout.sideWidth = g.layout.sideWidth = std::clamp((int)std::lround(v), 180, 480); }, 0, ApplyMainLayout, nullptr, L"px"},
     {"window.pad", L"Layout", L"Pad", L"Window padding",
      L"Outer margin around the player and library controls in 96-DPI pixels.",
      TweakType::Float, 0, 16, 4, [] { return (double)g.layout.pad; },
-     [](double v) { g.layout.pad = std::clamp((int)std::lround(v), 0, 16); }, 0, ApplyMainLayout, nullptr, L"px"},
+     [](double v) { g.defaultLayout.pad = g.layout.pad = std::clamp((int)std::lround(v), 0, 16); }, 0, ApplyMainLayout, nullptr, L"px"},
 #define COLOR_TWEAK(key, sec, ini, lbl, hlp, isDark, field) \
     {key, sec, ini, lbl, hlp, TweakType::Color, -1, 16777215, -1, \
      [] { Rgb c = CustomThemeColors(isDark).field; return c == kNoRgb ? -1.0 : (double)c; }, \
@@ -923,9 +954,13 @@ struct Page {
 const Page kPages[] = {
     {nullptr, L"All settings", L"Every setting on one page, under the page it belongs to.", nullptr, {}},
     {"playback.", L"Playback", L"Resuming, how tracks change, shuffle and radio, and this session's speed.", L"Sound", {}},
-    {"output.", L"Output", L"Shared, exclusive or ASIO output, a network speaker, and the volume control.", nullptr,
+    {"output.", L"Output", L"Shared, exclusive or ASIO output, and the volume control.", nullptr,
+#ifdef CORDINAL_LITE
+     {{IDM_ASIO_DRIVERS, L"&ASIO driver..."}, {IDM_HEADPHONES, L"&Headphones and devices..."}}},
+#else
      {{IDM_ASIO_DRIVERS, L"&ASIO driver..."}, {IDM_SPEAKERS, L"&Network speaker..."},
       {IDM_HEADPHONES, L"&Headphones and devices..."}}},
+#endif
     {"replaygain.", L"ReplayGain", L"Even loudness from track to track, and measuring it.", nullptr,
      {{IDM_RG_SCAN_SEL, L"Scan &selection"}, {IDM_RG_SCAN_PL, L"Scan &playlist"},
       {IDM_RG_SCAN_ALL, L"Scan &library"}, {IDM_RG_CANCEL, L"&Cancel scan"}}},
@@ -939,20 +974,28 @@ const Page kPages[] = {
     {"theme.", L"Theme & colours", L"Independent Light and Dark palette colours, kept across mode switches.", nullptr,
      {{IDM_THEME_RESET_LIGHT, L"Reset &Light colours"}, {IDM_THEME_RESET_DARK, L"Reset &Dark colours"},
       {IDM_LAYOUT_BAR, L"&Customize layout bar"}}},
-    {"library.", L"Library", L"New music, sizes in the library views, and Explorer and the web server.", L"Collection",
-     {{IDM_LIBRARY_FOLDERS, L"Library &folders..."}, {IDM_SYNC, L"Sync wit&h other PCs..."},
-      {IDM_WEB_SERVER, L"&Web server..."}}},
+    {"library.", L"Library", L"New music, sizes in the library views, and Explorer.", L"Collection",
+#ifdef CORDINAL_LITE
+     {{IDM_LIBRARY_FOLDERS, L"Library &folders..."}}},
+#else
+     {{IDM_LIBRARY_FOLDERS, L"Library &folders..."}, {IDM_RELOCATE_FOLDER, L"&Relocate missing folder..."},
+      {IDM_SYNC, L"Sync wit&h other PCs..."}, {IDM_WEB_SERVER, L"&Web server..."}}},
     {"convert.", L"Conversion", L"Converting between formats, putting the originals back, and ripping CDs.", nullptr, {}},
     {"online.", L"Online", L"Covers, lyrics and artist info from the web. Each says what it sends, and all start off.",
      nullptr, {{IDM_FETCH_COVERS, L"&Fetch missing covers..."}}},
     {"scrobbling.", L"Scrobbling", L"Listens sent to connected services, and your Discord status.", nullptr,
      {{IDM_LISTENBRAINZ, L"&Scrobbling..."}}},
+#endif
     {"startup.", L"Startup", L"How cordinal opens, and what it keeps for next time.", L"General",
-     {{IDM_STARTUP_DEFAULTS, L"&Startup defaults..."}}},
+     {{IDM_STARTUP_DEFAULTS, L"&Startup defaults..."}, {IDM_DATA_CACHES, L"&Data and caches..."}}},
     {"lightweight.", L"Lightweight mode",
      L"Music in the background on little memory and CPU (Ctrl+Shift+L). Win+Alt+Space picks a song from any "
      L"program; Keyboard shortcuts changes it and the numpad's keys.",
      nullptr, {{IDM_LIGHTWEIGHT, L"&Lightweight mode"}, {IDM_KEYBOARD, L"&Keyboard shortcuts..."}}},
+#ifndef CORDINAL_LITE
+    {"games.", L"Games", L"Circle Pong and the built-in games.", nullptr,
+     {{IDM_GAME_CIRCLE_PONG, L"Play &Circle Pong..."}}},
+#endif
 };
 constexpr int kLinks = (int)std::size(kPages[0].links);
 
@@ -1352,7 +1395,7 @@ void ShowHelp() {
             if (!light.empty()) text += L" Contrast warning (Light): " + light + L".";
             else if (!dark.empty()) text += L" Contrast warning (Dark): " + dark + L".";
         } else if (!strncmp(t.key, "window.", 7) && g.layout != g.defaultLayout) {
-            text += L" Layout edits apply to this session. Keep as default or Startup defaults keeps them.";
+            text += L" Keep as default also saves temporary layout changes.";
         }
     } else if (index < 0 && w.changed && !Searching()) {
         text = std::wstring(kChangedAbout) + kHelpHint;
@@ -2037,45 +2080,26 @@ static bool TweakHasOwnIniRow(const Tweak& t) {
         if (!strcmp(t.key, key)) return false;
     return true;
 }
-// The [Window] keys behind Seek bar, Seek bar shows and Waveform reflection, read and written as
-// they always were; WaveFullHeight is new beside WaveReflection.
-static void SeekBarKeys(bool save) {
-    struct Key { const wchar_t* name; int def; int* number; bool* flag; };
-    const Key keys[] = {{L"Waveform", 1, nullptr, &g.waveform},
-                        {L"SeekStyle", kSeekWaveform, &g.seekStyle, nullptr},
-                        {L"LiveWaveform", 0, nullptr, &g.liveWaveform},
-                        {L"FullLiveWaveform", 1, nullptr, &g.fullLiveWaveform},
-                        {L"WaveReflection", 1, nullptr, &g.waveReflection},
-                        {L"WaveFullHeight", 1, nullptr, &g.waveFullHeight}};
-    for (const Key& k : keys) {
-        if (save) IniWrite(L"Window", k.name, std::to_wstring(k.number ? *k.number : (int)*k.flag));
-        else if (k.number) *k.number = std::clamp(IniInt(L"Window", k.name, k.def), 0, kSeekStyles - 1);
-        else *k.flag = IniInt(L"Window", k.name, k.def) != 0;
-    }
+// Loaded/last-saved baseline for diff-aware SaveTweaks(): untouched keys are never rewritten to
+// settings.ini, so external edits and keys owned by other builds (e.g. Full vs. Lite) stay intact.
+static struct {
+    std::wstring path;
+    bool valid = false;
+    bool waveform = true;
+    int seekStyle = kSeekWaveform;
+    bool liveWaveform = false;
+    bool fullLiveWaveform = true;
+    bool waveReflection = true;
+    bool waveFullHeight = true;
+    std::vector<double> values;
+} s_tweakBaseline;
+
+static bool SameTweakValue(const Tweak& t, double a, double b) {
+    if (t.type == TweakType::Float) return std::fabs(a - b) < 1e-4;
+    return a == b;
 }
 
-// Writes only what this tweak owns, not every registry row as a full SavePreferences does.
-static void PersistTweak(const Tweak& t) {
-    if (t.flags & kTweakOutside) return;
-    // Live layout, cover size and browser height stay session-only until Startup defaults; their
-    // apply paths (ApplyMainLayout / LibViewSetCoverSize) already refresh the window.
-    if (!strncmp(t.key, "window.", 7) && strcmp(t.key, "window.layout_bar") != 0 && strcmp(t.key, "window.quick_bar") != 0)
-        return;
-    if (!strcmp(t.key, "library.cover_size") || !strcmp(t.key, "library.browser_height")) return;
-    // Apollo and foobar2000 rows write their own sections inside put/apply.
-    if (!strncmp(t.key, "view.apollo_", 12) || !strcmp(t.key, "view.foobar_view")) return;
-    if (!strcmp(t.key, "view.seek_bar") || !strcmp(t.key, "view.seek_shows") ||
-        !strcmp(t.key, "view.wave_reflection")) {
-        SeekBarKeys(true);
-        return;
-    }
-    if (!TweakHasOwnIniRow(t)) return;
-    // Speed and tempo are written by their own setters (SetSpeed/SetTempo) as the rate, not the
-    // row's index; the reverb-mix preset is a session rate and never reaches the file.
-    if (t.flags & kTweakLegacyLoad && (!strcmp(t.key, "playback.speed") || !strcmp(t.key, "playback.tempo") ||
-                                       !strcmp(t.key, "effects.reverb_mix_choice")))
-        return;
-    double v = t.get();
+static void WriteTweakRow(const Tweak& t, double v) {
     if (t.type == TweakType::Color) {
         if (v < 0) IniDelete(t.section, t.iniKey);
         else {
@@ -2086,6 +2110,70 @@ static void PersistTweak(const Tweak& t) {
         return;
     }
     IniWrite(t.section, t.iniKey, t.type == TweakType::Float ? F2S((float)v) : std::to_wstring((int)v));
+}
+
+// The [Window] keys behind Seek bar, Seek bar shows and Waveform reflection, read and written as
+// they always were; WaveFullHeight is new beside WaveReflection.
+static void SeekBarKeys(bool save, bool force = true) {
+    struct Key { const wchar_t* name; int def; int* number; bool* flag; int* baseNum; bool* baseFlag; };
+    const Key keys[] = {
+        {L"Waveform", 1, nullptr, &g.waveform, nullptr, &s_tweakBaseline.waveform},
+        {L"SeekStyle", kSeekWaveform, &g.seekStyle, nullptr, &s_tweakBaseline.seekStyle, nullptr},
+        {L"LiveWaveform", 0, nullptr, &g.liveWaveform, nullptr, &s_tweakBaseline.liveWaveform},
+        {L"FullLiveWaveform", 1, nullptr, &g.fullLiveWaveform, nullptr, &s_tweakBaseline.fullLiveWaveform},
+        {L"WaveReflection", 1, nullptr, &g.waveReflection, nullptr, &s_tweakBaseline.waveReflection},
+        {L"WaveFullHeight", 1, nullptr, &g.waveFullHeight, nullptr, &s_tweakBaseline.waveFullHeight},
+    };
+    for (const Key& k : keys) {
+        if (save) {
+            if (k.number) {
+                if (force || *k.number != *k.baseNum) {
+                    *k.baseNum = *k.number;
+                    IniWrite(L"Window", k.name, std::to_wstring(*k.number));
+                }
+            } else {
+                if (force || *k.flag != *k.baseFlag) {
+                    *k.baseFlag = *k.flag;
+                    IniWrite(L"Window", k.name, std::to_wstring((int)*k.flag));
+                }
+            }
+        } else if (k.number) {
+            *k.number = std::clamp(IniInt(L"Window", k.name, k.def), 0, kSeekStyles - 1);
+            *k.baseNum = *k.number;
+        } else {
+            *k.flag = IniInt(L"Window", k.name, k.def) != 0;
+            *k.baseFlag = *k.flag;
+        }
+    }
+}
+
+// Writes only what this tweak owns, not every registry row as a full SavePreferences does.
+static void PersistTweak(const Tweak& t) {
+    if (t.flags & kTweakOutside) return;
+    // Layout saves through ApplyMainLayout. Cover size and browser height wait for review. Their
+    // apply paths (ApplyMainLayout / LibViewSetCoverSize) already refresh the window.
+    if (!strncmp(t.key, "window.", 7) && strcmp(t.key, "window.layout_bar") != 0 && strcmp(t.key, "window.quick_bar") != 0)
+        return;
+    if (!strcmp(t.key, "library.cover_size") || !strcmp(t.key, "library.browser_height")) return;
+    // Apollo and foobar2000 rows write their own sections inside put/apply.
+    if (!strncmp(t.key, "view.apollo_", 12) || !strcmp(t.key, "view.foobar_view")) return;
+    if (!strcmp(t.key, "view.seek_bar") || !strcmp(t.key, "view.seek_shows") ||
+        !strcmp(t.key, "view.wave_reflection")) {
+        SeekBarKeys(true, true);
+        return;
+    }
+    if (!TweakHasOwnIniRow(t)) return;
+    // Speed and tempo are written by their own setters (SetSpeed/SetTempo) as the rate, not the
+    // row's index; the reverb-mix preset is a session rate and never reaches the file.
+    if (t.flags & kTweakLegacyLoad && (!strcmp(t.key, "playback.speed") || !strcmp(t.key, "playback.tempo") ||
+                                       !strcmp(t.key, "effects.reverb_mix_choice")))
+        return;
+    const double v = t.get();
+    WriteTweakRow(t, v);
+    if (s_tweakBaseline.valid && s_tweakBaseline.path == g.iniPath) {
+        const ptrdiff_t idx = &t - kTweaks;
+        if (idx >= 0 && (size_t)idx < s_tweakBaseline.values.size()) s_tweakBaseline.values[(size_t)idx] = v;
+    }
 }
 
 void SetTweak(const Tweak& t, double value) {
@@ -2116,6 +2204,19 @@ static bool ParseHexColor(const std::wstring& s, Rgb& out) {
     return true;
 }
 
+void SnapshotTweakBaseline() {
+    s_tweakBaseline.path = g.iniPath;
+    s_tweakBaseline.valid = true;
+    s_tweakBaseline.waveform = g.waveform;
+    s_tweakBaseline.seekStyle = g.seekStyle;
+    s_tweakBaseline.liveWaveform = g.liveWaveform;
+    s_tweakBaseline.fullLiveWaveform = g.fullLiveWaveform;
+    s_tweakBaseline.waveReflection = g.waveReflection;
+    s_tweakBaseline.waveFullHeight = g.waveFullHeight;
+    s_tweakBaseline.values.resize(std::size(kTweaks));
+    for (size_t i = 0; i < std::size(kTweaks); ++i) s_tweakBaseline.values[i] = kTweaks[i].get();
+}
+
 void LoadTweaks() {
     SeekBarKeys(false);
     for (const Tweak& t : kTweaks) {
@@ -2132,11 +2233,20 @@ void LoadTweaks() {
         if (t.type == TweakType::Bool) v = v != 0;
         t.put(std::clamp(v, (double)t.min, (double)t.max));
     }
+    SnapshotTweakBaseline();
 }
 
 void SaveTweaks() {
-    SeekBarKeys(true);
-    for (const Tweak& t : kTweaks) {
+    const bool force = !s_tweakBaseline.valid || s_tweakBaseline.path != g.iniPath ||
+                       s_tweakBaseline.values.size() != std::size(kTweaks);
+    if (force) {
+        s_tweakBaseline.path = g.iniPath;
+        s_tweakBaseline.valid = true;
+        s_tweakBaseline.values.resize(std::size(kTweaks));
+    }
+    SeekBarKeys(true, force);
+    for (size_t i = 0; i < std::size(kTweaks); ++i) {
+        const Tweak& t = kTweaks[i];
         if (t.flags & kTweakOutside) continue;
         // The layout, library-size, Apollo and foobar2000 rows are written by the record their
         // feature owns (SaveMainLayout, SaveBrowserSettings, SaveApollo, the Album List combo), not
@@ -2147,17 +2257,10 @@ void SaveTweaks() {
         if (t.flags & kTweakLegacyLoad && (!strcmp(t.key, "playback.speed") || !strcmp(t.key, "playback.tempo") ||
                                            !strcmp(t.key, "effects.reverb_mix_choice")))
             continue;
-        double v = t.get();
-        if (t.type == TweakType::Color) {
-            if (v < 0) IniDelete(t.section, t.iniKey);
-            else {
-                wchar_t hex[16];
-                swprintf_s(hex, L"#%06X", (unsigned)std::clamp((int)std::lround(v), 0, 0xFFFFFF));
-                IniWrite(t.section, t.iniKey, hex);
-            }
-            continue;
-        }
-        IniWrite(t.section, t.iniKey, t.type == TweakType::Float ? F2S((float)v) : std::to_wstring((int)v));
+        const double v = t.get();
+        if (!force && SameTweakValue(t, v, s_tweakBaseline.values[i])) continue;
+        s_tweakBaseline.values[i] = v;
+        WriteTweakRow(t, v);
     }
 }
 

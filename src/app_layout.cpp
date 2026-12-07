@@ -39,32 +39,36 @@ void LayoutLibrary(HDWP& dwp, RECT r, bool show) {
     bool tabs = show && (!normal || l.tabs), search = show && (!normal || l.search);
     bool radio = show && RadioActive();
     bool onlineBrowse = show && !radio && OnlineBrowseActive();
+    bool shelf = show && !radio && !onlineBrowse && ShelfActive();
     bool onlineFocus = onlineBrowse && OnlineBrowseExpanded();
-    bool lyricsFocus = show && normal && !radio && !onlineBrowse && LyricsPanelShown() && LyricsExpanded();
-    bool upNext = show && normal && l.upNext && !lyricsFocus && !onlineFocus;
+    bool lyricsFocus = show && normal && !radio && !onlineBrowse && !shelf && LyricsPanelShown() && LyricsExpanded();
+    bool upNext = show && normal && l.upNext && !lyricsFocus && !onlineFocus && !shelf;
     // The Library tab's views get a row of their own under the tabs, so a view is never mistaken
     // for another tab: the views as one segmented control on the left, the browser toggle on the right.
-    bool library = show && !radio && !onlineBrowse && !lyricsFocus && LibraryActive() && g.size != ViewSize::Compact && (!normal || l.views);
-    bool browser = show && !radio && !onlineBrowse && !lyricsFocus && LibraryActive() && g.size != ViewSize::Compact && g.browserVisible;
-    bool canvas = show && !radio && !onlineBrowse && !lyricsFocus && CanvasActive();
-    bool onlineSearch = show && !radio && !onlineBrowse && !lyricsFocus && OnlineSearchVisible();
-    bool saveSearch = search && !g.filter.empty() && !radio && !onlineBrowse;
+    bool library = show && !radio && !onlineBrowse && !shelf && !lyricsFocus && LibraryActive() && g.size != ViewSize::Compact && (!normal || l.views);
+    bool browser = show && !radio && !onlineBrowse && !shelf && !lyricsFocus && LibraryActive() && g.size != ViewSize::Compact && g.browserVisible;
+    bool canvas = show && !radio && !onlineBrowse && !shelf && !lyricsFocus && CanvasActive();
+    bool onlineSearch = show && !radio && !onlineBrowse && !shelf && !lyricsFocus && OnlineSearchVisible();
+    bool saveSearch = search && !g.filter.empty() && !radio && !onlineBrowse && !shelf;
     ShowWindow(g.tabs, tabs ? SW_SHOWNA : SW_HIDE);
     ShowWindow(RadioTab(), tabs && RadioTabOpen() ? SW_SHOWNA : SW_HIDE);
+    if (ShelfTab()) ShowWindow(ShelfTab(), tabs && ShelfTabOpen() ? SW_SHOWNA : SW_HIDE);
     if (OnlineBrowseTab()) ShowWindow(OnlineBrowseTab(), tabs && OnlineBrowseTabOpen() ? SW_SHOWNA : SW_HIDE);
     ShowWindow(g.search, search ? SW_SHOWNA : SW_HIDE);
     if (g.saveSearch) ShowWindow(g.saveSearch, saveSearch ? SW_SHOWNA : SW_HIDE);
     ShowWindow(RadioView(), radio ? SW_SHOWNA : SW_HIDE);
     if (OnlineBrowseView()) ShowWindow(OnlineBrowseView(), onlineBrowse ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(lyrics, show && !onlineFocus && LyricsPanelShown() ? SW_SHOWNA : SW_HIDE);
+    if (ShelfView()) ShowWindow(ShelfView(), shelf ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(lyrics, show && !onlineFocus && !shelf && LyricsPanelShown() ? SW_SHOWNA : SW_HIDE);
     if (normal) ShowWindow(UpNextPanel(), upNext ? SW_SHOWNA : SW_HIDE);
     for (HWND b : g.viewButtons) ShowWindow(b, library ? SW_SHOWNA : SW_HIDE);
     for (auto& pane : g.panes) ShowWindow(pane.list, browser ? SW_SHOWNA : SW_HIDE);
     if (g.libView) ShowWindow(g.libView, canvas ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(g.list, show && !canvas && !radio && !onlineBrowse && !lyricsFocus ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(g.list, show && !canvas && !radio && !onlineBrowse && !shelf && !lyricsFocus ? SW_SHOWNA : SW_HIDE);
     if (OnlineSearchWindow()) ShowWindow(OnlineSearchWindow(), onlineSearch ? SW_SHOWNA : SW_HIDE);
     if (!show || canvas) ReleaseGroupArt();
     if (!onlineBrowse) OnlineBrowseUnloadVisuals();
+    if (!shelf) ShelfUnloadVisuals();
     g.splitRect = {};
     g.sideSplitRect = {};
     SetQuickFilterRect({});
@@ -81,13 +85,19 @@ void LayoutLibrary(HDWP& dwp, RECT r, bool show) {
     }
     int tabW = W - (search ? pad + searchW + S(ui::kSearchGap) : 0);
     int radioW = tabs && RadioTabOpen() ? std::min(S(ui::kRadioTabWidth), std::max(0, tabW)) : 0;
-    int onlineW = tabs && OnlineBrowseTabOpen() ? std::min(S(ui::kOnlineTabWidth), std::max(0, tabW - radioW)) : 0;
+    int shelfW = tabs && ShelfTabOpen() ? std::min(S(ui::kShelfTabWidth), std::max(0, tabW - radioW)) : 0;
+    int onlineW = tabs && OnlineBrowseTabOpen() ? std::min(S(ui::kOnlineTabWidth), std::max(0, tabW - radioW - shelfW)) : 0;
     if (tabs) {
-        place(g.tabs, x0, r.top, tabW - radioW - onlineW, rowC);
-        if (onlineW) place(OnlineBrowseTab(), x0 + tabW - radioW - onlineW, r.top, onlineW, rowC);
+        place(g.tabs, x0, r.top, tabW - radioW - shelfW - onlineW, rowC);
+        if (onlineW) place(OnlineBrowseTab(), x0 + tabW - radioW - shelfW - onlineW, r.top, onlineW, rowC);
+        if (shelfW) place(ShelfTab(), x0 + tabW - radioW - shelfW, r.top, shelfW, rowC);
         place(RadioTab(), x0 + tabW - radioW, r.top, radioW, rowC);
     }
     int yL = r.top + rowC, bottom = r.bottom;
+    if (shelf) {
+        place(ShelfView(), x0, yL, W, bottom - yL);
+        return;
+    }
     if (lyricsFocus) {
         place(lyrics, x0, yL, W, bottom - yL);
         return;

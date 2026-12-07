@@ -34,6 +34,8 @@ struct Album {
     std::wstring canonicalTitle;
     uint32_t maxAdded = 0, totalPlays = 0, ratingSum = 0, ratedCount = 0;
     Codec codec = Codec::Unknown;
+    uint16_t discCount = 1;
+    bool multiDisc = false;
 };
 struct Artist {
     StringPool::Handle name = 0;
@@ -103,7 +105,8 @@ std::wstring AlbumSubtitle(const Album& a, bool year = true) {
     std::wstring s = ArtistName(a.artist);
     if (year && a.date) s += L"  \x2022  " + AlbumYear(a);
     if (a.genre) s += L"  \x2022  " + g_lib.Str(a.genre);
-    s += L"  \x2022  " + std::to_wstring(a.tracks.size()) + (a.tracks.size() == 1 ? L" track, " : L" tracks, ") +
+    s += L"  \x2022  " + (a.discCount > 1 ? std::to_wstring(a.discCount) + L" discs, " : L"") +
+         std::to_wstring(a.tracks.size()) + (a.tracks.size() == 1 ? L" track, " : L" tracks, ") +
          FormatTotalDuration(a.seconds);
     if (a.editions > 1) s += L"  \x2022  " + std::to_wstring(a.editions) + L" editions";
     if (a.codec != Codec::Unknown)
@@ -183,7 +186,7 @@ void BuildGroups() {
             auto& slot = editions[it->second];
             auto found = std::find_if(slot.visible.begin(), slot.visible.end(),
                                       [&](const auto& item) { return item.first == edition->id; });
-            if (found == slot.visible.end()) slot.visible.push_back({edition->id, {}});
+            if (found == slot.visible.end()) slot.visible.push_back({edition->id, {id}});
             else found->second.push_back(id);
             continue;
         }
@@ -253,15 +256,38 @@ void BuildGroups() {
     }
     for (auto it = drop.rbegin(); it != drop.rend(); ++it) v.albums.erase(v.albums.begin() + (ptrdiff_t)*it);
     for (Album& a : v.albums) {
+        if (!a.group && a.tracks.size() > 1) {
+            std::sort(a.tracks.begin(), a.tracks.end(), [](TrackId x, TrackId y) {
+                const uint32_t kx = AlbumTrackOrderKey(g_lib[x]), ky = AlbumTrackOrderKey(g_lib[y]);
+                if (kx != ky) return kx < ky;
+                int c = StrCmpLogicalW(g_lib.Str(g_lib[x].file).c_str(), g_lib.Str(g_lib[y].file).c_str());
+                return c != 0 ? c < 0 : x < y;
+            });
+            a.tracks.erase(std::unique(a.tracks.begin(), a.tracks.end()), a.tracks.end());
+        }
         a.maxAdded = a.totalPlays = a.ratingSum = a.ratedCount = 0;
         a.codec = Codec::Unknown;
+        a.seconds = 0;
+        uint64_t discMask = 0;
+        uint16_t maxDisc = 1;
+        bool multiTotal = false;
         for (TrackId id : a.tracks) {
             const Track& tr = g_lib[id];
+            a.seconds += tr.Duration();
             if (tr.added > a.maxAdded) a.maxAdded = tr.added;
             a.totalPlays += tr.playCount;
             if (tr.rating > 0) { a.ratingSum += tr.rating; ++a.ratedCount; }
             if (a.codec == Codec::Unknown && tr.codec != Codec::Unknown) a.codec = tr.codec;
+            const uint16_t d = EffectiveDisc(tr);
+            if (d > maxDisc) maxDisc = d;
+            if (d >= 1 && d <= 64) discMask |= 1ull << (d - 1);
+            if (tr.discTotal > 1) multiTotal = true;
         }
+        unsigned distinctDiscs = 0;
+        for (uint64_t m = discMask; m; m &= m - 1) ++distinctDiscs;
+        if (maxDisc > 64) distinctDiscs = std::max<unsigned>(distinctDiscs, 2u);
+        a.discCount = (uint16_t)std::max<unsigned>(1u, distinctDiscs);
+        a.multiDisc = distinctDiscs > 1 || multiTotal;
     }
     if (g.settings.albumSort != ui::AlbumSort::Artist && v.albums.size() > 1) {
         std::vector<size_t> order(v.albums.size());
@@ -681,9 +707,11 @@ void DrawTrackRow(const Album& a, int t, const Rect& r, bool hover, const Palett
     if (sel) Fill(r, p.select);
     else if (hover) Fill(r, p.hover);
     uint32_t text = sel ? p.selectText : playing ? p.playing : p.text, sub = sel ? p.selectText : p.sub;
-    Rect num{r.x + F(4), r.y, F(22), r.h};
+    const float numW = a.multiDisc ? F(32) : F(22);
+    const float numPad = a.multiDisc ? F(44) : F(34);
+    Rect num{r.x + F(4), r.y, numW, r.h};
     if (playing) PlayTriangle({num.x + F(4), r.y, F(20), r.h}, sel ? p.selectText : p.playing);
-    else if (tr.trackNo) DrawText(Font::Small, std::to_string(tr.trackNo), num.x, TextY(num, Font::Small), sub, num.w, 2);
+    else if (tr.trackNo) DrawText(Font::Small, Utf8(FormatAlbumTrackNo(tr, a.multiDisc, a.multiDisc)), num.x, TextY(num, Font::Small), sub, num.w, 2);
     float right = r.R() - F(6);
     DrawText(Font::Small, Utf8(FormatDuration(tr.Duration())), right - F(48), TextY(r, Font::Small), sub, F(48), 2);
     right -= F(56);
@@ -692,14 +720,14 @@ void DrawTrackRow(const Album& a, int t, const Rect& r, bool hover, const Palett
         right -= F(72);
     }
     if (tr.artist && tr.artist != a.artist) {
-        float aw = std::min(F(220), std::max(0.0f, right - r.x - F(34)) * 0.4f);
+        float aw = std::min(F(220), std::max(0.0f, right - r.x - numPad) * 0.4f);
         DrawText(Font::Small, std::string(g_lib.View(tr.artist)), right - aw, TextY(r, Font::Small), sub, aw);
         right -= aw + F(8);
     }
     std::wstring title;
     LookupField(id, L"title", title);
     Font f = playing ? Font::Bold : Font::Normal;
-    float titleLeft = r.x + F(34);
+    float titleLeft = r.x + numPad;
     // A favorite keeps its heart beside the title, where the row is read.
     if (g_lib.Favorite(id)) {
         DrawText(Font::Normal, "\xE2\x99\xA5", titleLeft, TextY(r, Font::Normal), sel ? p.selectText : p.accent, F(16));
@@ -845,7 +873,7 @@ void DrawItem(const Item& item, int index, float ox, float oy, const Palette& p)
 
 void SetLibraryMode(LibraryMode mode) {
     if (g.settings.libraryMode != mode) v.scroll = 0;
-    g.settings.libraryMode = mode;
+    g.settings.defaultLibraryMode = g.settings.libraryMode = mode;
     SaveSettings();
     RebuildRows();
 }

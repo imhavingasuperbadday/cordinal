@@ -5,6 +5,7 @@
 #pragma once
 #include "discord.h"
 #include "metadata_fetch.h"
+#include "tags.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -228,21 +229,27 @@ inline Results All(const std::string& socketFolder) {
     check(PreferredCover("http://example.com/a.jpg", "https://example.com/other.jpg") == "https://example.com/other.jpg",
           "a chosen cover Discord cannot take gives way to the found one");
     check(PreferredCover("", "").empty(), "with neither address cordinal's icon stands in");
-    // Covers uploaded for the status: litterbox's reply is the address alone, kept three days, reused for two.
+    // Covers uploaded for the status: litterbox (kept three days, reused for two) or catbox.moe fallback.
     const std::string hosted = "https://litter.catbox.moe/abc123.jpg";
-    check(online::HostedAddress(hosted + "\n") == hosted && online::HostedAddress(" " + hosted) == hosted,
+    const std::string catbox = "https://files.catbox.moe/xyz789.jpg";
+    check(online::HostedAddress(hosted + "\n") == hosted && online::HostedAddress(" " + hosted) == hosted &&
+              online::HostedAddress(catbox + "\n") == catbox,
           "the upload's reply is its address, whatever space surrounds it");
     check(online::HostedAddress("https://example.com/a.jpg").empty() && online::HostedAddress("<html>").empty() &&
               online::HostedAddress("https://litter.catbox.moe/").empty() &&
+              online::HostedAddress("https://files.catbox.moe/").empty() &&
               online::HostedAddress("https://litter.catbox.moe/a b.jpg").empty(),
           "a reply that is not one of the host's addresses is never shown");
     const int64_t uploaded = 1700000000;
     const std::string kept = HostedCacheValue(uploaded, hosted);
+    const std::string keptCatbox = HostedCacheValue(uploaded, catbox);
     check(ReusableHostedCover(kept, uploaded + 3600) == hosted &&
-              ReusableHostedCover(kept, uploaded + 47 * 3600) == hosted,
-          "an uploaded cover is reused while the host keeps it more than a day longer");
-    check(ReusableHostedCover(kept, uploaded + 48 * 3600).empty() && ReusableHostedCover(kept, uploaded - 10).empty(),
-          "a cover near its expiry, or uploaded in the future, is uploaded again");
+              ReusableHostedCover(kept, uploaded + 47 * 3600) == hosted &&
+              ReusableHostedCover(keptCatbox, uploaded + 100 * 3600) == catbox,
+          "an uploaded cover is reused while the host keeps it");
+    check(ReusableHostedCover(kept, uploaded + 48 * 3600).empty() && ReusableHostedCover(kept, uploaded - 10).empty() &&
+              ReusableHostedCover(keptCatbox, uploaded - 10).empty(),
+          "a temporary cover near its expiry, or any cover uploaded in the future, is uploaded again");
     check(ReusableHostedCover("x\t" + hosted, uploaded).empty() && ReusableHostedCover(hosted, uploaded).empty() &&
               ReusableHostedCover(std::to_string(uploaded) + "\thttps://example.com/a.jpg", uploaded).empty(),
           "a damaged cache line is uploaded again");
@@ -253,6 +260,34 @@ inline Results All(const std::string& socketFolder) {
     json = ActivityJson(odd, Show::Song, at, 0);
     check(Has(json, R"("details":"X\)" "u200b\"") && Has(json, "\"state\":\"" + std::string(126, 'a') + "\"") &&
           Has(json, R"(tab\u0009here)"), "short, long and control-character text stays within Discord's rules");
+
+    // Chaptered tracks (mixes / single-file albums): track name in details, current chapter in state, chapter bar.
+    NowPlaying mix;
+    mix.active = true;
+    mix.title = "Piano Album";
+    mix.artist = "Composer";
+    mix.album = "Soundtrack";
+    mix.position = 150;
+    mix.duration = 600;
+    std::vector<Chapter> chapters{{0, "Intro"}, {120, "Flower Castle"}, {300, ""}};
+    SetChapter(mix, chapters);
+    check(mix.chapter == "Chapter 2/3: Flower Castle" && mix.chapterStart == 120 && mix.chapterEnd == 300,
+          "SetChapter picks the active chapter and its bounds");
+    json = ActivityJson(mix, Show::Song, at, 0);
+    check(Has(json, R"("details":"Piano Album")") && Has(json, R"("state":"Chapter 2/3: Flower Castle")") &&
+          Has(json, "\"large_text\":\"Composer \xC2\xB7 Soundtrack\"") &&
+          Has(json, R"("start":1699999970000,"end":1700000150000)"),
+          "a chaptered track shows track name, chapter name, artist/album tooltip, and chapter progress");
+    mix.position = 400;
+    SetChapter(mix, chapters);
+    check(mix.chapter == "Chapter 3/3" && mix.chapterStart == 300 && mix.chapterEnd == 600,
+          "the last chapter runs to the track end and formats an untitled chapter cleanly");
+    mix.artist.clear();
+    mix.album.clear();
+    json = ActivityJson(mix, Show::Album, at, 0);
+    check(Has(json, R"("details":"Piano Album")") && Has(json, R"("state":"Chapter 3/3")") &&
+          !Has(json, "large_text") && Has(json, R"("start":1699999900000,"end":1700000200000)"),
+          "an untagged mix without an album shows track and chapter even in Album mode");
 
     // The worker against a fake Discord.
     FakeDiscord fake(socketFolder);

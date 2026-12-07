@@ -174,6 +174,7 @@ struct BackfillResult {
 constexpr UINT kBackfillProgressMsg = WM_APP + 21;
 constexpr UINT kBackfillDoneMsg = WM_APP + 22;
 
+#ifndef CORDINAL_NO_SCROBBLE
 bool PromptUsername(HWND owner, const wchar_t* title, const wchar_t* label, std::wstring& out) {
     struct State {
         HWND edit = nullptr;
@@ -433,10 +434,12 @@ LRESULT CALLBACK LbProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
+#endif  // !CORDINAL_NO_SCROBBLE
 
 }  // namespace
 
 // Falls back to the data directory when the known folder is unavailable. CoTaskMemFree is required
+// even when the call fails.
 // even when the call fails.
 std::wstring LocalCacheDir(const wchar_t* name) {
     PWSTR local = nullptr;
@@ -447,6 +450,7 @@ std::wstring LocalCacheDir(const wchar_t* name) {
     return dir;
 }
 
+#ifndef CORDINAL_NO_SCROBBLE
 bool ListenBrainzDialogMessage(MSG* msg) { return lb.hwnd && IsDialogMessageW(lb.hwnd, msg); }
 
 void ShowListenBrainz() {
@@ -466,6 +470,10 @@ void ShowListenBrainz() {
     ShowWindow(lb.hwnd, SW_SHOW);
     SetFocus(lb.token);
 }
+#else
+bool ListenBrainzDialogMessage(MSG*) { return false; }
+void ShowListenBrainz() {}
+#endif
 
 // ---------------------------------------------------------------------------
 // Explorer folder menu
@@ -637,6 +645,7 @@ void ShutdownPlatform() {
     StopPeaks();
 }
 
+#ifndef CORDINAL_NO_SCROBBLE
 // Library > Add Steam soundtracks: appends every uncovered Steam soundtrack folder, then rescans.
 void AddSteamSoundtracks() {
     StartSteamDiscovery(false);
@@ -717,6 +726,13 @@ void StopSteamDiscovery() {
     while (PeekMessageW(&pending, g.hwnd, WM_APP_STEAM, WM_APP_STEAM, PM_REMOVE))
         delete reinterpret_cast<SteamImport*>(pending.lParam);
 }
+#else
+void AddSteamSoundtracks() {}
+bool SteamDiscoveryRunning() { return false; }
+void CancelSteamDiscovery() {}
+void OnSteamDiscovery(WPARAM, LPARAM) {}
+void StopSteamDiscovery() {}
+#endif
 
 // Player > Loop: 0-3 repeats of the current track, applied with an 8 s crossfade.
 void SetLoops(int count) {
@@ -760,6 +776,7 @@ void PlatformArtChanged() {
 // The Discord status follows a new track or a pause at once, and checks for a seek once a second. Off, it costs
 // one comparison.
 void DiscordTick() {
+#ifndef CORDINAL_NO_SCROBBLE
     static unsigned long long token = 0;
     static bool paused = false;
     static ULONGLONG checked = 0;
@@ -789,8 +806,10 @@ void DiscordTick() {
         now.position = g.engine.Position();
         now.duration = CurrentDuration();
         now.rate = g.speed * g.tempo;
+        discord::SetChapter(now, PlayingChapters());
     }
     discord::Update(now);
+#endif
 }
 
 // With every status update: play state at once, the timeline once a second.
@@ -828,6 +847,12 @@ bool TakeAddSwitch(std::vector<std::wstring>& args) {
     return args.size() != before;
 }
 
+bool TakeSafeModeSwitch(std::vector<std::wstring>& args) {
+    return std::erase_if(args, [](const std::wstring& a) {
+        return !_wcsicmp(a.c_str(), L"--safe") || !_wcsicmp(a.c_str(), L"--safe-mode");
+    }) > 0;
+}
+
 // "cordinal --next" and the like control a running cordinal (Linux media keys use them); with
 // none running they do nothing. Anything else on the command line is not a transport command.
 std::optional<int> ForwardTransportCommand(const std::vector<std::wstring>& args) {
@@ -851,6 +876,9 @@ void RunTransportCommand(std::wstring_view command) {
 
 // Routes the platform's window messages; returns true when consumed.
 bool OnPlatformMessage(UINT msg, WPARAM wp, LPARAM lp) {
+#ifdef CORDINAL_NO_SCROBBLE
+    (void)lp;
+#endif
     if (msg == WM_APP_SMTC) {
         switch ((smtc::Button)wp) {
             case smtc::Button::Play: if ((g.playing == kNone && !RadioPlaying()) || g.engine.Paused()) TogglePause(); break;
@@ -861,6 +889,7 @@ bool OnPlatformMessage(UINT msg, WPARAM wp, LPARAM lp) {
         }
         return true;
     }
+#ifndef CORDINAL_NO_SCROBBLE
     if (msg == WM_APP_LISTENBRAINZ) {
         auto service = (listenbrainz::Service)((wp >> 4) & 3);
         unsigned result = (unsigned)wp % 16;
@@ -888,6 +917,7 @@ bool OnPlatformMessage(UINT msg, WPARAM wp, LPARAM lp) {
         LbStatus();
         return true;
     }
+#endif
     if (msg == WM_APP_PEAKS) {
         if (wp) OnPeaksReady((uint32_t)wp);
         else OnListPeaksReady();  // request 0: a Mood column track (peaks.h ListPeaks)
@@ -895,5 +925,271 @@ bool OnPlatformMessage(UINT msg, WPARAM wp, LPARAM lp) {
     }
     return false;
 }
+
+// ---------------------------------------------------------------------------
+// Data & caches readout + cleanup (Help > Data & caches..., Preferences > Startup).
+
+DirUsage MeasureDirectory(const std::wstring& dir) {
+    DirUsage out;
+    if (dir.empty()) return out;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            auto sub = MeasureDirectory(dir + L"\\" + fd.cFileName);
+            out.bytes += sub.bytes;
+            out.files += sub.files;
+        } else {
+            out.bytes += ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            ++out.files;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return out;
+}
+
+uint64_t ClearDirectoryFiles(const std::wstring& dir) {
+    uint64_t freed = 0;
+    if (dir.empty()) return 0;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        std::wstring path = dir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            freed += ClearDirectoryFiles(path);
+            RemoveDirectoryW(path.c_str());
+        } else {
+            uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            if (DeleteFileW(path.c_str())) freed += sz;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return freed;
+}
+
+#ifndef CORDINAL_LITE
+namespace {
+
+constexpr UINT WM_DC_MEASURED = WM_APP + 1;
+
+enum {
+    IDC_DC_TEXT = 501,
+    IDC_DC_OPEN_DATA,
+    IDC_DC_OPEN_CACHE,
+    IDC_DC_CLEAR,
+    IDC_DC_CLOSE,
+};
+
+struct DataCachesSnapshot {
+    uint64_t gen = 0;
+    uint64_t dbBytes = 0;
+    bool dbExists = false;
+    std::wstring dataDir, dbPath, cacheRoot;
+    std::wstring thumbsDir, peaksDir, crashesDir;
+    DirUsage thumbs, peaks, crashes;
+};
+
+struct DataCachesState {
+    HWND text = nullptr, openData = nullptr, openCache = nullptr, clearBtn = nullptr, closeBtn = nullptr;
+    std::thread worker;
+    std::atomic<uint64_t> gen{0};
+    bool sameRoot = true;
+} g_dc;
+
+std::wstring FormatSizeBytes(uint64_t b) {
+    wchar_t buf[64];
+    if (b >= 1024ull * 1024 * 1024) swprintf_s(buf, L"%.2f GB", b / (1024.0 * 1024.0 * 1024.0));
+    else if (b >= 1024ull * 1024) swprintf_s(buf, L"%.1f MB", b / (1024.0 * 1024.0));
+    else if (b >= 1024ull) swprintf_s(buf, L"%.1f KB", b / 1024.0);
+    else swprintf_s(buf, L"%llu B", (unsigned long long)b);
+    return buf;
+}
+
+std::wstring CacheRootDir() {
+    std::wstring t = LocalCacheDir(L"thumbs");
+    size_t slash = t.find_last_of(L"\\/");
+    return slash != std::wstring::npos ? t.substr(0, slash) : g.dataDir;
+}
+
+void StartDataCachesMeasure(HWND h) {
+    if (g_dc.worker.joinable()) g_dc.worker.join();
+    uint64_t myGen = ++g_dc.gen;
+    std::wstring dataDir = g.dataDir;
+    std::wstring dbPath = g.libraryPath;
+    std::wstring cacheRoot = CacheRootDir();
+    std::wstring thumbsDir = LocalCacheDir(L"thumbs");
+    std::wstring peaksDir = LocalCacheDir(L"peaks");
+    std::wstring crashesDir = LocalCacheDir(L"crashes");
+    g_dc.sameRoot = CompareStringOrdinal(dataDir.c_str(), -1, cacheRoot.c_str(), -1, TRUE) == CSTR_EQUAL;
+    if (g_dc.openCache) ShowWindow(g_dc.openCache, g_dc.sameRoot ? SW_HIDE : SW_SHOW);
+    SetWindowTextW(g_dc.text, L"Measuring data and cache folders...");
+    g_dc.worker = std::thread([h, myGen, dataDir, dbPath, cacheRoot, thumbsDir, peaksDir, crashesDir] {
+        auto* snap = new DataCachesSnapshot();
+        snap->gen = myGen;
+        snap->dataDir = dataDir;
+        snap->dbPath = dbPath;
+        snap->cacheRoot = cacheRoot;
+        snap->thumbsDir = thumbsDir;
+        snap->peaksDir = peaksDir;
+        snap->crashesDir = crashesDir;
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(dbPath.c_str(), GetFileExInfoStandard, &fad)) {
+            snap->dbExists = true;
+            snap->dbBytes = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+        }
+        snap->thumbs = MeasureDirectory(thumbsDir);
+        snap->peaks = MeasureDirectory(peaksDir);
+        snap->crashes = MeasureDirectory(crashesDir);
+        if (!PostMessageW(h, WM_DC_MEASURED, 0, reinterpret_cast<LPARAM>(snap))) delete snap;
+    });
+}
+
+void DataCachesLayout(HWND h) {
+    RECT rc;
+    GetClientRect(h, &rc);
+    int pad = S(14), gap = S(8), btnH = S(28);
+    int bottomY = rc.bottom - pad - btnH;
+    MoveWindow(g_dc.text, pad, pad, rc.right - 2 * pad, std::max(S(60), bottomY - pad - gap), TRUE);
+    int x = pad;
+    int wData = S(124), wCache = S(128), wClear = S(104), wClose = S(78);
+    MoveWindow(g_dc.openData, x, bottomY, wData, btnH, TRUE);
+    x += wData + gap;
+    if (!g_dc.sameRoot) {
+        MoveWindow(g_dc.openCache, x, bottomY, wCache, btnH, TRUE);
+        x += wCache + gap;
+    }
+    MoveWindow(g_dc.clearBtn, x, bottomY, wClear, btnH, TRUE);
+    MoveWindow(g_dc.closeBtn, rc.right - pad - wClose, bottomY, wClose, btnH, TRUE);
+}
+
+LRESULT CALLBACK DataCachesProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE: {
+            auto make = [&](DWORD ex, const wchar_t* cls, const wchar_t* text, DWORD style, int id) {
+                HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, h,
+                                         (HMENU)(INT_PTR)id, g.inst, nullptr);
+                SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
+                return c;
+            };
+            g_dc.text = make(WS_EX_CLIENTEDGE, WC_EDITW, L"",
+                             ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL | WS_TABSTOP, IDC_DC_TEXT);
+            g_dc.openData = make(0, WC_BUTTONW, L"Open &data folder", BS_PUSHBUTTON | WS_TABSTOP, IDC_DC_OPEN_DATA);
+            g_dc.openCache = make(0, WC_BUTTONW, L"Open &cache folder", BS_PUSHBUTTON | WS_TABSTOP, IDC_DC_OPEN_CACHE);
+            g_dc.clearBtn = make(0, WC_BUTTONW, L"C&lear caches", BS_PUSHBUTTON | WS_TABSTOP, IDC_DC_CLEAR);
+            g_dc.closeBtn = make(0, WC_BUTTONW, L"Close", BS_DEFPUSHBUTTON | WS_TABSTOP, IDC_DC_CLOSE);
+            for (HWND c : {g_dc.text, g_dc.openData, g_dc.openCache, g_dc.clearBtn, g_dc.closeBtn})
+                ApplyControlTheme(c, g.dark);
+            ApplyWindowTheme(h, P());
+            StartDataCachesMeasure(h);
+            return 0;
+        }
+        case WM_SIZE:
+            DataCachesLayout(h);
+            return 0;
+        case WM_ERASEBKGND: {
+            RECT rc;
+            GetClientRect(h, &rc);
+            FillRect((HDC)wp, &rc, g.surfaceBrush);
+            return 1;
+        }
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN:
+            return SurfaceControlColor((HDC)wp, TextColor());
+        case WM_CTLCOLOREDIT:
+            return FieldControlColor((HDC)wp);
+        case WM_DC_MEASURED: {
+            std::unique_ptr<DataCachesSnapshot> snap(reinterpret_cast<DataCachesSnapshot*>(lp));
+            if (!snap || snap->gen != g_dc.gen.load()) return 0;
+            uint64_t totalCache = snap->thumbs.bytes + snap->peaks.bytes + snap->crashes.bytes;
+            size_t totalFiles = snap->thumbs.files + snap->peaks.files + snap->crashes.files;
+            auto line = [](const wchar_t* label, const DirUsage& u, const std::wstring& path) {
+                return std::wstring(label) + L": " + FormatSizeBytes(u.bytes) + L" (" + std::to_wstring(u.files) +
+                       (u.files == 1 ? L" file)\r\n  " : L" files)\r\n  ") + path + L"\r\n\r\n";
+            };
+            std::wstring out;
+            out += L"Library database (library.cdb): " +
+                   (snap->dbExists ? FormatSizeBytes(snap->dbBytes) : L"not saved yet") + L"\r\n  " + snap->dbPath +
+                   L"\r\n\r\n";
+            out += line(L"Thumbnails cache", snap->thumbs, snap->thumbsDir);
+            out += line(L"Waveform peaks cache", snap->peaks, snap->peaksDir);
+            out += line(L"Crash dumps", snap->crashes, snap->crashesDir);
+            out += L"Total caches: " + FormatSizeBytes(totalCache) + L" (" + std::to_wstring(totalFiles) +
+                   (totalFiles == 1 ? L" file)" : L" files)") +
+                   L"\r\nClearing caches removes thumbnails, waveform peaks, and crash dumps. Your library, ratings, "
+                   L"playlists, and music files are untouched.";
+            SetWindowTextW(g_dc.text, out.c_str());
+            EnableWindow(g_dc.clearBtn, totalFiles > 0 ? TRUE : FALSE);
+            DataCachesLayout(h);
+            return 0;
+        }
+        case WM_COMMAND:
+            switch (LOWORD(wp)) {
+                case IDC_DC_OPEN_DATA:
+                    CreateDirectoryW(g.dataDir.c_str(), nullptr);
+                    ShellExecuteW(h, L"open", g.dataDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    break;
+                case IDC_DC_OPEN_CACHE: {
+                    std::wstring root = CacheRootDir();
+                    CreateDirectoryW(root.c_str(), nullptr);
+                    ShellExecuteW(h, L"open", root.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    break;
+                }
+                case IDC_DC_CLEAR: {
+                    ClearPeaksCache();
+                    TrimGroupArt();
+                    LibViewTrimMemory();
+                    uint64_t freed = 0;
+                    freed += ClearDirectoryFiles(LocalCacheDir(L"thumbs"));
+                    freed += ClearDirectoryFiles(LocalCacheDir(L"peaks"));
+                    freed += ClearDirectoryFiles(LocalCacheDir(L"crashes"));
+                    WaveformTrackChanged(true);
+                    if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
+                    ShowMessage(L"Cleared " + FormatSizeBytes(freed) + L" of cached thumbnails, peaks, and crash dumps.");
+                    StartDataCachesMeasure(h);
+                    break;
+                }
+                case IDC_DC_CLOSE:
+                    DestroyWindow(h);
+                    break;
+            }
+            return 0;
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) DestroyWindow(h);
+            return 0;
+        case WM_DESTROY:
+            ++g_dc.gen;
+            if (g_dc.worker.joinable()) g_dc.worker.join();
+            g.dataCachesWnd = nullptr;
+            return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+}  // namespace
+
+void ShowDataCaches() {
+    if (g.dataCachesWnd) {
+        SetForegroundWindow(g.dataCachesWnd);
+        return;
+    }
+    RegisterAppClass(kDataCachesClass, DataCachesProc);
+    RECT r{0, 0, S(560), S(320)};
+    AdjustWindowRectExForDpi(&r, WS_CAPTION | WS_SYSMENU | WS_THICKFRAME, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
+    RECT owner;
+    GetWindowRect(g.hwnd, &owner);
+    int w = r.right - r.left, hgt = r.bottom - r.top;
+    g.dataCachesWnd = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kDataCachesClass, L"Data and caches",
+                                      WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_POPUP | WS_CLIPCHILDREN,
+                                      owner.left + (owner.right - owner.left - w) / 2, owner.top + S(100), w, hgt,
+                                      g.hwnd, nullptr, g.inst, nullptr);
+    ShowWindow(g.dataCachesWnd, SW_SHOW);
+}
+#else
+void ShowDataCaches() {}
+#endif
 
 }  // namespace app

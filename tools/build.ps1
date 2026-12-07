@@ -37,10 +37,19 @@ param(
     [switch]$Cdpack,
     [switch]$StockNrv,
     [switch]$Themes,
+    [switch]$Lite,
+    [switch]$Launcher,
     [switch]$VerboseBuild
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Launcher) {
+    & (Join-Path $PSScriptRoot 'build-launcher.ps1') -Unpacked:$Unpacked -Cdpack:$Cdpack -Full:$Full -VerboseBuild:$VerboseBuild
+    return
+}
+if ($Lite -and $Themes) {
+    throw '-Lite and -Themes cannot be combined (lite ships Light and Dark only).'
+}
 . (Join-Path $PSScriptRoot 'packing-mode.ps1')
 if ($Fast) {
     if ($Experimental -or $ExperimentalAddresses -or $Cdpack -or $StockNrv) {
@@ -63,13 +72,25 @@ $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 $timer = [Diagnostics.Stopwatch]::StartNew()
 
-$objDir = if ($Fast) { 'build\obj-fast' } else { 'build\obj' }
-$outDir = if ($Fast) { 'build\fast' } else { 'build\unpacked' }
-New-Item -ItemType Directory -Force -Path $objDir, $outDir | Out-Null
+$objDir = if ($Lite) {
+    if ($Fast) { 'build\obj-lite-fast' } else { 'build\obj-lite' }
+} else {
+    if ($Fast) { 'build\obj-fast' } else { 'build\obj' }
+}
+$outDir = if ($Lite) {
+    if ($Fast) { 'build\lite-fast' } else { 'build\lite\unpacked' }
+} else {
+    if ($Fast) { 'build\fast' } else { 'build\unpacked' }
+}
+$publishDir = if ($Lite) { 'build\lite' } else { 'build' }
+$appName = if ($Lite) { 'cordinal-lite.exe' } else { 'cordinal.exe' }
+$testName = if ($Lite) { 'cordinal-lite-test.exe' } else { 'cordinal-test.exe' }
+$mapPath = if ($Lite) { 'build\lite\cordinal-lite.map' } else { 'build\cordinal.map' }
+New-Item -ItemType Directory -Force -Path $objDir, $outDir, $publishDir | Out-Null
 $manifestPath = Join-Path $objDir 'build.json'
 # The packed player's size budget in decimal bytes (PRINCIPLES.md: fast and small are features). A
 # release build over it fails: a change that needs more raises this number and says why in docs\size.md.
-$SizeBudget = 2500000
+$SizeBudget = if ($Lite) { 1500000 } else { 2500000 }
 
 function Write-Step([string]$Text) { Write-Host "==> $Text" }
 function Fail([string]$Message) { throw $Message }
@@ -111,11 +132,31 @@ $toolsetDir = Get-ChildItem -LiteralPath (Join-Path $vsDir 'VC\Tools\MSVC') -Dir
     Sort-Object Name -Descending | Select-Object -First 1
 $toolset = if ($toolsetDir) { $toolsetDir.Name } else { 'unknown' }
 
-# vcvars64.bat writes the complete MSVC environment to a temporary file; importing it once is much
-# faster than running cmd for every compiler invocation.
+# vcvars64.bat writes the complete MSVC environment; caching the env diff keyed by (vsDir, toolset)
+# saves ~1.5-2s on every compile/link invocation instead of re-running cmd + vcvars64.bat each time.
 $script:msvcReady = $false
 function Initialize-Msvc {
     if ($script:msvcReady) { return }
+    $cachePath = Join-Path 'build' '.msvc-env-cache.json'
+    if (Test-Path -LiteralPath $cachePath) {
+        try {
+            $cached = Get-Content -LiteralPath $cachePath -Raw | ConvertFrom-Json
+            if ($cached.vsDir -eq $vsDir -and $cached.toolset -eq $toolset -and $cached.env) {
+                $clProbe = Join-Path $vsDir "VC\Tools\MSVC\$toolset\bin\Hostx64\x64\cl.exe"
+                if (Test-Path -LiteralPath $clProbe) {
+                    foreach ($prop in $cached.env.PSObject.Properties) {
+                        [Environment]::SetEnvironmentVariable($prop.Name, [string]$prop.Value, 'Process')
+                    }
+                    $script:msvcReady = $true
+                    return
+                }
+            }
+        } catch {}
+    }
+    $before = @{}
+    foreach ($entry in [Environment]::GetEnvironmentVariables('Process').GetEnumerator()) {
+        $before[$entry.Key.ToUpperInvariant()] = [string]$entry.Value
+    }
     $vcvars = Join-Path $vsDir 'VC\Auxiliary\Build\vcvars64.bat'
     $envFile = Join-Path $objDir '.msvc-env.cmd'
     Set-Content -LiteralPath $envFile -Encoding Default -Value @(
@@ -128,12 +169,20 @@ function Initialize-Msvc {
     } finally {
         Remove-Item -LiteralPath $envFile -Force -ErrorAction SilentlyContinue
     }
+    $diff = [ordered]@{}
     foreach ($line in $lines) {
         $line = $line.TrimEnd("`r")
         if ($line -match '^([^=]+)=(.*)$') {
-            [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
+            $k = $matches[1]; $v = $matches[2]
+            [Environment]::SetEnvironmentVariable($k, $v, 'Process')
+            $uk = $k.ToUpperInvariant()
+            if (!$before.ContainsKey($uk) -or $before[$uk] -ne $v) { $diff[$k] = $v }
         }
     }
+    try {
+        [ordered]@{ vsDir = $vsDir; toolset = $toolset; env = $diff } |
+            ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $cachePath -Encoding UTF8
+    } catch {}
     $script:msvcReady = $true
 }
 
@@ -159,13 +208,11 @@ function Invoke-Tool([string]$Exe, [string[]]$Arguments, [switch]$AllowFailure) 
     return $code
 }
 
-# Stock UPX has one filter for win64, 0x49 (upx src/filter/ctok.h and getcto.h). It rewrites every
-# E8/E9 call or jump and 0F 8x branch in the code and marks the rewritten ones with a byte value that
-# no unrewritten one, whose 32-bit target falls outside the code, may start with. When every one of the
-# 256 values is taken, UPX quietly packs the code unfiltered and the player grows by about 200 KB
-# (docs/size.md). Which values are taken depends on the distances between functions, so a different
-# function order is a fresh draw. This mirrors UPX's scan of the image from BaseOfCode for SizeOfCode.
-Add-Type -TypeDefinition @'
+# Stock UPX has one filter for win64, 0x49 (upx src/filter/ctok.h and getcto.h). Loaded lazily
+# inside Test-CallFilter so fast/unpacked/cdpack builds never pay Add-Type's C# compile cost (~1s).
+function Test-CallFilter([string]$Exe) {
+    if (!('CordinalCallFilter' -as [type])) {
+        Add-Type -TypeDefinition @'
 public static class CordinalCallFilter {
     public static bool HasFreeMarker(byte[] file) {
         int pe = System.BitConverter.ToInt32(file, 0x3c), opt = pe + 24;
@@ -195,8 +242,7 @@ public static class CordinalCallFilter {
     }
 }
 '@
-
-function Test-CallFilter([string]$Exe) {
+    }
     return [CordinalCallFilter]::HasFreeMarker([IO.File]::ReadAllBytes((Join-Path $root $Exe)))
 }
 
@@ -245,9 +291,33 @@ if ($useResearch) {
     $packingHash += ':' + (Get-ContentHash $researchUpx)
     $packingHash += ':' + (Get-ContentHash (Join-Path $PSScriptRoot 'research-packing.ps1'))
 }
+$hashCachePath = Join-Path $objDir '.hash-cache.json'
+$hashCache = @{}
+$hashCacheDirty = $false
+if (!$Full -and (Test-Path -LiteralPath $hashCachePath)) {
+    try {
+        $hc = Get-Content -LiteralPath $hashCachePath -Raw | ConvertFrom-Json
+        foreach ($prop in $hc.PSObject.Properties) { $hashCache[$prop.Name] = [string]$prop.Value }
+    } catch {}
+}
 $files = @(Get-ChildItem -LiteralPath 'src' -Recurse -File)
 $hashes = @{}
-foreach ($file in $files) { $hashes[(Get-Relative $file.FullName)] = Get-ContentHash $file.FullName }
+foreach ($file in $files) {
+    $rel = Get-Relative $file.FullName
+    $stamp = "$($file.LastWriteTimeUtc.Ticks):$($file.Length):"
+    $cached = $hashCache[$rel]
+    if ($cached -and $cached.StartsWith($stamp)) {
+        $hashes[$rel] = $cached.Substring($stamp.Length)
+    } else {
+        $h = Get-ContentHash $file.FullName
+        $hashes[$rel] = $h
+        $hashCache[$rel] = $stamp + $h
+        $hashCacheDirty = $true
+    }
+}
+if ($hashCacheDirty) {
+    try { $hashCache | ConvertTo-Json -Compress | Set-Content -LiteralPath $hashCachePath -Encoding ASCII } catch {}
+}
 
 # cordinal.rc includes resource.h, so that header belongs to the resources as well as to the code.
 $resourceExtensions = @('.rc', '.ico', '.manifest', '.png', '.ttf', '.wav', '.flac', '.txt')
@@ -284,7 +354,36 @@ $oldMode = if ($old) { $old.mode } else { '' }
 $common = @('/nologo', '/std:c++20', '/Zc:throwingNew', '/W4', '/EHsc', '/GR-', '/MT', '/utf-8', '/GF', '/DNOMINMAX')
 # Releases ship Light and Dark only; `themes` compiles in the others and embeds their art (theme_palette.h).
 $themeDefine = if ($Themes) { @('/DCORDINAL_EXTRA_THEMES') } else { @() }
-$common += $themeDefine
+$liteDefines = @()
+$liteExcluded = @()
+if ($Lite) {
+    $liteDefines += '/DCORDINAL_LITE'
+    $liteDefines += '/DCORDINAL_AUDIO_NO_AVX2'
+    $manifestFile = Join-Path $PSScriptRoot 'features.txt'
+    foreach ($line in Get-Content -LiteralPath $manifestFile) {
+        $trimmed = $line.Trim()
+        if (!$trimmed -or $trimmed.StartsWith('#')) { continue }
+        $cols = $trimmed -split '\|'
+        if ($cols.Count -lt 4) { continue }
+        $featDef = $cols[1].Trim()
+        $featLite = $cols[2].Trim()
+        if ($featLite -eq 'off') {
+            if ($featDef) { $liteDefines += "/D$featDef" }
+            foreach ($pat in ($cols[3].Trim() -split '\s+')) {
+                if ($pat) { $liteExcluded += $pat }
+            }
+        }
+    }
+}
+function Test-LiteIncluded($File) {
+    if (!$Lite) { return $true }
+    $rel = Get-Relative $File.FullName
+    foreach ($pat in $liteExcluded) {
+        if ($rel -like $pat) { return $false }
+    }
+    return $true
+}
+$common += $themeDefine + $liteDefines
 $size = @('/O1', '/Oi', '/Gy', '/Gw', '/D_USE_STD_VECTOR_ALGORITHMS=0')
 $hot = @('/O2', '/Ob2', '/Oi', '/Gy', '/Gw', '/D_USE_STD_VECTOR_ALGORITHMS=0')
 $unicode = @('/DUNICODE', '/D_UNICODE')
@@ -300,7 +399,7 @@ function Add-Group([string]$Name, [string]$ObjSubdir, [string[]]$Flags, $Sources
     $groups[$Name] = @{ ObjDir = $out; Flags = $Flags; Sources = @($Sources) }
 }
 
-$appSources = @(Get-ChildItem -LiteralPath 'src' -Filter *.cpp -File)
+$appSources = @(Get-ChildItem -LiteralPath 'src' -Filter *.cpp -File | Where-Object { Test-LiteIncluded $_ })
 $plainApp = @($appSources | Where-Object {
     $name = $_.BaseName
     $name -ne 'audio_avx' -and $name -ne 'audio_mdct' -and
@@ -321,64 +420,67 @@ $noUnwindNames = @(
     'app_convert', 'app_copy', 'app_coverfetch', 'app_custom', 'app_deltarune', 'app_dialogs', 'app_discover',
     'app_duplicates', 'app_eq', 'app_editions', 'app_foobar', 'app_format', 'app_fountain', 'app_games', 'app_groups', 'app_headphones', 'app_helpers', 'app_import', 'app_ini', 'app_keys', 'app_layout', 'app_library',
     'app_lifecycle', 'app_lightweight', 'app_lint', 'app_lyrics', 'app_memory', 'app_menus', 'app_mini', 'app_mystery', 'app_organize',
-    'app_packfiles', 'app_packs', 'app_palette', 'app_panels', 'app_playback', 'app_playlists', 'app_points',
+    'app_packfiles', 'app_packs', 'app_palette', 'app_panels', 'app_playback', 'app_playlists', 'app_points', 'app_pong',
     'app_preferences', 'app_radio', 'app_recent', 'app_region', 'app_releaseradar', 'app_review', 'app_rip',
-    'app_search_online', 'app_settings', 'app_sizes', 'app_spots', 'app_sync', 'app_tabs', 'app_tabstrip', 'app_tageditor', 'app_tagparse',
+    'app_search_online', 'app_send', 'app_settings', 'app_shelf', 'app_sizes', 'app_spots', 'app_sync', 'app_tabs', 'app_tabstrip', 'app_tageditor', 'app_tagparse',
     'app_taskbar', 'app_toast', 'app_tray', 'app_tweaks', 'app_ui', 'app_ui_controls', 'app_ui_menu',
     'app_ui_trackbar', 'app_waveform', 'app_web', 'app_webfetch', 'app_window', 'app_workers', 'art',
-    'asio_output', 'atmosphere', 'audio_encode', 'audio_kernels', 'audio_output', 'battery', 'battery_win', 'cdrip', 'chapters_online', 'chapters_user', 'column_layout', 'convert', 'cord_export', 'cover_fade',
+    'asio_output', 'atmosphere', 'audio_kernels', 'audio_output', 'battery', 'battery_win', 'cdrip', 'chapters_online', 'chapters_user', 'column_layout', 'convert', 'cord_export', 'cover_fade',
     'coverupload', 'crashdump', 'delayload', 'devicecopy', 'discart',
-    'discord', 'duplicates', 'eq_profile', 'headsets', 'inflate', 'keymap', 'library_lint', 'libview', 'libview_draw', 'libview_input', 'lyrics', 'md5',
-    'memory_report', 'mp4_remux', 'musicbrainz', 'mystery_door', 'online_search', 'packed_image', 'packs', 'playlist_files', 'playlist_import', 'qr',
-    'recycle', 'rediscover', 'release_radar', 'replaygain', 'sfx', 'sfx_output', 'smtc',
+    'discord', 'duplicates', 'ebml', 'eq_profile', 'headsets', 'inflate', 'keymap', 'library_lint', 'libview', 'libview_draw', 'libview_input', 'lyrics', 'md5',
+    'memory_report', 'mp4_remux', 'musicbrainz', 'mystery_door', 'online_search', 'packed_image', 'packs', 'playlist_files', 'playlist_import', 'pong', 'qr',
+    'recycle', 'rediscover', 'release_radar', 'replaygain', 'send_phone', 'sfx', 'sfx_output', 'shelf', 'shelf_render', 'smtc',
     'soft_canvas', 'soundcloud', 'speakers', 'spotifylink', 'status_line', 'streamfile', 'syncfolder', 'tag_parse', 'tag_suggest', 'tagundo', 'tagwriter', 'tagwriter_cord',
     'tagwriter_flacogg', 'tagwriter_matroska', 'tagwriter_mp3mp4', 'tempo', 'theme_palette', 'theme_win', 'thumbs',
     'upmix', 'web_library', 'web_remote', 'webfetch', 'ytaudio', 'audio_live', 'coverfetch', 'discovery',
     'dsp', 'search_query', 'titleformat', 'trimwatch')
 $noUnwind = @(if (!$env:CORDINAL_UNWIND_ALL) {
     $plainApp | Where-Object {
-        if ($noUnwindNames -notcontains $_.BaseName) { return $false }
+        if (!$Lite -and $noUnwindNames -notcontains $_.BaseName) { return $false }
         $code = ((Get-Content -LiteralPath $_.FullName -Raw) -replace '//[^\r\n]*', '')
         $code -notmatch '\btry\s*\{|\bcatch\s*\(|\bthrow\b'
     }
 })
 $plainApp = @($plainApp | Where-Object { $noUnwind -notcontains $_ })
 
+$noEhCommon = @($common | Where-Object { $_ -ne '/EHsc' }) + @('/wd4530', '/wd4577')
 # Game-music emulators: size-optimised and whole-program optimised like the app.
-Add-Group 'chiptune' 'chiptune' ($common + $size + @('/Ob0', '/GL', '/MP')) `
+Add-Group 'chiptune' 'chiptune' ($(if ($Lite) { $noEhCommon } else { $common }) + $size + @('/Ob0', '/GL', '/MP')) `
     (Get-ChildItem -LiteralPath 'src\chiptune' -Filter *.cpp -File)
 # Most app modules favour size; the app set also gets Unicode and whole-program optimisation.
 Add-Group 'app' '' ($common + $size + $unicode + @('/Ob0', '/GL', '/MP')) $plainApp
 # C4530/C4577: the standard headers note that unwinding is off; that is the point of this group.
-Add-Group 'ui' '' (@($common | Where-Object { $_ -ne '/EHsc' }) + $size + $unicode +
-    @('/Ob0', '/GL', '/MP', '/wd4530', '/wd4577')) $noUnwind
+Add-Group 'ui' '' ($noEhCommon + $size + $unicode + @('/Ob0', '/GL', '/MP')) $noUnwind
 # Original built-in encoders (MP3, AAC-LC, FLAC, Opus): source-only, baseline SSE2, one worker supplied by the caller.
 Add-Group 'encode' 'encode' ($common + $size + @('/Ob2', '/GL', '/MP', '/D_USE_MATH_DEFINES')) `
-    (Get-ChildItem -LiteralPath 'src\encode' -Filter *.cpp -File)
+    @(Get-ChildItem -LiteralPath 'src\encode' -Filter *.cpp -File | Where-Object { Test-LiteIncluded $_ })
 # Classic iPod sync: cordinal's adapter plus the size-trimmed pure C++ libgpod subset. The
 # vendored headers are internal; the adapter in src\ipod.h is the only interface the UI uses.
 $ipodSources = @(Get-ChildItem -LiteralPath 'src\ipod' -Filter *.cpp -File) +
     @(Get-ChildItem -LiteralPath 'src\ipod\gpod\src' -Filter *.cpp -File)
 Add-Group 'ipod' 'ipod' ($common + $size + $unicode + @('/Ob0', '/GL', '/MP', '/I', 'src', '/I', 'src\ipod\gpod\include')) `
-    $ipodSources
-# Hot codec cores and the playback engine keep /O2 /Ob3; whole-program decisions would undo their
-# hot-loop inlining. The slow group favours size but keeps bit-reader inlining (/Ob2).
-Add-Group 'slow' '' ($common + $size + $unicode + @('/Ob2', '/GL', '/MP')) `
+    @($ipodSources | Where-Object { Test-LiteIncluded $_ })
+# Hot codec cores and the playback engine keep /O2 /Ob2; whole-program decisions would undo their
+# hot-loop inlining. Lite favours size (/O1 /Ob0 /GL, no unwind) across all codecs to stay under 1 MB packed.
+Add-Group 'slow' '' ($(if ($Lite) { $noEhCommon } else { $common }) + $size + $unicode + @($(if ($Lite) { '/Ob0' } else { '/Ob2' }), '/GL', '/MP')) `
     @($appSources | Where-Object { $slowCodecs -contains $_.BaseName })
-Add-Group 'hot' '' ($common + $hot + $unicode + @('/MP')) `
+Add-Group 'hot' '' ($(if ($Lite) { $noEhCommon } else { $common }) + $(if ($Lite) { $size + @('/Ob0', '/GL') } else { $hot }) + $unicode + @('/MP')) `
     @($appSources | Where-Object { $hotCodecs -contains $_.BaseName })
-# Shared MDCT/FFT code keeps speed optimization without whole-program optimisation.
-Add-Group 'mdct' '' ($common + $hot) `
+# Shared MDCT/FFT code keeps speed optimization without whole-program optimisation (size in lite).
+Add-Group 'mdct' '' ($(if ($Lite) { $noEhCommon } else { $common }) + $(if ($Lite) { $size + @('/Ob0', '/GL') } else { $hot })) `
     @($appSources | Where-Object { $_.BaseName -eq 'audio_mdct' })
-# Only this translation unit contains AVX2 instructions; SSE2 remains the baseline.
+# Only this translation unit contains AVX2 instructions; SSE2 remains the baseline (omitted in lite).
 Add-Group 'avx' '' (@('/nologo', '/std:c++20', '/O2', '/Ob2', '/arch:AVX2', '/Gy', '/Gw', '/W4',
         '/EHsc', '/GR-', '/MT', '/utf-8', '/DNOMINMAX', '/D_USE_STD_VECTOR_ALGORITHMS=0')) `
-    @($appSources | Where-Object { $_.BaseName -eq 'audio_avx' })
+    @(if (!$Lite) { $appSources | Where-Object { $_.BaseName -eq 'audio_avx' } })
 # Test code and the shipping forwarder get their own object folders; /I src resolves "app.h".
 Add-Group 'tests' 'tests' ($common + $size + $unicode + @('/Ob0', '/GL', '/MP', '/I', 'src', '/I', 'src\ipod\gpod\include')) `
-    (Get-ChildItem -LiteralPath 'src\tests' -Filter *.cpp -File)
+    @(Get-ChildItem -LiteralPath 'src\tests' -Filter *.cpp -File | Where-Object { Test-LiteIncluded $_ })
+$allStubs = @(Get-ChildItem -LiteralPath 'src\stub' -Filter *.cpp -File)
 Add-Group 'stub' 'stub' ($common + $size + $unicode + @('/Ob0', '/GL', '/MP', '/I', 'src')) `
-    (Get-ChildItem -LiteralPath 'src\stub' -Filter *.cpp -File)
+    @($allStubs | Where-Object { $_.BaseName -ne 'lite_off' })
+Add-Group 'lite_stub' 'stub' ($noEhCommon + $size + $unicode + @('/Ob0', '/GL', '/MP', '/I', 'src')) `
+    @(if ($Lite) { $allStubs | Where-Object { $_.BaseName -eq 'lite_off' } })
 
 # Emit build/compile_commands.json from $groups so editors and tools see each TU's exact flags.
 function Write-CompileCommands {
@@ -480,6 +582,8 @@ function Get-Objects([string]$ObjDir, $Sources) {
     return @($Sources | ForEach-Object { Join-Path $ObjDir ($_.BaseName + '.obj') })
 }
 
+$tScanEnd = $timer.Elapsed.TotalSeconds
+$tCompileStart = $tScanEnd
 $appLinked = $false
 $testLinked = $false
 foreach ($name in $groups.Keys) {
@@ -525,36 +629,48 @@ foreach ($name in $groups.Keys) {
 if ($resourceStale) {
     Initialize-Msvc
     Write-Host 'Compiling resources [cordinal.rc]'
-    Invoke-Tool 'rc.exe' (@('/nologo', "/fo$resPath") + $themeDefine + @('src\cordinal.rc')) | Out-Null
+    Invoke-Tool 'rc.exe' (@('/nologo', "/fo$resPath") + $themeDefine + $liteDefines + @('src\cordinal.rc')) | Out-Null
     $resourceStale = $false
     Save-Manifest $false
     $appLinked = $true
 }
 
+$tCompileEnd = $timer.Elapsed.TotalSeconds
+$tLinkStart = $tCompileEnd
 # --- link --------------------------------------------------------------------------------------
 
 if ($sourceSetChanged) { $appLinked = $true }
 
 $appObjects = @()
-foreach ($name in @('app', 'ipod', 'encode', 'slow', 'hot', 'mdct', 'avx', 'ui')) {
+foreach ($name in @('app', 'ipod', 'encode', 'slow', 'hot', 'mdct', 'avx', 'ui', 'lite_stub')) {
     $appObjects += Get-Objects $groups[$name].ObjDir $groups[$name].Sources
 }
 $chipObjects = Get-Objects $groups['chiptune'].ObjDir $groups['chiptune'].Sources
 $testObjects = Get-Objects $groups['tests'].ObjDir $groups['tests'].Sources
 $stubObjects = Get-Objects $groups['stub'].ObjDir $groups['stub'].Sources
 
-$libraries = @('ucrt.lib', 'user32.lib', 'gdi32.lib', 'comctl32.lib', 'comdlg32.lib', 'shell32.lib',
-    'shlwapi.lib', 'ole32.lib', 'oleaut32.lib', 'advapi32.lib', 'uxtheme.lib', 'dwmapi.lib',
-    'windowscodecs.lib', 'd2d1.lib', 'dwrite.lib', 'runtimeobject.lib', 'shcore.lib', 'winhttp.lib',
-    'crypt32.lib', 'hid.lib', 'setupapi.lib', 'ws2_32.lib', 'bcrypt.lib', 'iphlpapi.lib', 'delayimp.lib')
-# DLLs that only some features use map on their first call instead of at startup: each one mapped
-# costs private pages and heap in every session, used or not. src/delayload.cpp loads them from
-# System32 only.
-$libraries += @('winhttp.dll', 'crypt32.dll', 'hid.dll', 'setupapi.dll', 'ws2_32.dll', 'bcrypt.dll',
-    'iphlpapi.dll', 'xmllite.dll', 'comdlg32.dll', 'd2d1.dll', 'dwrite.dll', 'windowscodecs.dll') |
-    ForEach-Object { "/DELAYLOAD:$_" }
-$appExe = Join-Path $outDir 'cordinal.exe'
-$testExe = Join-Path $outDir 'cordinal-test.exe'
+if ($Lite) {
+    # Lite is strictly offline and omits USB HID headset polling: no winhttp, crypt32, ws2_32,
+    # bcrypt, iphlpapi, xmllite, hid, or setupapi.
+    $libraries = @('ucrt.lib', 'user32.lib', 'gdi32.lib', 'comctl32.lib', 'comdlg32.lib', 'shell32.lib',
+        'shlwapi.lib', 'ole32.lib', 'oleaut32.lib', 'advapi32.lib', 'uxtheme.lib', 'dwmapi.lib',
+        'd2d1.lib', 'dwrite.lib', 'runtimeobject.lib', 'shcore.lib', 'delayimp.lib')
+    $libraries += @('comdlg32.dll', 'd2d1.dll', 'dwrite.dll') |
+        ForEach-Object { "/DELAYLOAD:$_" }
+} else {
+    $libraries = @('ucrt.lib', 'user32.lib', 'gdi32.lib', 'comctl32.lib', 'comdlg32.lib', 'shell32.lib',
+        'shlwapi.lib', 'ole32.lib', 'oleaut32.lib', 'advapi32.lib', 'uxtheme.lib', 'dwmapi.lib',
+        'windowscodecs.lib', 'd2d1.lib', 'dwrite.lib', 'runtimeobject.lib', 'shcore.lib', 'winhttp.lib',
+        'crypt32.lib', 'hid.lib', 'setupapi.lib', 'ws2_32.lib', 'bcrypt.lib', 'iphlpapi.lib', 'delayimp.lib')
+    # DLLs that only some features use map on their first call instead of at startup: each one mapped
+    # costs private pages and heap in every session, used or not. src/delayload.cpp loads them from
+    # System32 only.
+    $libraries += @('winhttp.dll', 'crypt32.dll', 'hid.dll', 'setupapi.dll', 'ws2_32.dll', 'bcrypt.dll',
+        'iphlpapi.dll', 'xmllite.dll', 'comdlg32.dll', 'd2d1.dll', 'dwrite.dll', 'windowscodecs.dll') |
+        ForEach-Object { "/DELAYLOAD:$_" }
+}
+$appExe = Join-Path $outDir $appName
+$testExe = Join-Path $outDir $testName
 
 # The two links run one after the other: side by side, their whole-program code generation competes
 # and both take longer (measured November 3, 2026: 28 s together against 16 s in turn).
@@ -566,14 +682,14 @@ $testExe = Join-Path $outDir 'cordinal-test.exe'
 # this build's names, once in that order. Other modes have no use for it and link once.
 $codeOrder = Join-Path $objDir 'code-order.txt'
 $codeOrderLinked = Join-Path $objDir 'code-order-linked.txt'
-$codeProfile = Join-Path $PSScriptRoot 'code-profile.txt'
+$codeProfile = Join-Path $PSScriptRoot $(if ($Lite) { 'code-profile-lite.txt' } else { 'code-profile.txt' })
 $orderCode = $Cdpack -and (Test-Path -LiteralPath $codeProfile)
 $linkOptFlags = if ($Fast) { @('/OPT:REF', '/OPT:NOICF', '/INCREMENTAL:NO') }
                 else { @('/LTCG', '/OPT:REF', $(if ($env:CORDINAL_NO_ICF) { '/OPT:NOICF' } else { '/OPT:ICF' })) }
 function Invoke-PlayerLink([string[]]$Extra = @()) {
     $ordered = $orderCode -and (Test-Path -LiteralPath $codeOrder)
     $order = if ($ordered) { @("/ORDER:@$codeOrder", '/IGNORE:4037', '/IGNORE:4065') } else { @() }
-    $mapFlag = if ($Fast) { @() } else { @('/MAP:build\cordinal.map') }
+    $mapFlag = if ($Fast) { @() } else { @("/MAP:$mapPath") }
     Invoke-Tool 'link.exe' (@('/nologo', '/SUBSYSTEM:WINDOWS', '/MANIFEST:NO', '/DEBUG:NONE',
             '/NODEFAULTLIB:libucrt.lib', "/OUT:$appExe") + $linkOptFlags + $mapFlag + $order + $Extra +
             $appObjects + @($resPath) + $stubObjects + $chipObjects + $libraries) | Out-Null
@@ -593,12 +709,12 @@ if (!$TestOnly -and ($appLinked -or !(Test-Path -LiteralPath $appExe))) {
 if ($orderCode) {
     $python = @(if ($env:CDPACK_PYTHON) { $env:CDPACK_PYTHON } else { 'py.exe'; '-3.14' })
     & $python[0] @($python | Select-Object -Skip 1) (Join-Path $PSScriptRoot 'make-code-profile.py') --write-order `
-        --map build\cordinal.map --out $codeProfile --order $codeOrder
+        --map $mapPath --out $codeProfile --order $codeOrder
     if ($LASTEXITCODE) { Fail 'Writing the code order failed.' }
     $linkedWith = if (Test-Path -LiteralPath $codeOrderLinked) { Get-Content -Raw -LiteralPath $codeOrderLinked } else { '' }
     if ($linkedWith -ne (Get-Content -Raw -LiteralPath $codeOrder)) {
         Initialize-Msvc
-        Write-Host 'Linking cordinal.exe with the profiled code first'
+        Write-Host "Linking $appName with the profiled code first"
         Invoke-PlayerLink
         $appLinked = $true
     }
@@ -610,8 +726,8 @@ if ($StockNrv -and !(Test-CallFilter $appExe)) {
     Initialize-Msvc
     $orderFile = Join-Path $objDir 'call-filter-order.txt'
     $usable = $false
-    foreach ($name in @(Get-OrderCandidates 'build\cordinal.map' 12)) {
-        Write-Host "Relinking cordinal.exe so stock UPX can filter its calls (first: $name)"
+    foreach ($name in @(Get-OrderCandidates $mapPath 12)) {
+        Write-Host "Relinking $appName so stock UPX can filter its calls (first: $name)"
         Set-Content -LiteralPath $orderFile -Value $name -Encoding ascii
         Invoke-PlayerLink @("/ORDER:@$orderFile")
         if (Test-CallFilter $appExe) { $usable = $true; break }
@@ -630,43 +746,58 @@ if ($testLinked -or !(Test-Path -LiteralPath $testExe)) {
     $testLinked = $true
 }
 
+$tLinkEnd = $timer.Elapsed.TotalSeconds
+$tPackStart = $tLinkEnd
 # --- publish -----------------------------------------------------------------------------------
 
+$pubApp = Join-Path $publishDir $appName
+$pubTest = Join-Path $publishDir $testName
 $modeChanged = $oldMode -ne $mode
 $packingChanged = !$old -or $old.packing -ne $packingHash
 if ($Fast) {
-    # Fast dev builds live in build\fast\ so they never overwrite a packed or unpacked build\cordinal.exe.
+    # Fast dev builds live in build\fast\ (or build\lite-fast\) so they never overwrite a published exe.
 } elseif ($Unpacked) {
-    if (!$TestOnly -and ($appLinked -or $modeChanged -or !(Test-Path -LiteralPath 'build\cordinal.exe'))) {
-        Copy-Item -LiteralPath $appExe -Destination 'build\cordinal.exe' -Force
+    if (!$TestOnly -and ($appLinked -or $modeChanged -or !(Test-Path -LiteralPath $pubApp))) {
+        Copy-Item -LiteralPath $appExe -Destination $pubApp -Force
     }
-    if ($testLinked -or $modeChanged -or !(Test-Path -LiteralPath 'build\cordinal-test.exe')) {
-        Copy-Item -LiteralPath $testExe -Destination 'build\cordinal-test.exe' -Force
+    if ($testLinked -or $modeChanged -or !(Test-Path -LiteralPath $pubTest)) {
+        Copy-Item -LiteralPath $testExe -Destination $pubTest -Force
     }
 } elseif ($appLinked -or $testLinked -or $modeChanged -or $packingChanged -or
-    !(Test-Path -LiteralPath 'build\cordinal.exe') -or
-    !(Test-Path -LiteralPath 'build\cordinal-test.exe')) {
+    !(Test-Path -LiteralPath $pubApp) -or
+    !(Test-Path -LiteralPath $pubTest)) {
     Write-Host 'Packing the published pair'
     & (Join-Path $PSScriptRoot 'pack-release.ps1') -Experimental:$Experimental `
-        -ExperimentalAddresses:$ExperimentalAddresses -Cdpack:$Cdpack -StockNrv:$StockNrv
+        -ExperimentalAddresses:$ExperimentalAddresses -Cdpack:$Cdpack -StockNrv:$StockNrv -Lite:$Lite
 }
 
 # Sandbox workspaces can label new files Low integrity. Windows then launches even a double-clicked
-# player at Low integrity, which cannot save its normal AppData profile. Publish at Medium instead.
-$integrityTargets = if ($Fast) { @($appExe, $testExe) }
-                    elseif ($TestOnly) { @($testExe, 'build\cordinal-test.exe') }
-                    else { @('build\cordinal.exe', 'build\cordinal-test.exe', $appExe, $testExe) }
-foreach ($exe in $integrityTargets) {
+# player at Low integrity, which cannot save its normal AppData profile. Publish at Medium instead,
+# but only for binaries actually written during this build (saves 2-4 process spawns on no-op builds).
+$writtenTargets = [Collections.Generic.List[string]]::new()
+$packedThisRun = !$Fast -and !$Unpacked -and ($appLinked -or $testLinked -or $modeChanged -or $packingChanged)
+if ($Fast) {
+    if ($appLinked) { $writtenTargets.Add($appExe) }
+    if ($testLinked) { $writtenTargets.Add($testExe) }
+} elseif ($TestOnly) {
+    if ($testLinked -or $modeChanged) { $writtenTargets.Add($testExe); $writtenTargets.Add($pubTest) }
+} else {
+    if ($appLinked -or $modeChanged -or $packedThisRun) { $writtenTargets.Add($appExe); $writtenTargets.Add($pubApp) }
+    if ($testLinked -or $modeChanged -or $packedThisRun) { $writtenTargets.Add($testExe); $writtenTargets.Add($pubTest) }
+}
+foreach ($exe in ($writtenTargets | Select-Object -Unique)) {
     if (!(Test-Path -LiteralPath $exe)) { continue }
     & icacls.exe $exe /setintegritylevel M | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail "icacls failed for $exe." }
 }
 
-Save-Manifest (!$TestOnly)
+if ($appLinked -or $testLinked -or $modeChanged -or $packingChanged -or $rebuildAll -or !(Test-Path -LiteralPath $manifestPath)) {
+    Save-Manifest (!$TestOnly)
+}
 
 $sizeTarget = if ($Fast) { $(if ($TestOnly) { $testExe } else { $appExe }) }
-              elseif ($TestOnly) { 'build\cordinal-test.exe' }
-              else { 'build\cordinal.exe' }
+              elseif ($TestOnly) { $pubTest }
+              else { $pubApp }
 if (Test-Path -LiteralPath $sizeTarget) {
     $size = (Get-Item -LiteralPath $sizeTarget).Length
     if (!$TestOnly) {
@@ -686,10 +817,16 @@ if (Test-Path -LiteralPath $sizeTarget) {
     # Checked on every build, rebuilt or not, so an over-budget player keeps failing until it shrinks
     # or the budget is raised. A development build is not packed, so it has no budget.
     if (!$Unpacked -and $size -gt $SizeBudget) {
-        Fail (('build\cordinal.exe is {0:N0} bytes, {1:N0} over its {2:N0}-byte budget. Make it smaller, or ' +
-               'raise $SizeBudget in tools\build.ps1 and say why in docs\size.md.') -f $size, ($size - $SizeBudget), $SizeBudget)
+        Fail (('{0} is {1:N0} bytes, {2:N0} over its {3:N0}-byte budget. Make it smaller, or ' +
+               'raise $SizeBudget in tools\build.ps1 and say why in docs\size.md.') -f $pubApp, $size, ($size - $SizeBudget), $SizeBudget)
     }
 }
 # The improvement loop's build observation (tools\optimization-checkpoint.ps1) is paused with the loop
 # for the finishing release (AGENTS.md); run that script by hand to record one.
-Write-Host ("Build finished in {0:N1}s." -f $timer.Elapsed.TotalSeconds)
+$tPackEnd = $timer.Elapsed.TotalSeconds
+$parts = [Collections.Generic.List[string]]::new()
+$parts.Add(("scan {0:N1}s" -f $tScanEnd))
+if ($tCompileEnd - $tCompileStart -ge 0.05) { $parts.Add(("compile {0:N1}s" -f ($tCompileEnd - $tCompileStart))) }
+if ($tLinkEnd - $tLinkStart -ge 0.05) { $parts.Add(("link {0:N1}s" -f ($tLinkEnd - $tLinkStart))) }
+if ($tPackEnd - $tPackStart -ge 0.05) { $parts.Add(("pack {0:N1}s" -f ($tPackEnd - $tPackStart))) }
+Write-Host ("Build finished in {0:N1}s ({1})." -f $timer.Elapsed.TotalSeconds, ($parts -join ', '))

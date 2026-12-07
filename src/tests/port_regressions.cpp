@@ -48,6 +48,7 @@ void TestPortedStorage(const std::wstring& directory) {
     testlog::Batch batch;
     Library previous = std::move(g_lib);
     g_lib = Library();
+#ifndef CORDINAL_NO_LITEEXTRAS
     {
         TrackId id=g_lib.Add(L"C:\\Search\\Música\\Track.flac");
         TagData tags;
@@ -70,6 +71,7 @@ void TestPortedStorage(const std::wstring& directory) {
         g_lib.ApplyTags(id, tags);
         g_lib=Library();
     }
+#endif
     StringPool pool;
     std::string longText(20000, 'a');
     auto first = pool.Intern(longText);
@@ -188,6 +190,45 @@ void TestPortedStorage(const std::wstring& directory) {
     batch.Next(L"numeric sorting preserves stable ties and maps every original occurrence in both directions");
     Check(numericAscending && numericItems == std::vector<TrackId>{sortA, sortB, sortC},
           L"numeric sorting preserves stable ties and maps every original occurrence in both directions");
+    {
+        // Descending album sort must keep tracks inside each album ascending by disc/track,
+        // treat disc 0 as disc 1, put unnumbered tracks last, separate same-named albums by artist,
+        // and format multi-disc track numbers as disc.track without duplicate "01" rows.
+        auto makeTrack = [&](const wchar_t* name, const char* artist, const char* albumArtist, const char* album,
+                             const char* date, uint8_t disc, uint16_t trackNo) {
+            TrackId id = g_lib.Add(directory + L"\\" + name);
+            Track& t = g_lib[id];
+            if (artist) t.artist = g_lib.Intern(artist);
+            if (albumArtist) t.albumArtist = g_lib.Intern(albumArtist);
+            if (album) t.album = g_lib.Intern(album);
+            if (date) t.date = g_lib.Intern(date);
+            t.disc = disc;
+            t.trackNo = trackNo;
+            return id;
+        };
+        TrackId a1 = makeTrack(L"ord-a1.mp3", "Daft Punk", "Daft Punk", "ALIVE 2007", "", 0, 1);
+        TrackId a2 = makeTrack(L"ord-a2.mp3", "Daft Punk", "Daft Punk", "ALIVE 2007", "2007", 1, 2);
+        TrackId a12 = makeTrack(L"ord-a12.mp3", "Daft Punk", "Daft Punk", "ALIVE 2007", "2007-11-19", 1, 12);
+        TrackId aUn = makeTrack(L"ord-aun.mp3", "Daft Punk", "Daft Punk", "ALIVE 2007", "", 1, 0);
+        TrackId aD2 = makeTrack(L"ord-ad2.mp3", "Daft Punk", "Daft Punk", "ALIVE 2007", "", 2, 1);
+        TrackId b1 = makeTrack(L"ord-b1.mp3", "Blue Oyster Cult", "Blue Oyster Cult", "Agents Of Fortune", "1976", 1, 1);
+        TrackId b2 = makeTrack(L"ord-b2.mp3", "Blue Oyster Cult", "Blue Oyster Cult", "Agents Of Fortune", "1976", 1, 2);
+        std::vector<TrackId> descAlbums{aD2, a12, aUn, b2, a2, a1, b1};
+        app::SortItems(descAlbums, 4, false, nullptr);
+        batch.Next(L"descending album sort keeps each album's tracks in ascending disc/track order");
+        Check(descAlbums == std::vector<TrackId>{a1, a2, a12, aUn, aD2, b1, b2},
+              L"descending album sort keeps each album's tracks in ascending disc/track order");
+        std::vector<TrackId> libOrder{aD2, a12, aUn, b2, a2, a1, b1};
+        app::SortLibraryOrder(libOrder);
+        batch.Next(L"library order keeps mixed-date/mixed-disc albums contiguous and ordered");
+        Check(libOrder == std::vector<TrackId>{b1, b2, a1, a2, a12, aUn, aD2},
+              L"library order keeps mixed-date/mixed-disc albums contiguous and ordered");
+        batch.Next(L"multi-disc track numbers disambiguate duplicate 01 rows");
+        Check(FormatAlbumTrackNo(g_lib[a1], false) == L"01" &&
+              FormatAlbumTrackNo(g_lib[a1], true) == L"1.01" &&
+              FormatAlbumTrackNo(g_lib[aD2], true) == L"2.01",
+              L"multi-disc track numbers disambiguate duplicate 01 rows");
+    }
     DeleteFileW(cache.c_str());
     DeleteFileW(m3u.c_str());
     DeleteFileW(database.c_str());
@@ -320,6 +361,7 @@ void TestPortedUi(const std::wstring& directory) {
             g.playingPl = savedPl;
             g.npAlbumOnly = albumOnly;
             Active().kind = kind;
+#ifndef CORDINAL_NO_LIBEXTRAS
             // Edit > Make album opens with the tracks listed in album order, and Cancel writes nothing.
             ShowAlbumMaker({np[3], np[0], np[3]});
             HWND maker = FindWindowW(L"CordinalAlbumMaker", nullptr);
@@ -331,7 +373,8 @@ void TestPortedUi(const std::wstring& directory) {
             if (maker) SendMessageW(maker, WM_COMMAND, IDCANCEL, 0);
             Check(listed && !AlbumMakerOpen() && !TagWriteBusy(),
                   L"Make album lists the tracks once each, starts from their album, and Cancel writes nothing");
-
+#endif
+#ifndef CORDINAL_NO_ONLINE
             // Tag album from MusicBrainz, fed canned replies: a release matching by titles alone is
             // listed but not chosen for you; choosing it lists the changes; Cancel writes nothing.
             std::vector<std::string> asked;
@@ -368,6 +411,7 @@ void TestPortedUi(const std::wstring& directory) {
                       asked[1].find("/release/55555555-5555-4555-8555-555555555555?") != std::string::npos,
                   L"Tag album from MusicBrainz leaves an unclear match unchosen, shows a chosen release's changes, "
                   L"and Cancel writes nothing");
+#endif
         }
         {
             // The auto-playlists share one tab at the first one's place. It names the one last

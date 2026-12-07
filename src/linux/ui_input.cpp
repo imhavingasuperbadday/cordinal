@@ -2,6 +2,7 @@
 #include "alternate_ui.h"
 #include "big_ui.h"
 #include "search_online_ui.h"
+#include "shelf_ui.h"
 #include "ui_internal.h"
 
 namespace lx {
@@ -10,7 +11,7 @@ std::vector<SearchSuggestion> g_searchSuggest;
 int g_searchSuggestSel = -1;
 
 void UpdateLinuxSearchSuggest() {
-    if (!g.searchFocused || InternetRadio().active || OnlineBrowseActive()) {
+    if (!g.searchFocused || InternetRadio().active || OnlineBrowseActive() || ShelfActive()) {
         g_searchSuggest.clear();
         g_searchSuggestSel = -1;
         return;
@@ -288,6 +289,16 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
         else g_aboutOpen = false;
         return;
     }
+    if (g_dataCachesOpen) {
+        if (e.button == SDL_BUTTON_LEFT) DataCachesClick(x, y);
+        else g_dataCachesOpen = false;
+        return;
+    }
+    if (g_relocateOpen) {
+        if (e.button == SDL_BUTTON_LEFT) RelocateClick(x, y);
+        else g_relocateOpen = false;
+        return;
+    }
     if (g_folders.open) {
         if (e.button == SDL_BUTTON_LEFT) FoldersClick(x, y);
         return;
@@ -369,9 +380,10 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
     if (QueueMouseDown(x, y, e.button, e.clicks, SDL_GetModState())) return;
     if (!L.browser.In(x, y)) BrowserBlur();
     if (OnlineBrowseActive() && OnlineBrowseMouseDown(x, y, e.button, e.clicks)) return;
-    if (!InternetRadio().active && !OnlineBrowseActive() && OnlineSearchMouseDown(x, y, e.button, e.clicks)) return;
+    if (ShelfActive() && ShelfMouseDown(x, y, e.button, e.clicks)) return;
+    if (!InternetRadio().active && !OnlineBrowseActive() && !ShelfActive() && OnlineSearchMouseDown(x, y, e.button, e.clicks)) return;
     if (e.button == SDL_BUTTON_RIGHT) {
-        if ((InternetRadio().active || OnlineBrowseActive()) && L.list.In(x, y)) return;
+        if ((InternetRadio().active || OnlineBrowseActive() || ShelfActive()) && L.list.In(x, y)) return;
         if (L.buttons[kBtnResume].In(x, y) && g.settings.resumeOn) { OpenComebacks(false); return; }  // the remembered songs
         if (L.cover.w > 0 && L.cover.In(x, y) && g_coverFor != kNone && g_lib.Contains(g_coverFor)) {
             OpenCoverMenu(x, y, g_coverFor);
@@ -438,6 +450,8 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
     } else if (L.onlineTab.In(x, y)) {
         Rect close{L.onlineTab.R() - S(22), L.onlineTab.y + S(3), S(19), L.onlineTab.h - S(6)};
         if (close.In(x, y)) CloseOnlineBrowse(); else OpenOnlineBrowse(false);
+    } else if (L.shelfTab.In(x, y)) {
+        ToggleShelf();
     } else if (L.radioTab.In(x, y)) {
         Rect close{L.radioTab.R() - S(22), L.radioTab.y + S(3), S(19), L.radioTab.h - S(6)};
         if (close.In(x, y)) CloseRadio(); else OpenRadio();
@@ -728,6 +742,7 @@ void MouseUp(const SDL_MouseButtonEvent& e) {
             double distances[] = {y / std::max(1, h), (h - y) / std::max(1, h),
                 x * 1.6 / std::max(1, w), (w - x) * 1.6 / std::max(1, w)};
             g.settings.layout.dock = (int)(std::min_element(std::begin(distances), std::end(distances)) - distances);
+            g.settings.defaultLayout.dock = g.settings.layout.dock;
             SaveSettings();
         }
         SDL_CaptureMouse(false);
@@ -779,7 +794,8 @@ void Wheel(const SDL_MouseWheelEvent& e) {
         return;
     }
     if (OnlineBrowseActive() && OnlineBrowseWheel(x, y, e.y)) return;
-    if (!InternetRadio().active && !OnlineBrowseActive() && OnlineSearchWheel(x, y, e.y)) return;
+    if (ShelfActive() && ShelfWheel(x, y, e.y)) return;
+    if (!InternetRadio().active && !OnlineBrowseActive() && !ShelfActive() && OnlineSearchWheel(x, y, e.y)) return;
     if (CanvasActive() && L.list.In(x, y)) {
         CanvasWheel(L.list, e.y, SDL_GetModState() & SDL_KMOD_CTRL);
         return;
@@ -946,6 +962,14 @@ void Key(const SDL_KeyboardEvent& e) {
         g_aboutOpen = false;
         return;
     }
+    if (g_dataCachesOpen) {
+        if (e.key == SDLK_ESCAPE || e.key == SDLK_RETURN) g_dataCachesOpen = false;
+        return;
+    }
+    if (g_relocateOpen) {
+        if (e.key == SDLK_ESCAPE) g_relocateOpen = false;
+        return;
+    }
     if (g_folders.open) {
         if (e.key == SDLK_ESCAPE || e.key == SDLK_RETURN) g_folders.open = false;
         else if (!(mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) {
@@ -997,7 +1021,10 @@ void Key(const SDL_KeyboardEvent& e) {
                 if (shift) ChooseImportFolder();
                 else ChooseFiles();
                 return;
-            case SDLK_S: ChoosePlaylistFile(true); return;
+            case SDLK_S:
+                if (shift) { ToggleShelf(); return; }
+                ChoosePlaylistFile(true);
+                return;
             case SDLK_M:
                 if (shift) {
                     ToggleMini();
@@ -1107,6 +1134,18 @@ void Key(const SDL_KeyboardEvent& e) {
         }
         g.redraw = true; return;
     }
+    if (g.searchFocused && ShelfActive()) {
+        if (e.key == SDLK_ESCAPE) {
+            if (!g.search.empty()) { g.search.clear(); ShelfSearchChanged(); }
+            else { g.searchFocused = false; SDL_StopTextInput(g.window); }
+        } else if (e.key == SDLK_BACKSPACE && !g.search.empty()) {
+            if (ctrl) g.search.clear(); else g.search.pop_back();
+            ShelfSearchChanged();
+        } else if (e.key == SDLK_DOWN || e.key == SDLK_RETURN || e.key == SDLK_KP_ENTER) {
+            g.searchFocused = false; SDL_StopTextInput(g.window);
+        }
+        g.redraw = true; return;
+    }
     if (g.searchFocused) {
         if (e.key == SDLK_ESCAPE) {
             if (!g_searchSuggest.empty()) {
@@ -1177,6 +1216,7 @@ void Key(const SDL_KeyboardEvent& e) {
         g.redraw = true; return;
     }
     if (OnlineBrowseActive() && OnlineBrowseKey(e)) return;
+    if (ShelfActive() && ShelfKey(e)) return;
     if (BrowserKey(e)) return;
     if (OnlineSearchKey(e)) return;
     if (CanvasActive() && CanvasKey(e)) return;
@@ -1227,6 +1267,7 @@ void Key(const SDL_KeyboardEvent& e) {
 }
 
 void KeyUp(const SDL_KeyboardEvent& e) {
+    if (PanelOpen()) PanelKeyUp(e);
     // Alt pressed and released alone opens the menu bar, as on Windows.
     if ((e.key == SDLK_LALT || e.key == SDLK_RALT) && g_altAlone && g_popups.empty() && !g_web.open && !g_folders.open && !PanelOpen())
         OpenBarMenu(0);
@@ -1260,6 +1301,7 @@ void TextInput(const SDL_TextInputEvent& e) {
         g.redraw = true; return;
     }
     if (AlternateText(e.text)) return;
+    if (ShelfActive() && !g.searchFocused && ShelfTextInput(e.text)) return;
     if (InternetRadio().active && InternetRadio().filterFocus && !g.searchFocused && e.text) {
         auto& radio = InternetRadio();
         std::wstring* field = radio.filterFocus == 1 ? &radio.genre : radio.filterFocus == 2 ? &radio.country : &radio.region;
@@ -1277,6 +1319,7 @@ void TextInput(const SDL_TextInputEvent& e) {
     g.search += compat::Widen(e.text);
     if (InternetRadio().active) { InternetRadio().query = g.search; if (!InternetRadio().discover) RadioRebuild(); }
     else if (OnlineBrowseActive()) { OnlineBrowseSearchChanged(); }
+    else if (ShelfActive()) { ShelfSearchChanged(); }
     else { RebuildRows(); OnlineSearchQueryChanged(g.search); UpdateLinuxSearchSuggest(); }
     g.redraw = true;
 }

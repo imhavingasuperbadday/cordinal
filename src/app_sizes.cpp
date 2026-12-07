@@ -123,6 +123,9 @@ void SetViewSize(ViewSize size) {
 // for Compact, substitutes the stored compact rectangle while keeping the full placement for later.
 void RestoreViewSize(WINDOWPLACEMENT full, int showCmd) {
     ViewSize size = g.defaultSize;
+#ifdef CORDINAL_NO_BIGMODE
+    if (size >= ViewSize::Spotlight) size = ViewSize::Normal;
+#endif
     bool mini = g.defaultMiniPlayer && showCmd != SW_HIDE && showCmd != SW_SHOWMINIMIZED &&
                 showCmd != SW_MINIMIZE && showCmd != SW_SHOWMINNOACTIVE;
     WINDOWPLACEMENT wp = full;
@@ -178,13 +181,20 @@ void ShowCompactMenu(POINT pt) {
 }
 
 void ViewSmaller() {
-    if (g.size != ViewSize::Compact) SetViewSize((ViewSize)((int)g.size - 1));
-    else if (!MiniPlayerWindow()) ToggleMiniPlayer();
+    if (g.size != ViewSize::Compact) {
+        SetViewSize((ViewSize)((int)g.size - 1));
+        g.defaultSize = g.size;
+        SavePreferences();
+    } else if (!MiniPlayerWindow()) ToggleMiniPlayer();
 }
 
 void ViewLarger() {
     if (MiniPlayerWindow()) ToggleMiniPlayer();  // the main window comes back as it was left
-    else if (g.size != ViewSize::Big) SetViewSize((ViewSize)((int)g.size + 1));
+    else if (g.size != ViewSize::Big) {
+        SetViewSize((ViewSize)((int)g.size + 1));
+        g.defaultSize = g.size;
+        SavePreferences();
+    }
 }
 
 }  // namespace app

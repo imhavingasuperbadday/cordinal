@@ -169,10 +169,14 @@ void InstallCrashHandler(const std::wstring& dumpDir) {
     installed = true;
     g.dir = dumpDir;
     SHCreateDirectoryExW(nullptr, dumpDir.c_str(), nullptr);
-    Writer();  // load dbghelp now, not while the process is dying
+    // Keep dbghelp.dll out of normal sessions; CrashWriterThread runs on its own clean stack and
+    // loads it only if a crash happens (MiniDumpWriteDump takes the loader lock either way).
     g.request = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g.done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    HANDLE thread = g.request && g.done ? CreateThread(nullptr, 0, CrashWriterThread, nullptr, 0, nullptr) : nullptr;
+    HANDLE thread = g.request && g.done
+                        ? CreateThread(nullptr, 256 * 1024, CrashWriterThread, nullptr,
+                                       STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr)
+                        : nullptr;
     if (thread) CloseHandle(thread);
     SetUnhandledExceptionFilter(UnhandledFilter);
     _set_invalid_parameter_handler(InvalidParameter);

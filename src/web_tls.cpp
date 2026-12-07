@@ -418,6 +418,171 @@ std::string Sha256(std::string_view data) {
     return hash;
 }
 
+Sha256Hasher::Sha256Hasher() {
+    BCRYPT_HASH_HANDLE h = nullptr;
+    if (BCRYPT_SUCCESS(BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &h, nullptr, 0, nullptr, 0, 0))) state_ = h;
+}
+Sha256Hasher::~Sha256Hasher() {
+    if (state_) BCryptDestroyHash((BCRYPT_HASH_HANDLE)state_);
+}
+bool Sha256Hasher::Update(const void* data, size_t size) {
+    if (!state_) return false;
+    const auto* p = (const UCHAR*)data;
+    while (size) {
+        ULONG n = (ULONG)std::min<size_t>(size, 1u << 30);
+        if (!BCRYPT_SUCCESS(BCryptHashData((BCRYPT_HASH_HANDLE)state_, (PUCHAR)p, n, 0))) return false;
+        p += n; size -= n;
+    }
+    return true;
+}
+std::string Sha256Hasher::Finish() {
+    if (!state_) return {};
+    std::string hash(32, '\0');
+    bool ok = BCRYPT_SUCCESS(BCryptFinishHash((BCRYPT_HASH_HANDLE)state_, (PUCHAR)hash.data(), 32, 0));
+    BCryptDestroyHash((BCRYPT_HASH_HANDLE)state_);
+    state_ = nullptr;
+    return ok ? hash : std::string{};
+}
+
+namespace {
+constexpr DWORD kClientFlags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY |
+    ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_MANUAL_CRED_VALIDATION | ISC_REQ_USE_SUPPLIED_CREDS;
+}
+
+TlsClientSession::TlsClientSession() {
+    SecInvalidateHandle(&credentials_);
+    SecInvalidateHandle(&context_);
+    PSecurityFunctionTableW sspi = Sspi();
+    if (!sspi) return;
+    TLS_PARAMETERS parameters{};
+    parameters.grbitDisabledProtocols = SP_PROT_SSL2_CLIENT | SP_PROT_SSL3_CLIENT | SP_PROT_TLS1_0_CLIENT |
+        SP_PROT_TLS1_1_CLIENT;
+    SCH_CREDENTIALS cred{};
+    cred.dwVersion = SCH_CREDENTIALS_VERSION;
+    cred.dwFlags = SCH_USE_STRONG_CRYPTO | SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS;
+    cred.cTlsParameters = 1;
+    cred.pTlsParameters = &parameters;
+    TimeStamp expiry{};
+    if (sspi->AcquireCredentialsHandleW(nullptr, const_cast<wchar_t*>(UNISP_NAME_W), SECPKG_CRED_OUTBOUND,
+            nullptr, &cred, nullptr, nullptr, &credentials_, &expiry) == SEC_E_OK)
+        hasCred_ = true;
+}
+TlsClientSession::~TlsClientSession() {
+    PSecurityFunctionTableW sspi = Sspi();
+    if (sspi && hasContext_) sspi->DeleteSecurityContext(&context_);
+    if (sspi && hasCred_) sspi->FreeCredentialsHandle(&credentials_);
+}
+int TlsClientSession::Continue(std::string& input, std::string& output, bool initial) {
+    PSecurityFunctionTableW sspi = Sspi();
+    if (!sspi || !hasCred_) return -1;
+    SecBuffer in[2]{{(ULONG)input.size(), SECBUFFER_TOKEN, input.empty() ? nullptr : input.data()},
+                    {0, SECBUFFER_EMPTY, nullptr}};
+    SecBuffer out[2]{{0, SECBUFFER_TOKEN, nullptr}, {0, SECBUFFER_ALERT, nullptr}};
+    SecBufferDesc inDesc{SECBUFFER_VERSION, 2, in}, outDesc{SECBUFFER_VERSION, 2, out};
+    ULONG attributes = 0;
+    SECURITY_STATUS s = sspi->InitializeSecurityContextW(&credentials_, initial ? nullptr : &context_, nullptr,
+        kClientFlags, 0, 0, initial ? nullptr : &inDesc, 0, initial ? &context_ : nullptr, &outDesc, &attributes, nullptr);
+    if (initial && SecIsValidHandle(&context_)) hasContext_ = true;
+    for (auto& b : out) if (b.pvBuffer) {
+        if (b.BufferType == SECBUFFER_TOKEN && b.cbBuffer) output.append((const char*)b.pvBuffer, b.cbBuffer);
+        sspi->FreeContextBuffer(b.pvBuffer);
+    }
+    if (s == SEC_E_INCOMPLETE_MESSAGE) return 0;
+    if (s != SEC_E_OK && s != SEC_I_CONTINUE_NEEDED) return -1;
+    if (!initial) input.erase(0, input.size() - (in[1].BufferType == SECBUFFER_EXTRA ? in[1].cbBuffer : 0));
+    if (s == SEC_I_CONTINUE_NEEDED) return 0;
+    SecPkgContext_StreamSizes sizes{};
+    if (sspi->QueryContextAttributesW(&context_, SECPKG_ATTR_STREAM_SIZES, &sizes) != SEC_E_OK) return -1;
+    header_ = sizes.cbHeader; trailer_ = sizes.cbTrailer; maximum_ = sizes.cbMaximumMessage;
+    PCCERT_CONTEXT remote = nullptr;
+    if (sspi->QueryContextAttributesW(&context_, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &remote) != SEC_E_OK || !remote)
+        return -1;
+    if (remote->pbCertEncoded && remote->cbCertEncoded && remote->cbCertEncoded <= 65536)
+        peerCert_.assign((const char*)remote->pbCertEncoded, remote->cbCertEncoded);
+    CertFreeCertificateContext(remote);
+    if (peerCert_.empty()) return -1;
+    established_ = true;
+    return 1;
+}
+int TlsClientSession::Handshake(std::string& input, std::string& output) {
+    if (!hasCred_) return -1;
+    while (!established_) {
+        if (!hasContext_) {
+            int result = Continue(input, output, true);
+            if (result != 0) return result;
+            if (input.empty()) return 0;
+            continue;
+        }
+        if (input.empty()) return 0;
+        size_t before = input.size();
+        int result = Continue(input, output, false);
+        if (result < 0) return -1;
+        if (result == 0 && input.size() == before) return 0;
+    }
+    return 1;
+}
+int TlsClientSession::Decrypt(std::string& input, std::string& plain, std::string& output) {
+    PSecurityFunctionTableW sspi = Sspi();
+    if (!sspi || !hasContext_) return -1;
+    while (!input.empty()) {
+        if (!established_) return Handshake(input, output) < 0 ? -1 : 1;
+        SecBuffer b[4]{{(ULONG)input.size(), SECBUFFER_DATA, input.data()}, {0, SECBUFFER_EMPTY, nullptr},
+                       {0, SECBUFFER_EMPTY, nullptr}, {0, SECBUFFER_EMPTY, nullptr}};
+        SecBufferDesc desc{SECBUFFER_VERSION, 4, b};
+        SECURITY_STATUS s = sspi->DecryptMessage(&context_, &desc, 0, nullptr);
+        if (s == SEC_E_INCOMPLETE_MESSAGE) return 1;
+        if (s == SEC_I_CONTEXT_EXPIRED) return 0;
+        if (s != SEC_E_OK && s != SEC_I_RENEGOTIATE) return -1;
+        std::string rest;
+        for (const auto& x : b) {
+            if (x.BufferType == SECBUFFER_DATA && x.cbBuffer) plain.append((const char*)x.pvBuffer, x.cbBuffer);
+            else if (x.BufferType == SECBUFFER_EXTRA && x.cbBuffer) rest.assign((const char*)x.pvBuffer, x.cbBuffer);
+        }
+        input.swap(rest);
+        if (s == SEC_I_RENEGOTIATE) {
+            established_ = false;
+            int result = Continue(input, output, false);
+            if (result < 0) return -1;
+            if (result == 0) return 1;
+        }
+    }
+    return 1;
+}
+bool TlsClientSession::Encrypt(std::string_view data, std::string& output) {
+    PSecurityFunctionTableW sspi = Sspi();
+    if (!sspi || !established_ || !hasContext_) return false;
+    while (!data.empty()) {
+        size_t n = std::min<size_t>(data.size(), maximum_), at = output.size();
+        output.resize(at + header_ + n + trailer_);
+        char* p = output.data() + at;
+        memcpy(p + header_, data.data(), n);
+        SecBuffer b[4]{{header_, SECBUFFER_STREAM_HEADER, p}, {(ULONG)n, SECBUFFER_DATA, p + header_},
+                       {trailer_, SECBUFFER_STREAM_TRAILER, p + header_ + n}, {0, SECBUFFER_EMPTY, nullptr}};
+        SecBufferDesc desc{SECBUFFER_VERSION, 4, b};
+        if (sspi->EncryptMessage(&context_, 0, &desc, 0) != SEC_E_OK) { output.resize(at); return false; }
+        output.resize(at + b[0].cbBuffer + b[1].cbBuffer + b[2].cbBuffer);
+        data.remove_prefix(n);
+    }
+    return true;
+}
+void TlsClientSession::Shutdown(std::string& output) {
+    if (!established_ || !hasContext_) return;
+    PSecurityFunctionTableW sspi = Sspi();
+    DWORD type = SCHANNEL_SHUTDOWN;
+    SecBuffer ctrl{sizeof(type), SECBUFFER_TOKEN, &type};
+    SecBufferDesc ctrlDesc{SECBUFFER_VERSION, 1, &ctrl};
+    if (sspi->ApplyControlToken(&context_, &ctrlDesc) != SEC_E_OK) return;
+    SecBuffer out{0, SECBUFFER_TOKEN, nullptr};
+    SecBufferDesc outDesc{SECBUFFER_VERSION, 1, &out};
+    ULONG attributes = 0;
+    SECURITY_STATUS s = sspi->InitializeSecurityContextW(&credentials_, &context_, nullptr,
+        kClientFlags, 0, 0, nullptr, 0, nullptr, &outDesc, &attributes, nullptr);
+    if ((s == SEC_E_OK || s == SEC_I_CONTEXT_EXPIRED) && out.pvBuffer && out.cbBuffer)
+        output.append((const char*)out.pvBuffer, out.cbBuffer);
+    if (out.pvBuffer) sspi->FreeContextBuffer(out.pvBuffer);
+    established_ = false;
+}
+
 // The account key is in-process (BCrypt); its blob is BCrypt's private ECC blob.
 AccountKey::~AccountKey() { Release(); }
 void AccountKey::Release() {

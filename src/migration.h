@@ -13,6 +13,20 @@ struct PathMap {
 };
 std::wstring RemapPath(std::wstring path, const std::vector<PathMap>& maps);
 bool RemapLibrary(LibraryArchive& data, const std::vector<PathMap>& maps, std::wstring& error);
+// Live prefix relocation for a moved drive or renamed folder without restoring a backup.
+struct RelocateSummary {
+    size_t tracks = 0;     // tracks whose path matched and were (or would be) remapped
+    size_t restored = 0;   // remapped tracks that had kMissing and exist at the new path
+    size_t folders = 0;    // watched library folders remapped
+    size_t conflicts = 0;  // tracks skipped because another track already holds the new path
+};
+RelocateSummary PreviewRelocate(const Library& library, const std::vector<std::wstring>& folders,
+                                const std::wstring& from, const std::wstring& to);
+RelocateSummary RelocateFolder(Library& library, std::map<AlbumId, AlbumMeasurement>& albums,
+                               std::vector<std::wstring>& folders, const std::wstring& from,
+                               const std::wstring& to);
+// Candidate source prefixes: missing watched folders first, then missing-track folders, then other watched folders.
+std::vector<std::wstring> RelocateCandidates(const Library& library, const std::vector<std::wstring>& folders);
 std::vector<File> Export(const LibraryArchive& data);
 bool Import(const std::vector<File>& files, LibraryArchive& out, std::wstring& error);
 // Statistics are a subset of the backup's files and can also be imported on their own.

@@ -76,11 +76,6 @@ unsigned long long NewQueuedToken(int anchor, TrackId id) {
     return token;
 }
 
-double EqPeak() {
-    unsigned rate = g.engine.Rate();
-    return replaygain::EqPeakDb(g.settings.eq, rate ? rate : 48000);
-}
-
 PlayItem MakeItem(unsigned long long token, TrackId id) {
     PlayItem item{token, g_lib.Path(id), GainFor(id), g_lib[id].Duration()};
     const Track& t = g_lib[id];
@@ -855,12 +850,14 @@ ReplayGainOptions GainOptions() {
     return options;
 }
 
+// Software EQ sits before the output peak limiter and has its own preamp / Auto preamp control;
+// ReplayGain only reserves explicit hardware headset headroom (o.headroom), never software EQ boosts.
 float GainFor(TrackId id) {
-    return replaygain::Gain(g_lib[id], GainOptions(), g.settings.rg.on ? EqPeak() : 0);
+    return replaygain::Gain(g_lib[id], GainOptions(), 0);
 }
 
 float GainForEstimate(TrackId id, double lufs) {
-    return replaygain::GainForEstimate(g_lib[id], lufs, GainOptions(), g.settings.rg.on ? EqPeak() : 0);
+    return replaygain::GainForEstimate(g_lib[id], lufs, GainOptions(), 0);
 }
 
 // `includePlaying` is false for background measurements: the track being heard keeps its level
@@ -884,7 +881,6 @@ void ApplyEffects() {
 
 void ApplyEq() {
     g.engine.SetEq(g.settings.eq);
-    if (g.settings.rg.on) RefreshGains();
 }
 
 // The next tracks in play order, for measuring their ReplayGain before they are heard.
@@ -1164,6 +1160,18 @@ void SetTempo(double tempo) {
     MprisChanged();
 }
 
+void SetTuning(double hz) {
+    hz = std::isfinite(hz) ? std::clamp(hz, 220.0, 880.0) : 440.0;
+    if (std::fabs(hz - 440.0) < 0.01) hz = 440.0;
+    g.settings.tuningHz = hz;
+    g.engine.SetPitch(hz / 440.0);
+    SaveSettings();
+    g.redraw = true;
+    wchar_t text[64];
+    swprintf(text, std::size(text), hz == 440.0 ? L"Normal tuning (A = 440 Hz)." : L"Tuned to A = %g Hz.", hz);
+    ShowMessage(text);
+}
+
 void ToggleStopAfterCurrent() {
     g.stopAfterCurrent = !g.stopAfterCurrent;
     if (g.stopAfterCurrent && g.playing != kNone && g.token) {
@@ -1282,8 +1290,6 @@ void PlaybackTick() {
     Engine::OutputInfo o = g.engine.Output();
     int state = o.exclusive * 2 + o.bitPerfect;
     if (o.rate != lastRate || state != lastState) {
-        // The EQ's peak boost depends on the rate, and with it the room ReplayGain leaves.
-        if (o.rate != lastRate && g.settings.rg.on && g.settings.eq.enabled) RefreshGains();
         lastRate = o.rate;
         lastState = state;
         MprisChanged();

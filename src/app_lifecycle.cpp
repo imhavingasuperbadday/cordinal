@@ -29,6 +29,10 @@ void CreateMainWindow(HWND hwnd) {
     UpdateOrderButtons();
     ApplyFonts();
     ApplyTheme();
+    if (g.safeMode) {
+        g.message = L"Safe mode: packs, helpers, custom theme, saved settings, and auto-resume are off for this session.";
+        g.messageUntil = GetTickCount64() + 15000;
+    }
     if (!g.message.empty()) SetStatusPart(0, g.message);
     RefreshTabs();
     RestorePlaylistPosition();
@@ -63,16 +67,16 @@ void FinishStartup(HWND hwnd) {
     if (SavedOutputProfiles()) g.headsets.Start();
     InitPlatform(hwnd);
     // The last session's song, loaded and paused or playing. Files named on the command line play
-    // instead, so nothing is reopened behind them.
-    if (!g.startupPaths) ReopenLastTrack();
+    // instead, so nothing is reopened behind them. Safe mode skips auto-resume too.
+    if (!g.startupPaths && !g.safeMode) ReopenLastTrack();
     // Coming back: offer songs left partway and ones gone quiet, unless all there is is the song just reopened.
-    if (!g.startupPaths && HasComebacks())
+    if (!g.startupPaths && !g.safeMode && HasComebacks())
         PostMessageW(hwnd, WM_COMMAND, IDM_SPOTS, 0);
     UpdateNowPlaying();
     UpdateStatus();
     FountainWake();  // ApplyTheme skipped it while the window was still hidden
     InitConvert();
-    InitWebServer();
+    if (!g.safeMode) InitWebServer();
     musicbrainz::Start(g.dataDir, g.musicBrainzLookup);
     online::Start(g.dataDir);
 }
@@ -82,6 +86,7 @@ void FinishStartup(HWND hwnd) {
 // freed and nothing is left in the message queue when the window is destroyed.
 void StopAppWorkers(HWND hwnd) {
     DestroyRadio();
+    DestroyShelf();
     DiscoverShutdown();
     OnlineChaptersShutdown();
     StopOnlineSearch();
@@ -108,6 +113,7 @@ void StopAppWorkers(HWND hwnd) {
     StopDuplicates();  // files it already moved take their history with them before the save
     StopLint();
     StopCopier();
+    StopSendToPhone();
     StopCollection();
     StopIpod();
     StopArtistInfo();
@@ -160,6 +166,7 @@ void DestroyMainWindow(HWND hwnd) {
 // refresh, status/now-playing/tray/panels/lyrics — then autosave on a long interval.
 void MainTick() {
     RadioTick();
+    ShelfTick();
     DiscoverTick();
     HeadphonesTick();
     ReplayGainEqTick();
