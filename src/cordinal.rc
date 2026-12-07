@@ -51,17 +51,15 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "imhavingasuperbadday"
             VALUE "LegalCopyright", "Copyright (C) 2026 imhavingasuperbadday. GPL-3.0-or-later."
+            VALUE "FileVersion", "0.1.22"
+            VALUE "ProductVersion", "0.1.22"
 #ifdef CORDINAL_LITE
             VALUE "FileDescription", "cordinal lite music player"
-            VALUE "FileVersion", "0.1.22"
             VALUE "ProductName", "cordinal lite"
-            VALUE "ProductVersion", "0.1.22"
             VALUE "OriginalFilename", "cordinal-lite.exe"
 #else
             VALUE "FileDescription", "cordinal music player"
-            VALUE "FileVersion", "0.1.21"
             VALUE "ProductName", "cordinal"
-            VALUE "ProductVersion", "0.1.21"
             VALUE "OriginalFilename", "cordinal.exe"
 #endif
         END
