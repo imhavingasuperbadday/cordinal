@@ -277,6 +277,32 @@ template <class F> constexpr void ForEachQuickBarToken(const char* csv, F&& f) {
     }
 }
 
+// Each change of initial starts a fresh row, even if that letter appeared earlier.
+template<class Albums>
+bool AlbumSections(const Albums& albums, int columns) {
+    if (albums.size() < 40) return false;
+    unsigned long long sections = 0, rows = 0;
+    int used = 0;
+    wchar_t previous = 0;
+    for (const auto& album : albums) {
+        if (!sections || album.letter != previous) {
+            previous = album.letter;
+            ++sections;
+            used = 0;
+        }
+        if (!used) ++rows;
+        if (++used == columns) used = 0;
+    }
+    // Keep headings only when sections average three albums and rows are at least half full.
+    return albums.size() >= sections * 3 && albums.size() * 2 >= rows * columns;
+}
+
+// A guest credit alone doesn't make the compilation cover this artist's artwork.
+template<class Indices>
+int ArtistCoverIndex(const Indices& albums) {
+    return albums.empty() ? -1 : albums.front();
+}
+
 // Library visual views' sort order (Albums and Albums & Tracks), shared by Windows and Linux.
 enum class AlbumSort : unsigned char { Artist = 0, Album, YearDesc, AddedDesc, PlaysDesc, RatingDesc, Random, Count };
 inline constexpr const char* kAlbumSortNames[] = {

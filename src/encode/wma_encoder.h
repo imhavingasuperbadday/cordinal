@@ -23,7 +23,6 @@ public:
 
     // bitrate_kbps: e.g. 128 or 192 (must be >= 96 for noise-free fixed-block book 4/5 mode).
     bool Open(int bitrate_kbps);
-    bool Ready() const { return ready_; }
     uint16_t BlockAlign() const;
     uint32_t AvgBytesPerSec() const;
 

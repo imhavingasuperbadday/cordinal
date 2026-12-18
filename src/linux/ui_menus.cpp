@@ -1,5 +1,6 @@
 // The Linux window's menus: the menu bar, its popups and row menus, and the actions they run.
 #include "alternate_ui.h"
+#include "../column_menu.h"
 #include "big_ui.h"
 #include "chapters_user.h"
 #include "coverfetch.h"
@@ -12,6 +13,8 @@
 #include "discover_ui.h"
 #include "playlog.h"
 #include "waybar.h"
+#include "../grove_path.h"
+#include "platform/platform.h"
 
 namespace lx {
 
@@ -102,7 +105,9 @@ std::vector<MenuItem> ReplayGainMenu() {
 
 std::vector<MenuItem> PlaylistDestinations() {
     std::vector<MenuItem> items;
-    bool selected = std::any_of(g.selected.begin(), g.selected.end(), [](char value) { return value != 0; });
+    bool selected = !SelectedTracks().empty();
+    items.push_back(Item("New playlist", kFillPl, {}, false, selected));
+    items.push_back(Item("New folder", kFillFolder, {}, false, selected));
     for (size_t i = 0; i < g.playlists.size(); ++i)
         if (g.playlists[i].kind == PlaylistKind::Static) {
             MenuItem item = Item(Utf8(g.playlists[i].name), kAddToPlaylist, {}, false, selected);
@@ -118,17 +123,19 @@ bool CanvasHasFocusedEdition() {
     return CanvasFocusedEdition(group, edition);
 }
 
-std::vector<MenuItem> FullBarMenu(int m) {
+std::vector<MenuItem> FullBarMenu(int m, bool playerMenu) {
     bool editable = !g.playlists.empty() && Active().Editable(), any = !g.rows.empty();
     switch (m) {
         case 0: {
             std::vector<MenuItem> items{Item("Add files...", kAddFiles, "Ctrl+O"), Item("Import folder once...", kAddFolder, "Ctrl+Shift+O"), Separator(),
                     Item("Open playlist file...", kOpenPlaylistFile), Item("Save playlist as...", kSavePlaylistFile, "Ctrl+S"), Separator(),
-                    Item("Export collection...", kExportCollection, {}, false, !CollectionBusy()),
-                    Item("Import collection...", kImportCollection, {}, false, !CollectionBusy()), Separator(),
-                    Item("Back up library and settings...",kBackup),Item("Restore backup...",kRestore),
-                    Item("Import playback statistics...",kStatistics),
-                    Item("Relocate missing folder...", kRelocateFolder),Separator(),
+                    Submenu("Collection and backups", {
+                        Item("Export collection...", kExportCollection, {}, false, !CollectionBusy()),
+                        Item("Import collection...", kImportCollection, {}, false, !CollectionBusy()), Separator(),
+                        Item("Back up library and settings...",kBackup),Item("Restore backup...",kRestore),
+                        Item("Import playback statistics...",kStatistics),
+                        Item("Relocate missing folder...", kRelocateFolder)}),
+                    Separator(),
                     Item("Web server...", kWebServer), Item("Scrobbling...", kListenBrainz),
                     Item("Preferences...", kPreferences, "Ctrl+,"), Item("Keyboard shortcuts...", kKeyboard), Separator(),
                     Item("Exit", kExit)};
@@ -142,8 +149,9 @@ std::vector<MenuItem> FullBarMenu(int m) {
             const bool allFavorites = hasSelection && std::all_of(selected.begin(), selected.end(),
                                                                   [](TrackId id) { return g_lib.Favorite(id); });
             std::wstring undo, redo, migUndo;
-            bool canUndo = CanStepPlaylistEdit(false, &undo), canRedo = CanStepPlaylistEdit(true, &redo);
-            uint64_t bestTime = canUndo ? Active().history.undo.back().when : 0;
+            uint64_t bestTime = 0;
+            bool canUndo = CanStepPlaylistEdit(false, &undo, &bestTime);
+            bool canRedo = CanStepPlaylistEdit(true, &redo);
             if (CanUndoTagEdit() && NewestTagEditTime() > bestTime) {
                 canUndo = true;
                 bestTime = NewestTagEditTime();
@@ -153,23 +161,27 @@ std::vector<MenuItem> FullBarMenu(int m) {
                 canUndo = true;
                 undo = migUndo;
             }
+            std::vector<MenuItem> cleanup{
+                    Item("Remove duplicates", kRemoveDuplicates, {}, false, editable && any),
+                    Item("Remove dead items", kRemoveDead, {}, false, editable && any && !g_playlistFileBusy && !g_playlistImport)};
+            if (g_checkingDead && g_playlistFileBusy)
+                cleanup.push_back(Item("Cancel checking dead items", kCancelDead));
             std::vector<MenuItem> items{Item(canUndo ? ToUtf8(undo) : "Undo", kUndo, "Ctrl+Z", false, canUndo),
                     Item(canRedo ? ToUtf8(redo) : "Redo", kRedo, "Ctrl+Y", false, canRedo), Separator(),
                     Item("Select all", kSelectAll, "Ctrl+A", false, any), Item("Remove", kRemove, "Del", false, (editable || library) && any),
                     Item("Keep only selected tracks", kKeepSelected, {}, false, editable && hasSelection),
                     Item("Clear playlist", kClear, {}, false, editable && any), Separator(),
                     Item("Reload tags from files", kReloadTags, {}, false, hasSelection && !TagWriteBusy()),
-                    Item("Remove duplicates", kRemoveDuplicates, {}, false, editable && any),
-                    Item("Remove dead items", kRemoveDead, {}, false, editable && any && !g_playlistFileBusy && !g_playlistImport),
+                    Submenu("Clean up playlist", std::move(cleanup)),
                     Separator(), Item("Search", kFind, "Ctrl+F"), Separator(),
                     Item("Edit tags...", kEditTags, "Alt+Enter", false, g.focus >= 0 && any),
-                    Item("Edit album tags...", kEditAlbumTags, {}, false, hasSelection),
-                    Item("Make album...", kMakeAlbum, {}, false, hasSelection),
-                    Item("Guess tags from title / filename...", kParseTags, {}, false, hasSelection && !TagWriteBusy()),
-                    Item("Tag album from MusicBrainz...", kTagAlbum, {}, false, hasSelection),
-                    Item("Favorite", kFavorite, "Ctrl+D", allFavorites, hasSelection),
-                    Item("Undo last tag edit", kUndoTags, {}, false, CanUndoTagEdit())};
-            if (g_checkingDead && g_playlistFileBusy) items.insert(items.begin() + 11, Item("Cancel checking dead items", kCancelDead));
+                    Submenu("Tag tools", {
+                        Item("Edit album tags...", kEditAlbumTags, {}, false, hasSelection),
+                        Item("Make album...", kMakeAlbum, {}, false, hasSelection),
+                        Item("Guess tags from title / filename...", kParseTags, {}, false, hasSelection && !TagWriteBusy()),
+                        Item("Tag album from MusicBrainz...", kTagAlbum, {}, false, hasSelection),
+                        Item("Undo last tag edit", kUndoTags, {}, false, CanUndoTagEdit())}),
+                    Item("Favorite", kFavorite, "Ctrl+D", allFavorites, hasSelection || g_lib.Contains(g.playing))};
             if (auto labels = HelperToolLabels(); !labels.empty()) {  // the tools of the helpers that are on
                 std::vector<MenuItem> run;
                 for (size_t k = 0; k < labels.size(); ++k) {
@@ -214,30 +226,32 @@ std::vector<MenuItem> FullBarMenu(int m) {
                     Item("Next", kNextAction, "Ctrl+Right"), Submenu("Jump to chapter", std::move(chapters)), Separator(),
                     Item("Shuffle", kShuffleAction, "Ctrl+H", g.settings.shuffle == kShuffleTracks),
                     Item("Shuffle albums", kShuffleAlbumsAction, {}, g.settings.shuffle == kShuffleAlbums),
-                    Item("Keep playing like this", kRadio, {}, g.settings.radio),
-                    Item("Choose by taste", kTaste, {}, g.settings.taste),
+                    Item("Autoplay", kRadio, {}, g.settings.radio),
                     Radio("Repeat off", kRepeatSet, (int)Repeat::Off, r == Repeat::Off),
                     Radio("Repeat playlist", kRepeatSet, (int)Repeat::All, r == Repeat::All, "Ctrl+R"),
                     Radio("Repeat track", kRepeatSet, (int)Repeat::One, r == Repeat::One),
                     Item("Stop after current", kStopAfter, {}, g.stopAfterCurrent),
                     Item("Clear the queue", kClearQueue, {}, false, !g.queue.empty()),
-                    Item("Pick up where you left off...", kSpots, {}, false, g.settings.resumeOn),
-                    Item("Play history...", kPlayHistory, {}, false, !PlayLog().empty()), Separator(),
+                    Submenu("History and resume", {
+                        Item("Pick up where you left off...", kSpots, {}, false, g.settings.resumeOn),
+                        Item("Play history...", kPlayHistory, {}, false, !PlayLog().empty())}), Separator(),
                     Submenu("ReplayGain", ReplayGainMenu()),
-                    Submenu("Speed (pitch follows)", RateItems(kSpeeds, std::size(kSpeeds), g.settings.speed, kSpeed)),
-                    Submenu("Tempo (pitch stays)", RateItems(kTempos, std::size(kTempos), g.settings.tempo, kTempo)),
-                    Submenu("Tuning (A4 Hz)", [&] {
-                        std::vector<MenuItem> items;
-                        for (int i = 0; i < (int)std::size(kTunings); ++i) {
-                            char buf[32];
-                            snprintf(buf, sizeof(buf), kTunings[i] == 440.0 ? "Normal (440 Hz)" : "%g Hz", kTunings[i]);
-                            items.push_back(Radio(buf, kTuning, i, std::fabs(g.settings.tuningHz - kTunings[i]) < 0.05));
-                        }
-                        return items;
-                    }()),
-                    Submenu("Reverb", std::move(reverb)),
-                    Item("Night mode", kNightMode, {}, g.settings.nightMode),
-                    Item("Bitcrush", kBitcrush, {}, g.settings.bitcrush.enabled),
+                    Submenu("Speed and pitch", {
+                        Submenu("Speed (pitch follows)", RateItems(kSpeeds, std::size(kSpeeds), g.settings.speed, kSpeed)),
+                        Submenu("Tempo (pitch stays)", RateItems(kTempos, std::size(kTempos), g.settings.tempo, kTempo)),
+                        Submenu("Tuning (A4 Hz)", [&] {
+                            std::vector<MenuItem> items;
+                            for (int i = 0; i < (int)std::size(kTunings); ++i) {
+                                char buf[32];
+                                snprintf(buf, sizeof(buf), kTunings[i] == 440.0 ? "Normal (440 Hz)" : "%g Hz", kTunings[i]);
+                                items.push_back(Radio(buf, kTuning, i, std::fabs(g.settings.tuningHz - kTunings[i]) < 0.05));
+                            }
+                            return items;
+                        }())}),
+                    Submenu("Sound effects", {
+                        Submenu("Reverb", std::move(reverb)),
+                        Item("Night mode", kNightMode, {}, g.settings.nightMode),
+                        Item("Bitcrush", kBitcrush, {}, g.settings.bitcrush.enabled)}),
                     Separator(), Item("Equalizer...", kEqualizer, "Ctrl+E", g.settings.eq.enabled || g.settings.eq.crossfeed),
                     Item("Headphones and device settings...", kHeadphones),
                     Submenu("Output", {Radio("Shared (through the sound server)", kShared, 0, !g.settings.exclusive),
@@ -246,6 +260,7 @@ std::vector<MenuItem> FullBarMenu(int m) {
         case 3: {
             auto destinations = PlaylistDestinations();
             std::vector<MenuItem> items{Item("New playlist", kNewPl, "Ctrl+N"),
+                    Item("New folder", kNewFolder), Item("Favorites", kMix),
                     Item("Rename playlist", kRenamePl, "F2", false, Active().kind != PlaylistKind::Library && Active().kind != PlaylistKind::Inbox),
                     Item("Close playlist", kClosePl, "Ctrl+W", false,
                          InternetRadio().active || OnlineBrowseActive() || Active().kind == PlaylistKind::Static || Active().kind == PlaylistKind::Auto ||
@@ -276,35 +291,43 @@ std::vector<MenuItem> FullBarMenu(int m) {
             }
             items.insert(items.end(), {
                     Item("Reopen closed playlist", kReopenPl, "Ctrl+Shift+T", false, !g_closedPlaylists.empty()),
-                    Item("Move left", kMovePlLeft, "Ctrl+Shift+PageUp", false, g.active > 1),
-                    Item("Move right", kMovePlRight, "Ctrl+Shift+PageDown", false, g.active > 0 && g.active + 1 < (int)g.playlists.size()),
+                    Submenu("Playlist tabs", {
+                        Item("Move left", kMovePlLeft, "Ctrl+Shift+PageUp", false, g.active > 1),
+                        Item("Move right", kMovePlRight, "Ctrl+Shift+PageDown", false, g.active > 0 && g.active + 1 < (int)g.playlists.size()),
+                        Item("Next playlist", kNextPl, "Ctrl+Tab"), Item("Previous playlist", kPrevPl, "Ctrl+Shift+Tab")}),
                     Item("Save queue as playlist", kQueueSavePlaylist, {}, false, !g.queue.empty()),
                     Item("Reveal playing track", kReveal, "Ctrl+J", false, g.playing != kNone),
-                    Item("Show playing album", kPlayingShowAlbum, {}, false, g.playing != kNone),
-                    Item("Show playing artist", kPlayingShowArtist, {}, false, g.playing != kNone), Separator(),
-                    Item("Next playlist", kNextPl, "Ctrl+Tab"), Item("Previous playlist", kPrevPl, "Ctrl+Shift+Tab"),
-                    Separator(), Item("New auto-playlist...", kNewAuto),
-                    Item("Edit auto-playlist rules...", kEditAuto, {}, false, Active().kind == PlaylistKind::Auto)});
+                    Submenu("Now playing", {
+                        Item("Show playing album", kPlayingShowAlbum, {}, false, g.playing != kNone),
+                        Item("Show playing artist", kPlayingShowArtist, {}, false, g.playing != kNone)}), Separator(),
+                    Submenu("Auto-playlists", {
+                        Item("New auto-playlist...", kNewAuto),
+                        Item("Edit auto-playlist rules...", kEditAuto, {}, false, Active().kind == PlaylistKind::Auto)})});
             return items;
         }
         case 4: {
             std::vector<MenuItem> items{Item("Library folders...", kFolders),
                 Item("Rescan folders", kRescan, {}, false, !g.settings.folders.empty()),
-                Item("Shelf (3D library)...", kOpenShelf, "Ctrl+Shift+S", ShelfActive()),
-                Item("Sync with other PCs...", kSyncFolder), Separator(),
+                Item("Shelf (3D library)...", kOpenShelf, "Ctrl+Shift+S", ShelfActive()), Separator(),
                 Item("Add everything in the Inbox", kAcceptAllInbox, {}, false,
                      std::any_of(g.playlists.begin(), g.playlists.end(), [](const Playlist& p) { return p.kind == PlaylistKind::Inbox; })), Separator(),
-                Item("Organize files...", kOrganize, {}, false, !OrganizeBusy()),
-                Item("Save music from the web...", kWebFetch),
-                Item("New releases by your favorite artists...", kReleaseRadar),
-                Item("Keep the discovered song", kKeepDiscovery, "Ctrl+Alt+K", false, DiscoverCanKeep()),
-                Item("Undo last organize", kOrganizeUndo, {}, false, !OrganizeBusy()), Separator(),
-                Item("Convert...", kConvert, {}, false, !ConvertBusy() && !TagWriteBusy() && !OrganizeBusy()),
-                Item("Undo last conversion", kConvertUndo, {}, false, CanUndoConversion() && !ConvertBusy()),
-                Item("Rip CD...", kRipCd, {}, false, !RipBusy()), Separator(),
-                Item("Copy to folder or device...", kCopyTo, {}, false, !CopyBusy()),
-                Item("Send to phone...", kSendPhone),
-                Item("Sync to iPod...", kIpodSync, {}, false, !IpodBusy()), Separator(),
+                Submenu("Online music", {
+                    Item("Save music from the web...", kWebFetch),
+                    Item("New releases by your favorite artists...", kReleaseRadar),
+                    Item("Keep the discovered song", kKeepDiscovery, "Ctrl+Alt+K", false, DiscoverCanKeep()),
+                    Item("Add Steam soundtracks", kSteam, {}, false, !g_playlistFileBusy && !g_playlistImport)}),
+                Submenu("File tools", {
+                    Item("Organize files...", kOrganize, {}, false, !OrganizeBusy()),
+                    Item("Undo last organize", kOrganizeUndo, {}, false, !OrganizeBusy()), Separator(),
+                    Item("Convert...", kConvert, {}, false, !ConvertBusy() && !TagWriteBusy() && !OrganizeBusy()),
+                    Item("Undo last conversion", kConvertUndo, {}, false, CanUndoConversion() && !ConvertBusy()),
+                    Item("Rip CD...", kRipCd, {}, false, !RipBusy())}),
+                Submenu("Copy and sync", {
+                    Item("Copy to folder or device...", kCopyTo, {}, false, !CopyBusy()),
+                    Item("Send to phone...", kSendPhone),
+                    Item("Sync to iPod...", kIpodSync, {}, false, !IpodBusy()),
+                    Item("Sync with other PCs...", kSyncFolder)}),
+                Separator(),
                 Submenu("Album editions", {Item("Group selected albums as editions", kGroupEditions, {}, false,
                                                CanvasSelectedAlbums().size() >= 2),
                                           Item("Album editions...", kAlbumEditions, {}, false,
@@ -322,8 +345,7 @@ std::vector<MenuItem> FullBarMenu(int m) {
                 Item("Fetch missing covers...", kFetchCovers, {}, false, !CoverFetchBusy()),
                 Item("Remove recent additions (24 hours)...", kRecentAdditions),
                 Item("Find duplicates...", kDuplicateAudio),
-                Item("Lint my library...", kLintLibrary),
-                Item("Add Steam soundtracks", kSteam, {}, false, !g_playlistFileBusy && !g_playlistImport)};
+                Item("Lint my library...", kLintLibrary)};
             if (ConvertBusy()) items.push_back(Item("Cancel conversion", kCancelConvert));
             if (RipBusy()) items.push_back(Item("Cancel rip", kCancelRip));
             if (CopyBusy()) items.push_back(Item("Cancel copy", kCancelCopy));
@@ -345,17 +367,19 @@ std::vector<MenuItem> FullBarMenu(int m) {
             std::vector<MenuItem> albumSort;
             for (int i = 0; i < (int)ui::AlbumSort::Count; ++i)
                 albumSort.push_back(Radio(ui::kAlbumSortNames[i], kAlbumSort, i, (int)g.settings.albumSort == i));
-            std::vector<MenuItem> view = {Submenu("Theme", std::move(themes)), Item("Radio", kOpenRadio, "Ctrl+Shift+R"),
-                                          Item("Online browse", kOpenOnline, "Ctrl+Shift+B"), Item("Artist info...", kArtistInfo),
+            std::vector<MenuItem> view = {Submenu("Theme", std::move(themes)),
+                    Submenu("Online music", {Item("Radio", kOpenRadio, "Ctrl+Shift+R"),
+                    Item("Online browse", kOpenOnline, "Ctrl+Shift+B")}), Item("Artist info...", kArtistInfo),
                     Item("Lightweight mode", kLightweight, "Ctrl+Shift+L", g.lightweight),
                     Item("Always on top", kAlwaysOnTop, {}, g.settings.alwaysOnTop),
-                    Item("Packs...", kPacks), Item("Helpers...", kHelpers), Item("Command palette...", kPalette, "Ctrl+Shift+P"), Separator(),
+                    Submenu("Extensions", {Item("Packs...", kPacks), Item("Helpers...", kHelpers)}),
+                    Item("Command palette...", kPalette, "Ctrl+Shift+P"), Separator(),
                     Item("Group tracks by album", kGroupAlbums, {}, g.settings.groupAlbums),
                     Submenu("Sort albums", std::move(albumSort)),
                     Item("Quick filter bar", kQuickFilterToggle, {}, g.settings.quickFilters),
                     Separator(), Item("Start on login", kStartOnLogin, {}, StartsOnLogin()), Separator(),
                     Submenu("Games and stats", {Item("Name That Track...", kNameThatTrack), Item("Which Came First...", kWhichCameFirst),
-                                                Item("Circle Pong...", kCirclePong), Separator(),
+                                                Item("Circle Pong...", kCirclePong), Item("Cardinal Grove...", kCardinalGrove), Separator(),
                                                 Item("cordinal points...", kPoints), Item("Year in review...", kReview)})};
             if (!waybar::ConfigPath().empty())  // beside Start on login, only where Waybar is set up
                 view.insert(std::find_if(view.begin(), view.end(), [](const MenuItem& m) { return m.action == kStartOnLogin; }) + 1,
@@ -371,6 +395,11 @@ std::vector<MenuItem> FullBarMenu(int m) {
                                            Item("Quick top bar", kQuickBarToggle, {}, g.settings.quickBar),
                                            Item("Customize quick top bar...", kQuickBarEdit), Separator()};
             for (MenuItem& it : LayoutStartItems()) items.push_back(std::move(it));
+            if (playerMenu) {
+                auto tools = Submenu("Layout tools", std::move(items));
+                items.clear();
+                items.push_back(std::move(tools));
+            }
             items.push_back(Separator());
             const char* docks[] = {"At the top", "At the bottom", "On the left", "On the right"};
             std::vector<MenuItem> dock;
@@ -516,7 +545,7 @@ void OpenRowMenu(float x, float y) {
     if (Active().kind == PlaylistKind::Inbox || Active().kind == PlaylistKind::Library)
         items.push_back(Item("Remove from library...", kExcludeLibrary, "Del"));
     auto destinations = PlaylistDestinations();
-    if (!destinations.empty()) items.push_back(Submenu("Add to playlist", std::move(destinations)));
+    if (!destinations.empty()) items.push_back(Submenu("Add to playlist or folder", std::move(destinations)));
     items.push_back(Separator());
     std::vector<MenuItem> ratings;
     MenuItem none = Item("No rating", kRating); none.arg = 0; ratings.push_back(std::move(none));
@@ -538,14 +567,18 @@ void OpenRowMenu(float x, float y) {
                                            Item("Clear ReplayGain", kRgClear, {}, false, !manual),
                                            Item("Write ReplayGain tags", kRgWrite, {}, false, !manual)}));
     items.push_back(Item("Open containing folder", kOpenFolder));
-    items.push_back(Item("Organize files...", kOrganize, {}, false, !OrganizeBusy()));
-    items.push_back(Item("Convert...", kConvert, {}, false, !ConvertBusy() && !TagWriteBusy()));
-    items.push_back(Item("Copy to folder or device...", kCopyTo, {}, false, !CopyBusy()));
-    items.push_back(Item("Send to phone...", kSendPhone));
-    items.push_back(Item("Sync to iPod...", kIpodSync, {}, false, !IpodBusy()));
+    items.push_back(Submenu("File tools", {
+        Item("Organize files...", kOrganize, {}, false, !OrganizeBusy()),
+        Item("Convert...", kConvert, {}, false, !ConvertBusy() && !TagWriteBusy()),
+        Item("Copy to folder or device...", kCopyTo, {}, false, !CopyBusy()),
+        Item("Send to phone...", kSendPhone),
+        Item("Sync to iPod...", kIpodSync, {}, false, !IpodBusy())}));
     items.push_back(Item("Edit tags...", kEditTags, "Alt+Enter"));
-    items.push_back(Item("Edit album tags...", kEditAlbumTags));
-    items.push_back(Item("Make album...", kMakeAlbum));
+    items.push_back(Submenu("Album and tags", {
+        Item("Edit album tags...", kEditAlbumTags),
+        Item("Make album...", kMakeAlbum),
+        Item("Guess tags from title / filename...", kParseTags, {}, false, !TagWriteBusy()),
+        Item("Tag album from MusicBrainz...", kTagAlbum)}));
     {
         std::vector<MenuItem> sh = {Item("Send to Disc Tray", kShelfToTray), Item("Show on Shelf", kShelfShow), Separator()};
         auto names = ShelfCustomNames();
@@ -558,8 +591,6 @@ void OpenRowMenu(float x, float y) {
         sh.push_back(Item("Remove from shelf", kShelfClear));
         items.push_back(Submenu("Shelf", std::move(sh)));
     }
-    items.push_back(Item("Guess tags from title / filename...", kParseTags, {}, false, !TagWriteBusy()));
-    items.push_back(Item("Tag album from MusicBrainz...", kTagAlbum));
     // The cover as a submenu: a file or the clipboard's picture becomes the album's cover at once;
     // only an online search needs the picker. Dropping an image on a row does the same.
     std::vector<MenuItem> cover{Item("Choose image file...", kCoverFile),
@@ -571,6 +602,98 @@ void OpenRowMenu(float x, float y) {
     }
     items.push_back(Submenu("Cover", std::move(cover)));
     items.push_back(Item("Artist info...", kArtistInfo));
+    g_barOpen = -1;
+    OpenPopup(x, y, std::move(items));
+}
+
+void OpenFolderHeaderMenu(float x, float y, int folderIdx) {
+    if (folderIdx < 0 || folderIdx >= (int)g.playlists.size() || !g.playlists[folderIdx].Folder()) return;
+    const Playlist& pl = g.playlists[folderIdx];
+    const auto folders = FolderRows(g.playlists);
+    const int row = (int)(std::find(folders.begin(), folders.end(), folderIdx) - folders.begin());
+    auto withFolder = [&](std::string label, int action, bool enabled = true) {
+        MenuItem item = Item(std::move(label), action, {}, false, enabled);
+        item.arg = folderIdx + 1;
+        return item;
+    };
+    std::vector<MenuItem> items;
+    bool pin = pl.FolderShortcut();
+    items.push_back(withFolder(pin ? "Open as Tab" : "Close tab", pin ? kPinFolder : kClosePl));
+    items.push_back(withFolder("Rename", kRenamePl));
+    items.push_back(withFolder("Change color", kFolderColor));
+    items.push_back(withFolder("Move up", kMovePlLeft, row > 0));
+    items.push_back(withFolder("Move down", kMovePlRight, row + 1 < (int)folders.size()));
+    std::vector<TrackId> folderIds;
+    for (TrackId id : pl.items)
+        if (g_lib.Contains(id)) folderIds.push_back(id);
+    if (!folderIds.empty()) {
+        items.push_back(Separator());
+        MenuItem tags = Item("Edit tags...", kEditTags);
+        tags.folder = folderIdx;
+        items.push_back(std::move(tags));
+        bool allFav = std::all_of(folderIds.begin(), folderIds.end(), [](TrackId id) { return g_lib.Favorite(id); });
+        MenuItem fav = Item("Favorite", kFavorite, {}, allFav);
+        fav.folder = folderIdx;
+        items.push_back(std::move(fav));
+        int commonRating = -1;
+        for (TrackId id : folderIds) {
+            const int r = g_lib[id].rating / 20;
+            if (commonRating < 0) commonRating = r;
+            else if (commonRating != r) { commonRating = -2; break; }
+        }
+        std::vector<MenuItem> ratings;
+        MenuItem none = Item("No rating", kRating, {}, commonRating == 0);
+        none.arg = 0;
+        none.folder = folderIdx;
+        ratings.push_back(std::move(none));
+        for (int stars = 1; stars <= 5; ++stars) {
+            MenuItem item = Item(std::to_string(stars) + (stars == 1 ? " star" : " stars"), kRating, {},
+                                 commonRating == stars);
+            item.arg = stars * 20;
+            item.folder = folderIdx;
+            ratings.push_back(std::move(item));
+        }
+        items.push_back(Submenu("Rating", std::move(ratings)));
+    }
+    items.push_back(Separator());
+    items.push_back(withFolder("Delete folder", kDeleteFolder));
+    g_barOpen = -1;
+    OpenPopup(x, y, std::move(items));
+}
+
+void OpenFolderItemMenu(float x, float y, int folderIdx) {
+    if (folderIdx < 0 || folderIdx >= (int)g.playlists.size() || !g.playlists[folderIdx].Folder()) return;
+    const Playlist& pl = g.playlists[folderIdx];
+    const auto indices = SortedFolderSelection(folderIdx);
+    const auto ids = FolderSelectedTracks(folderIdx);
+    if (indices.empty() || ids.empty()) return;
+    bool allFav = std::all_of(ids.begin(), ids.end(), [](TrackId id) { return g_lib.Favorite(id); });
+    std::vector<MenuItem> items{Item("Play", kPlay), Item("Play next", kPlayNext), Item("Add to queue", kAddToQueue),
+                                Separator(),
+                                Item("Move up", kFolderItemUp, {}, false, indices.front() > 0),
+                                Item("Move down", kFolderItemDown, {}, false,
+                                     indices.back() + 1 < (int)pl.items.size()),
+                                Item("Remove from folder", kFolderRemove), Separator(),
+                                Item("Favorite", kFavorite, {}, allFav)};
+    int commonRating = -1;
+    for (TrackId id : ids) {
+        const int r = g_lib[id].rating / 20;
+        if (commonRating < 0) commonRating = r;
+        else if (commonRating != r) { commonRating = -2; break; }
+    }
+    std::vector<MenuItem> ratings;
+    MenuItem none = Item("No rating", kRating, {}, commonRating == 0);
+    none.arg = 0;
+    ratings.push_back(std::move(none));
+    for (int stars = 1; stars <= 5; ++stars) {
+        MenuItem item = Item(std::to_string(stars) + (stars == 1 ? " star" : " stars"), kRating, {},
+                             commonRating == stars);
+        item.arg = stars * 20;
+        ratings.push_back(std::move(item));
+    }
+    items.push_back(Submenu("Rating", std::move(ratings)));
+    items.push_back(Item("Open containing folder", kOpenFolder));
+    items.push_back(Item("Edit tags...", kEditTags));
     g_barOpen = -1;
     OpenPopup(x, y, std::move(items));
 }
@@ -615,20 +738,25 @@ void OpenAutoTabMenu(int tab) {
 }
 
 void OpenHeaderMenu(float x, float y) {
-    std::vector<MenuItem> items;
+    std::vector<MenuItem> groups[std::size(ui::kColumnGroups)];
     for (int c = 1; c < ColumnTotal(); ++c) {
         if (c >= ui::kColCover && c <= ui::kColApolloTag) continue;  // the private themes' own columns
         bool shown = std::find(ActiveColumnTypes().begin(), ActiveColumnTypes().end(), c) != ActiveColumnTypes().end();
         MenuItem it = Item(Utf8(ColumnAt(c).name), kColumnToggle, {}, shown, c != 2);
         it.arg = c;
-        items.push_back(std::move(it));
+        groups[ui::ColumnMenuGroup(c)].push_back(std::move(it));
     }
+    auto& items = groups[ui::CommonColumns];
+    for (size_t i = 1; i < std::size(groups); ++i)
+        if (!groups[i].empty()) items.push_back(Submenu(Utf8(ui::kColumnGroups[i]), std::move(groups[i])));
     const auto sets = PackColumnSetNames();
+    std::vector<MenuItem> presets;
     for (size_t i = 0; i < sets.size(); ++i) {
         MenuItem it = Item(Utf8(sets[i]), kPackColumnSet);
         it.arg = (int)i;
-        items.push_back(std::move(it));
+        presets.push_back(std::move(it));
     }
+    if (!presets.empty()) items.push_back(Submenu("Column sets", std::move(presets)));
     items.push_back(Separator());
     items.push_back(Item("Hide empty columns", kHideEmptyColumns, {}, false, !g.rows.empty()));
     g_barOpen = -1;
@@ -641,6 +769,35 @@ void OpenChoice(float x, float y, const std::vector<std::string>& labels, int se
     g_choicePick = std::move(pick);
     OpenPopup(x, y, std::move(items));
     g.redraw = true;
+}
+
+int PlaylistActionTarget(const MenuItem& item) {
+    return item.arg > 0 && item.arg <= (int)g.playlists.size() ? item.arg - 1 : g.active;
+}
+
+void MoveFolderRow(int index, int direction) {
+    if (index < 0 || index >= (int)g.playlists.size() || !g.playlists[index].Folder()) return;
+    auto folders = FolderRows(g.playlists);
+    auto it = std::find(folders.begin(), folders.end(), index);
+    if (it == folders.end()) return;
+    int row = (int)(it - folders.begin()) + direction;
+    if (row < 0 || row >= (int)folders.size()) return;
+    int to = folders[row];
+    EndRename(true);
+    if (!MovePlaylist(g.playlists, index, to)) return;
+    g.active = RemapPlaylistIndex(g.active, index, to);
+    BuildLines();
+    g.libraryDirty = g.redraw = true;
+}
+
+std::vector<TrackId> MenuTracks(const MenuItem& item) {
+    if (item.folder >= 0 && item.folder < (int)g.playlists.size()) {
+        std::vector<TrackId> ids;
+        for (TrackId id : g.playlists[item.folder].items)
+            if (g_lib.Contains(id)) ids.push_back(id);
+        return ids;
+    }
+    return SelectedTracks();
 }
 
 void RunAction(const MenuItem& item) {
@@ -657,11 +814,39 @@ void RunAction(const MenuItem& item) {
         case kCancelCollection: CancelCollection(); break;
         case kAddFolder: ChooseImportFolder(); break;
         case kExit: g.quit = true; break;
-        case kSelectAll: std::fill(g.selected.begin(), g.selected.end(), 1); break;
-        case kRemove:
-            if (Active().kind == PlaylistKind::Library || Active().kind == PlaylistKind::Inbox) ExcludeFromLibrary(SelectedTracks());
-            else RemoveFromPlaylist(false);
+        case kSelectAll:
+            if (FolderSelectionActive()) {
+                const int folder = FolderSelectionIndex();
+                if (folder >= 0) {
+                    folderSel.clear();
+                    for (int k = 0; k < (int)g.playlists[folder].items.size(); ++k) folderSel.insert(k);
+                    folderAnchor = 0;
+                    g.redraw = true;
+                }
+            } else std::fill(g.selected.begin(), g.selected.end(), 1);
             break;
+        case kRemove:
+            if (FolderSelectionActive()) {
+                RemoveSelectedFolderItems();
+            } else if (Active().kind == PlaylistKind::Library || Active().kind == PlaylistKind::Inbox) {
+                ExcludeFromLibrary(SelectedTracks());
+            } else {
+                RemoveFromPlaylist(false);
+            }
+            break;
+        case kFolderRemove: RemoveSelectedFolderItems(); break;
+        case kFolderItemUp:
+        case kFolderItemDown: {
+            const int folder = FolderSelectionIndex();
+            if (folder >= 0 && FolderSelectionActive()) {
+                auto indices = SortedFolderSelection(folder);
+                if (!indices.empty()) {
+                    const int targetPos = item.action == kFolderItemUp ? indices.front() - 1 : indices.back() + 2;
+                    MoveFolderBlock(folder, indices, targetPos);
+                }
+            }
+            break;
+        }
         case kKeepSelected: RemoveFromPlaylist(false, true); break;
         case kClear: RemoveFromPlaylist(true); break;
         case kReloadTags: {
@@ -691,7 +876,6 @@ void RunAction(const MenuItem& item) {
         case kShuffleAction: SetShuffle(g.settings.shuffle == kShuffleTracks ? kShuffleOff : kShuffleTracks); break;
         case kShuffleAlbumsAction: SetShuffle(g.settings.shuffle == kShuffleAlbums ? kShuffleOff : kShuffleAlbums); break;
         case kRadio: SetRadio(!g.settings.radio); break;
-        case kTaste: SetTaste(!g.settings.taste); break;
         case kKeepDiscovery: DiscoverKeep(); break;
         case kOnlineAction: OnlineSearchMenuAction(item.arg); break;
         case kSyncFolder: OpenSync(); break;
@@ -716,6 +900,7 @@ void RunAction(const MenuItem& item) {
             static constexpr float reverbMixes[] = {0.25f, 0.4f, 0.55f, 0.75f};
             if (item.arg >= 0 && item.arg < (int)std::size(reverbMixes)) {
                 g.settings.reverb.mix = reverbMixes[item.arg];
+                if (g.settings.reverb.preset == ReverbPreset::Off) g.settings.reverb.preset = ReverbPreset::Room;
                 ApplyEffects();
                 SaveSettings();
             }
@@ -742,17 +927,69 @@ void RunAction(const MenuItem& item) {
         case kPlayHistory: OpenComebacks(true); break;
         case kShared: SetExclusive(false); break;
         case kExclusive: SetExclusive(true); break;
+        case kNewFolder:
+        case kFillFolder:
+        case kFillPl: {
+            bool folder = item.action != kFillPl;
+            auto ids = item.action == kNewFolder ? std::vector<TrackId>{} : SelectedTracks();
+            if (folder && !ids.empty()) {
+                std::unordered_set<TrackId> seen;
+                std::erase_if(ids, [&](TrackId id) { return !seen.insert(id).second; });
+            }
+            EndRename(true);
+            g.playlists.push_back({UniquePlaylistName(g.playlists, folder ? L"New folder" : L"New playlist"),
+                                   std::move(ids), PlaylistKind::Static, folder ? "folder:0-" : ""});
+            g.libraryDirty = true;
+            const int created = (int)g.playlists.size() - 1;
+            SetActiveTab(folder ? 0 : created);
+            BeginRename(created);
+            break;
+        }
+        case kPinFolder: {
+            int target = PlaylistActionTarget(item);
+            if (target >= 0 && target < (int)g.playlists.size() && g.playlists[target].Folder()) {
+                g.playlists[target].rules[8] = '+';
+                g.libraryDirty = g.redraw = true;
+                SetActiveTab(target);
+            }
+            break;
+        }
+        case kFolderColor: {
+            int target = PlaylistActionTarget(item);
+            if (target >= 0 && target < (int)g.playlists.size() && g.playlists[target].Folder())
+                g.playlists[target].CycleColor();
+            g.libraryDirty = g.redraw = true;
+            break;
+        }
+        case kDeleteFolder: {
+            int target = PlaylistActionTarget(item);
+            if (target >= 0 && target < (int)g.playlists.size() && g.playlists[target].Folder()) ClosePlaylist(target);
+            break;
+        }
         case kNewPl: NewPlaylist(); break;
-        case kRenamePl: BeginRename(g.active); break;
-        case kClosePl:
+        case kRenamePl: BeginRename(PlaylistActionTarget(item)); break;
+        case kClosePl: {
+            int target = PlaylistActionTarget(item);
             if (InternetRadio().active) CloseRadio();
             else if (OnlineBrowseActive()) CloseOnlineBrowse();
-            else ClosePlaylist(g.active);
+            else if (target >= 0 && target < (int)g.playlists.size()) {
+                bool wasActive = target == g.active;
+                ClosePlaylist(target, true);
+                if (!wasActive) RebuildRows();
+            }
             break;
+        }
         case kDuplicatePl: DuplicatePlaylist(); break;
         case kReopenPl: ReopenPlaylist(); break;
-        case kMovePlLeft: ReorderPlaylist(-1); break;
-        case kMovePlRight: ReorderPlaylist(1); break;
+        case kMovePlLeft:
+        case kMovePlRight: {
+            int direction = item.action == kMovePlLeft ? -1 : 1;
+            int target = PlaylistActionTarget(item);
+            if (item.arg > 0 && target >= 0 && target < (int)g.playlists.size() && g.playlists[target].Folder())
+                MoveFolderRow(target, direction);
+            else ReorderPlaylist(direction);
+            break;
+        }
         case kNextPl: SetActiveTab((g.active + 1) % (int)g.playlists.size()); break;
         case kPrevPl: SetActiveTab((g.active + (int)g.playlists.size() - 1) % (int)g.playlists.size()); break;
         case kReveal: RevealPlaying(); break;
@@ -770,8 +1007,13 @@ void RunAction(const MenuItem& item) {
             break;
         }
         case kExcludeLibrary: ExcludeFromLibrary(SelectedTracks()); break;
-        case kRating: SetRating(SelectedTracks(), (uint8_t)std::clamp(item.arg, 0, 100)); break;
-        case kFavorite: ToggleFavorites(SelectedTracks()); break;
+        case kRating: SetRating(MenuTracks(item), (uint8_t)std::clamp(item.arg, 0, 100)); break;
+        case kFavorite: {
+            auto ids = MenuTracks(item);
+            if (ids.empty() && item.folder < 0 && g_lib.Contains(g.playing)) ids.push_back(g.playing);
+            ToggleFavorites(ids);
+            break;
+        }
         case kFollowUp: ApplyFollowUp(false); break;
         case kFollowUpClear: ApplyFollowUp(true); break;
         case kMix: OpenMix((MixPreset)std::clamp(item.arg, 0, (int)MixPreset::Count - 1)); break;
@@ -911,6 +1153,12 @@ void RunAction(const MenuItem& item) {
         case kNameThatTrack: OpenGames(0); break;
         case kWhichCameFirst: OpenGames(1); break;
         case kCirclePong: OpenPong(); break;
+        case kCardinalGrove: {
+            const auto script = GroveScript();
+            if (script.empty() || !platform::StartGrove(ToUtf8(script), ToUtf8(g.libraryPath)))
+                ShowMessage(L"Cardinal Grove needs Python 3 and the tools/grove folder beside the player or in its checkout.");
+            break;
+        }
         case kPoints: OpenPoints(); break;
         case kPalette: OpenPalette(); break;
         case kLyrics: ToggleLyrics(); break;
@@ -1013,6 +1261,12 @@ void RunAction(const MenuItem& item) {
         case kKeyboard: CloseMenus(); OpenKeyboardShortcuts(); break;
         case kReview: OpenReview(); break;
         case kPlay: {
+            if (FolderSelectionActive()) {
+                const int folder = FolderSelectionIndex();
+                const auto indices = SortedFolderSelection(folder);
+                if (folder >= 0 && !indices.empty()) PlayTracks(g.playlists[folder].items, indices.front());
+                break;
+            }
             auto sel = SelectedTracks();
             if (g.focus >= 0 && sel.size() <= 1) PlayRow(g.focus);
             else
@@ -1030,9 +1284,14 @@ void RunAction(const MenuItem& item) {
         case kAddToPlaylist: AddToPlaylist(item.arg, SelectedTracks()); break;
         case kRemoveFromNowPlaying: RemoveFromPlaylist(false); break;
         case kOpenFolder:
-            if (g.focus >= 0 && g.focus < (int)g.rows.size()) ShowFolder(g.rows[g.focus]);
+            if (FolderSelectionActive()) {
+                const auto ids = SelectedTracks();
+                if (!ids.empty()) ShowFolder(ids.front());
+            } else if (g.focus >= 0 && g.focus < (int)g.rows.size()) {
+                ShowFolder(g.rows[g.focus]);
+            }
             break;
-        case kEditTags: OpenTagEditor(SelectedTracks()); break;
+        case kEditTags: OpenTagEditor(MenuTracks(item)); break;
         case kUndoTags: UndoLastTagEdit(); break;
         case kUndo: UndoLatest(); break;
         case kRedo: StepPlaylistEdit(true); break;
@@ -1230,13 +1489,40 @@ void InsertIntoNowPlaying(const std::vector<TrackId>& ids, bool next) {
 
 void AddToPlaylist(int index, const std::vector<TrackId>& ids) {
     if (index < 0 || index >= (int)g.playlists.size() || g.playlists[index].kind != PlaylistKind::Static || ids.empty()) return;
-    auto& items = g.playlists[index].items;
-    std::vector<TrackId> before = items;
-    items.insert(items.end(), ids.begin(), ids.end());
-    RecordPlaylistEdit(g.playlists[index], std::move(before), L"add");
-    g.libraryDirty = true;
-    if (index == g.active) RebuildRows();
-    ShowMessage(std::to_wstring(ids.size()) + (ids.size() == 1 ? L" track added to " : L" tracks added to ") + g.playlists[index].name + L".");
+    Playlist& target = g.playlists[index];
+    std::vector<TrackId> toAdd = ids;
+    if (target.Folder()) {
+        std::unordered_set<TrackId> seen(target.items.begin(), target.items.end());
+        std::erase_if(toAdd, [&](TrackId id) { return !seen.insert(id).second; });
+        if (toAdd.empty()) {
+            ShowMessage(L"Already in " + target.name + L".");
+            return;
+        }
+    }
+    std::vector<TrackId> before = target.items;
+    target.items.insert(target.items.end(), toAdd.begin(), toAdd.end());
+    RecordPlaylistEdit(target, std::move(before), L"add");
+    bool sourceChanged = false;
+    if (target.Folder() && Active().Folder() && g.active != index) {
+        std::unordered_set<TrackId> moved(toAdd.begin(), toAdd.end());
+        auto& source = Active();
+        std::vector<TrackId> sourceBefore = source.items;
+        std::vector<TrackId> kept;
+        kept.reserve(sourceBefore.size());
+        for (TrackId id : sourceBefore)
+            if (!moved.count(id)) kept.push_back(id);
+        if (kept.size() != sourceBefore.size()) {
+            source.items = std::move(kept);
+            RecordPlaylistEdit(source, std::move(sourceBefore), L"move");
+            sourceChanged = true;
+        }
+    }
+    g.libraryDirty = g.redraw = true;
+    if (index == g.active || sourceChanged || (target.Folder() && g.active == 0))
+        RebuildRows();
+    else if (target.Folder())
+        BuildLines();
+    ShowMessage((target.Folder() ? L"Moved to " : L"Added to ") + target.name + L".");
 }
 
 void SetTheme(ThemeMode mode) {

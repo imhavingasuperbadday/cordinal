@@ -52,13 +52,11 @@ private:
 
 namespace replaygain {
 
-// The linear gain to play `t` at. eqPeakDb is the EQ's highest boost (EqPeakDb), which the gain
+// The linear gain to play `t` at. eqPeakDb is the EQ's highest boost, which the gain
 // leaves room for so the EQ doesn't push peaks into the limiter.
 float Gain(const Track& t, const ReplayGainOptions& o, double eqPeakDb);
 // The engine's quick loudness estimate standing in for a measurement (PlayItem::estimate).
 float GainForEstimate(const Track& t, double lufs, const ReplayGainOptions& o, double eqPeakDb);
-// Highest steady-state gain of the EQ curve at `rate`, dB; cached for the last settings asked about.
-double EqPeakDb(const EqSettings& eq, unsigned rate);
 
 // A track that counts toward its album's gain: present and playable.
 bool AlbumMember(TrackId id);

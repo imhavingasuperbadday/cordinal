@@ -69,7 +69,7 @@ constexpr uint32_t kCommandNode = 0x30002;
 constexpr uint32_t kParamEnumFormat = 3, kParamFormat = 4, kParamBuffers = 5, kParamIo = 7;
 constexpr uint32_t kFormatMediaType = 1, kFormatMediaSubtype = 2, kFormatAudioFormat = 0x10001;
 constexpr uint32_t kMediaAudio = 1, kSubtypeDsp = 2, kAudioDspF32 = 518;
-constexpr uint32_t kIoBuffers = 1, kIoClock = 3, kIoPosition = 7, kIoAsyncBuffers = 10;
+constexpr uint32_t kIoBuffers = 1, kIoPosition = 7, kIoAsyncBuffers = 10;
 constexpr uint32_t kCommandSuspend = 0, kCommandPause = 1, kCommandStart = 2;
 constexpr uint32_t kDataMemPtr = 1, kDataMemId = 4;
 constexpr int32_t kStatusHaveData = 2;

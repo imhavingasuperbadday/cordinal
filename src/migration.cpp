@@ -209,6 +209,19 @@ bool ReadTable(const std::vector<File>& files, const wchar_t* name, Table& out, 
 Statistics Stat(Reader& r) {
     Statistics s;
     s.path = FromUtf8(r.Text("path"));
+    auto text = [](std::string_view v) {
+        // StatisticsCsv prefixes formula-like cells with an apostrophe for spreadsheets.
+        if (v.size() >= 2 && v[0] == '\'') {
+            size_t at = 1;
+            while (at < v.size() && (v[at] == ' ' || v[at] == '\t')) ++at;
+            if (at < v.size() && std::string_view("=+-@").find(v[at]) != std::string_view::npos)
+                v.remove_prefix(1);
+        }
+        return std::string(v);
+    };
+    s.title = text(r.Text("title", false));
+    s.artist = text(r.Text("artist", false));
+    s.album = text(r.Text("album", false));
     s.hasCount = !r.Text("play_count", false).empty();
     s.hasSkips = !r.Text("skip_count", false).empty();
     s.hasRating = !r.Text("rating", false).empty();
@@ -275,6 +288,7 @@ bool RemapLibrary(LibraryArchive& data, const std::vector<PathMap>& maps, std::w
             copy.*field = replacement.Intern(data.library.View(copy.*field));
         replacement[id] = copy;
     }
+    replacement.CopyExtrasFrom(data.library);
     std::map<AlbumId, AlbumMeasurement> albums;
     for (const auto& [key, album] : data.albums)
         if (!album.members.empty()) albums[AlbumKeyOf(replacement[album.members.front()])] = album;

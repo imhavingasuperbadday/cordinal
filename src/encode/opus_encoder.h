@@ -25,11 +25,6 @@ public:
 
     // channels: 1 or 2. bitrateKbps: target payload bitrate in kbit/s (32..510).
     bool Open(int channels, int bitrateKbps);
-    bool Ready() const { return ready_; }
-    int SamplesPerFrame() const { return kFrameSamples; }
-    int SampleRate() const { return kSampleRate; }
-    int Channels() const { return channels_; }
-    int Bitrate() const { return bitrate_; }
 
     // Encodes one 960-sample block per channel into a single RFC 6716 Opus packet
     // (TOC byte followed by the CELT payload). Overwrites `packet`.
@@ -40,7 +35,6 @@ private:
     Impl* impl_ = nullptr;
     bool ready_ = false;
     int channels_ = 0;
-    int bitrate_ = 0;
 };
 
 }  // namespace cordinal::encode

@@ -1,6 +1,6 @@
-// Numeric AAC format data: ISO/IEC 14496-3:2009, Tables 4.A.1-12 and 4.129-141.
+// Numeric AAC format data: ISO/IEC 14496-3:2009, Tables 4.A.1-12 and 4.129-140.
 // Generated and validated by tools/generate-aac-tables.py. No reference implementation code.
-// codes0..codes11 are the 12 spectral Huffman codeword trees; bands129..bands141 are the
+// codes0..codes11 are the 12 spectral Huffman codeword trees; bands129..bands140 are the
 // scalefactor-band edges for each sampling-frequency index and block type.
 #pragma once
 #include <cstdint>
@@ -212,9 +212,5 @@ inline constexpr uint16_t bands140[] = {
     48,52,56,64,72,80,88,96,108,120,132,144,
     156,172,188,212,240,276,320,384,448,512,576,640,
     704,768,832,896,960,1024,
-};
-inline constexpr uint16_t bands141[] = {
-    0,4,8,12,16,20,24,32,40,48,64,92,
-    128,
 };
 } // namespace nativeaudio::aacdata

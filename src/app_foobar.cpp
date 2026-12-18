@@ -39,7 +39,6 @@ struct Panel {
     uint32_t libRevision = UINT32_MAX;
     ULONGLONG builtAt = 0;
     TrackId propsFor = kNone;
-    bool propsShown = false;
     RECT tabRects[2]{};
     HFONT headerFont = nullptr;
     int fontDpi = 0;

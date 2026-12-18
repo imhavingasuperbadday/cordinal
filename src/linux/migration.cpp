@@ -3,6 +3,7 @@
 #include "app.h"
 #include "backup.h"
 #include "ui_internal.h"
+#include <algorithm>
 #include <set>
 #include <functional>
 #include <unistd.h>
@@ -22,15 +23,19 @@ struct Job {
     size_t unlocated = 0;
 };
 struct TrackStatBackup {
-    TrackId id = kInvalidTrack;
+    std::wstring path;
     uint32_t playCount = 0, skipCount = 0, added = 0, firstPlayed = 0, lastPlayed = 0;
     uint8_t rating = 0;
+};
+struct CreatedPlaylistBackup {
+    uint64_t identity = 0;
+    std::wstring name;
 };
 struct MigrationUndo {
     uint64_t when = 0;
     std::wstring description;
     std::vector<TrackStatBackup> tracks;
-    std::vector<std::wstring> createdPlaylists;
+    std::vector<CreatedPlaylistBackup> createdPlaylists;
 } migrationUndo;
 std::shared_ptr<Job> pending;
 std::thread worker;
@@ -81,8 +86,10 @@ void Roots() {
             auto end = std::min(ini.find('\n'), ini.size());
             auto line = ini.substr(0, end);
             if (line.starts_with("folder")) {
-                auto equals = line.find('=');
-                if (equals != line.npos && equals + 1 < line.size())
+                const auto equals = line.find('=');
+                if (equals != line.npos && equals > 6 && equals + 1 < line.size() &&
+                    std::all_of(line.begin() + 6, line.begin() + (ptrdiff_t)equals,
+                                [](unsigned char c) { return c >= '0' && c <= '9'; }))
                     roots.insert(FromUtf8(line.substr(equals + 1)));
             }
             ini.remove_prefix(std::min(end + 1, ini.size()));
@@ -271,7 +278,7 @@ void OnMigration(WPARAM kind, LPARAM value) {
         for (const auto& [id, _] : plan.matched) {
             if (!g_lib.Contains(id)) continue;
             const Track& t = g_lib[id];
-            undo.tracks.push_back({id, t.playCount, t.skipCount, t.added, t.firstPlayed, t.lastPlayed, t.rating});
+            undo.tracks.push_back({g_lib.Path(id), t.playCount, t.skipCount, t.added, t.firstPlayed, t.lastPlayed, t.rating});
         }
         migration::ApplyStatistics(g_lib, plan);
         size_t createdPlaylists = 0;
@@ -280,7 +287,7 @@ void OnMigration(WPARAM kind, LPARAM value) {
             Playlist created{UniquePlaylistName(g.playlists, FromUtf8(pl.name)), {}, PlaylistKind::Static};
             created.identity = g_nextPlaylistIdentity++;
             created.items = std::move(pl.tracks);
-            undo.createdPlaylists.push_back(created.name);
+            undo.createdPlaylists.push_back({created.identity, created.name});
             g.playlists.push_back(std::move(created));
             ++createdPlaylists;
         }
@@ -311,8 +318,9 @@ uint64_t NewestMigrationTime() {
 void UndoLastMigration() {
     if (migrationUndo.tracks.empty() && migrationUndo.createdPlaylists.empty()) return;
     for (const auto& s : migrationUndo.tracks) {
-        if (!g_lib.Contains(s.id)) continue;
-        Track& t = g_lib[s.id];
+        TrackId id = g_lib.Find(s.path);
+        if (id == kInvalidTrack) continue;
+        Track& t = g_lib[id];
         t.playCount = s.playCount;
         t.skipCount = s.skipCount;
         t.added = s.added;
@@ -320,9 +328,10 @@ void UndoLastMigration() {
         t.lastPlayed = s.lastPlayed;
         t.rating = s.rating;
     }
-    for (const auto& name : migrationUndo.createdPlaylists) {
+    for (const auto& created : migrationUndo.createdPlaylists) {
         for (int i = (int)g.playlists.size() - 1; i >= 0; --i) {
-            if (g.playlists[i].kind == PlaylistKind::Static && g.playlists[i].name == name) {
+            if (g.playlists[i].kind == PlaylistKind::Static &&
+                (created.identity ? g.playlists[i].identity == created.identity : g.playlists[i].name == created.name)) {
                 g.playlists.erase(g.playlists.begin() + i);
                 if (g.active >= (int)g.playlists.size()) g.active = std::max(0, (int)g.playlists.size() - 1);
                 break;

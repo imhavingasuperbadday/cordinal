@@ -500,9 +500,9 @@ void OnSendToPhoneMessage(WPARAM wp, LPARAM lp) {
     }
     if (wp == kMsgSendDone) {
         std::unique_ptr<SendOutcome> out((SendOutcome*)lp);
+        if (!out || out->gen != sp.generation) return;
         if (sp.sendThread.joinable()) sp.sendThread.join();
         sp.sending = false;
-        if (!out || out->gen != sp.generation) return;
         const auto& r = out->result;
         if (r.ok) {
             char sec[32];
@@ -520,9 +520,9 @@ void OnSendToPhoneMessage(WPARAM wp, LPARAM lp) {
     }
     if (wp == kMsgProbeDone) {
         std::unique_ptr<ProbeOutcome> out((ProbeOutcome*)lp);
+        if (!out || out->gen != sp.generation) return;
         if (sp.probeThread.joinable()) sp.probeThread.join();
         sp.probing = false;
-        if (!out || out->gen != sp.generation) return;
         sp.notice = out->ok
             ? ("Found " + out->peer.alias + " (" + out->peer.ip + ")" +
                (out->peer.pinnedVerified ? " \xE2\x80\x94 TLS fingerprint verified." : " (HTTP)."))

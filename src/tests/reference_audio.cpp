@@ -64,7 +64,7 @@ bool ToolsAt(const std::wstring& ffmpeg, FFmpegTools& out) {
     if (!FileExists(ffmpeg)) return false;
     std::wstring probe = JoinPath(ParentDir(ffmpeg), L"ffprobe.exe");
     if (!FileExists(probe)) return false;
-    out = {ffmpeg, probe};
+    out = {ffmpeg};
     return true;
 }
 

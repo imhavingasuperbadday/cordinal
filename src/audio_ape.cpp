@@ -2,12 +2,12 @@
 // adaptive FIR stages, channel prediction and PCM CRC verification.
 // Supports compressed levels fast/normal/high/extra for versions 3.95 through 3.99.
 #include "native_audio.h"
+#include "audio_bits.h"
 #include "audio_file.h"
 #include "audio_kernels.h"
 #include "cord_codec.h"
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <emmintrin.h>
 #include <span>
@@ -130,7 +130,7 @@ struct Residual {
             uint32_t remainder;
             if (pivot<65536) remainder=r.Uniform(pivot);
             else {
-                unsigned extra=32-std::countl_zero(pivot)-16;
+                unsigned extra=HighestBit(pivot)-15u;
                 uint32_t high=r.Uniform((pivot>>extra)+1),low=r.Uniform(1u<<extra);
                 remainder=(high<<extra)+low;
             }
@@ -400,65 +400,81 @@ private:
         }
         filterQuality_=quality;filterVersion_=version_;
     }
-    template<unsigned Count,bool Wide,bool Silent>
-    bool EmitChunk(Predictor& predictor,uint32_t& crc,const int32_t* ch0,const int32_t* ch1,size_t n,float* pcmOut) const {
+    static constexpr size_t kEmitSlice = 512;
+
+    template<unsigned Count,bool Wide>
+    static bool PredictSlice(Predictor& predictor,const int32_t* ch0,const int32_t* ch1,
+                             int32_t* out0,int32_t* out1,size_t n) {
+        if constexpr (Count==1) {
+            for (size_t i=0;i<n;++i) {
+                out0[i]=predictor.Apply<0,true,Wide>(ch0[i]);
+                if (!predictor.good) [[unlikely]] return false;
+            }
+        } else {
+            for (size_t i=0;i<n;++i) {
+                const int32_t first=predictor.Apply<0,false,Wide>(ch0[i]);
+                const int32_t second=predictor.Apply<1,false,Wide>(ch1[i]);
+                if (!predictor.good) [[unlikely]] return false;
+                const int32_t left=Wrap(second-(int64_t)(first/2));
+                out0[i]=left;
+                out1[i]=Wrap((int64_t)left+first);
+            }
+        }
+        return true;
+    }
+
+    void PackSlice(unsigned count,const int32_t* out0,const int32_t* out1,size_t n,
+                   uint32_t& crc,float* pcmOut) const {
         const unsigned shift=32-bits_;
         const float scale=(float)std::ldexp(1.0,1-(int)bits_);
         const unsigned width=bits_/8;
         const uint32_t bias=bits_==8?128u:0u;
-        uint8_t packed[Fir::kChunk*6+8];
+        uint8_t packed[kEmitSlice*6+8];
         size_t held=0;
         if (bits_==16) {
-            if constexpr (Count==1) {
+            if (count==1) {
                 if (channels_==2) {
-                    const __m128 vs=_mm_set1_ps(scale);
                     uint32_t* p32=(uint32_t*)packed;
                     for (size_t i=0;i<n;++i) {
-                        int32_t first=0;
-                        if constexpr (!Silent) {
-                            first=predictor.Apply<0,true,Wide>(ch0[i]);
-                            if (!predictor.good) [[unlikely]] return false;
-                        }
-                        p32[i]=(uint16_t)first*0x00010001u;
-                        const float v=(float)(int16_t)first*scale;
+                        const int32_t s=out0[i];
+                        p32[i]=(uint16_t)s*0x00010001u;
+                        const float v=(float)(int16_t)s*scale;
                         pcmOut[i*2]=v;pcmOut[i*2+1]=v;
                     }
-                    (void)vs;
                     held=n*4;
                 } else {
-                    uint8_t* p=packed;
                     for (size_t i=0;i<n;++i) {
-                        int32_t first=0;
-                        if constexpr (!Silent) {
-                            first=predictor.Apply<0,true,Wide>(ch0[i]);
-                            if (!predictor.good) [[unlikely]] return false;
-                        }
-                        const uint16_t u=(uint16_t)first;
-                        memcpy(p+i*2,&u,2);
-                        const float v=(float)(int16_t)first*scale;
+                        const int32_t s=out0[i];
+                        const uint16_t u=(uint16_t)s;
+                        memcpy(packed+i*2,&u,2);
+                        const float v=(float)(int16_t)s*scale;
                         pcmOut[i*2]=v;pcmOut[i*2+1]=v;
                     }
                     held=n*2;
                 }
             } else {
                 uint32_t* p32=(uint32_t*)packed;
-                for (size_t i=0;i<n;++i) {
-                    int32_t first=0,second=0;
-                    if constexpr (!Silent) {
-                        first=predictor.Apply<0,false,Wide>(ch0[i]);
-                        second=predictor.Apply<1,false,Wide>(ch1[i]);
-                        if (!predictor.good) [[unlikely]] return false;
-                    }
-                    const int32_t left=Wrap(second-(int64_t)(first/2));
-                    const int32_t right=Wrap((int64_t)left+first);
-                    p32[i]=(uint16_t)left|((uint32_t)(uint16_t)right<<16);
-                    pcmOut[i*2]=(float)(int16_t)left*scale;
-                    pcmOut[i*2+1]=(float)(int16_t)right*scale;
+                const __m128 vScale=_mm_set1_ps(scale);
+                size_t i=0;
+                for (;i+4<=n;i+=4) {
+                    const __m128i l=_mm_srai_epi32(_mm_slli_epi32(_mm_loadu_si128((const __m128i*)(out0+i)),16),16);
+                    const __m128i r=_mm_srai_epi32(_mm_slli_epi32(_mm_loadu_si128((const __m128i*)(out1+i)),16),16);
+                    const __m128i lr0=_mm_unpacklo_epi32(l,r);
+                    const __m128i lr1=_mm_unpackhi_epi32(l,r);
+                    _mm_storeu_si128((__m128i*)(p32+i),_mm_packs_epi32(lr0,lr1));
+                    _mm_storeu_ps(pcmOut+i*2,_mm_mul_ps(_mm_cvtepi32_ps(lr0),vScale));
+                    _mm_storeu_ps(pcmOut+i*2+4,_mm_mul_ps(_mm_cvtepi32_ps(lr1),vScale));
+                }
+                for (;i<n;++i) {
+                    const int32_t l=out0[i],r=out1[i];
+                    p32[i]=(uint16_t)l|((uint32_t)(uint16_t)r<<16);
+                    pcmOut[i*2]=(float)(int16_t)l*scale;
+                    pcmOut[i*2+1]=(float)(int16_t)r*scale;
                 }
                 held=n*4;
             }
             crc=cord::Crc32Update(crc,packed,held);
-            return true;
+            return;
         }
         auto feed=[&](int32_t sample) {
             uint32_t value=(uint32_t)sample+bias;
@@ -468,29 +484,30 @@ private:
             int32_t value=(int32_t)((uint32_t)sample<<shift)>>shift;
             pcmOut[i*2+c]=(float)value*scale;
         };
-        for (size_t i=0;i<n;++i) {
-            int32_t first=0;
-            if constexpr (!Silent) {
-                first=predictor.Apply<0,Count==1,Wide>(ch0[i]);
-                if (!predictor.good) [[unlikely]] return false;
+        if (count==1) {
+            for (size_t i=0;i<n;++i) {
+                const int32_t s=out0[i];
+                feed(s);
+                if (channels_==2) feed(s);
+                store(i,0,s);store(i,1,s);
             }
-            if constexpr (Count==1) {
-                feed(first);
-                if (channels_==2) feed(first);
-                store(i,0,first);store(i,1,first);
-            } else {
-                int32_t second=0;
-                if constexpr (!Silent) {
-                    second=predictor.Apply<1,false,Wide>(ch1[i]);
-                    if (!predictor.good) [[unlikely]] return false;
-                }
-                const int32_t left=Wrap(second-(int64_t)(first/2));
-                const int32_t right=Wrap((int64_t)left+first);
-                feed(left);feed(right);
-                store(i,0,left);store(i,1,right);
+        } else {
+            for (size_t i=0;i<n;++i) {
+                feed(out0[i]);feed(out1[i]);
+                store(i,0,out0[i]);store(i,1,out1[i]);
             }
         }
         crc=cord::Crc32Update(crc,packed,held);
+    }
+
+    template<unsigned Count,bool Wide>
+    bool EmitChunk(Predictor& predictor,uint32_t& crc,const int32_t* ch0,const int32_t* ch1,size_t n,float* pcmOut) const {
+        int32_t out0[kEmitSlice],out1[kEmitSlice];
+        for (size_t off=0;off<n;off+=kEmitSlice) {
+            const size_t slice=std::min(kEmitSlice,n-off);
+            if (!PredictSlice<Count,Wide>(predictor,ch0+off,ch1?ch1+off:nullptr,out0,out1,slice)) return false;
+            PackSlice(Count,out0,out1,slice,crc,pcmOut+off*2);
+        }
         return true;
     }
     template<unsigned Count,bool Wide>
@@ -498,10 +515,7 @@ private:
         Predictor predictor;
         uint32_t crc=UINT32_MAX;
         pcm.resize(samples*2);
-        for (size_t base=0;base<samples;base+=Fir::kChunk) {
-            const size_t n=std::min(Fir::kChunk,samples-base);
-            if (!EmitChunk<Count,Wide,false>(predictor,crc,ch0+base,ch1?ch1+base:nullptr,n,pcm.data()+base*2)) return false;
-        }
+        if (!EmitChunk<Count,Wide>(predictor,crc,ch0,ch1,samples,pcm.data())) return false;
         return (~crc>>1)==stored;
     }
     template<bool Modern,unsigned Count>
@@ -525,15 +539,15 @@ private:
         const bool silent=channels_==1?(code&3)!=0:(code&3)==3,pseudo=channels_==2 && (code&4);
         const unsigned count=channels_==1 || pseudo?1:2;
         if (silent) {
-            Predictor predictor;
             uint32_t crc=UINT32_MAX;
-            pcm.resize(size_t(frame.samples)*2);
-            for (size_t base=0;base<frame.samples;base+=Fir::kChunk) {
-                const size_t n=std::min<size_t>(Fir::kChunk,frame.samples-base);
-                const bool ok=count==1
-                    ?EmitChunk<1,false,true>(predictor,crc,nullptr,nullptr,n,pcm.data()+base*2)
-                    :EmitChunk<2,false,true>(predictor,crc,nullptr,nullptr,n,pcm.data()+base*2);
-                if (!ok) return false;
+            pcm.assign(size_t(frame.samples)*2,0.0f);
+            uint8_t zero[2048];
+            memset(zero,bits_==8?128:0,sizeof(zero));
+            size_t rem=size_t(frame.samples)*channels_*(bits_/8);
+            while (rem) {
+                const size_t step=std::min(rem,sizeof(zero));
+                crc=cord::Crc32Update(crc,zero,step);
+                rem-=step;
             }
             return (~crc>>1)==stored && cursor.Good();
         }
@@ -564,13 +578,13 @@ private:
                     if (modernRes) ReadResiduals<true,1>(range,state,ch0,nullptr,n);
                     else ReadResiduals<false,1>(range,state,ch0,nullptr,n);
                     for (auto& filter:filters_[0]) filter.ProcessChunk(ch0,n);
-                    if (!EmitChunk<1,false,false>(predictor,crc,ch0,nullptr,n,pcm.data()+base*2)) return false;
+                    if (!EmitChunk<1,false>(predictor,crc,ch0,nullptr,n,pcm.data()+base*2)) return false;
                 } else {
                     if (modernRes) ReadResiduals<true,2>(range,state,ch0,ch1,n);
                     else ReadResiduals<false,2>(range,state,ch0,ch1,n);
                     for (auto& filter:filters_[0]) filter.ProcessChunk(ch0,n);
                     for (auto& filter:filters_[1]) filter.ProcessChunk(ch1,n);
-                    if (!EmitChunk<2,false,false>(predictor,crc,ch0,ch1,n,pcm.data()+base*2)) return false;
+                    if (!EmitChunk<2,false>(predictor,crc,ch0,ch1,n,pcm.data()+base*2)) return false;
                 }
             }
             if ((~crc>>1)!=stored || !range.Good()) return false;

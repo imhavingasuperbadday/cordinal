@@ -35,7 +35,6 @@ void OnlineSearchSettingChanged();
 void OnlineSearchTrimMemory();
 
 bool OnlineSearchFocused();
-void OnlineSearchBlur();
 bool OnlineSearchActivateDefault();
 
 void OnlineSearchPlay(const online::SearchTrack& track, bool next, bool queueEnd = false);

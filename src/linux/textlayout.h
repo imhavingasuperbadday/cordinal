@@ -44,7 +44,6 @@ public:
     int Height() const { return height_; }   // TTF_GetFontHeight
     int Ascent() const { return ascent_; }
     int Descent() const { return descent_; }
-    int LineSkip() const { return lineSkip_; }
     bool HasGlyph(uint32_t ch) const { return face_->GlyphIndex(ch) != 0; }
 
     struct Placed {

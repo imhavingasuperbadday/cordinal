@@ -58,7 +58,6 @@ std::string UrlEncode(std::string_view text);
 enum class CoverSource : uint8_t { Deezer, ITunes, MusicBrainz, Count };
 constexpr int kCoverSources = (int)CoverSource::Count;
 const wchar_t* CoverSourceName(CoverSource source);   // "Deezer"
-const char* CoverSourceHost(CoverSource source);      // "api.deezer.com", for the privacy lines
 
 struct CoverQuery {
     std::string artist, album;  // UTF-8; album may be empty (a loose single)

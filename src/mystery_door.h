@@ -22,7 +22,6 @@ constexpr int kManH = 50;
 // Initializes the session's Fun value from `savedFun` (0 if unset). Keeps 66 when saved as 66;
 // otherwise rolls a fresh, unbiased 1..100 value using SplitMix32 over `seed` and `savedFun`.
 void LoadFun(int savedFun, uint32_t seed);
-void RerollFun(uint32_t seed);
 int FunValue();
 int FunToSave();
 void SetFunForTest(int fun);
@@ -68,7 +67,6 @@ bool CrypticPixel(int symbol, int x, int y);
 std::vector<float> RenderHallwayDroneClip(unsigned rate);
 std::vector<float> RenderDoorOpenClip(unsigned rate);
 std::vector<float> RenderGasterThemeClip(unsigned rate);
-std::vector<float> RenderGasterBlipClip(unsigned rate, uint32_t seed);
 std::vector<float> RenderVanishClip(unsigned rate);
 
 }  // namespace mystery

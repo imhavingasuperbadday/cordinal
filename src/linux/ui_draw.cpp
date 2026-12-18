@@ -303,6 +303,14 @@ void DrawSlider(const Rect& r, double frac, bool enabled, bool hot, const Palett
             Fill({std::floor(channel.x + channel.w * (float)at), channel.y, std::max(1.f, S(1)), h}, p.surface);
     float tw = std::max(2.0f, S(ui::kSliderThumbWidth)), th = std::min(S(ui::kSliderThumbHeight), r.h);
     float cx = std::round(channel.x + channel.w * (float)frac);
+    if (&r == &L.volume) {
+        std::string label = std::to_string(std::lround(frac * 100)) + "%";
+        float width = std::min(r.w, TextWidth(Font::Normal, label) + S(6));
+        Rect gap{std::clamp(cx - width / 2, r.x, std::max(r.x, r.R() - width)), r.y, width, r.h};
+        Fill(gap, p.surface);
+        DrawText(Font::Normal, label, gap.x, TextY(gap), hot ? p.text : p.sub, gap.w, 1);
+        return;
+    }
     Fill({cx - std::floor(tw / 2), std::round(r.y + r.h / 2 - th / 2), tw, th}, hot ? p.accent : p.text);
 }
 
@@ -1072,7 +1080,7 @@ void DrawBand(const Palette& base) {
     TrackId shown = playing ? g.playing : g.settings.resumeOn ? g.resumeTrack : kNone;
     if (DrawCoverFade(!live && g_lib.Contains(shown) ? shown : kNone, p)) {
         // the change to the next cover is under way
-    } else if (!live && g_lib.Contains(shown) && g_cover && g_coverFor == shown) {
+    } else if (!live && g_lib.Contains(shown) && CoverVisibleFor(shown)) {
         SDL_FRect dst{L.cover.x, L.cover.y, L.cover.w, L.cover.h};
         // Disc art peeks out from behind the cover, which moves left and shrinks to make room.
         if (int side = DiscCoverSide((int)L.cover.w); side && g_disc) {
@@ -1140,7 +1148,7 @@ void DrawTabs(const Palette& p) {
         bool sel = !InternetRadio().active && !OnlineBrowseActive() && !ShelfActive() && i == g.active, hover = g_popups.empty() && r.In(g_mouseX, g_mouseY);
         // The shared auto-playlist tab has no close box: it would close only the one it shows.
         bool closable = (g.playlists[i].kind == PlaylistKind::Static || g.playlists[i].kind == PlaylistKind::Auto ||
-                         g.playlists[i].kind == PlaylistKind::NowPlaying) && !IsAutoTab((int)t);
+                         g.playlists[i].kind == PlaylistKind::NowPlaying) && !IsAutoTab((int)t) && !g.playlists[i].FolderShortcut();
         if (sel) Fill({r.x + S(10), r.B() - S(2), r.w - S(20), S(2)}, p.accent);
         // The label keeps its place whether or not the close box shows over its end.
         float left = r.x + S(6), right = r.R() - S(6);
@@ -1155,6 +1163,14 @@ void DrawTabs(const Palette& p) {
                 Fill({std::min(caret, field.R() - S(2)), field.y + S(3), std::max(1.f, S(1)), field.h - S(6)}, p.text);
             }
         } else {
+            if (g.playlists[i].Folder()) {
+                const Rgb colors[] = {p.accent, p.amber, p.error, p.ok, p.accent2};
+                auto ink = colors[g.playlists[i].rules[7] - '0'];
+                float y = r.y + r.h / 2;
+                Fill({left, y - S(5), S(6), S(5)}, ink);
+                Fill({left, y - S(3), S(13), S(8)}, ink);
+                left += S(18);
+            }
             std::string name = TabLabel(t);
             float w = TextWidth(Font::Normal, name), x = std::max(left, std::round((left + right - w) / 2));
             uint32_t color = i == PlayingTab() ? p.playing : sel || hover ? p.text : p.sub;
@@ -1434,7 +1450,7 @@ void DrawGroupHeader(const Group& gr, int index, float top, float right, const P
     }
     int hover = g_popups.empty() && L.rows.In(g_mouseX, g_mouseY) ? LineAt(g_mouseY) : -1;
     bool showToggle = g.settings.theme != ThemeMode::Foobar && hover >= 0 && hover < (int)g_lines.size() &&
-                      g_lines[hover].row < 0 && g_lines[hover].group == index;
+                      g_lines[hover].row == -1 && g_lines[hover].group == index;
     if (showToggle) {
         Rect btn = GroupToggleRect(top);
         bool overBtn = btn.In(g_mouseX, g_mouseY);
@@ -1643,6 +1659,7 @@ void DrawList(const Palette& p) {
     SDL_SetRenderClipRect(g.renderer, &clip);
     StepListAtmosphere();
     int first = (int)(g.scroll / L.rowH), last = std::min((int)g_lines.size(), first + (int)(L.rows.h / L.rowH) + 2);
+    double moodTime = -1;
     int hover = g_popups.empty() ? LineAt(g_mouseY) : -1;
     bool npTab = pl.kind == PlaylistKind::NowPlaying;
     int heard = npTab ? HeardIndex() : -1;
@@ -1683,6 +1700,98 @@ void DrawList(const Palette& p) {
     for (int line = std::max(0, first - 1); line < last; ++line) {
         const Line& ln = g_lines[line];
         float y = L.rows.y + line * L.rowH - g.scroll;
+        if (ln.row == -2) {
+            if (ln.group >= (int)g.playlists.size()) continue;
+            const auto& pl = g.playlists[ln.group];
+            if (!pl.Folder()) continue;
+            Rect r{L.rows.x, y, L.rows.w, L.rowH};
+            const Rgb colors[] = {p.accent, p.amber, p.error, p.ok, p.accent2};
+            Rgb folderRgb = colors[pl.rules[7] - '0'];
+            bool selected = false;
+            if (folderSelIdentity == pl.identity && !folderSel.empty()) {
+                if (ln.part >= 0) selected = folderSel.count(ln.part) != 0;
+                else if (ln.part == -2) {
+                    selected = ln.runCount > 0;
+                    for (int k = ln.runStart; k < ln.runStart + ln.runCount && selected; ++k)
+                        if (!folderSel.count(k)) selected = false;
+                }
+            }
+            if (ln.part == -1) {
+                bool editing = g_renameIndex == ln.group;
+                bool dropTarget = g_folderDrag.dragging && g_folderDrag.dropFolder == ln.group;
+                bool hot = line == hover || dropTarget;
+                Rgb bg = editing ? p.bg : hot ? p.hover : p.surface;
+                Fill(r, bg);
+                if (hot)
+                    DrawText(Font::Normal, pl.identity == L.expandedFolder ? "\xE2\x96\xBE" : "\xE2\x96\xB8",
+                             r.x + S(8), TextY(r), TextOn(bg), S(16));
+                Fill({r.x + S(29), y + r.h / 2 - S(5), S(6), S(5)}, folderRgb);
+                Fill({r.x + S(29), y + r.h / 2 - S(3), S(14), S(8)}, folderRgb);
+                const float nameW = std::max(0.f, r.w - S(54) - S(56));
+                DrawText(Font::Normal, Utf8(editing ? g_renameText : pl.name), r.x + S(54), TextY(r),
+                         bg == p.surface ? p.text : TextOn(bg), nameW);
+                DrawText(Font::Normal, std::to_string(pl.items.size()), r.x + S(54), TextY(r), p.sub,
+                         std::max(0.f, r.w - S(54) - S(22)), 2);
+                if (editing) Frame(r, p.accent);
+            } else if (ln.part == -2 && ln.runStart >= 0 && ln.runStart + ln.runCount <= (int)pl.items.size() &&
+                       g_lib.Contains(pl.items[ln.runStart])) {
+                const Track& first = g_lib[pl.items[ln.runStart]];
+                Rgb baseBg = Mix(p.surface, p.bg, 35);
+                Rgb bg = selected ? p.select : line == hover ? Mix(p.hover, baseBg, 45) : baseBg;
+                Fill(r, bg);
+                Fill({r.x + S(35), r.y, S(2), r.h}, Mix(folderRgb, bg, 25));
+                Fill({r.x + S(37), y + r.h / 2, S(8), S(1)}, Mix(folderRgb, bg, 55));
+                const uint32_t ink = selected ? p.selectText : p.text;
+                const std::wstring album = g_lib.Str(first.album);
+                const float titleW = std::min(std::max(0.f, r.w - S(54) - S(68)),
+                                              TextWidth(Font::Bold, Utf8(album)));
+                DrawText(Font::Bold, Utf8(album), r.x + S(54), TextY(r, Font::Bold), ink,
+                         std::max(0.f, r.w - S(54) - S(68)));
+                const float metaX = r.x + S(54) + titleW;
+                if (metaX + S(8) < r.R() - S(68)) {
+                    std::wstring meta;
+                    StringPool::Handle artist = first.albumArtist ? first.albumArtist : first.artist;
+                    if (artist) meta += L"   \x00B7   " + g_lib.Str(artist);
+                    if (first.date) meta += L"  (" + std::to_wstring(first.date) + L")";
+                    DrawText(Font::Normal, Utf8(meta), metaX + S(4), TextY(r), selected ? p.selectText : p.sub,
+                             std::max(0.f, r.R() - S(68) - metaX - S(4)));
+                }
+                DrawText(Font::Normal, std::to_string(ln.runCount), r.x + S(54), TextY(r),
+                         selected ? p.selectText : p.sub, std::max(0.f, r.w - S(54) - S(22)), 2);
+            } else if (ln.part >= 0 && ln.part < (int)pl.items.size() && g_lib.Contains(pl.items[ln.part])) {
+                Rgb baseBg = Mix(p.surface, p.bg, 35);
+                Rgb bg = selected ? p.select : line == hover ? Mix(p.hover, baseBg, 45) : baseBg;
+                Fill(r, bg);
+                Fill({r.x + S(35), r.y, S(2), r.h}, Mix(folderRgb, bg, 25));
+                if (ln.runCount == 0) Fill({r.x + S(37), y + r.h / 2, S(8), S(1)}, Mix(folderRgb, bg, 55));
+                TrackId id = pl.items[ln.part];
+                bool playing = id == g.playing;
+                Font font = playing ? Font::Bold : Font::Normal;
+                uint32_t ink = selected ? p.selectText : playing ? p.playing : p.text;
+                const Track& track = g_lib[id];
+                auto title = track.title ? g_lib.Str(track.title) : StemOf(g_lib.Str(track.file));
+                if (ln.runCount >= 2) {
+                    if (track.trackNo > 0) {
+                        Rect numRc{r.x + S(44), r.y, S(24), r.h};
+                        DrawText(Font::Normal, std::to_string(track.trackNo), numRc.x, TextY(numRc),
+                                 selected ? p.selectText : p.sub, numRc.w, 2);
+                    }
+                    StringPool::Handle albumArtist =
+                        track.albumArtist ? track.albumArtist : g_lib[pl.items[ln.runStart]].artist;
+                    if (track.artist && track.artist != albumArtist) title += L"   \x00B7   " + g_lib.Str(track.artist);
+                    Rect textRc{r.x + S(76), r.y, std::max(0.f, r.w - S(76) - S(8)), r.h};
+                    DrawText(font, Utf8(title), textRc.x, TextY(textRc, font), ink, textRc.w);
+                } else {
+                    if (track.artist) title += L"   \x00B7   " + g_lib.Str(track.artist);
+                    Rect textRc{r.x + S(54), r.y, std::max(0.f, r.w - S(54) - S(8)), r.h};
+                    DrawText(font, Utf8(title), textRc.x, TextY(textRc, font), ink, textRc.w);
+                }
+                bool lastInFolder = line + 1 >= (int)g_lines.size() || g_lines[line + 1].row != -2 ||
+                                    g_lines[line + 1].group != ln.group;
+                if (lastInFolder) Fill({r.x, y + r.h - S(1), r.w, S(1)}, p.border);
+            }
+            continue;
+        }
         if (ln.row < 0) {
             if (ln.part == 0) DrawGroupHeader(g_groups[ln.group], ln.group, y, std::min(total, L.rows.R()), p);
             continue;
@@ -1739,6 +1848,8 @@ void DrawList(const Palette& p) {
                 bool rowActive = line == hover || sel || isPlaying;
                 float hx = (line == hover && g_popups.empty() && g_mouseX >= xs[i] + S(4) && g_mouseX < xs[i] + w - S(4)) ? g_mouseX : -1;
                 DrawMoodCell(cell, id, p, rowActive, hx);
+                if (hx >= 0 && g_drag == Drag::None && L.rows.In(g_mouseX, g_mouseY) && t.Duration() > 0)
+                    moodTime = t.Duration() * (hx - xs[i] - S(4)) / (w - 2 * S(4));
                 continue;
             }
             if (c == ui::kColRating) {
@@ -1780,8 +1891,24 @@ void DrawList(const Palette& p) {
         float y = L.rows.y + (g_lineOfRow[row] + (g_trackDrag.target >= (int)g_lineOfRow.size() ? 1 : 0)) * L.rowH - g.scroll;
         Fill({L.rows.x, std::clamp(y - S(1), L.rows.y, L.rows.B() - S(2)), L.rows.w, S(2)}, p.accent);
     }
+    if (g_folderDrag.dragging) {
+        float markY = -1;
+        if (g_folderDrag.reorderFolder >= 0 && g_folderDrag.dropLine >= 0)
+            markY = L.rows.y + ((float)g_folderDrag.dropLine + (g_folderDrag.dropAfter ? 1 : 0)) * L.rowH - g.scroll;
+        else if (g_folderDrag.dropLibrary)
+            markY = L.rows.y + (float)g_lines.size() * L.rowH - g.scroll;
+        if (markY >= 0) Fill({L.rows.x, std::clamp(markY, L.rows.y, L.rows.B() - S(2)), L.rows.w, S(2)}, p.accent);
+    }
     SDL_SetRenderClipRect(g.renderer, nullptr);
 
+    if (moodTime >= 0) {
+        auto label = Utf8(FormatDuration(moodTime));
+        float width = TextWidth(Font::Normal, label) + S(12);
+        Rect tip{std::min(g_mouseX + S(14), L.rows.R() - width), g_mouseY + S(18), width, L.rowH};
+        if (tip.B() > L.rows.B()) tip.y = g_mouseY - tip.h - S(6);
+        FillRound(tip, S(4), p.text);
+        DrawText(Font::Normal, label, tip.x, TextY(tip), p.bg, tip.w, 1);
+    }
     if (g.rows.empty()) {
         std::string hint = !g.search.empty()                                                  ? "No tracks match the search."
                            : pl.kind == PlaylistKind::Library && g.settings.folders.empty() ? "Your library is empty: add your music folder with Library \xE2\x96\xB8 Library folders, or drop folders here."
@@ -2025,6 +2152,7 @@ void Draw() {
     ClampScroll();
     SetColor(p.bg);
     SDL_RenderClear(g.renderer);
+    if (SpotifyMode()) SpotifyDrawBackdrop(p);
     if (InternetRadio().active && L.list.w > 0 && L.list.h >= S(68)) DrawRadio(p);
     else if (OnlineBrowseActive() && L.list.w > 0 && L.list.h > 0) DrawOnlineBrowse(L.list, p, g_popups.empty() ? g_mouseX : -1, g_popups.empty() ? g_mouseY : -1);
     else if (ShelfActive() && L.list.w > 0 && L.list.h > 0) DrawShelfStudio(L.list, p, g_popups.empty() ? g_mouseX : -1, g_popups.empty() ? g_mouseY : -1);
@@ -2057,17 +2185,58 @@ void Draw() {
         }
     }
     if (L.lyrics.w > 0) DrawLyrics(L.lyrics, p, g_popups.empty() ? g_mouseX : -1, g_popups.empty() ? g_mouseY : -1);
+    if (L.folderPane.w > 0) {
+        Rect r = L.folderPane;
+        Fill(r, p.surface);
+        Fill({r.R() - S(1), r.y, S(1), r.h}, p.border);
+        r.h = S(kFolderRowHeight);
+        r.w -= S(1);
+        r.y -= r.h;
+        const Rgb colors[] = {p.accent, p.amber, p.error, p.ok, p.accent2};
+        int hot = FolderAt(g_mouseX, g_mouseY);
+        for (int row = L.folderScroll; row < (int)L.folderRows.size(); ++row) {
+            r.y += r.h;
+            if (r.B() > L.folderPane.B()) break;
+            int i = L.folderRows[row];
+            const auto& pl = g.playlists[i];
+            bool editing = i == g_renameIndex && pl.FolderShortcut();
+            Rgb bg = editing ? p.bg : i == hot ? p.hover : i == g.active ? p.select : p.surface;
+            Fill(r, bg);
+            auto ink = colors[pl.rules[7] - '0'];
+            float y = r.y + r.h / 2;
+            Fill({r.x + S(9), y - S(5), S(6), S(5)}, ink);
+            Fill({r.x + S(9), y - S(3), S(14), S(8)}, ink);
+            DrawText(Font::Normal, Utf8(editing ? g_renameText : pl.name), r.x + S(30), TextY(r),
+                     bg == p.surface ? p.text : TextOn(bg), r.w - S(34));
+            if (editing) Frame(r, p.accent);
+        }
+    }
     DrawTabs(p);
     DrawBigPanels(p);
     DrawUpNext(p);
     if (!DrawAlternate(p)) DrawBand(p);
+    if (SpotifyMode()) SpotifyDrawChrome(p);
     DrawVisuals(p);
     g_noteTimeFields = false;  // the status bar is one of the clock's parts
-    DrawStatus(p);
+    if (!SpotifyMode()) DrawStatus(p);
     g_noteTimeFields = true;
     DrawQuickBar(p);
     DrawLayoutBar(p);
     DrawMenuBar(p);
+    if (g_popups.empty() && !PanelOpen()) {
+        std::string hint;
+        if ((g_drag == Drag::None || g_drag == Drag::Seek) && L.seek.In(g_mouseX, g_mouseY) &&
+            !RadioPlaying() && TrackDuration() > 0)
+            hint = Utf8(FormatDuration(SeekValueAt(g_mouseX, g_mouseY)));
+        if (!hint.empty()) {
+            const float w = L.menuBar.w, h = L.status.y;
+            float width = std::min(w, TextWidth(Font::Normal, hint) + S(10));
+            Rect tip{std::min(g_mouseX + S(12), w - width), g_mouseY + S(16), width, S(22)};
+            if (tip.B() > h) tip.y = g_mouseY - tip.h - S(6);
+            FillRound(tip, S(4), p.text);
+            DrawText(Font::Normal, hint, tip.x, TextY(tip), p.bg, tip.w, 1);
+        }
+    }
     if (g_folders.open) DrawFoldersDialog(p);
     if (g_recent.open) DrawRecentAdditions(p);
     if (g_aboutOpen) DrawAbout(p);
@@ -2135,6 +2304,33 @@ double AlbumCoverHue(TrackId first, StringPool::Handle album, float width) {
 }
 
 void DrawAlbumCover(TrackId first, StringPool::Handle album, const std::wstring& title, const Rect& r, const Palette& p) {
+    auto drawInitial = [&] {
+        uint32_t hash = 2166136261u;
+        for (wchar_t c : title) hash = (hash ^ (uint32_t)towlower(c)) * 16777619u;
+        double hue = hash % 360;
+        auto hsv = [](double h, double s, double v) {
+            double c = v * s, x = c * (1 - std::fabs(std::fmod(h / 60, 2) - 1)), m = v - c, rr = 0, gg = 0, bb = 0;
+            if (h < 60) rr = c, gg = x;
+            else if (h < 120) rr = x, gg = c;
+            else if (h < 180) gg = c, bb = x;
+            else if (h < 240) gg = x, bb = c;
+            else if (h < 300) rr = x, bb = c;
+            else rr = c, bb = x;
+            auto byte = [&](double u) { return (uint32_t)std::lround((u + m) * 255); };
+            return byte(rr) << 16 | byte(gg) << 8 | byte(bb);
+        };
+        uint32_t tile = p.dark ? hsv(hue, 0.38, 0.30) : hsv(hue, 0.20, 0.90), ink = p.dark ? hsv(hue, 0.28, 0.86) : hsv(hue, 0.50, 0.42);
+        Fill(r, tile);
+        auto initial = std::find_if(title.begin(), title.end(), [](wchar_t c) { return iswalnum(c) != 0; });
+        std::string text = initial == title.end() ? "\xE2\x99\xAB" : Utf8(std::wstring(1, (wchar_t)towupper(*initial)));
+        Font font = r.w >= S(80) ? Font::Title : Font::Bold;
+        DrawText(font, text, r.x, TextY(r, font), ink, r.w, 1);
+    };
+    if (first == kNone) {
+        drawInitial();
+        Frame({r.x - 1, r.y - 1, r.w + 2, r.h + 2}, Mix(p.bg, p.text, 14));
+        return;
+    }
     const int size = (int)std::max(r.w, S(64));
     const uint64_t key = AlbumCoverKey(first, album, size);
     auto it = g_thumbs.find(key);
@@ -2171,26 +2367,7 @@ void DrawAlbumCover(TrackId first, StringPool::Handle album, const std::wstring&
         SDL_FRect src{(tw - side) / 2, (th - side) / 2, side, side};
         SDL_RenderTexture(g.renderer, it->second.texture, &src, &dst);
     } else if (it->second.done) {
-        uint32_t hash = 2166136261u;
-        for (wchar_t c : title) hash = (hash ^ (uint32_t)towlower(c)) * 16777619u;
-        double hue = hash % 360;
-        auto hsv = [](double h, double s, double v) {
-            double c = v * s, x = c * (1 - std::fabs(std::fmod(h / 60, 2) - 1)), m = v - c, rr = 0, gg = 0, bb = 0;
-            if (h < 60) rr = c, gg = x;
-            else if (h < 120) rr = x, gg = c;
-            else if (h < 180) gg = c, bb = x;
-            else if (h < 240) gg = x, bb = c;
-            else if (h < 300) rr = x, bb = c;
-            else rr = c, bb = x;
-            auto byte = [&](double u) { return (uint32_t)std::lround((u + m) * 255); };
-            return byte(rr) << 16 | byte(gg) << 8 | byte(bb);
-        };
-        uint32_t tile = p.dark ? hsv(hue, 0.38, 0.30) : hsv(hue, 0.20, 0.90), ink = p.dark ? hsv(hue, 0.28, 0.86) : hsv(hue, 0.50, 0.42);
-        Fill(r, tile);
-        auto initial = std::find_if(title.begin(), title.end(), [](wchar_t c) { return iswalnum(c) != 0; });
-        std::string text = initial == title.end() ? "\xE2\x99\xAB" : Utf8(std::wstring(1, (wchar_t)towupper(*initial)));
-        Font font = r.w >= S(80) ? Font::Title : Font::Bold;
-        DrawText(font, text, r.x, TextY(r, font), ink, r.w, 1);
+        drawInitial();
     } else {
         Fill(r, p.surface2);
     }

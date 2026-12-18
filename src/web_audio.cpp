@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -107,7 +108,11 @@ std::string Extension(const Track& track) {
     std::wstring file = AudioFileOf(track.path);
     size_t dot = file.find_last_of(L'.'), slash = file.find_last_of(L"\\/");
     if (dot == file.npos || (slash != file.npos && dot < slash) || file.size() - dot > 12) return {};
-    return ToUtf8(file.substr(dot));
+    std::string ext = ToUtf8(file.substr(dot + 1));
+    if (ext.empty() || ext.size() > 10 ||
+        !std::all_of(ext.begin(), ext.end(), [](unsigned char c) { return std::isalnum(c) != 0; }))
+        return {};
+    return "." + ext;
 }
 }
 std::string DownloadName(const Track& track, unsigned number) {

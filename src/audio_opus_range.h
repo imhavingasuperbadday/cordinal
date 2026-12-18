@@ -118,12 +118,19 @@ public:
     }
     // Bits consumed so far (whole bits; conservative for the terminating SILK
     // symbol, see Good()).
-    __forceinline int Tell() const { return total_-(32-std::countl_zero(range_)); }
+    __forceinline static unsigned RangeBits(uint32_t r) {
+#ifdef _MSC_VER
+        unsigned long index; _BitScanReverse(&index, r); return (unsigned)index + 1u;
+#else
+        return 32u - (unsigned)__builtin_clz(r);
+#endif
+    }
+    __forceinline int Tell() const { return total_-(int)RangeBits(range_); }
     // Consumed position in 1/8-bit units, for CELT's fractional budget accounting.
     // RFC 6716 derives the three fractional bits of log2(range) by repeated squaring; they are
     // equally the number of thresholds 2^15*2^(j/8), rounded up, that the top 16 bits reach.
     __forceinline int TellFraction() const {
-        unsigned l=32-std::countl_zero(range_),r=range_>>(l-16);
+        unsigned l=RangeBits(range_),r=range_>>(l-16);
         unsigned fraction=r>=46341?(r>=55110?(r>=60098?7:6):(r>=50536?5:4))
                                   :(r>=38968?(r>=42496?3:2):(r>=35734?1:0));
         return total_*8-(int)(l*8+fraction);

@@ -2,6 +2,7 @@
 #include "he_aac_encoder.h"
 #include "aac_lc_encoder.h"
 #include "bitwriter.h"
+#include "../audio_kernels.h"
 #include "../audio_sbr_tables.h"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <emmintrin.h>
 #include <span>
 
 namespace cordinal::encode {
@@ -89,13 +91,17 @@ struct HeAacEncoder::Impl {
     std::array<HuffCode, 29> ps_iid_df0{};
     std::array<HuffCode, 15> ps_icc_df{};
 
-    // 64-band complex QMF analysis filterbank (128-point radix-2 FFT + 640-tap prototype).
+    // 64-band complex QMF analysis filterbank (128-point radix-2/AVX2 FFT + 640-tap prototype).
+    // Doubled 640-sample ring avoids memmove on every 64-sample QMF slot.
     float proto[640]{};
-    float qmf_ring[2][640]{};
+    float qmf_ring[2][1280]{};
+    int qmf_pos[2]{};
     unsigned rev128[128]{};
     Complex fft_roots[128]{};
+    std::vector<Complex> fft_quad;
     Complex pre128[128]{};
     Complex post64[64]{};
+    bool fast_fft = false;
 
     // 65-tap symmetric Kaiser-windowed sinc 2:1 lowpass decimator.
     float decim_fir[kDecimTaps]{};
@@ -125,6 +131,17 @@ struct HeAacEncoder::Impl {
         for (unsigned half = 1; half < 128; half *= 2)
             for (unsigned j = 0; j < half; ++j)
                 fft_roots[half + j] = phase(2.0 * kPi * (j * (128.0 / (half * 2))) / 128.0);
+        fast_fft = nativeaudio::FastAudioKernels();
+        fft_quad.clear();
+        if (fast_fft) {
+            // Radix-4 twiddles for AudioFftAvx2(size=128): stages for 8..128 is 5 (odd),
+            // so passes run at span = 16 and span = 64.
+            for (unsigned span : {16u, 64u})
+                for (unsigned j = 0; j < span / 2; j += 4)
+                    for (unsigned power : {2u, 1u, 3u})
+                        for (unsigned k = 0; k < 4; ++k)
+                            fft_quad.push_back(phase(2.0 * kPi * power * (j + k) / (span * 2)));
+        }
         for (int n = 0; n < 128; ++n) pre128[n] = phase(kPi * n / 128.0);
         for (int k = 0; k < 64; ++k) post64[k] = phase(-kPi * (k + 0.5) / 128.0);
 
@@ -205,34 +222,59 @@ struct HeAacEncoder::Impl {
         }
     }
 
-    void Analyze64(const float* in64, float* ring, Complex* out64) const {
-        std::memmove(ring + 64, ring, 576 * sizeof(float));
-        for (int i = 0; i < 64; ++i) ring[63 - i] = in64[i] * 32768.0f;
+    void Analyze64(const float* in64, int ch, Complex* out64) {
+        float* ring = qmf_ring[ch];
+        int pos = qmf_pos[ch] - 64;
+        if (pos < 0) pos += 640;
+        qmf_pos[ch] = pos;
+        for (int i = 0; i < 64; ++i) {
+            const float v = in64[i] * 32768.0f;
+            const int idx = pos + 63 - i;
+            ring[idx] = ring[idx + 640] = v;
+        }
+        const float* r = ring + pos;
         float u[128];
-        for (int n = 0; n < 128; ++n) {
-            u[n] = ring[n] * proto[n] + ring[128 + n] * proto[128 + n] +
-                   ring[256 + n] * proto[256 + n] + ring[384 + n] * proto[384 + n] +
-                   ring[512 + n] * proto[512 + n];
+        for (int n = 0; n < 128; n += 4) {
+            __m128 s = _mm_mul_ps(_mm_loadu_ps(r + n), _mm_loadu_ps(proto + n));
+            s = _mm_add_ps(s, _mm_mul_ps(_mm_loadu_ps(r + 128 + n), _mm_loadu_ps(proto + 128 + n)));
+            s = _mm_add_ps(s, _mm_mul_ps(_mm_loadu_ps(r + 256 + n), _mm_loadu_ps(proto + 256 + n)));
+            s = _mm_add_ps(s, _mm_mul_ps(_mm_loadu_ps(r + 384 + n), _mm_loadu_ps(proto + 384 + n)));
+            s = _mm_add_ps(s, _mm_mul_ps(_mm_loadu_ps(r + 512 + n), _mm_loadu_ps(proto + 512 + n)));
+            _mm_storeu_ps(u + n, s);
         }
         Complex work[128];
         for (int n = 0; n < 128; ++n)
             work[rev128[n]] = {u[n] * pre128[n].r, u[n] * pre128[n].i};
-        Fft128(work);
+        if (fast_fft)
+            nativeaudio::AudioFftAvx2(reinterpret_cast<float*>(work), reinterpret_cast<const float*>(fft_roots),
+                                      reinterpret_cast<const float*>(fft_quad.data()), 128, false);
+        else
+            Fft128(work);
         for (int k = 0; k < 64; ++k) {
             const Complex a = work[k], p = post64[k];
             out64[k] = {a.r * p.r - a.i * p.i, a.r * p.i + a.i * p.r};
         }
     }
 
+    // Symmetry-folded SSE2 64-tap even-symmetric FIR 2:1 decimator (32 folded pairs = 8 SSE2 iterations).
     void Decimate2x(int ch, const float* in2048, float* out1024) {
         float buf[kDecimTaps - 1 + kFrameSamples];
         std::memcpy(buf, decim_hist[ch], (kDecimTaps - 1) * sizeof(float));
         std::memcpy(buf + kDecimTaps - 1, in2048, kFrameSamples * sizeof(float));
         for (int i = 0; i < 1024; ++i) {
             const float* src = buf + 2 * i;
-            double acc = 0.0;
-            for (int t = 0; t < kDecimTaps; ++t) acc += (double)src[t] * decim_fir[t];
-            out1024[i] = (float)acc;
+            __m128 a0 = _mm_setzero_ps(), a1 = a0;
+            for (int t = 0; t < kDecimTaps / 2; t += 8) {
+                const __m128 lo0 = _mm_loadu_ps(src + t);
+                const __m128 hi0 = _mm_shuffle_ps(_mm_loadu_ps(src + kDecimTaps - 4 - t), _mm_loadu_ps(src + kDecimTaps - 4 - t), 0x1B);
+                a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_add_ps(lo0, hi0), _mm_loadu_ps(decim_fir + t)));
+                const __m128 lo1 = _mm_loadu_ps(src + t + 4);
+                const __m128 hi1 = _mm_shuffle_ps(_mm_loadu_ps(src + kDecimTaps - 8 - t), _mm_loadu_ps(src + kDecimTaps - 8 - t), 0x1B);
+                a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_add_ps(lo1, hi1), _mm_loadu_ps(decim_fir + t + 4)));
+            }
+            const __m128 sum = _mm_add_ps(a0, a1);
+            const __m128 shuf = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+            out1024[i] = _mm_cvtss_f32(_mm_add_ss(shuf, _mm_shuffle_ps(shuf, shuf, 1)));
         }
         std::memcpy(decim_hist[ch], buf + kFrameSamples, (kDecimTaps - 1) * sizeof(float));
     }
@@ -455,8 +497,8 @@ struct HeAacEncoder::Impl {
         Complex qmf_l[kQmfSlots][64]{};
         Complex qmf_r[kQmfSlots][64]{};
         for (int s = 0; s < kQmfSlots; ++s) {
-            Analyze64(left2048 + s * 64, qmf_ring[0], qmf_l[s]);
-            Analyze64(right2048 + s * 64, qmf_ring[1], qmf_r[s]);
+            Analyze64(left2048 + s * 64, 0, qmf_l[s]);
+            Analyze64(right2048 + s * 64, 1, qmf_r[s]);
         }
 
         int env[2][48]{};
@@ -485,8 +527,8 @@ struct HeAacEncoder::Impl {
         for (int i = 0; i < kFrameSamples; ++i) {
             const float l = interleaved_2048[i * 2];
             const float r = interleaved_2048[i * 2 + 1];
-            left[i] = std::isfinite(l) ? std::clamp(l, -1.0f, 1.0f) : 0.0f;
-            right[i] = std::isfinite(r) ? std::clamp(r, -1.0f, 1.0f) : 0.0f;
+            left[i] = nativeaudio::Finite(l) ? std::clamp(l, -1.0f, 1.0f) : 0.0f;
+            right[i] = nativeaudio::Finite(r) ? std::clamp(r, -1.0f, 1.0f) : 0.0f;
         }
 
         // Compute SBR (+PS) payload for this 2048-sample 48 kHz block and queue it behind the
@@ -551,6 +593,7 @@ bool HeAacEncoder::Open(int bitrate_kbps, bool parametric_stereo) {
     impl_->flushed = false;
     impl_->frames_in = 0;
     std::memset(impl_->qmf_ring, 0, sizeof(impl_->qmf_ring));
+    impl_->qmf_pos[0] = impl_->qmf_pos[1] = 0;
     std::memset(impl_->decim_hist, 0, sizeof(impl_->decim_hist));
     impl_->InitTables();
     impl_->InitFrequencyTables();

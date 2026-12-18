@@ -73,7 +73,6 @@ void KeepTop(std::vector<TopEntry>& entries, size_t topN) {
 
 int64_t LocalDay(uint32_t time) { return LocalFieldsOf(time).day; }
 int LocalHour(uint32_t time) { return LocalFieldsOf(time).hour; }
-int LocalWeekday(uint32_t time) { return LocalFieldsOf(time).weekday; }
 
 void LogPlay(TrackId id, uint32_t time, double seconds, bool counted, bool skip) {
     if (!counted && !skip) return;

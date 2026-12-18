@@ -1,8 +1,8 @@
 // Preferences on Linux (File > Preferences, Ctrl+,), as the Windows build's Tweaks registry and window
-// (app_tweaks.cpp) for the settings this build has: a page per area plus All settings, one search across
-// them, and each setting with its help, its default and a reset. A change applies at once through the same
-// function its menu item uses, and is saved. The command palette lists these settings too. View > Preferences
-// window > Tree draws the Windows build's two-tree look instead ("Preferences window: Tree" below).
+// (app_tweaks.cpp) for the settings this build has: a page per area plus All settings, one filter over
+// the settings and linked actions, and each setting with its help, range, default and reset. A change
+// applies at once through the same function its menu item uses, and is saved. The command palette lists
+// these settings too.
 #include "panels_internal.h"
 
 #include "coverupload.h"
@@ -133,12 +133,11 @@ const Pref kPrefs[] = {
      "Shuffle favors tracks you haven't repeatedly skipped in their first 30 seconds. A skip while flipping through "
      "songs counts for less, and one just before you stop doesn't count.", PrefType::Bool,
      0, 1, 0, 1, [] { return (double)Cfg().skipAwareShuffle; }, [](double v) { SetSkipAwareShuffle(v != 0); }},
-    {"radio", "Playback", "Keep playing like this",
-     "Keeps choosing from the playing playlist, favoring what you tend to play after the current track.",
+    {"radio", "Playback", "Autoplay",
+     "Keeps the queue full using listening history, favorites and songs of similar length.",
      PrefType::Bool, 0, 1, 0, 1, [] { return (double)Cfg().radio; }, [](double v) { SetRadio(v != 0); }},
-    {"taste", "Playback", "Choose by taste",
-     "Track shuffle and Keep playing like this follow what you finish, rate, replay and come back to. Skips are judged by "
-     "their moment, and artists by how often you finish them, not how many of their songs you have.",
+    {"taste", "Playback", "Personalize track shuffle",
+     "Use your listening history when shuffling tracks.",
      PrefType::Bool, 0, 1, 0, 1, [] { return (double)Cfg().taste; }, [](double v) { SetTaste(v != 0); }},
     {"exclusive", "Output", "Exclusive output",
      "Each track plays at its own rate, bit-perfect at 100% volume with the EQ and ReplayGain off.", PrefType::Bool, 0, 1, 0,
@@ -363,7 +362,7 @@ const Pref kPrefs[] = {
      "album's cover from the sources under Online stands in.",
      PrefType::Choice, 0, discord::kShowChoices - 1, 0, 1, [] { return (double)discord::Mode(); },
      [](double v) { discord::SetMode((discord::Show)v); Saved(); }, kDiscordNames},
-    {"discord_upload", "Scrobbling", "Upload covers for Discord",
+    {"discord_cover_host", "Scrobbling", "Upload covers for Discord",
      "Sends the cover cordinal shows for the playing track to litterbox.catbox.moe (or catbox.moe if litterbox is "
      "unavailable), so your Discord status shows it: embedded covers, cover files, and covers chosen or made in "
      "cordinal. Anyone with the address can see the image. Each cover is sent once and reused while it lasts.",
@@ -458,7 +457,7 @@ const Pref kPrefs[] = {
       PrefType::Bool, 0, 1, 0, 1, [] { return (double)online::Config().releaseRadar; },
       [](double v) { online::Config().releaseRadar = v != 0; Saved(); }},
      {"online_discover_radio", "Online", "Discover songs outside your library",
-      "While Keep playing like this is on, every few songs plays one you don't own yet, from an artist related "
+      "While Autoplay is on, every few songs plays one you don't own yet, from an artist related "
       "to the one playing. MusicBrainz chooses it and the audio is matched on YouTube; it is not added to your "
       "library until Ctrl+Alt+K keeps it.",
       PrefType::Bool, 0, 1, 0, 1, [] { return (double)online::Config().discoverRadio; },
@@ -476,7 +475,7 @@ const Pref kPrefs[] = {
     {"group_albums", "View", "Group tracks by album", "The track list shows a header with the cover above each album's tracks.",
      PrefType::Bool, 0, 1, 1, 1, [] { return (double)Cfg().groupAlbums; },
      [](double v) { Cfg().groupAlbums = v != 0; RebuildRows(); Saved(); }},
-    {"menus", "View", "Menus",
+    {"essential_menus", "View", "Menus",
      "Essentials keeps the everyday commands in the menu bar. The rest stay in the command palette (Ctrl+Shift+P) "
      "and keep their shortcuts.", PrefType::Choice, 0, 1, 0, 1, [] { return (double)Cfg().essentialMenus; },
      [](double v) { Cfg().essentialMenus = v != 0; g.redraw = true; Saved(); }, kMenuNames},
@@ -492,7 +491,8 @@ const Pref kPrefs[] = {
      [](double v) { Cfg().groupAutoTabs = v != 0; g.redraw = true; Saved(); }},
     {"points_chip", "View", "Show level and points",
      "Shows your rank, level and points beside the now-playing lines, and announces a new level.", PrefType::Bool, 0, 1, 0, 1,
-     [] { return (double)Cfg().layout.points; }, [](double v) { Cfg().layout.points = v != 0; Saved(); }},
+     [] { return (double)Cfg().layout.points; },
+     [](double v) { Cfg().layout.points = Cfg().defaultLayout.points = v != 0; g.redraw = true; Saved(); }},
     {"layout_bar", "Layout", "Show layout top bar",
      "Shows a live customization bar at the top of the normal window for presets, docking, parts and colours.",
      PrefType::Bool, 0, 1, 0, 1, [] { return (double)Cfg().layoutBar; },
@@ -561,7 +561,8 @@ const Pref kPrefs[] = {
      "set the volume, 7 and 9 seek, 1 mutes, 3 shuffles, 0 picks a song and . brings the window back. With Num Lock "
      "off, turning Num Lock on gives the numpad back for typing numbers.", PrefType::Choice, 0, 2, 1, 1,
      [] { return (double)Cfg().lightweightNumpad; },
-     [](double v) { Cfg().lightweightNumpad = std::clamp((int)v, 0, 2); Saved(); }, kLightweightNumpadNames},
+     [](double v) { Cfg().lightweightNumpad = std::clamp((int)v, 0, 2); Saved(); LightweightPreferencesChanged(); },
+     kLightweightNumpadNames},
     {"lightweight_pause_work", "Lightweight mode", "Pause background library work",
      "In Lightweight mode, ReplayGain measures only the songs about to play, not the rest of the library, and "
      "waveforms wait until a window shows them.", PrefType::Bool, 0, 1, 1, 1, [] { return (double)Cfg().lightweightPause; },
@@ -732,11 +733,24 @@ std::string NumberText(double value) {
 
 std::string PrefText(const Pref& t, double v);
 
-// Windows puts the default after the help, and with a search the page the setting is on.
+// A number with its unit, with one space whether or not the unit carries its own.
+std::string NumberWithUnit(const Pref& t, double v) {
+    std::string s = NumberText(v);
+    if (t.unit) s += (t.unit[0] == ' ' ? "" : " ") + std::string(t.unit);
+    return s;
+}
+
+// Windows puts the range and default after the help, and with a search the page the setting is on.
 std::string HelpText(int pref, bool searching) {
     const Pref& t = kPrefs[pref];
-    std::string def = t.type == PrefType::Float ? NumberText(t.def) + (t.unit ? std::string(" ") + t.unit : "") : PrefText(t, t.def);
-    std::string help = std::string(t.help) + " Default: " + def + ".";
+    std::string help = t.help;
+    if (t.type == PrefType::Float) {
+        help += " Range: " + NumberText(t.min) + " to " + NumberText(t.max);
+        if (t.unit) help += (t.unit[0] == ' ' ? "" : " ") + std::string(t.unit);
+        help += ".";
+    }
+    const std::string def = t.type == PrefType::Float ? NumberWithUnit(t, t.def) : PrefText(t, t.def);
+    help += " Default: " + def + ".";
     if (searching) help += std::string(" (") + t.page + ")";
     return help;
 }
@@ -767,6 +781,7 @@ std::string PrefText(const Pref& t, double v) {
         case PrefType::Choice: return t.choices[std::clamp((int)std::lround(v), 0, (int)t.max)];
         case PrefType::Float:
             if (t.unit && !strcmp(t.unit, "dB")) snprintf(buf, sizeof(buf), "%+.1f %s", v, t.unit);
+            else if (t.unit && t.unit[0] == ' ') snprintf(buf, sizeof(buf), "%.0f%s", v, t.unit);
             else if (t.unit) snprintf(buf, sizeof(buf), "%.0f %s", v, t.unit);
             else snprintf(buf, sizeof(buf), "%.2f", v);
             return buf;
@@ -776,7 +791,7 @@ std::string PrefText(const Pref& t, double v) {
 
 // The settings of themes this build leaves out (theme_palette.h) are never shown.
 bool PrefShown(const Pref& t) {
-    if (t.key && !discord::Available() && (!strcmp(t.key, "discord_status") || !strcmp(t.key, "discord_upload")))
+    if (t.key && !discord::Available() && (!strcmp(t.key, "discord_status") || !strcmp(t.key, "discord_cover_host")))
         return false;  // no application id yet
     return kExtraThemes || !t.key || (strcmp(t.key, "live_fountain") && strcmp(t.key, "robotic_sounds"));
 }
@@ -866,6 +881,13 @@ struct TreePanel {
     Rect pageList, settings, help, button[std::size(kButtons)], dropBox;
 } g_tree;
 
+// The second reset names what the tree lists, so it is never confused with Reset all.
+const char* TreeResetLabel() {
+    if (!g_prefs.search.empty() || g_tree.changed || g_tree.choice == 0) return "Reset shown";
+    return g_tree.first == g_tree.last ? "Reset page" : "Reset group";
+}
+const char* TreeButtonLabel(int i) { return i == 1 ? TreeResetLabel() : kButtons[i]; }
+
 // Every change made while the panel is open comes through SetPref, which tells this the value it had before
 // the panel first changed it.
 void TreeRemember(int pref) {
@@ -940,32 +962,91 @@ void TreeToggle(int page, const char* name) {
 const PrefLink& TreeLink(int id) { return kPrefPages[id / kTreeLinks].links[id % kTreeLinks]; }
 bool TreeLinkUsable(int id) { return (!TreeLink(id).shown || TreeLink(id).shown()) && LinkEnabled(TreeLink(id)); }
 
-// The settings the tree lists, collapsed or not: the pages chosen in the registry's order, or with a filter
-// every matching one, best first as the Windows build's RankMatches ranks them: a label that starts with
-// the filter, then a word anywhere that does, then the rest.
-std::vector<int> TreePicks() {
-    std::vector<std::pair<int, int>> ranked;  // rank, kPrefs index
-    const std::wstring query = textcase::Fold(g_prefs.search);
-    for (int i = 0; i < (int)std::size(kPrefs); ++i) {
-        const Pref& t = kPrefs[i];
-        if (!PrefShown(t)) continue;
-        if (g_tree.changed && std::find(g_tree.changedList.begin(), g_tree.changedList.end(), i) == g_tree.changedList.end())
-            continue;
-        int rank = 0;
-        if (!query.empty()) {
-            const std::wstring text = textcase::Fold(compat::Widen(
-                (std::string(t.label) + " " + t.page + " " + (t.key ? t.key : "") + " " + t.help).c_str()));
-            const size_t at = text.find(query);
-            if (at == std::wstring::npos) continue;
-            rank = at == 0 ? 0 : 2;
-            for (size_t word = at; rank == 2 && word != std::wstring::npos; word = text.find(query, word + 1))
-                if (!std::iswalnum(text[word - 1])) rank = 1;
-        } else if (!TreeListed(PlaceOf(i).page)) continue;
-        ranked.push_back({rank, i});
+// The filter's words, folded case, and the rank of one searchable text: 0 a start with the whole filter,
+// 1 a word that starts with it, 2 any match, -1 none, as the Windows build's RankMatches ranks them.
+struct TreeQuery {
+    std::wstring text;
+    std::vector<std::wstring> words;
+};
+TreeQuery ParseTreeQuery(const std::wstring& raw) {
+    const std::wstring folded = textcase::Fold(raw);
+    TreeQuery q;
+    size_t at = 0;
+    while (at < folded.size()) {
+        while (at < folded.size() && folded[at] == L' ') ++at;
+        size_t end = folded.find(L' ', at);
+        if (end == std::wstring::npos) end = folded.size();
+        if (end > at) q.words.push_back(folded.substr(at, end - at));
+        at = end;
     }
-    std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    std::vector<int> picks;
-    for (const auto& r : ranked) picks.push_back(r.second);
+    for (const auto& word : q.words) {
+        if (!q.text.empty()) q.text += L" ";
+        q.text += word;
+    }
+    return q;
+}
+int TreeSearchRank(const std::wstring& text, const TreeQuery& q) {
+    for (const auto& word : q.words)
+        if (text.find(word) == std::wstring::npos) return -1;
+    if (q.words.empty() || text.starts_with(q.text)) return 0;
+    for (size_t at = text.find(q.words[0]); at != std::wstring::npos; at = text.find(q.words[0], at + 1))
+        if (at == 0 || !std::iswalnum(text[at - 1])) return 1;
+    return 2;
+}
+
+struct TreePick {
+    TreeKind kind = TreeKind::Setting;  // Setting or Link
+    int index = -1;                     // a kPrefs index, or page * kTreeLinks + link
+    int page = 0;
+};
+
+// The rows the tree lists, collapsed or not: the pages chosen in the registry's order, or with a filter
+// every matching setting and page link, best first as RankMatches ranks them.
+std::vector<TreePick> TreePicks() {
+    std::vector<TreePick> picks;
+    const bool searching = !g_prefs.search.empty();
+    if (searching) {
+        const TreeQuery q = ParseTreeQuery(g_prefs.search);
+        std::vector<TreePick> all;
+        std::vector<std::wstring> texts;
+        for (int i = 0; i < (int)std::size(kPrefs); ++i) {
+            const Pref& t = kPrefs[i];
+            if (!PrefShown(t)) continue;
+            all.push_back({TreeKind::Setting, i, PlaceOf(i).page});
+            texts.push_back(textcase::Fold(compat::Widen(
+                (std::string(t.label) + " " + t.page + " " + (t.key ? t.key : "") + " " + t.help).c_str())));
+        }
+        for (int page = 1; page < (int)std::size(kPrefPages) && !g_tree.changed; ++page)
+            for (int l = 0; l < kTreeLinks; ++l)
+                if (const PrefLink& link = kPrefPages[page].links[l]; link.label) {
+                    all.push_back({TreeKind::Link, page * kTreeLinks + l, page});
+                    texts.push_back(textcase::Fold(compat::Widen(
+                        (std::string(link.label) + " " + kPrefPages[page].name).c_str())));
+                }
+        std::vector<std::pair<int, int>> ranked;  // rank, all index
+        for (int n = 0; n < (int)all.size(); ++n) {
+            const TreePick& pick = all[n];
+            if (pick.kind == TreeKind::Setting && g_tree.changed &&
+                std::find(g_tree.changedList.begin(), g_tree.changedList.end(), pick.index) == g_tree.changedList.end())
+                continue;
+            if (const int rank = TreeSearchRank(texts[n], q); rank >= 0) ranked.push_back({rank, n});
+        }
+        std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& r : ranked) picks.push_back(all[r.second]);
+    } else {
+        for (int page = 1; page < (int)std::size(kPrefPages); ++page) {
+            if (!TreeListed(page)) continue;
+            for (int i = 0; i < (int)std::size(kPrefs); ++i) {
+                const Pref& t = kPrefs[i];
+                if (!PrefShown(t) || PlaceOf(i).page != page) continue;
+                if (g_tree.changed && std::find(g_tree.changedList.begin(), g_tree.changedList.end(), i) == g_tree.changedList.end())
+                    continue;
+                picks.push_back({TreeKind::Setting, i, page});
+            }
+            for (int l = 0; l < kTreeLinks && !g_tree.changed; ++l)
+                if (kPrefPages[page].links[l].label) picks.push_back({TreeKind::Link, page * kTreeLinks + l, page});
+        }
+    }
     return picks;
 }
 
@@ -975,35 +1056,38 @@ std::vector<int> TreePicks() {
 std::vector<TreeRow> TreeRows() {
     const bool searching = !g_prefs.search.empty();
     const bool onePage = !searching && g_tree.first > 0 && g_tree.first == g_tree.last;
-    const bool linksShown = !searching && !g_tree.changed;
     // Each page in turn: in their order, or filtered, the page of the best match first and each page's
-    // settings best first, so Down from the filter reaches the best match.
-    std::vector<int> picks = TreePicks(), pages, order(std::size(kPrefPages), INT_MAX);
+    // rows best first, so Down from the filter reaches the best match.
+    std::vector<TreePick> picks = TreePicks();
+    std::vector<int> pages, order(std::size(kPrefPages), INT_MAX);
     for (int page = 1; page < (int)std::size(kPrefPages) && !searching; ++page) order[page] = (int)pages.size(), pages.push_back(page);
-    for (int i : picks)
-        if (const int page = PlaceOf(i).page; searching && page > 0 && order[page] == INT_MAX)
-            order[page] = (int)pages.size(), pages.push_back(page);
-    std::stable_sort(picks.begin(), picks.end(), [&](int a, int b) { return order[PlaceOf(a).page] < order[PlaceOf(b).page]; });
+    for (const TreePick& pick : picks)
+        if (searching && pick.page > 0 && order[pick.page] == INT_MAX)
+            order[pick.page] = (int)pages.size(), pages.push_back(pick.page);
+    std::stable_sort(picks.begin(), picks.end(),
+                     [&](const TreePick& a, const TreePick& b) { return order[a.page] < order[b.page]; });
     std::vector<TreeRow> rows;
     size_t at = 0;
     for (int page : pages) {
         const size_t from = at;
-        while (at < picks.size() && PlaceOf(picks[at]).page == page) ++at;
-        if (!linksShown ? from == at : !TreeListed(page)) continue;
-        int links = 0;
-        for (const PrefLink& link : kPrefPages[page].links) links += linksShown && link.label;
-        if (from == at && !links) continue;
+        while (at < picks.size() && picks[at].page == page) ++at;
+        if (from == at) continue;
         int depth = 0;
         if (!onePage) {
             rows.push_back({TreeKind::Node, page, kPrefPages[page].name, 0});
-            if (TreeClosed(page, kPrefPages[page].name)) continue;
+            if (!searching && TreeClosed(page, kPrefPages[page].name)) continue;
             depth = 1;
         }
         const char* lastHeading = nullptr;
         int under = depth;
         bool hidden = false;
         for (size_t n = from; n < at; ++n) {
-            const int i = picks[n];
+            const TreePick& pick = picks[n];
+            if (pick.kind == TreeKind::Link) {
+                rows.push_back({TreeKind::Link, pick.index, nullptr, depth});
+                continue;
+            }
+            const int i = pick.index;
             if (!searching) {
                 const char* heading = PlaceOf(i).heading;
                 if (heading && heading != lastHeading) {
@@ -1015,8 +1099,6 @@ std::vector<TreeRow> TreeRows() {
             }
             if (!hidden) rows.push_back({TreeKind::Setting, i, nullptr, under});
         }
-        for (int l = 0; l < kTreeLinks && linksShown; ++l)
-            if (kPrefPages[page].links[l].label) rows.push_back({TreeKind::Link, page * kTreeLinks + l, nullptr, depth});
     }
     return rows;
 }
@@ -1026,8 +1108,7 @@ std::string TreeText(const TreeRow& row) {
     if (row.kind == TreeKind::Link) return TreeLink(row.index).label;
     const Pref& t = kPrefs[row.index];
     if (t.type == PrefType::Bool) return t.label;
-    std::string value = t.type == PrefType::Float ? NumberText(t.get()) : PrefText(t, t.get());
-    if (t.type == PrefType::Float && t.unit) value += (t.unit[0] == ' ' ? "" : " ") + std::string(t.unit);
+    const std::string value = t.type == PrefType::Float ? NumberWithUnit(t, t.get()) : PrefText(t, t.get());
     return std::string(t.label) + " : " + value;
 }
 
@@ -1045,9 +1126,9 @@ bool TreeButtonEnabled(int button) {
             for (int i = 0; i < (int)std::size(kPrefs); ++i)
                 if (PrefShown(kPrefs[i]) && changed(i)) return true;
             return false;
-        case 1:  // Reset page
-            for (int i : TreePicks())
-                if (changed(i)) return true;
+        case 1:  // Reset page, group or shown
+            for (const TreePick& pick : TreePicks())
+                if (pick.kind == TreeKind::Setting && changed(pick.index)) return true;
             return false;
         case 4: return !g_tree.before.empty();  // Apply
         default: return true;
@@ -1055,18 +1136,38 @@ bool TreeButtonEnabled(int button) {
 }
 
 constexpr const char* kHelpHint =
-    " Double-click a setting or press Enter to change it, Delete to reset it, and Ctrl+Enter for OK.";
+    " Double-click a setting or press Enter to change it, Delete to reset it, Esc to cancel and Ctrl+Enter for OK.";
 constexpr const char* kChangedAbout = "Every setting that differs from its default, under its page.";
+
+// How many settings and linked actions the filter found, and the keys that use the list.
+std::string SearchSummary(int settings, int links) {
+    std::string text;
+    if (settings) text = std::to_string(settings) + (settings == 1 ? " setting" : " settings");
+    if (links) {
+        if (!text.empty()) text += " and ";
+        text += std::to_string(links) + (links == 1 ? " action" : " actions");
+    }
+    return text + (settings + links == 1 ? " matches the filter." : " match the filter.") +
+           " Down goes to the best match; Escape clears the filter.";
+}
 
 // The line under the settings: the chosen setting's help and default, or what the chosen page holds.
 std::string TreeHelp() {
     const bool searching = !g_prefs.search.empty();
     if (g_tree.rows.empty())
-        return searching ? "No setting matches the filter."
+        return searching ? "No setting or action matches the filter. Escape clears the filter."
                : g_tree.changed ? "No setting differs from its default."
                                    : "These settings have windows of their own.";
     const int n = TreeSelectedRow();
     if (n >= 0 && g_tree.rows[n].kind == TreeKind::Setting) return HelpText(g_tree.rows[n].index, searching);
+    if (n < 0 && searching) {
+        int settings = 0, links = 0;
+        for (const TreePick& pick : TreePicks()) {
+            if (pick.kind == TreeKind::Setting) ++settings;
+            else if (pick.kind == TreeKind::Link) ++links;
+        }
+        return SearchSummary(settings, links);
+    }
     if (n < 0 && g_tree.changed && !searching) return std::string(kChangedAbout) + kHelpHint;
     // The chosen heading's or link's page, else the pages chosen: one, every one (0), or a group (-1).
     int page = searching ? 0 : g_tree.choice >= kTreeGroup ? -1 : g_tree.first;
@@ -1100,6 +1201,7 @@ int TreeHelpLines(float width) {
         for (const PrefPage& page : kPrefPages)
             known = std::max(known, (int)Wrap(Font::Normal, std::string(page.about) + kHelpHint, width).size());
         known = std::max(known, (int)Wrap(Font::Normal, std::string(kChangedAbout) + kHelpHint, width).size());
+        known = std::max(known, (int)Wrap(Font::Normal, SearchSummary(999, 99), width).size());
     }
     return known;
 }
@@ -1188,7 +1290,8 @@ void DrawSettingsTree(const Palette& p, const ControlColors& c) {
         if (on) Fill(r, p.select);
         const uint32_t ink = on ? p.selectText : row.kind == TreeKind::Link && !TreeLinkUsable(row.index) ? p.faint : p.text;
         float x = r.x + S(4) + row.depth * S(16);
-        if (row.kind == TreeKind::Node) TreeChevron(x, r, !TreeClosed(row.index, row.name), on ? p.selectText : p.sub);
+        if (row.kind == TreeKind::Node)
+            TreeChevron(x, r, !g_prefs.search.empty() || !TreeClosed(row.index, row.name), on ? p.selectText : p.sub);
         x += S(16);
         Font font = Font::Normal;
         if (row.kind == TreeKind::Setting) {
@@ -1243,15 +1346,15 @@ void DrawPrefs(const Palette& p) {
 
     const ControlColors colors = Controls(p);
     g_tree.rowH = LineHeight(Font::Normal) + S(6);
-    const float pad = S(8), gap = S(6), buttonW = S(84), buttonH = S(26), fieldH = S(24);
-    const float navW = std::clamp(std::round(c.w / 4), S(170), S(230)), by = c.B() - pad - buttonH;
+    const float pad = S(8), gap = S(6), buttonW = S(84), resetW = S(90), buttonH = S(26), fieldH = S(24);
+    const float navW = std::clamp(std::round(c.w / 4), S(164), S(230)), by = c.B() - pad - buttonH;
     g_tree.pageList = {c.x + pad, c.y + pad, navW, std::max(S(60), c.h - 2 * pad)};
     DrawPageTree(p, colors);
     const float x0 = g_tree.pageList.R() + pad, width = std::max(S(120), c.R() - x0 - pad);
     const float labelW = TextWidth(Font::Normal, "Filter:") + S(2), lineH = LineHeight(Font::Normal);
     DrawText(Font::Normal, "Filter:", x0, c.y + pad + std::round((fieldH - lineH) / 2), p.text);
     g_prefs.searchBox = {x0 + labelW + gap, c.y + pad, width - labelW - gap, fieldH};
-    PrefField(g_prefs.searchBox, Utf8(g_prefs.search), "Every page", p, g_prefs.editing < 0 && g_prefs.dropped == -1);
+    PrefField(g_prefs.searchBox, Utf8(g_prefs.search), "Settings and actions", p, g_prefs.editing < 0 && g_prefs.dropped == -1);
     // The help's room: its tallest, or more for an extra it wasn't measured for, but at most eight lines,
     // so a large font still leaves the tree room.
     g_tree.rows = TreeRows();
@@ -1262,18 +1365,18 @@ void DrawPrefs(const Palette& p) {
     DrawSettingsTree(p, colors);
     g_tree.help = {x0, helpY, width, helpH};
     for (int i = 0; i < std::min(lines, (int)help.size()); ++i) DrawText(Font::Normal, help[i], x0, helpY + i * lineH, p.sub, width);
-    // Reset all and Reset page under the settings; OK, Cancel and Apply at the right.
-    g_tree.button[0] = {x0, by, buttonW, buttonH};
-    g_tree.button[1] = {x0 + buttonW + gap, by, buttonW, buttonH};
+    // Reset all and the view's reset under the settings; OK, Cancel and Apply at the right.
+    g_tree.button[0] = {x0, by, resetW, buttonH};
+    g_tree.button[1] = {x0 + resetW + gap, by, resetW, buttonH};
     for (int i = 4; i >= 2; --i) g_tree.button[i] = {c.R() - pad - buttonW - (4 - i) * (buttonW + gap), by, buttonW, buttonH};
     for (int i = 0; i < (int)std::size(kButtons); ++i)
-        PrefButton(g_tree.button[i], kButtons[i], p, TreeButtonEnabled(i), g_tree.focus == i + 2);
+        PrefButton(g_tree.button[i], TreeButtonLabel(i), p, TreeButtonEnabled(i), g_tree.focus == i + 2);
     DrawDropList(p);
 }
 
-void SetPref(const Pref& t, double v) {
+void SetPref(const Pref& t, double v, bool roundToStep = true) {
     v = std::clamp(v, (double)t.min, (double)t.max);
-    if (t.type == PrefType::Float) v = std::round(v / t.step) * t.step;
+    if (roundToStep && t.type == PrefType::Float) v = std::round(v / t.step) * t.step;
     if (std::fabs(v - t.get()) > 1e-6) {
         TreeRemember((int)(&t - kPrefs));
         t.set(v);
@@ -1315,20 +1418,20 @@ void TreeCancel() {
     const auto before = std::move(g_tree.before);
     g_tree.before.clear();
     g_tree.reverting = true;
-    for (auto it = before.rbegin(); it != before.rend(); ++it) SetPref(kPrefs[it->first], it->second);
+    for (auto it = before.rbegin(); it != before.rend(); ++it) SetPref(kPrefs[it->first], it->second, false);
     g_tree.reverting = false;
     ClosePanel();
 }
 
-// Reset all covers every setting, Reset page those the tree lists.
+// Reset all covers every setting, Reset page/group/shown those the tree lists.
 void TreeReset(bool all) {
     std::vector<int> targets;
     if (all) {
         for (int i = 0; i < (int)std::size(kPrefs); ++i)
             if (PrefShown(kPrefs[i]) && Changed(kPrefs[i])) targets.push_back(i);
     } else {
-        for (int i : TreePicks())
-            if (Changed(kPrefs[i])) targets.push_back(i);
+        for (const TreePick& pick : TreePicks())
+            if (pick.kind == TreeKind::Setting && Changed(kPrefs[pick.index])) targets.push_back(pick.index);
     }
     for (int i : targets) SetPref(kPrefs[i], kPrefs[i].def);
     const int count = (int)targets.size();
@@ -1454,9 +1557,9 @@ void TreeKey(const SDL_KeyboardEvent& e) {
                 c.focus = 0;
                 if (current >= 0) {
                     select(std::clamp(current + d, 0, count - 1));
-                } else {  // from the filter: the first matching setting (going up, the last), not its page
+                } else {  // from the filter: the first match or action (going up, the last), not its page
                     int n = d > 0 ? 0 : count - 1;
-                    while (n >= 0 && n < count && c.rows[n].kind != TreeKind::Setting) n += d;
+                    while (n >= 0 && n < count && c.rows[n].kind == TreeKind::Node) n += d;
                     select(n >= 0 && n < count ? n : d > 0 ? 0 : count - 1);
                 }
             }
@@ -1577,6 +1680,7 @@ void PrefsText(const char* text) {
     if (!strcmp(text, " ") && (g_tree.hasSelection || g_tree.focus >= 2 || g_prefs.search.empty())) return;
     g_prefs.search += compat::Widen(text);
     if (!g_tree.changed) g_tree.choice = g_tree.first = g_tree.last = 0;
+    g_tree.focus = 0;
     g_tree.hasSelection = false;
     g_prefs.scroll = 0;
     g.redraw = true;
@@ -1730,7 +1834,8 @@ int CheckPreferenceTree() {
     };
     SDL_KeyboardEvent key{};
     chooseAlbums();
-    const bool listed = TreeSelectedRow() >= 0 && TreeText(g_tree.rows[TreeSelectedRow()]) == kPrefs[pref].label;
+    const bool listed = TreeSelectedRow() >= 0 && TreeText(g_tree.rows[TreeSelectedRow()]) == kPrefs[pref].label &&
+                        TreeButtonLabel(1) == std::string("Reset page");
     key.key = SDLK_SPACE;
     PrefsKey(key);
     const bool flipped = Cfg().groupAlbums != albumsBefore && g_tree.before.size() == 1 && TreeButtonEnabled(4);
@@ -1758,7 +1863,8 @@ int CheckPreferenceTree() {
     OpenPreferences();
     PrefsText("crossfade");
     DrawPrefs(CurrentPalette());
-    bool filtered = g_tree.choice == 0 && !g_tree.rows.empty();
+    bool filtered = g_tree.choice == 0 && !g_tree.rows.empty() && TreeButtonLabel(1) == std::string("Reset shown") &&
+                    TreeHelp().find("match the filter. Down goes to the best match; Escape clears the filter.") != std::string::npos;
     for (const TreeRow& row : g_tree.rows) filtered &= row.kind != TreeKind::Link && (row.kind != TreeKind::Node || row.depth == 0);
     key.key = SDLK_DOWN;  // from the filter: the first match, not its page
     PrefsKey(key);
@@ -1771,6 +1877,15 @@ int CheckPreferenceTree() {
     const int seek = TreeSelectedRow();
     filtered &= seek >= 0 && g_tree.rows[seek].kind == TreeKind::Setting && kPrefs[g_tree.rows[seek].index].key &&
                 !strcmp(kPrefs[g_tree.rows[seek].index].key, "seek_bar");
+    // Words can be given in any order, as on Windows.
+    OpenPreferences();
+    PrefsText("bar seek");
+    DrawPrefs(CurrentPalette());
+    key.key = SDLK_DOWN;
+    PrefsKey(key);
+    const int reordered = TreeSelectedRow();
+    filtered &= reordered >= 0 && g_tree.rows[reordered].kind == TreeKind::Setting &&
+                kPrefs[g_tree.rows[reordered].index].key && !strcmp(kPrefs[g_tree.rows[reordered].index].key, "seek_bar");
     // Space on the page tree hands the keys to the settings, and its text event types no filter.
     OpenPreferences();
     TreeChoose(PlaceOf(pref).page);
@@ -1781,6 +1896,31 @@ int CheckPreferenceTree() {
     filtered &= g_tree.focus == 0 && g_prefs.search.empty() && g_tree.choice == PlaceOf(pref).page;
     printf("%s Preferences filters every page, listing matches under their pages, and Down picks the best match\n",
            filtered ? "ok  " : "FAIL");
+    // The filter finds page actions too, and numeric help states its range and default.
+    OpenPreferences();
+    TreeChoose(kTreeGroup + 1);
+    DrawPrefs(CurrentPalette());
+    const bool groupReset = g_tree.first < g_tree.last && TreeButtonLabel(1) == std::string("Reset group");
+    OpenPreferences();
+    PrefsText("equalizer");
+    DrawPrefs(CurrentPalette());
+    bool linkSearch = g_tree.choice == 0 && TreeButtonLabel(1) == std::string("Reset shown") &&
+                      TreeHelp().find("action") != std::string::npos &&
+                      TreeHelp().find("Down goes to the best match; Escape clears the filter.") != std::string::npos;
+    bool foundLink = false;
+    for (const TreeRow& row : g_tree.rows)
+        if (row.kind == TreeKind::Link && TreeText(row) == "Equalizer...") foundLink = true;
+    key.key = SDLK_DOWN;
+    PrefsKey(key);
+    const int linkRow = TreeSelectedRow();
+    linkSearch &= foundLink && linkRow >= 0 && g_tree.rows[linkRow].kind == TreeKind::Link &&
+                  TreeText(g_tree.rows[linkRow]) == "Equalizer...";
+    int preamp = 0;
+    while (preamp < (int)std::size(kPrefs) - 1 && !(kPrefs[preamp].key && !strcmp(kPrefs[preamp].key, "rg_preamp"))) ++preamp;
+    const bool rangeHelp = HelpText(preamp, false).find("Range: -24 to 24 dB.") != std::string::npos &&
+                           HelpText(preamp, false).find("Default: 0 dB.") != std::string::npos;
+    printf("%s Preferences filters page actions too, names each reset view, and shows numeric ranges\n",
+           groupReset && linkSearch && rangeHelp ? "ok  " : "FAIL");
     // With Group tracks by album changed, Changed settings lists it with every other changed setting and no
     // links, and Delete resets it while it stays listed.
     OpenPreferences();
@@ -1794,7 +1934,8 @@ int CheckPreferenceTree() {
         links += g_tree.rows[n].kind == TreeKind::Link;
         if (g_tree.rows[n] == TreeRow{TreeKind::Setting, pref}) albums = (int)n;
     }
-    bool changedView = Changed(kPrefs[pref]) && albums >= 0 && settings == differ && !links;
+    bool changedView = Changed(kPrefs[pref]) && albums >= 0 && settings == differ && !links &&
+                       TreeButtonLabel(1) == std::string("Reset shown");
     if (albums >= 0) {
         g_tree.selected = g_tree.rows[albums];
         g_tree.hasSelection = true;
@@ -1811,7 +1952,8 @@ int CheckPreferenceTree() {
     if (kind != Kind::Prefs) SDL_StopTextInput(g.window);
     if (Cfg().groupAlbums != albumsBefore) SetPref(kPrefs[pref], albumsBefore);
     SaveSettings();
-    return !fits + !(listed && flipped && cancelled && applied && okay) + !filtered + !changedView;
+    return !fits + !(listed && flipped && cancelled && applied && okay) + !filtered + !(groupReset && linkSearch && rangeHelp) +
+           !changedView;
 }
 
 }  // namespace lx

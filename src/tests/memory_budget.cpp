@@ -368,7 +368,7 @@ bool RunScenarios(const std::wstring& exe, const std::wstring& flac, const std::
 }  // namespace
 
 // --memory-profile <dir> <flac>: the scenarios' library, built in its own process. Albums of ten
-// distinct tracks, each a hard link to one fixture, with a folder cover per album; every track is
+// distinct tracks backed by local copies of one fixture, with a folder cover per album; every track is
 // already measured, so the steady state is not an automatic ReplayGain scan.
 int RunMemoryProfile(const std::vector<std::wstring>& args) {
     if (args.size() < 3) return 2;
@@ -381,6 +381,7 @@ int RunMemoryProfile(const std::vector<std::wstring>& args) {
     // One cover file, linked into every album folder: the views decode each folder's copy on its own.
     const std::wstring cover = media + L"\\cover.bmp";
     if (!WriteTestBytes(cover, CoverBitmap())) return 4;
+    std::wstring trackSource;
     for (unsigned i = 0; i < kTracks; ++i) {
         const unsigned album = i / kAlbumSize;
         const std::wstring folder = media + L"\\album-" + std::to_wstring(album);
@@ -391,8 +392,11 @@ int RunMemoryProfile(const std::vector<std::wstring>& args) {
                 return 4;
         }
         const std::wstring path = folder + L"\\track-" + std::to_wstring(i % kAlbumSize) + L".flac";
-        if (!CreateHardLinkW(path.c_str(), args[2].c_str(), nullptr) && !CopyFileW(args[2].c_str(), path.c_str(), TRUE))
-            return 5;
+        // Keep links inside this run. When NTFS runs out of links for one file, seed the next batch.
+        if (trackSource.empty() || !CreateHardLinkW(path.c_str(), trackSource.c_str(), nullptr)) {
+            if (!CopyFileW(args[2].c_str(), path.c_str(), TRUE)) return 5;
+            trackSource = path;
+        }
         const TrackId id = g_lib.Add(path);
         tags.title = "Song " + std::to_string(i);
         tags.album = "Album " + std::to_string(album);

@@ -80,6 +80,7 @@ template<class F> bool OggStream(PacketFile& f,uint64_t& lastGranule,F&& packet)
         if (granule!=UINT64_MAX) { if (lastGranule!=UINT64_MAX && granule<lastGranule) return false; lastGranule=granule; }
         ended=(flags&4)!=0; at+=bytes;
     }
+    if (!ended && seen && at >= f.file.Size()) cut = true;
     return (ended && !size) || cut;
 }
 }

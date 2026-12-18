@@ -3,12 +3,14 @@
 #include "bitwriter.h"
 #include "../audio_ac3_tables.h"
 #include "../audio_bits.h"
+#include "../audio_kernels.h"
 #include "../audio_mdct.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <emmintrin.h>
 #include <numbers>
 
 namespace cordinal::encode {
@@ -54,11 +56,8 @@ constexpr uint8_t kAllocation[64] = {
 };
 
 // Exact ETSI TS 102 366 Clause 4.5 bit allocation matching Ac3Decoder/Eac3Decoder::Allocation::Compute.
-// Uses default masking parameters: sdcy=19 (2), fdcy=83 (1), sgain=1240 (1), knee=2304 (2), floor=-2048 (7), fgain=640 (4).
-void ComputeBap(const uint8_t exponent[256], unsigned end_bin, unsigned coarse, unsigned fine, uint8_t bap[256]) {
-    std::memset(bap, 0, 256);
-    if (coarse == 0 && fine == 0) return;
-
+// Precomputes the SNR-independent base masking curve once per fresh exponent block.
+void ComputeBaseMask(const uint8_t exponent[256], unsigned end_bin, int base_mask[50]) {
     std::array<int, 50> energy{}, excitation{};
     auto psd = [&](unsigned bin) { return 3072 - 128 * (int)exponent[bin]; };
     const unsigned last_band = (unsigned)kBandOfBin[end_bin - 1] + 1;
@@ -74,7 +73,7 @@ void ComputeBap(const uint8_t exponent[256], unsigned end_bin, unsigned coarse, 
         energy[band] = val;
     }
 
-    constexpr int kSlowDecay = 19, kFastDecay = 83, kSlowGain = 1240, kKnee = 2304, kFloor = -2048, kFgain = 128 * (4 + 1);
+    constexpr int kSlowDecay = 19, kFastDecay = 83, kSlowGain = 1240, kKnee = 2304, kFgain = 128 * (4 + 1);
     int low = 0, fast = 768, slow = 768;
     auto lowpass = [&](unsigned band) {
         if (band >= 20) low = std::max(0, low - 128);
@@ -106,39 +105,60 @@ void ComputeBap(const uint8_t exponent[256], unsigned end_bin, unsigned coarse, 
             excitation[band] = std::max(fast, slow);
         }
     }
-
-    const int snr = ((int)coarse * 16 + (int)fine - 240) * 4;
     for (unsigned band = 0; band < last_band; ++band) {
         const int excite = excitation[band] + std::max(0, kKnee - energy[band]) / 4;
-        int mask = std::max(excite, (int)ac3data::hearing0[band]);
-        mask = (std::max(0, mask - snr - kFloor) & 0x1FE0) + kFloor;
-        const unsigned start = kEdges[band], stop = std::min(end_bin, kEdges[band + 1]);
-        for (unsigned bin = start; bin < stop; ++bin)
-            bap[bin] = kAllocation[std::clamp((psd(bin) - mask) >> 5, 0, 63)];
+        base_mask[band] = std::max(excite, (int)ac3data::hearing0[band]);
     }
 }
 
-unsigned CountBlockMantissaBits(const uint8_t bap[2][256], unsigned end_bin) {
-    unsigned n1 = 0, n2 = 0, n4 = 0, bits = 0;
-    for (int ch = 0; ch < 2; ++ch) {
-        for (unsigned bin = 0; bin < end_bin; ++bin) {
-            const uint8_t b = bap[ch][bin];
-            if (b == 0) continue;
-            else if (b == 1) ++n1;
-            else if (b == 2) ++n2;
-            else if (b == 3) bits += 3;
-            else if (b == 4) ++n4;
-            else if (b == 5) bits += 4;
-            else if (b <= 13) bits += (unsigned)(b - 1);
-            else if (b == 14) bits += 14;
-            else bits += 16;
+void ApplyBap(const uint8_t exponent[256], const int base_mask[50], unsigned end_bin,
+              unsigned coarse, unsigned fine, uint8_t bap[256]) {
+    if (coarse == 0 && fine == 0) {
+        std::memset(bap, 0, end_bin);
+        return;
+    }
+    constexpr int kFloor = -2048;
+    const unsigned last_band = (unsigned)kBandOfBin[end_bin - 1] + 1;
+    const int snr = ((int)coarse * 16 + (int)fine - 240) * 4;
+    for (unsigned band = 0; band < last_band; ++band) {
+        const int mask = (std::max(0, base_mask[band] - snr - kFloor) & 0x1FE0) + kFloor;
+        const unsigned start = kEdges[band], stop = std::min(end_bin, kEdges[band + 1]);
+        for (unsigned bin = start; bin < stop; ++bin)
+            bap[bin] = kAllocation[std::clamp(((3072 - ((int)exponent[bin] << 7)) - mask) >> 5, 0, 63)];
+    }
+}
+
+struct ChanBapCost {
+    unsigned bits = 0, n1 = 0, n2 = 0, n4 = 0;
+};
+
+ChanBapCost ApplyBapCount(const uint8_t exponent[256], const int base_mask[50], unsigned end_bin,
+                          unsigned coarse, unsigned fine) {
+    ChanBapCost out{};
+    if (coarse == 0 && fine == 0) return out;
+    static constexpr uint8_t kDirect[16] = {0, 0, 0, 3, 0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16};
+    constexpr int kFloor = -2048;
+    const unsigned last_band = (unsigned)kBandOfBin[end_bin - 1] + 1;
+    const int snr = ((int)coarse * 16 + (int)fine - 240) * 4;
+    for (unsigned band = 0; band < last_band; ++band) {
+        const int mask = (std::max(0, base_mask[band] - snr - kFloor) & 0x1FE0) + kFloor;
+        const unsigned start = kEdges[band], stop = std::min(end_bin, kEdges[band + 1]);
+        for (unsigned bin = start; bin < stop; ++bin) {
+            const uint8_t b = kAllocation[std::clamp(((3072 - ((int)exponent[bin] << 7)) - mask) >> 5, 0, 63)];
+            out.bits += kDirect[b];
+            out.n1 += (b == 1);
+            out.n2 += (b == 2);
+            out.n4 += (b == 4);
         }
     }
-    bits += ((n1 + 2) / 3) * 5;
-    bits += ((n2 + 2) / 3) * 7;
-    bits += ((n4 + 1) / 2) * 7;
-    return bits;
+    return out;
 }
+
+constexpr float kPow2[25] = {
+    1.0f, 2.0f, 4.0f, 8.0f, 16.0f, 32.0f, 64.0f, 128.0f, 256.0f, 512.0f, 1024.0f, 2048.0f, 4096.0f,
+    8192.0f, 16384.0f, 32768.0f, 65536.0f, 131072.0f, 262144.0f, 524288.0f, 1048576.0f,
+    2097152.0f, 4194304.0f, 8388608.0f, 16777216.0f
+};
 
 uint16_t StepCrcBack(uint16_t crc) {
     return (crc & 1u) ? (uint16_t)((crc >> 1) ^ 0xC002u) : (uint16_t)(crc >> 1);
@@ -146,14 +166,15 @@ uint16_t StepCrcBack(uint16_t crc) {
 
 // Quantize a single normalized coefficient v in [-1, 1] for symmetric quantizers (levels = 3, 5, 7, 11, 15).
 inline unsigned QuantSym(float v, int levels) {
-    const int d = (int)std::lround((v * (float)levels + (float)(levels - 1)) * 0.5f);
+    const float x = (v * (float)levels + (float)(levels - 1)) * 0.5f;
+    const int d = (int)(x >= 0.0f ? (x + 0.5f) : (x - 0.5f));
     return (unsigned)std::clamp(d, 0, levels - 1);
 }
 
 // Encode differential exponents for one channel under strategy `strat` (1=D15, 2=D25, 3=D45),
-// updating `out_exp[0..kEndBin-1]` to the exact decoded exponents and returning packed 7-bit groups.
-void EncodeChannelExponents(const uint8_t raw[256], unsigned strat, uint8_t out_exp[256],
-                            uint8_t& exp0_out, std::vector<uint8_t>& groups_out) {
+// updating `out_exp[0..kEndBin-1]` to the exact decoded exponents and writing packed 7-bit groups.
+unsigned EncodeChannelExponents(const uint8_t raw[256], unsigned strat, uint8_t out_exp[256],
+                                uint8_t& exp0_out, uint8_t groups_out[76]) {
     const unsigned group = 1u << (strat - 1);  // 1, 2, or 4
     const unsigned num_step_exps = (kEndBin - 1) / group;
     const unsigned num_groups = num_step_exps / 3;  // exact since 216 is divisible by 3, 6, 12
@@ -175,7 +196,6 @@ void EncodeChannelExponents(const uint8_t raw[256], unsigned strat, uint8_t out_
 
     exp0_out = (uint8_t)vals[0];
     out_exp[0] = (uint8_t)vals[0];
-    groups_out.resize(num_groups);
     int prev = vals[0];
     for (unsigned g = 0; g < num_groups; ++g) {
         int d[3]{};
@@ -188,6 +208,7 @@ void EncodeChannelExponents(const uint8_t raw[256], unsigned strat, uint8_t out_
         }
         groups_out[g] = (uint8_t)((d[0] + 2) * 25 + (d[1] + 2) * 5 + (d[2] + 2));
     }
+    return num_groups;
 }
 
 }  // namespace
@@ -201,6 +222,7 @@ struct Ac3Encoder::Impl {
     uint16_t crc1_basis[16]{};
 
     Mdct mdct;
+    BitWriter bw;
     std::array<float, 256> window{};
     float prev_pcm[2][256]{};
     bool flushed = false;
@@ -244,43 +266,54 @@ struct Ac3Encoder::Impl {
         return crc1;
     }
 
-    // Exact forward MDCT matching audio_ac3.cpp:Synthesize() with unity gain.
+    // Exact forward MDCT matching audio_ac3.cpp:Synthesize() with unity gain (fused SSE2 window+fold).
     void ForwardMdct(const float* prev, const float* cur, float out[256]) {
-        float x[512];
-        for (int i = 0; i < 256; ++i) {
-            x[i] = prev[i] * window[i];
-            x[256 + i] = cur[i] * window[255 - i];
-        }
-        float z[256];
-        for (int i = 0; i < 128; ++i) {
-            z[i] = x[384 + i] + x[383 - i];
-            z[128 + i] = x[255 - i] - x[i];
+        const float* win = window.data();
+        alignas(16) float z[256];
+        for (int i = 0; i < 128; i += 4) {
+            const int rev = 124 - i;
+            const __m128 wRev = _mm_loadu_ps(win + rev);
+            const __m128 wRevr = _mm_shuffle_ps(wRev, wRev, _MM_SHUFFLE(0, 1, 2, 3));
+            const __m128 cRev = _mm_loadu_ps(cur + rev);
+            const __m128 cRevr = _mm_shuffle_ps(cRev, cRev, _MM_SHUFFLE(0, 1, 2, 3));
+            const __m128 a = _mm_mul_ps(_mm_loadu_ps(cur + 128 + i), wRevr);
+            const __m128 b = _mm_mul_ps(cRevr, _mm_loadu_ps(win + 128 + i));
+            _mm_store_ps(z + i, _mm_add_ps(a, b));
+
+            const int revP = 252 - i;
+            const __m128 pHi = _mm_mul_ps(_mm_loadu_ps(prev + revP), _mm_loadu_ps(win + revP));
+            const __m128 pHir = _mm_shuffle_ps(pHi, pHi, _MM_SHUFFLE(0, 1, 2, 3));
+            const __m128 pLo = _mm_mul_ps(_mm_loadu_ps(prev + i), _mm_loadu_ps(win + i));
+            _mm_store_ps(z + 128 + i, _mm_sub_ps(pHir, pLo));
         }
         mdct.Dct(z, out);
-        constexpr float kScale = 1.0f / 256.0f;
-        for (int i = 0; i < 256; ++i) out[i] = std::clamp(out[i] * kScale, -0.999999f, 0.999999f);
+        const __m128 vScale = _mm_set1_ps(1.0f / 256.0f);
+        const __m128 vLo = _mm_set1_ps(-0.999999f);
+        const __m128 vHi = _mm_set1_ps(0.999999f);
+        for (int i = 0; i < 256; i += 4) {
+            const __m128 v = _mm_mul_ps(_mm_loadu_ps(out + i), vScale);
+            _mm_storeu_ps(out + i, _mm_min_ps(_mm_max_ps(v, vLo), vHi));
+        }
     }
 
-    void WriteBlockMantissas(BitWriter& bw, const float spec[2][256], const uint8_t exp[2][256],
+    void WriteBlockMantissas(BitWriter& out, const float spec[2][256], const uint8_t exp[2][256],
                              const uint8_t bap[2][256]) const {
-        // Pass 1: collect grouped quantizer digits (bap 1, 2, 4) across both channels in order.
-        std::vector<uint8_t> g1, g2, g4;
-        g1.reserve(256);
-        g2.reserve(256);
-        g4.reserve(256);
+        // Pass 1: collect grouped quantizer digits (bap 1, 2, 4) into stack buffers (zero heap allocs).
+        uint8_t g1[516], g2[516], g4[514];
+        size_t n1 = 0, n2 = 0, n4 = 0;
         for (int ch = 0; ch < 2; ++ch) {
             for (unsigned bin = 0; bin < kEndBin; ++bin) {
                 const uint8_t b = bap[ch][bin];
                 if (b != 1 && b != 2 && b != 4) continue;
-                const float v = std::clamp(std::ldexp(spec[ch][bin], (int)exp[ch][bin]), -1.0f, 1.0f);
-                if (b == 1) g1.push_back((uint8_t)QuantSym(v, 3));
-                else if (b == 2) g2.push_back((uint8_t)QuantSym(v, 5));
-                else g4.push_back((uint8_t)QuantSym(v, 11));
+                const float v = std::clamp(spec[ch][bin] * kPow2[exp[ch][bin]], -1.0f, 1.0f);
+                if (b == 1) g1[n1++] = (uint8_t)QuantSym(v, 3);
+                else if (b == 2) g2[n2++] = (uint8_t)QuantSym(v, 5);
+                else g4[n4++] = (uint8_t)QuantSym(v, 11);
             }
         }
-        while (g1.size() % 3) g1.push_back(1);
-        while (g2.size() % 3) g2.push_back(2);
-        while (g4.size() % 2) g4.push_back(5);
+        while (n1 % 3) g1[n1++] = 1;
+        while (n2 % 3) g2[n2++] = 2;
+        while (n4 % 2) g4[n4++] = 5;
 
         // Pass 2: emit codewords in exact ReadMantissas order.
         size_t i1 = 0, i2 = 0, i4 = 0;
@@ -288,29 +321,32 @@ struct Ac3Encoder::Impl {
             for (unsigned bin = 0; bin < kEndBin; ++bin) {
                 const uint8_t b = bap[ch][bin];
                 if (b == 0) continue;
-                const float v = std::clamp(std::ldexp(spec[ch][bin], (int)exp[ch][bin]), -1.0f, 1.0f);
                 if (b == 1) {
                     if (i1 % 3 == 0)
-                        bw.Put((uint32_t)(g1[i1] * 9 + g1[i1 + 1] * 3 + g1[i1 + 2]), 5);
+                        out.PutMasked((uint32_t)(g1[i1] * 9 + g1[i1 + 1] * 3 + g1[i1 + 2]), 5);
                     ++i1;
                 } else if (b == 2) {
                     if (i2 % 3 == 0)
-                        bw.Put((uint32_t)(g2[i2] * 25 + g2[i2 + 1] * 5 + g2[i2 + 2]), 7);
+                        out.PutMasked((uint32_t)(g2[i2] * 25 + g2[i2 + 1] * 5 + g2[i2 + 2]), 7);
                     ++i2;
-                } else if (b == 3) {
-                    bw.Put(QuantSym(v, 7), 3);
                 } else if (b == 4) {
                     if (i4 % 2 == 0)
-                        bw.Put((uint32_t)(g4[i4] * 11 + g4[i4 + 1]), 7);
+                        out.PutMasked((uint32_t)(g4[i4] * 11 + g4[i4 + 1]), 7);
                     ++i4;
-                } else if (b == 5) {
-                    bw.Put(QuantSym(v, 15), 4);
                 } else {
-                    const unsigned width = b == 14 ? 14u : b == 15 ? 16u : (unsigned)(b - 1);
-                    const int32_t half = 1 << (width - 1);
-                    const int32_t q = std::clamp((int32_t)std::lround(v * (float)half), -half, half - 1);
-                    const uint32_t mask = (width == 32) ? 0xFFFFFFFFu : ((1u << width) - 1u);
-                    bw.Put((uint32_t)q & mask, width);
+                    const float v = std::clamp(spec[ch][bin] * kPow2[exp[ch][bin]], -1.0f, 1.0f);
+                    if (b == 3) {
+                        out.PutMasked(QuantSym(v, 7), 3);
+                    } else if (b == 5) {
+                        out.PutMasked(QuantSym(v, 15), 4);
+                    } else {
+                        const unsigned width = b == 14 ? 14u : b == 15 ? 16u : (unsigned)(b - 1);
+                        const int32_t half = 1 << (width - 1);
+                        const float scaled = v * (float)half;
+                        const int32_t q = std::clamp((int32_t)(scaled >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f)), -half, half - 1);
+                        const uint32_t mask = (width == 32) ? 0xFFFFFFFFu : ((1u << width) - 1u);
+                        out.PutMasked((uint32_t)q & mask, width);
+                    }
                 }
             }
         }
@@ -324,8 +360,8 @@ struct Ac3Encoder::Impl {
             const float* src = interleaved_1536 + blk * 256 * 2;
             for (int i = 0; i < 256; ++i) {
                 const float l = src[i * 2], r = src[i * 2 + 1];
-                cur[0][i] = std::isfinite(l) ? std::clamp(l, -1.0f, 1.0f) : 0.0f;
-                cur[1][i] = std::isfinite(r) ? std::clamp(r, -1.0f, 1.0f) : 0.0f;
+                cur[0][i] = Finite(l) ? std::clamp(l, -1.0f, 1.0f) : 0.0f;
+                cur[1][i] = Finite(r) ? std::clamp(r, -1.0f, 1.0f) : 0.0f;
             }
             for (int ch = 0; ch < 2; ++ch) {
                 ForwardMdct(prev_pcm[ch], cur[ch], spec[blk][ch]);
@@ -333,7 +369,7 @@ struct Ac3Encoder::Impl {
             }
         }
 
-        // 2. Compute ideal per-bin raw exponents for every block and channel.
+        // 2. Compute ideal per-bin raw exponents directly from IEEE-754 float exponents.
         uint8_t raw_exp[6][2][256]{};
         for (int blk = 0; blk < 6; ++blk) {
             for (int ch = 0; ch < 2; ++ch) {
@@ -342,9 +378,10 @@ struct Ac3Encoder::Impl {
                     if (a < 5.96e-8f) {
                         raw_exp[blk][ch][bin] = 24;
                     } else {
-                        int e = (int)std::floor(-std::log2((double)a));
-                        e = std::clamp(e, 0, 24);
-                        while (e > 0 && std::ldexp(a, e) >= 0.999999f) --e;
+                        uint32_t bits;
+                        std::memcpy(&bits, &a, 4);
+                        int e = std::clamp(126 - (int)((bits >> 23) & 0xFFu), 0, 24);
+                        if (e > 0 && a * kPow2[e] >= 0.999999f) --e;
                         raw_exp[blk][ch][bin] = (uint8_t)e;
                     }
                 }
@@ -359,7 +396,8 @@ struct Ac3Encoder::Impl {
         uint8_t frm_exp_idx[2]{};
         uint8_t dec_exp[6][2][256]{};
         uint8_t exp0[6][2]{};
-        std::vector<uint8_t> exp_groups[6][2];
+        uint8_t exp_groups[6][2][76]{};
+        uint8_t exp_group_n[6][2]{};
 
         for (int ch = 0; ch < 2; ++ch) {
             if (!enhanced) {
@@ -400,7 +438,8 @@ struct Ac3Encoder::Impl {
                 for (int r = blk + 1; r < run_end; ++r)
                     for (unsigned bin = 0; bin < kEndBin; ++bin)
                         shared[bin] = std::min(shared[bin], raw_exp[r][ch][bin]);
-                EncodeChannelExponents(shared, strat[blk][ch], dec_exp[blk][ch], exp0[blk][ch], exp_groups[blk][ch]);
+                exp_group_n[blk][ch] = (uint8_t)EncodeChannelExponents(shared, strat[blk][ch], dec_exp[blk][ch],
+                                                                       exp0[blk][ch], exp_groups[blk][ch]);
                 for (int r = blk + 1; r < run_end; ++r)
                     std::memcpy(dec_exp[r][ch], dec_exp[blk][ch], 256);
                 blk = run_end;
@@ -419,7 +458,7 @@ struct Ac3Encoder::Impl {
                 fixed_bits += 4;                              // chexpstr[0..1]
                 for (int ch = 0; ch < 2; ++ch) {
                     if (strat[blk][ch])
-                        fixed_bits += 6 + 4 + (unsigned)exp_groups[blk][ch].size() * 7 + 2;
+                        fixed_bits += 6 + 4 + (unsigned)exp_group_n[blk][ch] * 7 + 2;
                 }
                 fixed_bits += (blk == 0) ? 12u : 1u;          // baie (+ 11 params)
                 fixed_bits += (blk == 0) ? 21u : 1u;          // snroffste (+ 6 + 4 + 3 + 4 + 3)
@@ -439,7 +478,7 @@ struct Ac3Encoder::Impl {
                 fixed_bits += (blk == 0) ? 4u : 1u;           // remat (blk==0 ? 4 flags : rematstr)
                 for (int ch = 0; ch < 2; ++ch) {
                     if (strat[blk][ch])
-                        fixed_bits += 6 + 4 + (unsigned)exp_groups[blk][ch].size() * 7 + 2;
+                        fixed_bits += 6 + 4 + (unsigned)exp_group_n[blk][ch] * 7 + 2;
                 }
                 fixed_bits += 1;                              // convsnroffste (strmtyp==0)
             }
@@ -450,15 +489,25 @@ struct Ac3Encoder::Impl {
         if (fixed_bits > avail_bits) return false;
         const unsigned mantissa_budget = avail_bits - fixed_bits;
 
-        // 5. Binary search SNR offset (coarse*16 + fine in 0..1023) to fill frame without overflow.
-        uint8_t bap[6][2][256]{};
+        // 5. Precompute SNR-independent psychoacoustic base masks once per fresh exponent block,
+        //    then binary search SNR offset (coarse*16 + fine in 0..1023) to fill frame without overflow.
+        int base_mask[6][2][50]{};
+        for (int blk = 0; blk < 6; ++blk)
+            for (int ch = 0; ch < 2; ++ch)
+                if (strat[blk][ch] || blk == 0)
+                    ComputeBaseMask(dec_exp[blk][ch], kEndBin, base_mask[blk][ch]);
+
         auto evalSnr = [&](unsigned snr_idx) -> unsigned {
             const unsigned c = snr_idx >> 4, f = snr_idx & 15u;
             unsigned total = 0;
+            ChanBapCost last[2]{};
             for (int blk = 0; blk < 6; ++blk) {
-                for (int ch = 0; ch < 2; ++ch)
-                    ComputeBap(dec_exp[blk][ch], kEndBin, c, f, bap[blk][ch]);
-                total += CountBlockMantissaBits(bap[blk], kEndBin);
+                if (blk == 0 || strat[blk][0]) last[0] = ApplyBapCount(dec_exp[blk][0], base_mask[blk][0], kEndBin, c, f);
+                if (blk == 0 || strat[blk][1]) last[1] = ApplyBapCount(dec_exp[blk][1], base_mask[blk][1], kEndBin, c, f);
+                total += last[0].bits + last[1].bits
+                       + ((last[0].n1 + last[1].n1 + 2u) / 3u) * 5u
+                       + ((last[0].n2 + last[1].n2 + 2u) / 3u) * 7u
+                       + ((last[0].n4 + last[1].n4 + 1u) / 2u) * 7u;
             }
             return total;
         };
@@ -474,12 +523,19 @@ struct Ac3Encoder::Impl {
                 hi = mid - 1;
             }
         }
-        (void)evalSnr(best_snr);
         const unsigned coarse = best_snr >> 4;
         const unsigned fine = best_snr & 15u;
+        uint8_t bap[6][2][256]{};
+        for (int blk = 0; blk < 6; ++blk) {
+            for (int ch = 0; ch < 2; ++ch) {
+                if (blk == 0 || strat[blk][ch]) ApplyBap(dec_exp[blk][ch], base_mask[blk][ch], kEndBin, coarse, fine, bap[blk][ch]);
+                else std::memcpy(bap[blk][ch], bap[blk - 1][ch], kEndBin);
+            }
+        }
 
         // 6. Emit bitstream.
-        BitWriter bw;
+        bw.Clear();
+        bw.Reserve(frame_bytes + 16);
         if (!enhanced) {
             bw.Put(0x0B77, 16);        // syncword
             bw.Put(0x0000, 16);        // crc1 placeholder
@@ -515,7 +571,7 @@ struct Ac3Encoder::Impl {
                 for (int ch = 0; ch < 2; ++ch) {
                     if (strat[blk][ch]) {
                         bw.Put(exp0[blk][ch], 4);
-                        for (uint8_t g : exp_groups[blk][ch]) bw.Put(g, 7);
+                        for (unsigned g = 0; g < exp_group_n[blk][ch]; ++g) bw.Put(exp_groups[blk][ch][g], 7);
                         bw.Put(0, 2);  // gainrng
                     }
                 }
@@ -588,7 +644,7 @@ struct Ac3Encoder::Impl {
                 for (int ch = 0; ch < 2; ++ch) {
                     if (strat[blk][ch]) {
                         bw.Put(exp0[blk][ch], 4);
-                        for (uint8_t g : exp_groups[blk][ch]) bw.Put(g, 7);
+                        for (unsigned g = 0; g < exp_group_n[blk][ch]; ++g) bw.Put(exp_groups[blk][ch][g], 7);
                         bw.Put(0, 2);  // gainrng
                     }
                 }
@@ -624,7 +680,6 @@ Ac3Encoder::~Ac3Encoder() { delete impl_; }
 
 bool Ac3Encoder::Open(int bitrate_kbps, bool enhanced) {
     ready_ = false;
-    enhanced_ = enhanced;
     if (!impl_) impl_ = new Impl();
     int idx = -1;
     for (int i = 0; i < 19; ++i)
@@ -643,8 +698,6 @@ bool Ac3Encoder::Open(int bitrate_kbps, bool enhanced) {
     ready_ = true;
     return true;
 }
-
-int Ac3Encoder::FrameBytes() const { return ready_ && impl_ ? (int)impl_->frame_bytes : 0; }
 
 bool Ac3Encoder::Encode(const float* interleaved_1536, std::vector<uint8_t>& frame) {
     if (!ready_ || !impl_ || !interleaved_1536) return false;

@@ -229,20 +229,6 @@ bool RemoveCustomShelf(ShelfStore& store, std::wstring_view name) {
     return true;
 }
 
-bool RenameCustomShelf(ShelfStore& store, std::wstring_view oldName, std::wstring_view newName) {
-    std::wstring clean = Trim(newName);
-    if (clean.empty()) return false;
-    for (const auto& s : store.customShelves)
-        if (EqualsFold(s, clean) && !EqualsFold(s, oldName)) return false;
-    for (auto& s : store.customShelves) {
-        if (EqualsFold(s, oldName)) {
-            s = clean;
-            return true;
-        }
-    }
-    return false;
-}
-
 std::vector<std::wstring> AllCustomShelves(const Library& lib, const ShelfStore& store) {
     std::vector<std::wstring> out;
     std::unordered_set<std::wstring> seen;

@@ -1,5 +1,6 @@
 // The Linux window's list model: what the active tab shows, how it is sorted, selected and changed.
 #include "alternate_ui.h"
+#include "discover_ui.h"
 #include "search_online_ui.h"
 #include "shelf_ui.h"
 #include "ui_internal.h"
@@ -244,6 +245,43 @@ void ToggleGroupCollapse(int group) {
 void BuildLines() {
     g_groups.clear();
     g_lines.clear();
+    if (folderSelIdentity && folderSelIdentity != L.expandedFolder) ClearFolderSelection();
+    // -2 is a folder line. group identifies its playlist and part is the occurrence (-1 heading,
+    // -2 an album header inside an expanded folder, >= 0 a folder track).
+    bool expandedStillVisible = false;
+    if (SpotifyMode()) ClearFolderSelection();
+    for (int i : FolderRows(g.playlists)) {
+        if (SpotifyMode()) break;
+        if (i == g.active) continue;
+        auto& pl = g.playlists[i];
+        if (!pl.identity) pl.identity = g_nextPlaylistIdentity++;
+        g_lines.push_back({-2, i, -1});
+        if (L.expandedFolder != pl.identity) continue;
+        expandedStillVisible = true;
+        PruneFolderSelection(i);
+        const int n = (int)pl.items.size();
+        for (int j = 0; j < n;) {
+            if (!g_lib.Contains(pl.items[j])) {
+                g_lines.push_back({-2, i, j});
+                ++j;
+                continue;
+            }
+            const Track& first = g_lib[pl.items[j]];
+            int k = j + 1;
+            if (first.album)
+                while (k < n && g_lib.Contains(pl.items[k]) && SameAlbum(first, g_lib[pl.items[k]])) ++k;
+            const int run = k - j;
+            if (first.album && run >= 2) {
+                g_lines.push_back({-2, i, -2, j, run});
+                for (int m = j; m < k; ++m) g_lines.push_back({-2, i, m, j, run});
+                j = k;
+            } else {
+                g_lines.push_back({-2, i, j});
+                ++j;
+            }
+        }
+    }
+    if (!expandedStillVisible) ClearFolderSelection();
     g_lineOfRow.assign(g.rows.size(), 0);
     bool grouping = g.settings.groupAlbums && !g.playlists.empty() && SortKeepsAlbums(Active().sortColumn);
     int n = (int)g.rows.size();
@@ -346,7 +384,182 @@ float CellTextWidth(const Line& line, size_t index, float width) {
     return width;
 }
 
+int FolderSelectionIndex() {
+    if (!folderSelIdentity) return -1;
+    for (int i = 0; i < (int)g.playlists.size(); ++i)
+        if (g.playlists[i].identity == folderSelIdentity) return g.playlists[i].Folder() ? i : -1;
+    return -1;
+}
+
+bool FolderSelectionActive() {
+    const int idx = FolderSelectionIndex();
+    return idx >= 0 && folderSelIdentity == L.expandedFolder && !folderSel.empty();
+}
+
+int FolderIndexByIdentity(uint64_t identity) {
+    if (!identity) return -1;
+    for (int i = 0; i < (int)g.playlists.size(); ++i)
+        if (g.playlists[i].identity == identity) return i;
+    return -1;
+}
+
+void ClearFolderSelection() {
+    if (folderSel.empty() && !folderSelIdentity && folderAnchor < 0) return;
+    folderSel.clear();
+    folderSelIdentity = 0;
+    folderAnchor = -1;
+    g.redraw = true;
+}
+
+void PruneFolderSelection(int folderIdx) {
+    if (folderIdx < 0 || folderIdx >= (int)g.playlists.size()) {
+        ClearFolderSelection();
+        return;
+    }
+    const auto& pl = g.playlists[folderIdx];
+    if (pl.identity != folderSelIdentity) return;
+    std::erase_if(folderSel, [&](int idx) { return idx < 0 || idx >= (int)pl.items.size(); });
+    if (folderSel.empty()) folderSelIdentity = 0;
+    if (folderAnchor >= (int)pl.items.size()) folderAnchor = -1;
+}
+
+std::vector<int> SortedFolderSelection(int folderIdx) {
+    std::vector<int> out;
+    if (folderIdx < 0 || folderIdx >= (int)g.playlists.size()) return out;
+    const auto& pl = g.playlists[folderIdx];
+    if (pl.identity != folderSelIdentity) return out;
+    for (int idx : folderSel)
+        if (idx >= 0 && idx < (int)pl.items.size()) out.push_back(idx);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::vector<TrackId> FolderSelectedTracks(int folderIdx) {
+    std::vector<TrackId> ids;
+    if (folderIdx < 0 || folderIdx >= (int)g.playlists.size()) return ids;
+    const auto& pl = g.playlists[folderIdx];
+    for (int idx : SortedFolderSelection(folderIdx))
+        if (idx >= 0 && idx < (int)pl.items.size() && g_lib.Contains(pl.items[idx])) ids.push_back(pl.items[idx]);
+    return ids;
+}
+
+void RemoveFolderItems(int folderIdx, const std::vector<int>& indices, const wchar_t* label) {
+    if (folderIdx < 0 || folderIdx >= (int)g.playlists.size() || indices.empty()) return;
+    Playlist& pl = g.playlists[folderIdx];
+    std::vector<TrackId> before = pl.items;
+    std::vector<char> remove(before.size(), 0);
+    for (int idx : indices)
+        if (idx >= 0 && idx < (int)remove.size()) remove[(size_t)idx] = 1;
+    std::vector<TrackId> kept;
+    kept.reserve(before.size());
+    for (size_t i = 0; i < before.size(); ++i)
+        if (!remove[i]) kept.push_back(before[i]);
+    if (kept.size() == before.size()) {
+        ClearFolderSelection();
+        return;
+    }
+    pl.items = std::move(kept);
+    RecordPlaylistEdit(pl, std::move(before), label);
+    g.libraryDirty = true;
+    ClearFolderSelection();
+    if (folderIdx == g.active || g.active == 0) RebuildRows();
+    else BuildLines();
+    ClampScroll();
+    g.redraw = true;
+}
+
+void MoveFolderBlock(int folderIdx, const std::vector<int>& indices, int targetPos) {
+    if (folderIdx < 0 || folderIdx >= (int)g.playlists.size() || indices.empty()) return;
+    Playlist& pl = g.playlists[folderIdx];
+    std::vector<int> sorted = indices;
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    targetPos = std::clamp(targetPos, 0, (int)pl.items.size());
+    std::vector<uint8_t> picked(pl.items.size(), 0);
+    for (int idx : sorted)
+        if (idx >= 0 && idx < (int)pl.items.size()) picked[(size_t)idx] = 1;
+    std::vector<TrackId> block, rest;
+    std::vector<int> blockOld, restOld;
+    int beforeTarget = 0;
+    for (int i = 0; i < (int)pl.items.size(); ++i) {
+        if (picked[(size_t)i]) {
+            block.push_back(pl.items[(size_t)i]);
+            blockOld.push_back(i);
+            if (i < targetPos) ++beforeTarget;
+        } else {
+            rest.push_back(pl.items[(size_t)i]);
+            restOld.push_back(i);
+        }
+    }
+    if (block.empty()) return;
+    const int insertAt = std::clamp(targetPos - beforeTarget, 0, (int)rest.size());
+    std::vector<TrackId> next = rest;
+    next.insert(next.begin() + insertAt, block.begin(), block.end());
+    if (next == pl.items) return;
+    std::vector<TrackId> before = std::move(pl.items);
+    pl.items = std::move(next);
+    RecordPlaylistEdit(pl, std::move(before), L"reorder");
+    folderSelIdentity = pl.identity;
+    folderSel.clear();
+    for (int k = 0; k < (int)block.size(); ++k) folderSel.insert(insertAt + k);
+    folderAnchor = insertAt;
+    g.libraryDirty = true;
+    BuildLines();
+    ClampScroll();
+    g.redraw = true;
+}
+
+bool MoveFolderItemsToFolder(int sourceIdx, const std::vector<int>& indices, int targetIdx) {
+    if (sourceIdx < 0 || sourceIdx >= (int)g.playlists.size() || targetIdx < 0 || targetIdx >= (int)g.playlists.size() ||
+        sourceIdx == targetIdx || !g.playlists[sourceIdx].Folder() || !g.playlists[targetIdx].Folder() ||
+        indices.empty())
+        return false;
+    const auto& source = g.playlists[sourceIdx];
+    std::vector<TrackId> ids;
+    std::vector<int> validIndices;
+    for (int idx : indices)
+        if (idx >= 0 && idx < (int)source.items.size()) {
+            validIndices.push_back(idx);
+            if (g_lib.Contains(source.items[(size_t)idx])) ids.push_back(source.items[(size_t)idx]);
+        }
+    if (ids.empty()) return false;
+    RemoveFolderItems(sourceIdx, validIndices, L"move");
+    Playlist& target = g.playlists[targetIdx];
+    std::vector<TrackId> toAdd = ids;
+    std::unordered_set<TrackId> seen(target.items.begin(), target.items.end());
+    std::erase_if(toAdd, [&](TrackId id) { return !seen.insert(id).second; });
+    if (!toAdd.empty()) {
+        std::vector<TrackId> before = target.items;
+        target.items.insert(target.items.end(), toAdd.begin(), toAdd.end());
+        RecordPlaylistEdit(target, std::move(before), L"add");
+    }
+    g.libraryDirty = true;
+    if (targetIdx == g.active || g.active == 0) RebuildRows();
+    else BuildLines();
+    ClampScroll();
+    g.redraw = true;
+    ShowMessage(L"Moved to " + target.name + L".");
+    return true;
+}
+
+bool RemoveSelectedFolderItems() {
+    const int folder = FolderSelectionIndex();
+    if (folder < 0 || !FolderSelectionActive()) return false;
+    auto indices = SortedFolderSelection(folder);
+    if (indices.empty()) return false;
+    const std::wstring name = g.playlists[folder].name;
+    RemoveFolderItems(folder, indices);
+    RefreshNext();
+    ShowMessage(L"Removed from " + name + L".");
+    return true;
+}
+
 std::vector<TrackId> SelectedTracks() {
+    if (FolderSelectionActive()) {
+        const int folder = FolderSelectionIndex();
+        auto ids = FolderSelectedTracks(folder);
+        if (!ids.empty()) return ids;
+    }
     std::vector<TrackId> ids;
     for (size_t i = 0; i < g.rows.size(); ++i)
         if (g.selected[i]) ids.push_back(g.rows[i]);
@@ -410,7 +623,11 @@ void ToggleFavorites(const std::vector<TrackId>& ids) {
     if (ids.empty()) return;
     bool all = true;
     for (TrackId id : ids) all = all && g_lib.Contains(id) && g_lib.Favorite(id);
-    for (TrackId id : ids) if (g_lib.Contains(id)) g_lib.SetFavorite(id, !all);
+    for (TrackId id : ids) {
+        if (!g_lib.Contains(id)) continue;
+        if (!all && IsDiscoverPreview(id)) DiscoverKeepTrack(id);
+        g_lib.SetFavorite(id, !all);
+    }
     PlaySfx(all ? Sfx::Unrate : Sfx::Sparkle, 0);
     g_lib.Touch();
     g.libraryDirty = true;
@@ -544,19 +761,39 @@ void RemoveDuplicateTracks() {
     ShowMessage(L"Removed " + std::to_wstring(count) + L" duplicate(s).");
 }
 
-bool CanStepPlaylistEdit(bool redo, std::wstring* description) {
-    const auto& stack = redo ? Active().history.redo : Active().history.undo;
-    if (!Active().Editable() || stack.empty()) return false;
+int UndoTargetPlaylist(bool redo) {
+    auto has = [&](const Playlist& pl) {
+        return pl.Editable() && !(redo ? pl.history.redo : pl.history.undo).empty();
+    };
+    if (has(Active())) return g.active;
+    if (g.active != 0) return -1;
+    int best = -1;
+    uint64_t bestWhen = 0;
+    for (int i = 0; i < (int)g.playlists.size(); ++i) {
+        if (!g.playlists[i].Folder() || !has(g.playlists[i])) continue;
+        uint64_t when = (redo ? g.playlists[i].history.redo : g.playlists[i].history.undo).back().when;
+        if (when >= bestWhen) { bestWhen = when; best = i; }
+    }
+    return best;
+}
+
+bool CanStepPlaylistEdit(bool redo, std::wstring* description, uint64_t* when) {
+    int target = UndoTargetPlaylist(redo);
+    if (target < 0) return false;
+    const auto& stack = redo ? g.playlists[target].history.redo : g.playlists[target].history.undo;
+    if (when) *when = stack.back().when;
     if (description) *description = (redo ? L"Redo " : L"Undo ") + stack.back().what;
     return true;
 }
 
-// Puts the active playlist back as it was before (or after) its last change; Now Playing's
-// position follows its track into the restored list.
+// Puts the active playlist (or the latest edited folder while viewing Library) back as it was
+// before or after its last change; Now Playing's position follows its track into the restored list.
 void StepPlaylistEdit(bool redo) {
+    int target = UndoTargetPlaylist(redo);
+    if (target < 0) return;
     std::wstring description;
-    if (!CanStepPlaylistEdit(redo, &description)) return;
-    Playlist& pl = Active();
+    CanStepPlaylistEdit(redo, &description);
+    Playlist& pl = g.playlists[target];
     std::vector<uint32_t> mapping;
     if (!(redo ? RedoPlaylistEdit(pl, mapping) : UndoPlaylistEdit(pl, mapping))) return;
     if (pl.kind == PlaylistKind::NowPlaying) {
@@ -573,7 +810,8 @@ void StepPlaylistEdit(bool redo) {
 void UndoLatest() {
     uint64_t tagTime = NewestTagEditTime();
     uint64_t migTime = NewestMigrationTime();
-    uint64_t plTime = CanStepPlaylistEdit(false) ? Active().history.undo.back().when : 0;
+    uint64_t plTime = 0;
+    CanStepPlaylistEdit(false, nullptr, &plTime);
     if (migTime && migTime >= plTime && migTime >= tagTime)
         UndoLastMigration();
     else if (plTime && plTime >= tagTime)
@@ -724,6 +962,7 @@ static void CompleteNowPlayingAlbum() {
 }
 
 void RebuildRows() {
+    g_lastClickLine = -1;  // A different song can now occupy the same line.
     if (g.playlists.empty()) return;
     g.active = std::clamp(g.active, 0, (int)g.playlists.size() - 1);
     CompleteNowPlayingAlbum();
@@ -731,9 +970,16 @@ void RebuildRows() {
     std::vector<TrackId> source = PlaylistTracks(pl);
     if (pl.kind == PlaylistKind::Library && !AlternateMode()) FilterLibraryTracks(source);  // the column browser, before the search
     if (pl.kind == PlaylistKind::Library) FilterAlternateLibraryTracks(source);
-    g_sourceCount = source.size();
     // Use the Windows search matcher, including containing-folder paths and quoted phrases.
     const auto words = FilterWords(AlternateMode() ? std::wstring{} : g.search);
+    if (pl.kind == PlaylistKind::Library && !AlternateMode() && !CanvasActive() && words.empty()) {
+        std::unordered_set<TrackId> foldered;
+        for (const auto& folder : g.playlists)
+            if (folder.Folder()) foldered.insert(folder.items.begin(), folder.items.end());
+        if (!foldered.empty())
+            std::erase_if(source, [&](TrackId id) { return foldered.count(id) != 0; });
+    }
+    g_sourceCount = source.size();
     TrackMatcher matcher(g_lib, words);
     std::vector<size_t> occurrences;
     occurrences.reserve(source.size());

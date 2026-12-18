@@ -32,12 +32,14 @@ struct SearchPlaylist {
     uint64_t id = 0;
     std::string title;
     std::string creator;
+    std::string coverUrl;
     unsigned trackCount = 0;
 };
 
 struct SearchArtist {
     uint64_t id = 0;
     std::string name;
+    std::string pictureUrl;
 };
 
 struct SearchTrack {
@@ -53,6 +55,7 @@ struct SearchTrack {
     bool isAlbum = false;    // true for album results (opens full album tracklist)
     uint32_t rank = 0;       // provider popularity rank when available (e.g. Deezer rank)
     uint16_t year = 0;       // release year when available (e.g. iTunes releaseDate)
+    unsigned trackNo = 0, trackTotal = 0, discNo = 0, discTotal = 0;  // album/playlist numbering
 
     // Converts into a WebTrack that RunWebFetch / MatchSpotifyTrack can resolve and tag.
     WebTrack ToWebTrack() const;
@@ -113,5 +116,51 @@ SearchReply SearchTracks(const std::string& query, const import::OwnedIndex& own
 // album name) as a WebFetchTrackList (`playlist = false`) ready for ShowWebFetchLists / WebFetchLists.
 bool FetchSearchAlbum(const SearchTrack& track, Cancel& cancel, WebFetchTrackList& out, std::string& error,
                       const SearchFetchFn& fetch = {});
+
+// In-place artist page payload (Deezer artist metadata, top tracks, discography, and related artists,
+// falling back to iTunes songs/albums when Deezer is unreachable).
+struct ArtistProfile {
+    uint64_t id = 0;
+    std::string name;
+    std::string pictureUrl;
+    std::vector<SearchTrack> topTracks;
+    std::vector<SearchTrack> albums;
+    std::vector<SearchArtist> related;
+};
+
+// In-place curated online playlist payload (Deezer /playlist/{id}).
+struct PlaylistDetail {
+    uint64_t id = 0;
+    std::string title;
+    std::string creator;
+    std::string coverUrl;
+    std::vector<SearchTrack> tracks;
+};
+
+// Dynamic Home page shelves fetched on a worker thread for the Spotify-style browse canvas.
+struct HomeShelf {
+    std::string title;       // e.g. "Because you listen to Daft Punk"
+    std::string seedArtist;  // non-empty for "Because you listen to ..." shelves
+    std::vector<SearchTrack> items;
+    std::vector<SearchArtist> artists;
+};
+
+struct HomeFeed {
+    bool ok = false;
+    std::vector<SearchTrack> discoverWeekly;  // unowned tracks from related artists of top library artists
+    std::vector<SearchTrack> newReleases;     // newest albums by top library artists
+    std::vector<HomeShelf> becauseShelves;    // 1-2 dynamic "Because you listen to [Artist]" rows
+    std::vector<SearchTrack> chartTracks;     // trending chart tracks
+    std::vector<SearchTrack> chartAlbums;     // trending chart albums
+    std::vector<SearchPlaylist> chartPlaylists;
+    std::string error;
+};
+
+bool FetchArtistProfile(const std::string& artistName, uint64_t artistId, Cancel& cancel, ArtistProfile& out,
+                        std::string& error, const SearchFetchFn& fetch = {});
+bool FetchOnlinePlaylist(uint64_t playlistId, Cancel& cancel, PlaylistDetail& out, std::string& error,
+                         const SearchFetchFn& fetch = {});
+bool FetchHomeFeed(const std::vector<std::string>& seedArtists, const import::OwnedIndex& owned, Cancel& cancel,
+                   HomeFeed& out, const SearchFetchFn& fetch = {});
 
 }  // namespace online

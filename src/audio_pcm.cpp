@@ -20,15 +20,15 @@ constexpr unsigned kIma4 = 0x10000;
 
 // One IMA ADPCM nibble (the step table and index changes are shared by WAVE and QuickTime IMA).
 const int kImaSteps[] = {7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767};
-inline void ImaStep(unsigned q, int& sample, int& index) {
-    static const int changes[] = {-1,-1,-1,-1,2,4,6,8};
+__forceinline void ImaStep(unsigned q, int& sample, int& index) {
+    static const int8_t changes[8] = {-1,-1,-1,-1,2,4,6,8};
     const int step = kImaSteps[index];
-    int diff = step >> 3;
-    if (q & 1) diff += step >> 2;
-    if (q & 2) diff += step >> 1;
-    if (q & 4) diff += step;
-    sample = std::clamp(sample + ((q & 8) ? -diff : diff), -32768, 32767);
-    index = std::clamp(index + changes[q & 7], 0, 88);
+    const int diff = (step >> 3) + ((-(int)(q & 1u)) & (step >> 2))
+                   + ((-(int)((q >> 1) & 1u)) & (step >> 1))
+                   + ((-(int)((q >> 2) & 1u)) & step);
+    const int neg = -(int)(q >> 3);
+    sample = std::clamp(sample + ((diff ^ neg) - neg), -32768, 32767);
+    index = std::clamp(index + changes[q & 7u], 0, 88);
 }
 
 // Format and channel count are constant across a block. Four 24-bit samples come from two
@@ -536,13 +536,27 @@ bool PcmDecoder::Ima4Packet(bool output) {
         const unsigned header = U16(p, true);
         const int predictor = (int16_t)(header & 0xFF80), index = (int)(header & 0x7F);
         if (index > 88) return false;
-        int& sample = ima_.sample[c];
-        int& step = ima_.index[c];
+        int sample = ima_.sample[c];
+        int step = ima_.index[c];
         if (step != index || std::abs(predictor - sample) > 127) { sample = predictor; step = index; }
-        for (unsigned i = 0; i < 64; ++i) {
-            ImaStep((p[2 + i / 2] >> ((i & 1) * 4)) & 15, sample, step);
-            if (output) decoded_[i * channels_ + c] = sample * (1.0f / 32768);
+        if (output) {
+            float* dst = decoded_.data() + c;
+            const unsigned stride = channels_;
+            for (unsigned i = 0; i < 32; ++i) {
+                const unsigned byte = p[2 + i];
+                ImaStep(byte & 15u, sample, step);
+                *dst = sample * (1.0f / 32768);
+                dst += stride;
+                ImaStep(byte >> 4, sample, step);
+                *dst = sample * (1.0f / 32768);
+                dst += stride;
+            }
+        } else {
+            for (unsigned i = 0; i < 64; ++i)
+                ImaStep((p[2 + (i >> 1)] >> ((i & 1u) * 4u)) & 15u, sample, step);
         }
+        ima_.sample[c] = sample;
+        ima_.index[c] = step;
     }
     if (++imaPacket_ % kImaMarkEvery == 0 && imaPacket_ / kImaMarkEvery == imaMarks_.size()) imaMarks_.push_back(ima_);
     return true;
@@ -563,7 +577,15 @@ size_t PcmDecoder::Read(float* out, size_t frames) {
             if ((decoded_.empty() || !within) && !Adpcm(block)) { failed_ = true; break; }
             if (within >= decoded_.size() / channels_) { failed_ = true; break; }
             n = std::min(n, decoded_.size() / channels_ - within);
-            for (size_t i = 0; i < n; ++i) Mix(decoded_.data() + (within + i) * channels_, channels_, out + (done + i) * 2);
+            if (channels_ == 2) {
+                memcpy(out + done * 2, decoded_.data() + within * 2, n * 2 * sizeof(float));
+            } else if (channels_ == 1) {
+                const float* src = decoded_.data() + within;
+                float* dst = out + done * 2;
+                for (size_t i = 0; i < n; ++i) dst[i * 2] = dst[i * 2 + 1] = src[i];
+            } else {
+                for (size_t i = 0; i < n; ++i) Mix(decoded_.data() + (within + i) * channels_, channels_, out + (done + i) * 2);
+            }
         } else {
             const uint8_t* p = file_.View(start_ + pos_ * align_, n * align_);
             if (!p) { failed_ = true; break; }

@@ -174,7 +174,8 @@ void PrepareTrackDrag(float x, float y, int clicked, bool collapseOnClick) {
     // Any list's tracks can be dragged into the queue editor; only an editable one reorders.
     for (size_t i = 0; i < g.selected.size() && i < g.rowItems.size(); ++i)
         if (g.selected[i]) g_trackDrag.sources.push_back(g.rowItems[i]);
-    if (g_trackDrag.sources.empty()) return;
+    g_trackDrag.ids = SelectedTracks();
+    if (g_trackDrag.ids.empty()) return;
     if (!Active().identity) Active().identity = g_nextPlaylistIdentity++;
     g_trackDrag.playlist = Active().identity;
     g_trackDrag.snapshot = Active().items;
@@ -190,6 +191,7 @@ int TrackDropTarget(float y) {
     if (y >= L.rows.B()) return (int)g.rows.size();
     int line = LineAt(y);
     if (line < 0) return (int)g.rows.size();
+    if (g_lines[line].row == -2) return 0;
     if (g_lines[line].row < 0) return g_groups[g_lines[line].group].first;
     float top = L.rows.y + line * L.rowH - g.scroll;
     return std::clamp(g_lines[line].row + (y >= top + L.rowH / 2 ? 1 : 0), 0, (int)g.rows.size());
@@ -256,12 +258,73 @@ void MoveDraggedTracks() {
     if (g.focus >= 0) EnsureVisible(g.focus);
 }
 
+static uint64_t pressedFolder;
+
+namespace {
+void CancelFolderItemDrag() {
+    if (!g_folderDrag.pending && !g_folderDrag.dragging) return;
+    const bool captured = g_folderDrag.dragging;
+    g_folderDrag = {};
+    if (captured) SDL_CaptureMouse(false);
+    g.redraw = true;
+}
+
+void UpdateFolderItemDrag(float x, float y) {
+    auto& d = g_folderDrag;
+    d.dropFolder = d.reorderFolder = d.reorderPos = d.dropLine = -1;
+    d.dropAfter = d.dropLibrary = false;
+    if (d.dragging && L.rows.h > 0) {
+        if (y < L.rows.y + S(18) && g.scroll > 0) {
+            g.scroll = std::max(0.f, g.scroll - L.rowH);
+            g.redraw = true;
+        } else if (y > L.rows.B() - S(18) && g.scroll < MaxScroll()) {
+            g.scroll = std::min(MaxScroll(), g.scroll + L.rowH);
+            g.redraw = true;
+        }
+    }
+    if (x < L.rows.x || x >= L.rows.R() || y < L.rows.y) return;
+    const int line = y < L.rows.B() ? LineAt(y) : -1;
+    if (line >= 0) {
+        const Line& ln = g_lines[line];
+        if (ln.row != -2) {
+            if (g.active == 0) d.dropLibrary = true;
+            return;
+        }
+        if (ln.group < 0 || ln.group >= (int)g.playlists.size() || !g.playlists[ln.group].Folder()) return;
+        const int src = FolderIndexByIdentity(d.identity);
+        if (ln.group == src) {
+            if (ln.part == -1) return;
+            const float top = L.rows.y + (float)line * L.rowH - g.scroll;
+            const bool after = y >= top + L.rowH * 0.5f;
+            int pos;
+            if (ln.part == -2) pos = after ? ln.runStart + ln.runCount : ln.runStart;
+            else pos = ln.part + (after ? 1 : 0);
+            d.reorderFolder = src;
+            d.reorderPos = std::clamp(pos, 0, (int)g.playlists[src].items.size());
+            d.dropLine = line;
+            d.dropAfter = after;
+        } else {
+            d.dropFolder = ln.group;
+        }
+    } else if (g.active == 0) {
+        d.dropLibrary = true;
+    }
+}
+}  // namespace
+
 void MouseDown(const SDL_MouseButtonEvent& e) {
+    pressedFolder = 0;
     float x = e.x * Density(), y = e.y * Density();
     g_mouseX = x;
     g_mouseY = y;
     SetListAtmospherePointer(x, y, true);
     g.redraw = true;
+    bool onFolderItem = false;
+    if (!CanvasActive() && L.rows.In(x, y)) {
+        const int line = LineAt(y);
+        if (line >= 0 && g_lines[line].row == -2 && g_lines[line].part != -1) onFolderItem = true;
+    }
+    if (!onFolderItem) ClearFolderSelection();
     // A click takes the keys from the input method's composition: the compositor commits or
     // drops its preedit of its own, so what was shown here goes now.
     g_preedit.clear(), g_preeditCursor = g_preeditLen = 0;
@@ -325,6 +388,7 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
     }
     if (e.button == SDL_BUTTON_LEFT && LayoutBarMouseDown(x, y)) return;
     if (QuickBarMouseDown(x, y, e.button)) return;
+    if (SpotifyMode() && SpotifyMouseDown(x, y, e.button, e.clicks)) return;
     if (e.button == SDL_BUTTON_LEFT && L.sideSplit.w > 0 && L.sideSplit.In(x, y)) {
         g_drag = Drag::SideSplit;
         g_dragStart = x;
@@ -382,19 +446,128 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
     if (OnlineBrowseActive() && OnlineBrowseMouseDown(x, y, e.button, e.clicks)) return;
     if (ShelfActive() && ShelfMouseDown(x, y, e.button, e.clicks)) return;
     if (!InternetRadio().active && !OnlineBrowseActive() && !ShelfActive() && OnlineSearchMouseDown(x, y, e.button, e.clicks)) return;
+    int folderHit = FolderAt(x, y);
+    if (L.folderPane.In(x, y) || folderHit >= 0) {
+        const int line = (!CanvasActive() && L.rows.In(x, y)) ? LineAt(y) : -1;
+        const bool inlineFolder = !CanvasActive() && line >= 0 && line < (int)g_lines.size() && g_lines[line].row == -2;
+        if (inlineFolder && folderHit >= 0 && g_lines[line].part != -1) {
+            const Line ln = g_lines[line];
+            Playlist& pl = g.playlists[folderHit];
+            const int lo = ln.part == -2 ? ln.runStart : ln.part;
+            const int hi = ln.part == -2 ? ln.runStart + ln.runCount - 1 : ln.part;
+            if (lo < 0 || hi < lo || hi >= (int)pl.items.size()) return;
+            if (e.button == SDL_BUTTON_RIGHT) {
+                bool alreadySel = pl.identity == folderSelIdentity;
+                if (alreadySel)
+                    for (int k = lo; k <= hi; ++k)
+                        if (!folderSel.count(k)) { alreadySel = false; break; }
+                if (!alreadySel) {
+                    folderSelIdentity = pl.identity;
+                    folderSel.clear();
+                    folderAnchor = lo;
+                    for (int k = lo; k <= hi; ++k) folderSel.insert(k);
+                    g.redraw = true;
+                }
+                OpenFolderItemMenu(x, y, folderHit);
+                return;
+            }
+            if (e.button != SDL_BUTTON_LEFT) return;
+            const SDL_Keymod mod = SDL_GetModState();
+            const bool ctrl = (mod & SDL_KMOD_CTRL) != 0, shift = (mod & SDL_KMOD_SHIFT) != 0;
+            const bool alreadySel = pl.identity == folderSelIdentity && folderSel.count(lo) != 0;
+            if (pl.identity != folderSelIdentity) { folderSel.clear(); folderAnchor = -1; }
+            folderSelIdentity = pl.identity;
+            if (shift && folderAnchor >= 0) {
+                if (!ctrl) folderSel.clear();
+                const int a = std::min(folderAnchor, lo), b = std::max(folderAnchor, hi);
+                for (int k = a; k <= b; ++k) folderSel.insert(k);
+            } else if (ctrl) {
+                bool allIn = true;
+                for (int k = lo; k <= hi; ++k)
+                    if (!folderSel.count(k)) { allIn = false; break; }
+                for (int k = lo; k <= hi; ++k)
+                    if (allIn) folderSel.erase(k);
+                    else folderSel.insert(k);
+                folderAnchor = lo;
+            } else if (!alreadySel) {
+                folderSel.clear();
+                for (int k = lo; k <= hi; ++k) folderSel.insert(k);
+                folderAnchor = lo;
+            }
+            g.redraw = true;
+            if (e.clicks >= 2) {
+                CancelFolderItemDrag();
+                PlayTracks(pl.items, lo);
+                return;
+            }
+            CancelFolderItemDrag();
+            g_folderDrag = {};
+            g_folderDrag.pending = true;
+            g_folderDrag.identity = pl.identity;
+            g_folderDrag.pressIndex = lo;
+            g_folderDrag.x = x;
+            g_folderDrag.y = y;
+            g_folderDrag.wasSelected = alreadySel;
+            g_folderDrag.album = ln.part == -2;
+            g_folderDrag.simpleClick = !(ctrl || shift);
+            return;
+        }
+        const bool headerHit = inlineFolder || CanvasActive() || L.folderPane.In(x, y);
+        if (folderHit < 0) {
+            if (e.button == SDL_BUTTON_LEFT && y < L.folderPane.y + S(kFolderRowHeight))
+                RunAction(Item("New folder", kNewFolder));
+        } else if (headerHit && e.button == SDL_BUTTON_RIGHT) {
+            OpenFolderHeaderMenu(x, y, folderHit);
+        } else if (headerHit && e.button == SDL_BUTTON_LEFT) {
+            if (CanvasActive() ? x < L.folderPane.x + S(28) : x >= L.rows.x + S(24) && x < L.rows.x + S(52)) {
+                g.playlists[folderHit].CycleColor();
+                g.libraryDirty = g.redraw = true;
+            } else {
+                if (!g.playlists[folderHit].identity) g.playlists[folderHit].identity = g_nextPlaylistIdentity++;
+                pressedFolder = g.playlists[folderHit].identity;
+                SDL_CaptureMouse(true);
+            }
+        }
+        return;
+    }
     if (e.button == SDL_BUTTON_RIGHT) {
+        if (L.tabs.In(x, y)) {
+            for (size_t t = 0; t < L.tabRects.size() && t < L.tabSlots.size(); ++t) {
+                if (!L.tabRects[t].In(x, y)) continue;
+                SetActiveTab(L.tabSlots[t]);
+                std::vector<MenuItem> menu{Item("New playlist", kNewPl), Item("New folder", kNewFolder)};
+                if (Active().Folder()) {
+                    auto create = Submenu("New", std::move(menu));
+                    menu = {std::move(create), Item("Favorites", kMix)};
+                    if (Active().FolderShortcut()) menu.push_back(Item("Open as Tab", kPinFolder));
+                    else menu.push_back(Item("Close tab", kClosePl));
+                    menu.push_back(Item("Change folder color", kFolderColor));
+                    menu.push_back(Item("Rename", kRenamePl));
+                    menu.push_back(Submenu("Move tab", {
+                        Item("Move left", kMovePlLeft, {}, false, g.active > 1),
+                        Item("Move right", kMovePlRight, {}, false, g.active > 0 && g.active + 1 < (int)g.playlists.size())}));
+                    menu.push_back(Item("Delete folder", kDeleteFolder));
+                } else menu.push_back(Item("Favorites", kMix));
+                OpenPopup(x, y, std::move(menu));
+                return;
+            }
+        }
         if ((InternetRadio().active || OnlineBrowseActive() || ShelfActive()) && L.list.In(x, y)) return;
         if (L.buttons[kBtnResume].In(x, y) && g.settings.resumeOn) { OpenComebacks(false); return; }  // the remembered songs
         if (L.cover.w > 0 && L.cover.In(x, y) && g_coverFor != kNone && g_lib.Contains(g_coverFor)) {
             OpenCoverMenu(x, y, g_coverFor);
             return;
         }
-        if (L.player.In(x, y) && !L.seek.In(x, y)) { OpenLayout(); return; }
+        if (L.player.In(x, y) && !L.seek.In(x, y)) {
+            g_barOpen = -1;
+            OpenPopup(x, y, FullBarMenu(ui::kLayoutMenu, true));
+            return;
+        }
         if (L.seek.In(x, y) && g.playing != kNone) { OpenSectionMenu(x, y); return; }
         if (L.browser.In(x, y)) { BrowserMouseDown(L.browser, x, y, e.button, e.clicks, SDL_GetModState()); return; }
         if (CanvasActive() && L.list.In(x, y)) { CanvasMouseDown(L.list, x, y, e.button, e.clicks, SDL_GetModState()); return; }
         int line = L.rows.In(x, y) ? LineAt(y) : -1;
-        if (line >= 0 && g_lines[line].row < 0 && g.settings.theme != ThemeMode::Foobar) {
+        if (line >= 0 && g_lines[line].row == -1 && g.settings.theme != ThemeMode::Foobar) {
             int group = g_lines[line].group;
             float top = L.rows.y + (line - g_lines[line].part) * L.rowH - g.scroll;
             if (GroupCoverRect(top).In(x, y) && group >= 0 && group < (int)g_groups.size() &&
@@ -503,6 +676,7 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
         BrowserMouseDown(L.browser, x, y, e.button, e.clicks, SDL_GetModState());
     } else if (CanvasActive() && L.list.In(x, y)) {
         CanvasMouseDown(L.list, x, y, e.button, e.clicks, SDL_GetModState());
+        if (L.folderPane.w && e.button == SDL_BUTTON_LEFT && e.clicks == 1) PrepareTrackDrag(x, y, -1, false);
     } else if (L.scrollbar.w > 0 && L.scrollbar.In(x, y)) {
         g_drag = Drag::Scroll;
         g_dragStart = y;
@@ -524,10 +698,13 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
             if (L.tabRects[t].In(x, y)) {
                 const int i = L.tabSlots[t];
                 Rect close{L.tabRects[t].R() - S(22), L.tabRects[t].y + S(3), S(19), L.tabRects[t].h - S(6)};
-                if (IsAutoTab((int)t) && i == g.active && !InternetRadio().active) OpenAutoTabMenu((int)t);
-                else if (close.In(x, y) && !IsAutoTab((int)t) &&
+                if (g.playlists[i].Folder() && x < L.tabRects[t].x + S(23)) {
+                    g.playlists[i].CycleColor();
+                    g.libraryDirty = g.redraw = true;
+                } else if (IsAutoTab((int)t) && i == g.active && !InternetRadio().active) OpenAutoTabMenu((int)t);
+                else if (close.In(x, y) && !IsAutoTab((int)t) && !g.playlists[i].FolderShortcut() &&
                          (g.playlists[i].kind == PlaylistKind::Static || g.playlists[i].kind == PlaylistKind::Auto))
-                    ClosePlaylist(i);
+                    ClosePlaylist(i, true);
                 else SetActiveTab(i);
                 break;
             }
@@ -538,7 +715,7 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
             SelectOnly(-1);
             return;
         }
-        if (g_lines[line].row < 0) {
+        if (g_lines[line].row == -1) {
             int group = g_lines[line].group;
             float top = L.rows.y + (line - g_lines[line].part) * L.rowH - g.scroll;
             if (g.settings.theme != ThemeMode::Foobar && GroupToggleRect(top).In(x, y)) {
@@ -615,6 +792,27 @@ void MouseMove(const SDL_MouseMotionEvent& e) {
     g_mouseY = y;
     SetListAtmospherePointer(x, y, true);
     g.redraw = true;
+    if (g_folderDrag.pending || g_folderDrag.dragging) {
+        if (g_folderDrag.pending && (e.state & SDL_BUTTON_LMASK) &&
+            (std::fabs(x - g_folderDrag.x) >= S(4) || std::fabs(y - g_folderDrag.y) >= S(4))) {
+            const int src = FolderIndexByIdentity(g_folderDrag.identity);
+            if (src >= 0) {
+                auto indices = SortedFolderSelection(src);
+                if (indices.empty() && g_folderDrag.pressIndex >= 0) indices = {g_folderDrag.pressIndex};
+                if (!indices.empty()) {
+                    g_folderDrag.indices = std::move(indices);
+                    g_folderDrag.dragging = true;
+                    SDL_CaptureMouse(true);
+                }
+            }
+            if (!g_folderDrag.dragging) CancelFolderItemDrag();
+        }
+        if (g_folderDrag.dragging) {
+            UpdateFolderItemDrag(x, y);
+            return;
+        }
+        if (g_folderDrag.pending) return;
+    }
     if (g_trackDrag.pending && (e.state & SDL_BUTTON_LMASK) &&
         (std::fabs(x - g_trackDrag.x) >= S(4) || std::fabs(y - g_trackDrag.y) >= S(4))) {
         g_trackDrag.pending = false;
@@ -625,7 +823,7 @@ void MouseMove(const SDL_MouseMotionEvent& e) {
     }
     if (g_drag == Drag::Tracks) {
         // Over the queue editor the tracks would be queued; a list that can't be reordered only queues.
-        g_trackDrag.target = QueueDropSlot(x, y) < 0 && Active().Editable() ? TrackDropTarget(y) : -1;
+        g_trackDrag.target = QueueDropSlot(x, y) < 0 && !L.folderPane.In(x, y) && Active().Editable() ? TrackDropTarget(y) : -1;
         return;
     }
     if (QueueMouseMove(x, y)) return;
@@ -711,6 +909,65 @@ void MouseMove(const SDL_MouseMotionEvent& e) {
 }
 
 void MouseUp(const SDL_MouseButtonEvent& e) {
+    if (e.button == SDL_BUTTON_LEFT && (g_folderDrag.pending || g_folderDrag.dragging)) {
+        const FolderDragState d = g_folderDrag;
+        const bool wasDragging = d.dragging;
+        g_folderDrag = {};
+        if (wasDragging) SDL_CaptureMouse(false);
+        if (!wasDragging) {
+            if (!d.album && d.simpleClick && d.wasSelected && folderSel.size() > 1) {
+                const int fi = FolderIndexByIdentity(d.identity);
+                if (fi >= 0 && d.pressIndex >= 0 && d.pressIndex < (int)g.playlists[fi].items.size()) {
+                    folderSelIdentity = d.identity;
+                    folderSel = {d.pressIndex};
+                    folderAnchor = d.pressIndex;
+                    g.redraw = true;
+                }
+            }
+            return;
+        }
+        const int src = FolderIndexByIdentity(d.identity);
+        if (src >= 0) {
+            std::vector<int> indices = folderSelIdentity == d.identity ? SortedFolderSelection(src) : d.indices;
+            if (indices.empty()) indices = d.indices;
+            if (!indices.empty()) {
+                if (d.reorderFolder == src && d.reorderPos >= 0) {
+                    MoveFolderBlock(src, indices, d.reorderPos);
+                } else if (d.dropFolder >= 0 && d.dropFolder != src) {
+                    MoveFolderItemsToFolder(src, indices, d.dropFolder);
+                } else if (d.dropLibrary) {
+                    RemoveFolderItems(src, indices);
+                    RefreshNext();
+                    ShowMessage(L"Moved back to Library.");
+                }
+            }
+        }
+        g.redraw = true;
+        return;
+    }
+    if (e.button == SDL_BUTTON_LEFT && pressedFolder) {
+        const auto identity = pressedFolder;
+        pressedFolder = 0;
+        SDL_CaptureMouse(false);
+        int target = FolderAt(e.x * Density(), e.y * Density());
+        if (target < 0) return;
+        for (int i = 0; i < (int)g.playlists.size(); ++i) {
+            if (g.playlists[i].identity != identity) continue;
+            if (i == target && !CanvasActive()) {
+                L.expandedFolder = L.expandedFolder == identity ? 0 : identity;
+                BuildLines();
+                ClampScroll();
+                g.redraw = true;
+            } else if (i == target) SetActiveTab(i);
+            else if (MovePlaylist(g.playlists, i, target)) {
+                g.active = RemapPlaylistIndex(g.active, i, target);
+                BuildLines();
+                g.libraryDirty = g.redraw = true;
+            }
+            break;
+        }
+        return;
+    }
     if (PanelOpen()) {
         PanelMouseUp();
         return;
@@ -718,11 +975,12 @@ void MouseUp(const SDL_MouseButtonEvent& e) {
     if (PresentationMouseUp(e.x * Density(), e.y * Density())) return;
     if (e.button == SDL_BUTTON_LEFT && QueueMouseUp()) return;
     if (e.button == SDL_BUTTON_LEFT && g_drag == Drag::Tracks) {
-        if (int slot = QueueDropSlot(e.x * Density(), e.y * Density()); slot >= 0) {
-            std::vector<TrackId> ids;
-            for (size_t source : g_trackDrag.sources)
-                if (source < Active().items.size()) ids.push_back(Active().items[source]);
-            InsertIntoQueue(ids, slot);
+        float x = e.x * Density(), y = e.y * Density();
+        if (FolderAt(x, y) >= 0 || L.folderPane.In(x, y)) {
+            int i = FolderAt(x, y);
+            if (i >= 0 && i != g.active) AddToPlaylist(i, g_trackDrag.ids);
+        } else if (int slot = QueueDropSlot(x, y); slot >= 0) {
+            InsertIntoQueue(g_trackDrag.ids, slot);
         } else {
             g_trackDrag.target = TrackDropTarget(e.y * Density());
             MoveDraggedTracks();
@@ -773,6 +1031,13 @@ void Wheel(const SDL_MouseWheelEvent& e) {
     }
     if (g_web.open) { g_web.scroll = std::max(0, g_web.scroll - (int)e.y); g.redraw = true; return; }
     float x = e.mouse_x * Density(), y = e.mouse_y * Density();
+    if (L.folderPane.In(x, y)) {
+        const int page = std::max(1, (int)(L.folderPane.h / S(kFolderRowHeight)));
+        L.folderScroll = std::clamp(L.folderScroll + (e.y > 0 ? -3 : 3), 0,
+                                    std::max(0, (int)L.folderRows.size() - page));
+        g.redraw = true;
+        return;
+    }
     if (QueueWheel(x, y, e.y)) return;
     if (Rect{L.speaker.x, L.volume.y, L.volume.R() - L.speaker.x, L.volume.h}.In(x, y)) {
         if (g.settings.softwareVolume) SetVolume(g.settings.volume + e.y * 0.05f);
@@ -780,6 +1045,7 @@ void Wheel(const SDL_MouseWheelEvent& e) {
         return;
     }
     if (!g_popups.empty() || g_folders.open) return;
+    if (SpotifyMode() && SpotifyWheel(x, y, e.y)) return;
     if (AlternateWheel(x, y, e.y)) return;
     if (InternetRadio().active && L.radioGrid.In(x, y)) {
         InternetRadio().scroll = std::clamp(InternetRadio().scroll - e.y * S(82), 0.0f, RadioMaxScroll());
@@ -925,6 +1191,10 @@ void Key(const SDL_KeyboardEvent& e) {
         g_trackDrag = {};
         return;
     }
+    if (e.key == SDLK_ESCAPE && (g_folderDrag.pending || g_folderDrag.dragging)) {
+        CancelFolderItemDrag();
+        return;
+    }
     if (g_renameIndex >= 0) {
         if (e.key == SDLK_RETURN || e.key == SDLK_KP_ENTER) EndRename(true);
         else if (e.key == SDLK_ESCAPE) EndRename(false);
@@ -983,6 +1253,7 @@ void Key(const SDL_KeyboardEvent& e) {
         return;
     }
     if (UserKeyDown(e)) return;  // your own keys (keys.cpp) come before cordinal's
+    if (SpotifyMode() && SpotifyKey(e)) return;
     if ((mod & SDL_KMOD_CTRL) && (e.key == SDLK_MINUS || e.key == SDLK_EQUALS)) {
         int next = (int)g.settings.size + (e.key == SDLK_EQUALS ? 1 : -1);
         if (next < 0) ToggleMini(); else SetViewSize((ViewSize)std::clamp(next, 0, 3));
@@ -1049,11 +1320,11 @@ void Key(const SDL_KeyboardEvent& e) {
             case SDLK_W:
                 if (InternetRadio().active) CloseRadio();
                 else if (OnlineBrowseActive()) CloseOnlineBrowse();
-                else ClosePlaylist(g.active);
+                else ClosePlaylist(g.active, true);
                 return;
             case SDLK_D:
                 if (shift) DuplicatePlaylist();
-                else ToggleFavorites(SelectedTracks());
+                else RunAction(Item("Favorite", kFavorite));
                 return;
             case SDLK_T: if (shift) { ReopenPlaylist(); return; } break;
             case SDLK_PAGEUP: if (shift) { ReorderPlaylist(-1); return; } break;
@@ -1219,6 +1490,16 @@ void Key(const SDL_KeyboardEvent& e) {
     if (ShelfActive() && ShelfKey(e)) return;
     if (BrowserKey(e)) return;
     if (OnlineSearchKey(e)) return;
+    if (FolderSelectionActive() && !CanvasActive()) {
+        if (e.key == SDLK_ESCAPE) {
+            ClearFolderSelection();
+            return;
+        }
+        if (e.key == SDLK_DELETE) {
+            RemoveSelectedFolderItems();
+            return;
+        }
+    }
     if (CanvasActive() && CanvasKey(e)) return;
     int page =std::max(1, (int)(L.rows.h / L.rowH) - 1);
     switch (e.key) {
@@ -1237,7 +1518,10 @@ void Key(const SDL_KeyboardEvent& e) {
         case SDLK_HOME: MoveFocus(0, shift); break;
         case SDLK_END: MoveFocus((int)g.rows.size() - 1, shift); break;
         case SDLK_A:
-            if (ctrl) std::fill(g.selected.begin(), g.selected.end(), 1);
+            if (ctrl) {
+                if (FolderSelectionActive()) RunAction(Item("Select all", kSelectAll));
+                else std::fill(g.selected.begin(), g.selected.end(), 1);
+            }
             break;
         case SDLK_Q:
             if (!ctrl) {
@@ -1246,7 +1530,8 @@ void Key(const SDL_KeyboardEvent& e) {
             }
             break;
         case SDLK_DELETE:
-            if (Active().kind == PlaylistKind::Library || Active().kind == PlaylistKind::Inbox) ExcludeFromLibrary(SelectedTracks());
+            if (FolderSelectionActive()) RemoveSelectedFolderItems();
+            else if (Active().kind == PlaylistKind::Library || Active().kind == PlaylistKind::Inbox) ExcludeFromLibrary(SelectedTracks());
             else RemoveFromPlaylist(false);
             break;
         case SDLK_RIGHT:

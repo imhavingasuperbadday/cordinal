@@ -75,10 +75,6 @@ void AuditCoverArt(const Library& lib, const CoverReencoder& reencode, std::vect
                    const std::atomic<bool>* cancel = nullptr,
                    const std::function<void(size_t done, size_t total)>& progress = {});
 
-// Runs all four lints in sequence.
-std::vector<LintFinding> LintLibrary(const Library& lib, const CoverReencoder& reencode = {},
-                                     const std::atomic<bool>* cancel = nullptr);
-
 // Merges all checked, fixable findings into one TagEdit per TrackId for SubmitTagWrites.
 std::vector<std::pair<TrackId, TagEdit>> CollectCheckedEdits(const std::vector<LintFinding>& findings);
 

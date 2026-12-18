@@ -30,8 +30,21 @@ public:
     // A run whose terminating zero is already buffered is counted at once.
     unsigned Ones(unsigned limit) {
         if (available_<=limit) Refill();
-        unsigned run=(unsigned)std::countr_one(buffer_);
-        if (run<available_ && run<limit) { buffer_>>=run+1;available_-=run+1;return run; }
+        const uint64_t zeros=~buffer_;
+        unsigned run=64;
+        if (zeros) {
+#ifdef _MSC_VER
+            unsigned long index; _BitScanForward64(&index, zeros); run=(unsigned)index;
+#else
+            run=(unsigned)__builtin_ctzll(zeros);
+#endif
+        }
+        if (run<available_ && run<limit) {
+            const unsigned take=run+1;
+            buffer_=take>=64?0:buffer_>>take;
+            available_-=take;
+            return run;
+        }
         unsigned n=0;
         while (n<limit && Get(1)) ++n;
         if (n==limit) good_=false;

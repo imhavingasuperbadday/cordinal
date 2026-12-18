@@ -130,12 +130,12 @@ void RemapOccurrences(int playlist, const std::vector<uint32_t>& mapping) {
     g.shuffleStarted = false;
 }
 
-// A weighted draw from `items` for Keep playing like this and its taste picks: the weights follow
+// A weighted draw from `items` for Autoplay and its taste picks: the weights follow
 // `from`, which can't be drawn itself, and failed tracks are out. With `skipQueued` the queue and the
 // playing track are out too. -1 when nothing can be drawn.
 int DrawLikeThis(const std::vector<TrackId>& items, TrackId from, bool skipQueued) {
     int n = (int)items.size();
-    auto weights = OrderWeights(g_lib, items, from, UnixNow(), g.taste);
+    auto weights = OrderWeights(g_lib, items, from, UnixNow(), true);
     size_t recent = std::min<size_t>(5, g.history.size());
     double total = 0;
     for (int i = 0; i < n; ++i) {
@@ -446,12 +446,12 @@ void QueueChanged() {
 // Choose by taste fills the queue only where it does the choosing: track shuffle and Keep playing
 // like this. Album shuffle keeps albums in order, Repeat track repeats and a station plays itself.
 bool TastePicking() {
-    return g.taste && (g.radio || g.shuffle == kShuffleTracks) && g.repeat != Repeat::One && !RadioPlaying();
+    return (g.radio || (g.taste && g.shuffle == kShuffleTracks)) && g.repeat != Repeat::One && !RadioPlaying();
 }
 
 // Keeps kTastePicks picks after what you queued, drawn the way the playing playlist would have gone
 // on anyway: the shuffle pass's next positions (taken out of the pass, so they don't come up twice)
-// or Keep playing like this, each pick following the one before it. Shown in the queue, they can
+// or Autoplay, each pick following the one before it. Shown in the queue, they can
 // be reordered, removed or kept like anything else there. Picks from another playlist or order,
 // or when taste no longer chooses, are dropped. `token` is the track the picks follow (0: the one
 // decoding, else the one playing).
@@ -1089,7 +1089,7 @@ void UpdateNowPlaying() {
     LyricsTrackChanged();
     MiniPlayerTick();
     PanelsTick();
-    if (g.hwnd && !IsRectEmpty(&g.playerRect)) InvalidateRect(g.hwnd, &g.playerRect, FALSE);
+    InvalidateColumnBody();
 }
 
 void UpdateStatus() {
@@ -1941,7 +1941,7 @@ void FeelPreferenceChanged() {
     ListAtmosphereChanged();
     if (g.seek) InvalidateRect(g.seek, nullptr, FALSE);
     if (g.hwnd && !IsRectEmpty(&g.playerRect))
-        RedrawWindow(g.hwnd, &g.playerRect, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        RedrawWindow(g.hwnd, &g.playerRect, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 void RefreshPlayerTint() {
@@ -1970,7 +1970,7 @@ void RefreshPlayerTint() {
     g.playerSurface = surface;
     g.playerBrush = CreateSolidBrush(Ref(surface));
     if (g.hwnd && !IsRectEmpty(&g.playerRect))
-        RedrawWindow(g.hwnd, &g.playerRect, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        RedrawWindow(g.hwnd, &g.playerRect, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 // The now playing cover, filling its square; without art, the album's own tile (the title's for a
@@ -2268,6 +2268,7 @@ void OnEngineEvent(EngineEvent e, unsigned long long token) {
             g.playingPl = it->second.pl;
             EnsureTastePicks(token);  // a track from another playlist brings picks from there
             DiscoverTrackStarted();   // a preview says how to keep it; a local song may start a look
+            SpotifyTrackStarted();    // advances background next-track pre-resolve for streaming contexts
             if (token == g.resumeToken) g.engine.Seek(g.resumePos);
             g.resumeToken = 0;
             g.resumeTrack = kNone;

@@ -131,21 +131,6 @@ std::string PeakText(uint16_t peak) {
 }
 }  // namespace
 
-double EqPeakDb(const EqSettings& settings, unsigned rate) {
-    // Response analysis must not run in the audio callback or once per library track.
-    static EqSettings cached;
-    static unsigned cachedRate = 0;
-    static double peak = 0;
-    if (rate != cachedRate || !(settings == cached)) {
-        cachedRate = rate;
-        cached = settings;
-        Equalizer eq;
-        eq.Configure(settings, rate);
-        peak = eq.PeakGainDb();
-    }
-    return peak;
-}
-
 float Gain(const Track& t, const ReplayGainOptions& o, double eqPeakDb) {
     if (!o.on) return 1.0f;
     const bool trackFirst = o.mode == ReplayGainMode::Track ||

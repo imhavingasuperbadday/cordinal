@@ -53,7 +53,7 @@ $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 if (!$NoBuild) {
     if ($Fast) { & (Join-Path $PSScriptRoot 'build.ps1') -Fast -TestOnly -Lite:$Lite }
-    else { & (Join-Path $PSScriptRoot 'build.ps1') -Unpacked -Lite:$Lite }
+    else { & (Join-Path $PSScriptRoot 'build.ps1') -Unpacked -TestOnly:$Headless -Lite:$Lite }
 }
 $exe = if ($Lite) {
     if ($Fast) {
@@ -165,11 +165,14 @@ if ($needsFixtures) {
     # Explicit fixture folders are read as supplied. Missing files are reported per selected suite.
 }
 
+$discardPassedScratch = !$Log -and !$env:CORDINAL_KEEP_TEST_FILES
 if (!$Log) { $Log = 'build\test-results\' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + "-$PID\selftest.log" }
 if (![IO.Path]::IsPathRooted($Log)) { $Log = Join-Path $root $Log }
 if (![IO.Path]::IsPathRooted($Fixtures)) { $Fixtures = Join-Path $root $Fixtures }
 $Log = [IO.Path]::GetFullPath($Log)
 $Fixtures = [IO.Path]::GetFullPath($Fixtures)
+$resultDir = Split-Path -Parent $Log
+$rotateResults = $discardPassedScratch -and !(Test-Path -LiteralPath $resultDir)
 
 # Avoid cmd expansion of %, &, parentheses and quoted path names. Works with PowerShell 5,
 # which has no ProcessStartInfo.ArgumentList property.
@@ -215,8 +218,11 @@ for ($iteration = 1; $iteration -le $Repeat -and !$stop; ++$iteration) {
         $start.StandardErrorEncoding = [Text.Encoding]::UTF8
         $process = New-Object Diagnostics.Process
         $process.StartInfo = $start
+        $scratch = $shard.Log + '.files'
+        $discardScratch = $discardPassedScratch -and !(Test-Path -LiteralPath $scratch)
         Write-Host "==> Self-test $iteration/$Repeat seed=$Seed timeout=${TimeoutSeconds}s -> $(Show-Path $shard.Log)"
         $run = [pscustomobject]@{ Log = $shard.Log; Process = $process; Timer = [Diagnostics.Stopwatch]::StartNew()
+                                  Scratch = $scratch; DiscardScratch = $discardScratch
                                   StartedAt = [DateTime]::UtcNow; Pid = 0; Stdout = $null; Stderr = $null; Failed = $null }
         try {
             if (!$process.Start()) { throw 'Could not start cordinal-test.exe.' }
@@ -279,6 +285,11 @@ for ($iteration = 1; $iteration -le $Repeat -and !$stop; ++$iteration) {
                 Write-Host "Reproduce: test.bat -NoBuild$mode -Suite $($failure.id) -Seed $Seed -Fixtures `"$Fixtures`""
             }
         }
+        if ($code -eq 0 -and !$problem -and $run.DiscardScratch -and [IO.Directory]::Exists($run.Scratch)) {
+            # Directory.Delete unlinks junctions without descending into their targets.
+            try { [IO.Directory]::Delete($run.Scratch, $true) }
+            catch { Write-Warning "Could not clear scratch at $(Show-Path $run.Scratch): $($_.Exception.Message)" }
+        }
         Write-Host ("Self-test exited {0} in {1:N1}s. Reports: {2}.json and .xml" -f $code, $elapsed, (Show-Path $runLog))
         if ($code -lt 0 -or $code -gt 65535) { $code = 3; $problem = 'Invalid exit code.' }
         # The other processes of this run still finish and report before the invocation ends.
@@ -286,6 +297,10 @@ for ($iteration = 1; $iteration -le $Repeat -and !$stop; ++$iteration) {
         if (!$problem) { $totalFailures += $code }
     }
     if ($totalFailures -ne 0 -and $FailFast) { break }
+}
+if ($rotateResults) {
+    . (Join-Path $PSScriptRoot 'test-results.ps1')
+    Complete-CordinalTestRun $resultDir
 }
 if ($stop) { exit $stop }
 exit $totalFailures

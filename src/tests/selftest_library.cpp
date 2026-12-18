@@ -247,6 +247,12 @@ void TestSearch() {
             }
         }
         cases.Add(autoOut == std::vector<TrackId>{bjork}, L"SearchToAutoPlaylist matches bjork");
+        AutoPlaylist strictLength;
+        const bool strictParsed = SearchToAutoPlaylist(L"length:>5:00", strictLength) &&
+                                  strictLength.root.rules.size() == 1 && strictLength.root.rules[0].value == "301";
+        const bool strictParsedShort = SearchToAutoPlaylist(L"length:<5m", strictLength) &&
+                                       strictLength.root.rules.size() == 1 && strictLength.root.rules[0].value == "299";
+        cases.Add(strictParsed && strictParsedShort, L"strict length filters leave a one-second margin at the boundary");
 #endif
         Check(cases.Passed(), L"SEARCH diacritics, inline filters, lyrics, autocomplete and auto-playlist%ls",
               cases.failed.c_str());
@@ -472,7 +478,7 @@ void TestLibraryDb(const std::wstring& scratch) {
     t.rgTrackGain = -650;
     t.fileTime = 133000000000000000ull;
     std::vector<Playlist> pls{{L"Library", {}, PlaylistKind::Library},
-                              {L"Mix", {b, a, b}, PlaylistKind::Static},
+                              {L"Mix", {b, a, b}, PlaylistKind::Static, "folder:3+"},
                               {L"Fresh", {a}, PlaylistKind::Auto, "rules"}};
     Playlist manualAuto{L"Arranged auto", {b, a}, PlaylistKind::Auto, "rules"};
     Playlist manualInbox{L"Inbox", {a, b}, PlaylistKind::Inbox};
@@ -494,6 +500,7 @@ void TestLibraryDb(const std::wstring& scratch) {
                   r.skipCount == 2 && r.rating == 90 && r.lastPlayed == 1700000000 && r.rgTrackGain == -650 &&
                   r.fileTime == 133000000000000000ull;
     bool lists = back.size() == 5 && back[0].kind == PlaylistKind::Library && back[1].name == L"Mix" &&
+                 back[1].Folder() && back[1].rules == "folder:3+" &&
                  back[1].items == std::vector<TrackId>{b2, a2, b2} && back[2].kind == PlaylistKind::Auto &&
                  back[2].rules == "rules" && back[2].items.empty();
     Check(saved && loaded && fields && lists, L"LIBRARY DB round trip saved=%d loaded=%d fields=%d playlists=%d", saved,
@@ -951,7 +958,7 @@ void TestTasteImpl(const std::wstring& scratch) {
           L"the artist finished more often wins over the one with more songs (%.3f vs %.3f)",
           owned.size() == 2 ? owned[1] : 0, owned.size() == 2 ? owned[0] : 0);
 
-    batch.Next(L"Keep playing like this follows a song you actually played next");
+    batch.Next(L"Autoplay follows a song you actually played next");
     ResetPlayState();
     TrackId from = AddTestTrack("From", "Ada", "", 1, 1, 200, true);
     TrackId followed = AddTestTrack("Followed", "Bea", "", 1, 1, 200, true);
@@ -1101,7 +1108,7 @@ void TestTasteImpl(const std::wstring& scratch) {
           L"the same skip and finish weigh for the ambient song and against the rock one (%.3f vs %.3f)",
           kinds.size() == 2 ? kinds[0] : 0, kinds.size() == 2 ? kinds[1] : 0);
 
-    batch.Next(L"a shuffle by taste keeps a plain slice of the draw; Keep playing like this does not");
+    batch.Next(L"a shuffle by taste keeps a plain slice of the draw; Autoplay does not");
     ResetPlayState();
     TrackId favorite = AddTestTrack("Favorite", "Fran", "", 1, 1, 200, true);
     TrackId passedOver = AddTestTrack("Passed over", "Pat", "", 1, 1, 200, true);
@@ -1119,7 +1126,7 @@ void TestTasteImpl(const std::wstring& scratch) {
           L"the passed-over song keeps a plain share of the draw (%.3f, from %.3f)", mixedShare, pureShare);
     Check(OrderWeights(g_lib, {favorite, passedOver}, spacer, sliceDay, true) ==
               score({favorite, passedOver}, spacer, sliceDay),
-          L"Keep playing like this keeps its own weights");
+          L"Autoplay keeps its own weights");
 
     batch.Next(L"the songs just played make another by that artist less likely");
     ResetPlayState();
@@ -1271,6 +1278,16 @@ void TestListeningModel() {
 void TestTaste(const std::wstring& scratch) { TestTasteImpl(scratch); }
 
 void TestPlayLog(const std::wstring& scratch) {
+    ResetPlayState();
+    {
+        auto seed = AddTestTrack("Seed", "", "", 1, 1, 180, true);
+        auto song = AddTestTrack("Song", "", "", 1, 1, 180, true);
+        auto set = AddTestTrack("Set", "", "", 1, 1, 3600, true);
+        auto shortRun = OrderWeights(g_lib, {song, set}, seed, UnixNow(), true);
+        g_lib[seed].durationMs = 3600000;
+        auto longRun = OrderWeights(g_lib, {song, set}, seed, UnixNow(), true);
+        Check(shortRun[0] > shortRun[1] && longRun[0] < longRun[1], L"automatic picks follow short and long seeds");
+    }
     testlog::Batch batch;
     ResetPlayState();
     TrackId a = AddTestTrack("One", "Ann", "Alpha", 1, 1, 200, true);
@@ -1572,6 +1589,16 @@ void TestPoints() {
 }
 // Auto-playlist rules over a small synthetic library.
 void TestAutoPlaylists() {
+    {
+        std::vector<Playlist> lists{{L"Library", {}, PlaylistKind::Library}, {L"Other", {}},
+                                    {L"Road", {1, 2}, PlaylistKind::Static, "folder:4-"}};
+        lists[2].CycleColor();
+        Check(lists[2].rules == "folder:0-" && TabSlots(lists, true, -1) == std::vector<int>{0, 1} &&
+              FolderRows(lists) == std::vector<int>{2}, L"unpinned folders appear only beside the list");
+        lists[2].rules[8] = '+';
+        Check(MovePlaylist(lists, 2, 1) && lists[1].items == std::vector<TrackId>{1, 2} &&
+              TabSlots(lists, true, -1).size() == 3 && FolderRows(lists) == std::vector<int>{1}, L"pinned folders move with their contents");
+    }
     testlog::Batch batch;
     {
         // The tab strip's slots (TabSlots, both platforms): auto-playlists share the first one's tab,

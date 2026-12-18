@@ -15,7 +15,6 @@ class VorbisEncoder {
 public:
     static constexpr unsigned kSampleRate = 48000;
     static constexpr unsigned kChannels = 2;
-    static constexpr unsigned kShortBlock = 256;
     static constexpr unsigned kLongBlock = 2048;
     static constexpr unsigned kHopSamples = kLongBlock / 2;  // 1024 samples per packet
 
@@ -26,7 +25,6 @@ public:
 
     // bitrateKbps: target nominal bitrate in kbit/s (64..320).
     bool Open(unsigned bitrateKbps);
-    bool Ready() const { return ready_; }
 
     // Builds the three Vorbis I header packets: identification (type 1), comment (type 3),
     // and setup (type 5, containing codebooks, Floor 1, Residue 2, Mapping 0, Mode 0).

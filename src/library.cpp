@@ -502,6 +502,26 @@ TrackId Library::ImportTrack(const Library& source, TrackId id) {
     return dest;
 }
 
+void Library::CopyExtrasFrom(const Library& source) {
+    if (this == &source) return;
+    const size_t count = std::min(Count(), source.Count());
+    for (TrackId id = 0; id < (TrackId)count; ++id) {
+        if (source.Favorite(id)) SetFavorite(id, true);
+        if (const WorkInfo* w = source.Work(id))
+            SetWork(id, {Intern(source.View(w->work)), Intern(source.View(w->movement)), w->movementNo, w->movementTotal});
+        if (size_t n = source.CreditsCount(id)) {
+            const CreditHandle* cs = source.CreditsBegin(id);
+            std::vector<TagCredit> credits;
+            credits.reserve(n);
+            for (size_t i = 0; i < n; ++i)
+                credits.push_back({std::string(source.View(cs[i].role)), std::string(source.View(cs[i].name))});
+            SetCredits(id, credits);
+        }
+        if (StringPool::Handle h = source.Lyrics(id)) SetLyrics(id, source.View(h));
+        if (TrackId next = source.FollowUp(id); next != UINT32_MAX && next < count) SetFollowUp(id, next);
+    }
+}
+
 bool Library::Rename(TrackId id, const std::wstring& path) {
     std::wstring full = NormalizeMediaPath(path);
     if (!Contains(id) || full.empty() || FileNameOf(full).empty()) return false;

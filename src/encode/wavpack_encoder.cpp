@@ -1,10 +1,10 @@
 // cordinal WavPack 4/5 lossless PCM encoder.
 #include "wavpack_encoder.h"
 #include "bitwriter.h"
+#include "../audio_bits.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstring>
 #include <vector>
 
@@ -19,13 +19,14 @@ constexpr uint32_t kFlagFinal = 4096u;
 constexpr unsigned kRates[15] = {6000, 8000, 9600, 11025, 12000, 16000, 22050, 24000,
                                  32000, 44100, 48000, 64000, 88200, 96000, 192000};
 
-inline int32_t Product(int weight, int32_t value) {
+__forceinline int32_t Product(int weight, int32_t value) {
     return (int32_t)((int64_t(weight) * value + 512) >> 10);
 }
 
-inline void Adapt(int& weight, int32_t source, int32_t residual, unsigned step, bool clip) {
+__forceinline void Adapt(int& weight, int32_t source, int32_t residual, unsigned step, bool clip) {
     const int direction = ((source ^ residual) >> 31) | 1;
-    weight += (source && residual) ? direction * (int)step : 0;
+    const int mask = -int(source != 0 && residual != 0);
+    weight += (direction * (int)step) & mask;
     if (clip) weight = std::clamp(weight, -1024, 1024);
 }
 
@@ -55,34 +56,63 @@ void AppendSubBlock(std::string& out, uint8_t id, std::string_view data, bool pa
 // Forward decorrelation pass (exact inverse of WavPackDecoder's Predict / Decorrelate).
 void ForwardPass(int32_t* v, size_t frames, unsigned channels, int term, unsigned step) {
     if (term > 0 && term <= 8) {
-        int weight[2]{};
-        int32_t ring[2][8]{};
         const size_t t = (size_t)term;
-        for (size_t i = 0; i < frames; ++i) {
-            const size_t slot = i % t;
-            for (unsigned c = 0; c < channels; ++c) {
-                const int32_t orig = v[i * channels + c];
-                const int32_t source = ring[c][slot];
-                const int32_t residual = (int32_t)((uint32_t)orig - (uint32_t)Product(weight[c], source));
-                v[i * channels + c] = residual;
-                Adapt(weight[c], source, residual, step, false);
-                ring[c][slot] = orig;
+        size_t slot = 0;
+        if (channels == 2) {
+            int w0 = 0, w1 = 0;
+            int32_t r0[8]{}, r1[8]{};
+            for (size_t i = 0; i < frames; ++i) {
+                const int32_t o0 = v[i * 2], o1 = v[i * 2 + 1];
+                const int32_t s0 = r0[slot], s1 = r1[slot];
+                const int32_t res0 = (int32_t)((uint32_t)o0 - (uint32_t)Product(w0, s0));
+                const int32_t res1 = (int32_t)((uint32_t)o1 - (uint32_t)Product(w1, s1));
+                v[i * 2] = res0;
+                v[i * 2 + 1] = res1;
+                Adapt(w0, s0, res0, step, false);
+                Adapt(w1, s1, res1, step, false);
+                r0[slot] = o0;
+                r1[slot] = o1;
+                if (++slot == t) slot = 0;
+            }
+        } else {
+            int w0 = 0;
+            int32_t r0[8]{};
+            for (size_t i = 0; i < frames; ++i) {
+                const int32_t o0 = v[i], s0 = r0[slot];
+                const int32_t res0 = (int32_t)((uint32_t)o0 - (uint32_t)Product(w0, s0));
+                v[i] = res0;
+                Adapt(w0, s0, res0, step, false);
+                r0[slot] = o0;
+                if (++slot == t) slot = 0;
             }
         }
-    } else if (term == 17 || term == 18) {
-        int weight[2]{};
-        int32_t last[2]{}, before[2]{};
-        for (size_t i = 0; i < frames; ++i) {
-            for (unsigned c = 0; c < channels; ++c) {
-                const int32_t orig = v[i * channels + c];
-                const int32_t source = term == 17
-                    ? (int32_t)((uint32_t)last[c] * 2u - (uint32_t)before[c])
-                    : (int32_t)((uint32_t)last[c] + (uint32_t)((int32_t)((uint32_t)last[c] - (uint32_t)before[c]) >> 1));
-                const int32_t residual = (int32_t)((uint32_t)orig - (uint32_t)Product(weight[c], source));
-                v[i * channels + c] = residual;
-                Adapt(weight[c], source, residual, step, false);
-                before[c] = last[c];
-                last[c] = orig;
+    } else if (term == 18) {
+        if (channels == 2) {
+            int w0 = 0, w1 = 0;
+            int32_t l0 = 0, l1 = 0, b0 = 0, b1 = 0;
+            for (size_t i = 0; i < frames; ++i) {
+                const int32_t o0 = v[i * 2], o1 = v[i * 2 + 1];
+                const int32_t s0 = (int32_t)((uint32_t)l0 + (uint32_t)((int32_t)((uint32_t)l0 - (uint32_t)b0) >> 1));
+                const int32_t s1 = (int32_t)((uint32_t)l1 + (uint32_t)((int32_t)((uint32_t)l1 - (uint32_t)b1) >> 1));
+                const int32_t res0 = (int32_t)((uint32_t)o0 - (uint32_t)Product(w0, s0));
+                const int32_t res1 = (int32_t)((uint32_t)o1 - (uint32_t)Product(w1, s1));
+                v[i * 2] = res0;
+                v[i * 2 + 1] = res1;
+                Adapt(w0, s0, res0, step, false);
+                Adapt(w1, s1, res1, step, false);
+                b0 = l0; l0 = o0;
+                b1 = l1; l1 = o1;
+            }
+        } else {
+            int w0 = 0;
+            int32_t l0 = 0, b0 = 0;
+            for (size_t i = 0; i < frames; ++i) {
+                const int32_t o0 = v[i];
+                const int32_t s0 = (int32_t)((uint32_t)l0 + (uint32_t)((int32_t)((uint32_t)l0 - (uint32_t)b0) >> 1));
+                const int32_t res0 = (int32_t)((uint32_t)o0 - (uint32_t)Product(w0, s0));
+                v[i] = res0;
+                Adapt(w0, s0, res0, step, false);
+                b0 = l0; l0 = o0;
             }
         }
     } else if (term == -1 && channels == 2) {
@@ -107,12 +137,12 @@ void PutVariable(LsbBitWriter& bw, uint32_t v) {
         bw.PutUnaryOnes(v);
         return;
     }
-    const unsigned width = (unsigned)std::bit_width(v);
+    const unsigned width = nativeaudio::BitWidth32(v);
     bw.PutUnaryOnes(width);
     bw.Put(v & ((1u << (width - 1)) - 1u), width - 1);
 }
 
-void PutOnes(LsbBitWriter& bw, uint32_t ones) {
+__forceinline void PutOnes(LsbBitWriter& bw, uint32_t ones) {
     if (ones < 16) {
         bw.PutUnaryOnes(ones);
     } else {
@@ -121,27 +151,31 @@ void PutOnes(LsbBitWriter& bw, uint32_t ones) {
     }
 }
 
-void PutTruncated(LsbBitWriter& bw, uint32_t value, uint32_t maximum) {
-    if (!maximum) return;
-    if (maximum == 1) {
-        bw.Put(value & 1u, 1);
+__forceinline void PutTruncatedWithSign(LsbBitWriter& bw, uint32_t value, uint32_t maximum, uint32_t sign) {
+    if (!maximum) {
+        bw.PutMasked(sign, 1);
         return;
     }
-    const unsigned width = (unsigned)std::bit_width(maximum);
+    if (maximum == 1) {
+        bw.PutMasked((value & 1u) | (sign << 1), 2);
+        return;
+    }
+    const unsigned width = nativeaudio::BitWidth32(maximum);
     const uint32_t cutoff = (uint32_t)((1ull << width) - maximum - 1);
     if (value < cutoff) {
-        bw.Put(value, width - 1);
+        bw.PutMasked((uint64_t)value | ((uint64_t)sign << (width - 1)), width);
     } else {
         const uint32_t t = value + cutoff;
         const uint32_t low = t >> 1;
         const uint32_t hi = t & 1u;
-        bw.Put(low | (hi << (width - 1)), width);
+        bw.PutMasked((uint64_t)(low | (hi << (width - 1))) | ((uint64_t)sign << width), width + 1);
     }
 }
 
 void EncodeEntropy(const int32_t* values, size_t total, unsigned channels, std::string& bitstream) {
     uint32_t median[2][3]{};
     LsbBitWriter bw;
+    bw.Reserve(total * 2 + 64);
 
     struct Pending {
         uint32_t onesBase = 0;
@@ -153,8 +187,7 @@ void EncodeEntropy(const int32_t* values, size_t total, unsigned channels, std::
 
     auto flushPending = [&](uint32_t nextIsNonZero) {
         PutOnes(bw, pending.onesBase * 2u + nextIsNonZero);
-        PutTruncated(bw, pending.offset, pending.maximum);
-        bw.Put(pending.sign, 1);
+        PutTruncatedWithSign(bw, pending.offset, pending.maximum, pending.sign);
         hasPending = false;
     };
 
@@ -179,28 +212,31 @@ void EncodeEntropy(const int32_t* values, size_t total, unsigned channels, std::
         const uint32_t mag = sign ? ~(uint32_t)r : (uint32_t)r;
 
         uint32_t* m = median[ch];
-        const uint64_t span0 = (m[0] >> 4) + 1u;
-        const uint64_t span1 = (m[1] >> 4) + 1u;
-        const uint64_t span2 = (m[2] >> 4) + 1u;
+        const uint32_t span0 = (m[0] >> 4) + 1u;
+        const uint32_t span1 = (m[1] >> 4) + 1u;
+        const uint32_t span2 = (m[2] >> 4) + 1u;
         uint32_t cat = 0;
         uint32_t low = 0, high = 0;
         if (mag < span0) {
             cat = 0;
             low = 0;
-            high = (uint32_t)(span0 - 1);
+            high = span0 - 1u;
             m[0] -= ((m[0] + 126u) >> 7) * 2u;
         } else {
             m[0] += ((m[0] + 128u) >> 7) * 5u;
-            if (mag < span0 + span1) {
+            const uint64_t span01 = (uint64_t)span0 + span1;
+            if (mag < span01) {
                 cat = 1;
-                low = (uint32_t)span0;
-                high = (uint32_t)(span0 + span1 - 1);
+                low = span0;
+                high = (uint32_t)(span01 - 1u);
                 m[1] -= ((m[1] + 62u) >> 6) * 2u;
             } else {
                 m[1] += ((m[1] + 64u) >> 6) * 5u;
-                cat = (uint32_t)(2u + (mag - span0 - span1) / span2);
-                low = (uint32_t)(span0 + span1 + (uint64_t)(cat - 2u) * span2);
-                high = (uint32_t)(low + span2 - 1);
+                const uint32_t over = (uint32_t)(mag - span01);
+                const uint32_t q = over / span2;
+                cat = 2u + q;
+                low = (uint32_t)(span01 + (uint64_t)q * span2);
+                high = (uint32_t)(low + span2 - 1u);
                 if (cat == 2) m[2] -= ((m[2] + 30u) >> 5) * 2u;
                 else m[2] += ((m[2] + 32u) >> 5) * 5u;
             }
@@ -214,8 +250,7 @@ void EncodeEntropy(const int32_t* values, size_t total, unsigned channels, std::
             if (cat == 0) {
                 flushPending(0);
                 // Decoder now has holdZero == 1: consumes cat == 0 without reading ones.
-                PutTruncated(bw, offset, maximum);
-                bw.Put(sign, 1);
+                PutTruncatedWithSign(bw, offset, maximum, sign);
             } else {
                 flushPending(1);
                 // Decoder now has holdOne == 1: next ones encodes cat - 1.
@@ -230,7 +265,7 @@ void EncodeEntropy(const int32_t* values, size_t total, unsigned channels, std::
 
     if (hasPending) flushPending(0);
 
-    const std::vector<uint8_t> bytes = bw.Finish();
+    const std::vector<uint8_t>& bytes = bw.BytesVector();
     bitstream.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     if (bitstream.empty() || (bitstream.size() & 1)) bitstream.push_back('\0');
 }
@@ -259,6 +294,8 @@ void EncodeSubBlock(const int32_t* pcm, unsigned totalChannels, unsigned chOffse
         const std::vector<uint8_t> xb = xbw.Finish();
         PutLe(extraData, extraCrc, 4);
         extraData.append(reinterpret_cast<const char*>(xb.data()), xb.size());
+    } else if (subCh == totalChannels && chOffset == 0) {
+        memcpy(vals.data(), pcm, vals.size() * sizeof(int32_t));
     } else {
         for (uint32_t i = 0; i < n; ++i)
             for (unsigned c = 0; c < subCh; ++c)

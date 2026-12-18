@@ -8,6 +8,21 @@
 #include <utility>
 #include <vector>
 
+// Compact append-in-place MP4/ISOBMFF box builder shared by EncodeM4a, EncodeHeAacM4a and ExportAlac.
+namespace mp4box {
+struct Writer {
+    std::string out;
+    size_t Begin(const char type[4]);
+    size_t BeginFull(const char type[4], uint32_t versionFlags);
+    void End(size_t mark);
+    void Be(uint64_t v, int bytes);
+    void Zeros(size_t count);
+    void Bytes(const void* data, size_t size);
+    void Str(std::string_view s) { out.append(s.data(), s.size()); }
+    void Matrix();
+};
+}  // namespace mp4box
+
 // Compact append-in-place EBML/WebM element builders shared by EncodeWebm, cord_export and tagwriter_matroska.
 namespace ebml {
 void PutId(std::string& out, uint32_t id);

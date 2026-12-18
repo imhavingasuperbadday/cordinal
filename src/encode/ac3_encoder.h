@@ -29,9 +29,6 @@ public:
     // `enhanced == true`  -> E-AC-3 (bsid=16, .eac3).
     // Supports standard 48 kHz bitrates (e.g. 192, 256 kb/s).
     bool Open(int bitrate_kbps, bool enhanced);
-    bool Ready() const { return ready_; }
-    bool Enhanced() const { return enhanced_; }
-    int FrameBytes() const;
 
     // Encodes one 1536-frame interleaved 48 kHz stereo float32 block into one complete syncframe.
     bool Encode(const float* interleaved_1536, std::vector<uint8_t>& frame);
@@ -43,7 +40,6 @@ private:
     struct Impl;
     Impl* impl_ = nullptr;
     bool ready_ = false;
-    bool enhanced_ = false;
 };
 
 }  // namespace cordinal::encode

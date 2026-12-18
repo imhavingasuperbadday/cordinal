@@ -254,11 +254,6 @@ void RequestThumb(TrackId id, int size) {
     g_cv.notify_one();
 }
 
-void ForgetThumbs() {
-    std::lock_guard lock(g_mx);
-    g_thumbs.clear();
-}
-
 void RequestCover(TrackId id) {
     {
         std::lock_guard lock(g_mx);

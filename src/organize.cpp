@@ -48,14 +48,23 @@ void RemoveEmptyFolders(std::wstring dir, const std::vector<std::wstring>& keep)
 }
 
 bool AppendLog(HANDLE log, const std::wstring& to, const std::wstring& from, uint64_t* before = nullptr) {
-    if (before) {
-        LARGE_INTEGER size{};
-        if (!GetFileSizeEx(log, &size) || size.QuadPart < 0) return false;
-        *before = (uint64_t)size.QuadPart;
-    }
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(log, &size) || size.QuadPart < 0) return false;
+    const uint64_t start = (uint64_t)size.QuadPart;
+    if (before) *before = start;
     std::string line = ToUtf8(to) + "\t" + ToUtf8(from) + "\r\n";
-    DWORD written;
-    return WriteFile(log, line.data(), (DWORD)line.size(), &written, nullptr) && written == line.size() && FlushFileBuffers(log);
+    DWORD written = 0;
+    bool ok = WriteFile(log, line.data(), (DWORD)line.size(), &written, nullptr) && written == line.size();
+    if (ok) ok = FlushFileBuffers(log);
+    if (!ok) {
+        // Remove a partial or complete failed intent line so a later undo can't act on it.
+        LARGE_INTEGER at{};
+        at.QuadPart = (LONGLONG)start;
+        ok = SetFilePointerEx(log, at, nullptr, FILE_BEGIN) && SetEndOfFile(log);
+        if (ok) ok = FlushFileBuffers(log);
+        return false;
+    }
+    return true;
 }
 
 // Drops the last intent line after its move failed, so a later undo doesn't mistake an untouched
@@ -226,7 +235,14 @@ OrganizeResult ExecuteOrganize(const std::vector<OrganizeMove>& plan, const std:
             // Drop the undo entry whenever nothing of ours reached the destination, including when
             // another program created m.to first (keeping it would let Undo move that unrelated file).
             DWORD error = GetLastError();
-            if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS || !Exists(m.to)) TruncateLog(log, logBefore);
+            if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS || !Exists(m.to)) {
+                if (!TruncateLog(log, logBefore)) {
+                    r.failed.emplace_back(m.from, ErrorText(error));
+                    destsBySource[textcase::Path(DirectoryOf(m.from))].push_back(L"");
+                    stoppedAt = i + 1;  // stop before another move without a trustworthy undo log
+                    break;
+                }
+            }
             r.failed.emplace_back(m.from, ErrorText(error));
             destsBySource[textcase::Path(DirectoryOf(m.from))].push_back(L"");
         }
@@ -264,7 +280,8 @@ OrganizeResult ExecuteOrganize(const std::vector<OrganizeMove>& plan, const std:
                 }
                 if (!MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH)) {
                     DWORD error = GetLastError();
-                    if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS || !Exists(to)) TruncateLog(log, logBefore);
+                    if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS || !Exists(to))
+                        TruncateLog(log, logBefore);
                     r.failed.emplace_back(from, ErrorText(error));
                 }
             }
@@ -316,12 +333,13 @@ std::vector<std::pair<std::wstring, std::wstring>> UndoLastOrganize(const std::w
     }
     std::vector<std::pair<std::wstring, std::wstring>> moves;  // to, from
     for (size_t start = 0; start < data.size();) {
-        size_t end = data.find('\n', start);
-        if (end == std::string::npos) end = data.size();
+        const size_t end = data.find('\n', start);
+        if (end == std::string::npos) break;  // an incomplete final line is a failed write, not a move
         std::string line = data.substr(start, end - start);
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        size_t tab = line.find('\t');
-        if (tab != std::string::npos) moves.emplace_back(FromUtf8(line.substr(0, tab)), FromUtf8(line.substr(tab + 1)));
+        const size_t tab = line.find('\t');
+        if (tab != std::string::npos && tab > 0 && tab + 1 < line.size())
+            moves.emplace_back(FromUtf8(line.substr(0, tab)), FromUtf8(line.substr(tab + 1)));
         start = end + 1;
     }
     std::vector<std::wstring> emptied;

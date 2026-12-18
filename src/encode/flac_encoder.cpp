@@ -2,6 +2,9 @@
 // the sum of each residual's quotient is at most the partition's sum shifted once. The bits written
 // are exact, and every predictor's residuals are checked to fit FLAC's signed 32-bit range.
 #include "flac_encoder.h"
+#include "../audio_bits.h"
+#include "../audio_kernels.h"
+#include <emmintrin.h>
 
 #include <algorithm>
 #include <bit>
@@ -26,69 +29,90 @@ struct FlacEncoder::Plan {
 
 namespace {
 
-struct CrcTables {
-    uint8_t crc8[256];
-    uint16_t crc16[256];
-    CrcTables() {
-        for (unsigned i = 0; i < 256; ++i) {
-            unsigned a = i, b = i << 8;
-            for (int j = 0; j < 8; ++j) {
-                a = (a << 1) ^ (a & 0x80 ? 0x07 : 0);
-                b = (b << 1) ^ (b & 0x8000 ? 0x8005 : 0);
-            }
-            crc8[i] = (uint8_t)a;
-            crc16[i] = (uint16_t)b;
-        }
+// Folded residuals of y[order..n) under fixed predictor order 0..4 (finite differences, no
+// multiplies). False when a residual doesn't fit FLAC's signed 32-bit range.
+bool FixedResidual(const int32_t* y, size_t n, unsigned order, uint32_t* u) {
+    uint64_t outside = 0;
+    auto store = [&](size_t i, int64_t r) {
+        outside |= (uint64_t)(r + INT32_MAX) > 2ull * INT32_MAX;
+        u[i] = (uint32_t)((r << 1) ^ (r >> 63));
+    };
+    switch (order) {
+    case 0:
+        for (size_t i = 0; i < n; ++i) store(i, y[i]);
+        break;
+    case 1:
+        for (size_t i = 1; i < n; ++i) store(i, (int64_t)y[i] - y[i - 1]);
+        break;
+    case 2:
+        for (size_t i = 2; i < n; ++i) store(i, (int64_t)y[i] - 2ll * y[i - 1] + y[i - 2]);
+        break;
+    case 3:
+        for (size_t i = 3; i < n; ++i) store(i, (int64_t)y[i] - 3ll * y[i - 1] + 3ll * y[i - 2] - y[i - 3]);
+        break;
+    case 4:
+        for (size_t i = 4; i < n; ++i) store(i, (int64_t)y[i] - 4ll * y[i - 1] + 6ll * y[i - 2] - 4ll * y[i - 3] + y[i - 4]);
+        break;
     }
-};
-
-const CrcTables& Crc() {
-    static const CrcTables tables;
-    return tables;
+    return !outside;
 }
 
-constexpr int32_t kFixed[5][4] = {{}, {1}, {2, -1}, {3, -3, 1}, {4, -6, 4, -1}};
+// Single-pass L1 residual score for fixed orders 0..4 so large blocks only partition the best fixed order.
+unsigned BestFixedOrder(const int32_t* y, size_t n) {
+    uint64_t score[5]{};
+    int64_t p0 = y[0], p1 = 0, p2 = 0, p3 = 0;
+    auto abs64 = [](int64_t v) -> uint64_t { return (uint64_t)(v < 0 ? -v : v); };
+    score[0] += abs64(p0);
+    for (size_t i = 1; i < n; ++i) {
+        const int64_t d0 = y[i];
+        const int64_t d1 = d0 - p0;
+        const int64_t d2 = d1 - p1;
+        const int64_t d3 = d2 - p2;
+        const int64_t d4 = d3 - p3;
+        p0 = d0; p1 = d1; p2 = d2; p3 = d3;
+        score[0] += abs64(d0);
+        score[1] += abs64(d1);
+        if (i >= 2) score[2] += abs64(d2);
+        if (i >= 3) score[3] += abs64(d3);
+        if (i >= 4) score[4] += abs64(d4);
+    }
+    unsigned best = 0;
+    for (unsigned o = 1; o <= 4 && o < n; ++o)
+        if (score[o] < score[best]) best = o;
+    return best;
+}
 
-// Folded residuals of y[order..n) under the prediction sum(q[j] * y[i-1-j]) >> shift, which
-// covers the fixed predictors too (shift 0). False when one doesn't fit FLAC's 32-bit residual.
-// Each order is its own loop, unrolled by the compiler, and the range is checked once at the end.
-template <unsigned Order>
-bool ResidualOf(const int32_t* y, size_t n, const int32_t* q, unsigned shift, uint32_t* u) {
-    int64_t c[Order ? Order : 1]{};
-    for (unsigned j = 0; j < Order; ++j) c[j] = q[j];
+// Folded residuals of y[order..n) under LPC prediction sum(q[j] * y[i-1-j]) >> shift.
+// Uses 8-wide int32 or 4-wide exact double AVX2 when available; otherwise a compact scalar loop.
+bool LpcResidual(const int32_t* y, size_t n, unsigned order, const int32_t* q, unsigned shift, bool narrow32, uint32_t* u) {
+    if (nativeaudio::FastAudioKernels())
+        return nativeaudio::AudioFlacResidualAvx2(y, n, order, q, shift, narrow32, u);
+    int64_t c[kMaxLpcOrder];
+    for (unsigned j = 0; j < order; ++j) c[j] = q[j];
     uint64_t outside = 0;
-    for (size_t i = Order; i < n; ++i) {
+    for (size_t i = order; i < n; ++i) {
         int64_t p = 0;
-        for (unsigned j = 0; j < Order; ++j) p += c[j] * y[i - 1 - j];
-        const int64_t r = y[i] - (p >> shift);
+        for (unsigned j = 0; j < order; ++j) p += c[j] * y[i - 1 - j];
+        const int64_t r = (int64_t)y[i] - (p >> shift);
         outside |= (uint64_t)(r + INT32_MAX) > 2ull * INT32_MAX;
         u[i] = (uint32_t)((r << 1) ^ (r >> 63));
     }
     return !outside;
 }
 
-template <size_t... Orders>
-constexpr auto ResidualTable(std::index_sequence<Orders...>) {
-    return std::array{&ResidualOf<Orders>...};
-}
-constexpr auto kResidual = ResidualTable(std::make_index_sequence<kMaxLpcOrder + 1>{});
-
-bool Residual(const int32_t* y, size_t n, unsigned order, const int32_t* q, unsigned shift, uint32_t* u) {
-    return kResidual[order](y, n, q, shift, u);
-}
-
 // The best Rice parameter for a partition holding `count` residuals summing to `sum`, and its cost.
 unsigned Parameter(uint64_t sum, uint64_t count, uint64_t& cost) {
-    if (!count) { cost = 0; return 0; }
-    const uint64_t mean = sum / count;
-    const unsigned guess = mean ? (unsigned)std::bit_width(mean) - 1 : 0;
-    unsigned best = 0;
-    cost = UINT64_MAX;
-    for (unsigned k = guess ? guess - 1 : 0; k <= std::min(30u, guess + 1); ++k) {
-        const uint64_t bits = count * (k + 1) + (sum >> k);
-        if (bits < cost) { cost = bits; best = k; }
+    // Raising k saves ceil((sum >> k) / 2) unary bits and costs count
+    // remainder bits. Stop at the first tie. Align the leading bits of
+    // sum and 2*count, then at most one more shift is needed.
+    const uint64_t limit = 2 * count;
+    unsigned k = 0;
+    if (sum > limit) {
+        k = nativeaudio::HighestBit(sum) - nativeaudio::HighestBit(limit);
+        k = std::min(30u, k + ((sum >> k) > limit));
     }
-    return best;
+    cost = count * (k + 1) + (sum >> k);
+    return k;
 }
 
 // The cheapest partition order for u[order..n), with each partition's parameter: the residual
@@ -98,9 +122,19 @@ uint64_t Partition(const uint32_t* u, size_t n, unsigned order, unsigned& po, bo
     while (top < kMaxPartitionOrder && !(n & (((size_t)1 << (top + 1)) - 1)) && (n >> (top + 1)) >= order) ++top;
     uint64_t sums[1u << kMaxPartitionOrder];
     const size_t length = n >> top;
+    const __m128i zero = _mm_setzero_si128();
     for (size_t part = 0, i = order; part < ((size_t)1 << top); ++part) {
-        uint64_t sum = 0;
-        for (const size_t end = (part + 1) * length; i < end; ++i) sum += u[i];
+        const size_t end = (part + 1) * length;
+        __m128i acc = zero;
+        for (; i + 4 <= end; i += 4) {
+            const __m128i v = _mm_loadu_si128((const __m128i*)(u + i));
+            acc = _mm_add_epi64(acc, _mm_unpacklo_epi32(v, zero));
+            acc = _mm_add_epi64(acc, _mm_unpackhi_epi32(v, zero));
+        }
+        uint64_t lanes[2];
+        _mm_storeu_si128((__m128i*)lanes, acc);
+        uint64_t sum = lanes[0] + lanes[1];
+        for (; i < end; ++i) sum += u[i];
         sums[part] = sum;
     }
     uint64_t best = UINT64_MAX;
@@ -172,7 +206,7 @@ void FlacEncoder::Choose(const int32_t* x, size_t n, unsigned bits, Plan& plan) 
     }
     uint32_t any = 0;
     for (size_t i = 0; i < n; ++i) any |= (uint32_t)x[i];
-    const unsigned wasted = (unsigned)std::countr_zero(any), w = bits - wasted;
+    const unsigned wasted = any ? nativeaudio::LowestBit(any) : 32u, w = bits - wasted;
     plan.wasted = wasted;
     plan.samples.resize(n);
     for (size_t i = 0; i < n; ++i) plan.samples[i] = x[i] >> wasted;
@@ -181,8 +215,11 @@ void FlacEncoder::Choose(const int32_t* x, size_t n, unsigned bits, Plan& plan) 
     plan.bits = 8 + wasted + (uint64_t)n * w;
     plan.residual.resize(n);
     trial_.resize(n);
+    const bool narrow32 = w <= 17;
     auto consider = [&](Plan::Kind kind, unsigned order, const int32_t* q, unsigned shift, unsigned precision) {
-        if (!Residual(y, n, order, q, shift, trial_.data())) return;
+        const bool ok = kind == Plan::kFixed ? FixedResidual(y, n, order, trial_.data())
+                                             : LpcResidual(y, n, order, q, shift, narrow32 && precision <= 12, trial_.data());
+        if (!ok) return;
         unsigned po = 0;
         bool wide = false;
         uint8_t params[1u << kMaxPartitionOrder];
@@ -196,11 +233,15 @@ void FlacEncoder::Choose(const int32_t* x, size_t n, unsigned bits, Plan& plan) 
         plan.shift = shift;
         plan.partitionOrder = po;
         plan.wide = wide;
-        std::copy_n(q, order, plan.q);
+        if (q) std::copy_n(q, order, plan.q);
         std::memcpy(plan.rice, params, (size_t)1 << po);
         std::swap(plan.residual, trial_);
     };
-    for (unsigned order = 0; order <= 4 && order < n; ++order) consider(Plan::kFixed, order, kFixed[order], 0, 0);
+    if (n <= 64) {
+        for (unsigned order = 0; order <= 4 && order < n; ++order) consider(Plan::kFixed, order, nullptr, 0, 0);
+    } else {
+        consider(Plan::kFixed, BestFixedOrder(y, n), nullptr, 0, 0);
+    }
     if (n <= 2 * kMaxLpcOrder) return;
 
     // Tukey(0.5)-windowed autocorrelation and Levinson-Durbin give a predictor of every order.
@@ -210,14 +251,30 @@ void FlacEncoder::Choose(const int32_t* x, size_t n, unsigned bits, Plan& plan) 
             const double t = (double)i / (double)(n - 1), edge = std::min(t, 1 - t);
             window_[i] = edge < 0.25 ? 0.5 * (1 - std::cos(2 * 3.14159265358979323846 * edge / 0.5)) : 1.0;
         }
-        windowed_.resize(n);
+        // Zero padding lets adjacent lags accumulate together, in sample order.
+        windowed_.assign(n + kMaxLpcOrder + 2, 0.0);
     }
     for (size_t i = 0; i < n; ++i) windowed_[i] = y[i] * window_[i];
-    double r[kMaxLpcOrder + 1];
-    for (unsigned lag = 0; lag <= kMaxLpcOrder; ++lag) {
-        double sum = 0;
-        for (size_t i = lag; i < n; ++i) sum += windowed_[i] * windowed_[i - lag];
-        r[lag] = sum;
+    double r[kMaxLpcOrder + 1]{};
+    const double* samples = windowed_.data();
+    if (nativeaudio::FastAudioKernels()) {
+        nativeaudio::AudioFlacAutocorrAvx2(samples, n, r);
+    } else {
+        __m128d v0 = _mm_setzero_pd(), v1 = v0, v2 = v0, v3 = v0, v4 = v0, v5 = v0;
+        double r12 = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const __m128d s = _mm_set1_pd(samples[i]);
+            v0 = _mm_add_pd(v0, _mm_mul_pd(s, _mm_loadu_pd(samples + i)));
+            v1 = _mm_add_pd(v1, _mm_mul_pd(s, _mm_loadu_pd(samples + i + 2)));
+            v2 = _mm_add_pd(v2, _mm_mul_pd(s, _mm_loadu_pd(samples + i + 4)));
+            v3 = _mm_add_pd(v3, _mm_mul_pd(s, _mm_loadu_pd(samples + i + 6)));
+            v4 = _mm_add_pd(v4, _mm_mul_pd(s, _mm_loadu_pd(samples + i + 8)));
+            v5 = _mm_add_pd(v5, _mm_mul_pd(s, _mm_loadu_pd(samples + i + 10)));
+            r12 += samples[i] * samples[i + 12];
+        }
+        _mm_storeu_pd(r, v0); _mm_storeu_pd(r + 2, v1); _mm_storeu_pd(r + 4, v2);
+        _mm_storeu_pd(r + 6, v3); _mm_storeu_pd(r + 8, v4); _mm_storeu_pd(r + 10, v5);
+        r[12] = r12;
     }
     if (!(r[0] > 0)) return;
     r[0] *= 1 + 1e-10;  // a little white noise keeps the recursion stable on pure tones
@@ -279,13 +336,16 @@ void FlacEncoder::Write(const Plan& plan, size_t n, unsigned bits) {
     const size_t length = n >> plan.partitionOrder;
     for (size_t part = 0, i = plan.order; part < ((size_t)1 << plan.partitionOrder); ++part) {
         const unsigned k = plan.rice[part];
+        const uint32_t stop = 1u << k;
         out.Put(k, plan.wide ? 5 : 4);
         for (const size_t end = (part + 1) * length; i < end; ++i) {
             const uint32_t u = plan.residual[i];
             uint32_t zeros = u >> k;
-            while (zeros >= 32) { out.Put(0, 32); zeros -= 32; }
-            out.Put(1, zeros + 1);
-            out.Put(u, k);
+            if (zeros > 31 - k) {
+                out.PutZeros(zeros);
+                zeros = 0;
+            }
+            out.PutMasked(stop | (u & (stop - 1)), zeros + 1 + k);
         }
     }
 }
@@ -355,20 +415,16 @@ void FlacEncoder::Frame(const int32_t* pcm, size_t n, std::string& out) {
     if (rate == 12) bits.Put(rate_ / 1000, 8);
     if (rate == 13) bits.Put(rate_, 16);
     if (rate == 14) bits.Put(rate_ / 10, 16);
-    const CrcTables& crc = Crc();
-    uint8_t c8 = 0;
-    for (uint8_t b : bits.BytesVector()) c8 = crc.crc8[c8 ^ b];
-    bits.Put(c8, 8);
+    const auto& bytes = bits.BytesVector();
+    bits.Put(nativeaudio::Crc8(bytes.data(), bytes.size()), 8);
     for (unsigned c = 0; c < channels_; ++c) {
         // In the side modes, the side channel is the one coded with an extra bit.
         const bool side = stereo && order[c] == &plans_[2];
         Write(*order[c], n, bits_ + (side ? 1 : 0));
     }
     bits.Align();
-    uint16_t c16 = 0;
-    for (uint8_t b : bits.BytesVector()) c16 = (uint16_t)(c16 << 8 ^ crc.crc16[(c16 >> 8) ^ b]);
-    bits.Put(c16, 16);
-    const auto& bytes = bits.BytesVector();
+    bits.Put(nativeaudio::Crc16(bytes.data(), bytes.size()), 16);
+    bits.Align();
     out.append((const char*)bytes.data(), bytes.size());
     const uint32_t size = (uint32_t)bytes.size();
     minFrame_ = minFrame_ ? std::min(minFrame_, size) : size;

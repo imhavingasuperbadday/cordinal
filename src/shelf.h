@@ -101,7 +101,6 @@ std::vector<std::wstring> AllCustomShelves(const Library& lib, const ShelfStore&
 // Adds or removes a custom shelf name from `store` (case-insensitive dedupe). Returns true if changed.
 bool AddCustomShelf(ShelfStore& store, std::wstring_view name);
 bool RemoveCustomShelf(ShelfStore& store, std::wstring_view name);
-bool RenameCustomShelf(ShelfStore& store, std::wstring_view oldName, std::wstring_view newName);
 
 // Builds the 3D bookcase rows and health stats from `lib`, filtered by `query` (optional).
 Bookcase BuildBookcase(const Library& lib, const ShelfStore& store, std::wstring_view query = {},

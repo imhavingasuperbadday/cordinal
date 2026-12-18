@@ -546,7 +546,9 @@ public:
         }
         if (!ok_) {
             Fail(L"Couldn't replace the library file and its backup");
-            DeleteFileW(temp_.c_str());
+            // Keep the temporary when the destination is missing: deleting it would leave no
+            // library.cdb and lose this save.
+            if (GetFileAttributesW(file_.c_str()) != INVALID_FILE_ATTRIBUTES) DeleteFileW(temp_.c_str());
         }
         return ok_;
     }
@@ -1135,6 +1137,7 @@ bool WriteLibraryArchive(const std::wstring& file, const LibraryArchive& data, s
 LibraryArchive CaptureLibraryArchive(const std::vector<Playlist>& playlists) {
     LibraryArchive data;
     for (TrackId id = 0; id < g_lib.Count(); ++id) data.library.ImportTrack(g_lib, id);
+    data.library.CopyExtrasFrom(g_lib);
     data.playlists = playlists;
     for (auto& pl : data.playlists) {
         if (pl.Editable()) SanitizePlaylistPosition(pl);

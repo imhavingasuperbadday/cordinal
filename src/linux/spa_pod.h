@@ -32,11 +32,9 @@ public:
     void IdV(uint32_t v) { Scalar(Type::Id, &v, 4); }
     void BoolV(bool b) { int32_t v = b; Scalar(Type::Bool, &v, 4); }
     void LongV(int64_t v) { Scalar(Type::Long, &v, 8); }
-    void FloatV(float v) { Scalar(Type::Float, &v, 4); }
     void FdV(int64_t index) { Scalar(Type::Fd, &index, 8); }  // an index into the message's fds
     void NoneV() { Scalar(Type::None, nullptr, 0); }
     void Str(std::string_view s);
-    void FractionV(uint32_t num, uint32_t denom) { uint32_t v[2] = {num, denom}; Scalar(Type::Fraction, v, 8); }
     void Raw(const uint8_t* pod, size_t size);  // an already encoded POD, copied as is
     // A Choice of Int values: Range is {default, min, max}, Step {default, min, max, step}.
     void ChoiceInt(ChoiceType type, std::initializer_list<int32_t> values);
@@ -76,14 +74,11 @@ public:
     void Fail() { ok_ = false; }
 
     Value Next();                 // any POD
-    uint32_t PeekType() const;    // 0 at the end
     int32_t Int();
     uint32_t Uint() { return (uint32_t)Int(); }
     uint32_t IdV();
     bool BoolV();
     int64_t LongV();
-    float FloatV();
-    double DoubleV();
     int64_t FdV();
     std::string Str();            // a String, or "" for a None (PipeWire sends None for a null string)
     bool StrOrNull(std::string& out);  // false for None

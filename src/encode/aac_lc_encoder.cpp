@@ -4,11 +4,14 @@
 #include "bitwriter.h"
 
 #include "../audio_aac_tables.h"
+#include "../audio_bits.h"
+#include "../audio_mdct.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <emmintrin.h>
 #include <span>
 
 namespace cordinal::encode {
@@ -24,48 +27,39 @@ const uint16_t* const kCodeTables[12] = {
     codes0, codes1, codes2, codes3, codes4, codes5,
     codes6, codes7, codes8, codes9, codes10, codes11,
 };
-const size_t kCodeCounts[12] = {
+constexpr size_t kCodeCounts[12] = {
     std::size(codes0), std::size(codes1), std::size(codes2), std::size(codes3),
     std::size(codes4), std::size(codes5), std::size(codes6), std::size(codes7),
     std::size(codes8), std::size(codes9), std::size(codes10), std::size(codes11),
 };
 
+// Each book numbers its symbols densely. Even the longest scale-factor
+// code needs only 19 bits.
+constexpr auto kOffsets = [] {
+    std::array<size_t, 13> offsets{};
+    for (size_t i = 0; i < 12; ++i) offsets[i + 1] = offsets[i] + kCodeCounts[i];
+    return offsets;
+}();
+
 struct Code {
-    uint32_t bits = 0;
-    uint8_t length = 0;
+    uint32_t bits : 24;
+    uint32_t length : 8;
 };
 
-// Codebook shape: dimension, digit base, unsigned offset, largest magnitude and
-// whether the codebook carries sign bits.
+// Books 1..10 come in pairs with identical symbol numbering. An offset
+// encodes signed values directly, otherwise nonzero values carry sign bits.
 struct BookShape {
-    int dim;
-    int base;
-    int offset;
-    int max_value;
-    bool signs;
+    int dim, base, offset;
 };
+constexpr BookShape kShapes[] = {{4, 3, 1}, {4, 3, 0}, {2, 9, 4}, {2, 8, 0}, {2, 13, 0}, {2, 17, 0}};
 
-int MaxValue(int book) {
-    if (book <= 2) return 1;
-    if (book <= 4) return 2;
-    if (book <= 6) return 4;
-    if (book <= 8) return 7;
-    if (book <= 10) return 12;
-    return 8190;
-}
-
-BookShape ShapeOf(int book) {
-    BookShape s{};
-    s.dim = book < 5 ? 4 : 2;
-    if (book < 5) s.base = 3;
-    else if (book < 7) s.base = 9;
-    else if (book < 9) s.base = 8;
-    else if (book < 11) s.base = 13;
-    else s.base = 17;
-    s.offset = (book == 1 || book == 2) ? 1 : ((book == 5 || book == 6) ? 4 : 0);
-    s.max_value = MaxValue(book);
-    s.signs = !(book == 1 || book == 2 || book == 5 || book == 6);
-    return s;
+int Symbol(const int16_t* q, BookShape shape) {
+    int symbol = 0;
+    for (int j = 0; j < shape.dim; ++j) {
+        const int digit = shape.offset ? q[j] + shape.offset : std::min(16, std::abs((int)q[j]));
+        symbol = symbol * shape.base + digit;
+    }
+    return symbol;
 }
 
 std::span<const uint16_t> LongBands(int sr_index) {
@@ -95,14 +89,10 @@ struct AacLcEncoder::Impl {
     bool flushed = false;
     uint64_t received = 0;
 
-    std::array<std::array<Code, 289>, 12> codes{};
+    Code codes[kOffsets.back()]{};
     float taper[kFrameLen]{};
-    // 512-point radix-2 FFT tables for the exact 1024-band MDCT.
-    static constexpr int kHalfLen = kFrameLen / 2;
-    double pre_cos[kHalfLen]{}, pre_sin[kHalfLen]{};
-    double post_cos[kHalfLen]{}, post_sin[kHalfLen]{};
-    double fft_cos[kHalfLen / 2]{}, fft_sin[kHalfLen / 2]{};
-    uint16_t bitrev[kHalfLen]{};
+    nativeaudio::Mdct mdct;
+    BitWriter out_bits;
     float history[2][3][kFrameLen]{};
 
     void InitTables() {
@@ -114,73 +104,32 @@ struct AacLcEncoder::Impl {
                 const unsigned symbol = leaves[i] >> 5;
                 const uint32_t code = n ? position >> (32 - n) : 0;
                 position += n ? (1u << (32 - n)) : 0;
-                if (symbol < 289 && n) codes[book][symbol] = {code, (uint8_t)n};
+                if (symbol < kCodeCounts[book] && n) codes[kOffsets[book] + symbol] = {code, n};
             }
         }
         // The low-overlap sine window is signalled with window_shape 0, so the
         // filterbank and decoder use the same taper without a KBD table.
         for (int i = 0; i < kFrameLen; ++i)
             taper[i] = (float)std::sin(kPi * (i + 0.5) / (2.0 * kFrameLen));
-
-        for (int j = 0; j < kHalfLen; ++j) {
-            const double pre = kPi * (j + 0.25) / kFrameLen;
-            pre_cos[j] = std::cos(pre);
-            pre_sin[j] = std::sin(pre);
-            const double post = kPi * j / kFrameLen;
-            post_cos[j] = std::cos(post);
-            post_sin[j] = std::sin(post);
-            int rev = 0;
-            for (int b = 0; b < 9; ++b) rev = (rev << 1) | ((j >> b) & 1);
-            bitrev[j] = (uint16_t)rev;
-        }
-        for (int j = 0; j < kHalfLen / 2; ++j) {
-            const double angle = 2.0 * kPi * j / kHalfLen;
-            fft_cos[j] = std::cos(angle);
-            fft_sin[j] = std::sin(angle);
-        }
+        mdct.Init(2 * kFrameLen);
     }
 
-    void Mdct(const float* previous, const float* current, float* out) const {
-        double x[2 * kFrameLen];
+    void Mdct(const float* previous, const float* current, float* out) {
+        constexpr int kHalfLen = kFrameLen / 2;
+        float x[2 * kFrameLen];
         for (int i = 0; i < kFrameLen; ++i) {
-            x[i] = (double)previous[i] * taper[i];
-            x[kFrameLen + i] = (double)current[i] * taper[kFrameLen - 1 - i];
+            x[i] = previous[i] * taper[i];
+            x[kFrameLen + i] = current[i] * taper[kFrameLen - 1 - i];
         }
-        double z[kFrameLen];
+        float z[kFrameLen];
         for (int r = 0; r < kHalfLen; ++r) {
             z[r] = -x[3 * kHalfLen + r] - x[3 * kHalfLen - 1 - r];
             z[kHalfLen + r] = x[r] - x[2 * kHalfLen - 1 - r];
         }
-        double re[kHalfLen], im[kHalfLen];
-        for (int j = 0; j < kHalfLen; ++j) {
-            const double ar = z[2 * j], ai = z[kFrameLen - 1 - 2 * j];
-            const int dst = bitrev[j];
-            re[dst] = ar * pre_cos[j] + ai * pre_sin[j];
-            im[dst] = ai * pre_cos[j] - ar * pre_sin[j];
-        }
-        for (int len = 2; len <= kHalfLen; len <<= 1) {
-            const int half = len >> 1;
-            const int step = kHalfLen / len;
-            for (int i = 0; i < kHalfLen; i += len) {
-                for (int j = 0; j < half; ++j) {
-                    const double wr = fft_cos[j * step], wi = -fft_sin[j * step];
-                    const double br = re[i + j + half], bi = im[i + j + half];
-                    const double tr = br * wr - bi * wi;
-                    const double ti = br * wi + bi * wr;
-                    const double ur = re[i + j], ui = im[i + j];
-                    re[i + j] = ur + tr;
-                    im[i + j] = ui + ti;
-                    re[i + j + half] = ur - tr;
-                    im[i + j + half] = ui - ti;
-                }
-            }
-        }
-        for (int m = 0; m < kHalfLen; ++m) {
-            const double dr = re[m] * post_cos[m] + im[m] * post_sin[m];
-            const double di = im[m] * post_cos[m] - re[m] * post_sin[m];
-            out[2 * m] = (float)(2.0 * dr);
-            out[kFrameLen - 1 - 2 * m] = (float)(-2.0 * di);
-        }
+        mdct.Dct(z, out);
+        const __m128 two = _mm_set1_ps(2.0f);
+        for (int i = 0; i < kFrameLen; i += 4)
+            _mm_storeu_ps(out + i, _mm_mul_ps(_mm_loadu_ps(out + i), two));
     }
 
     int MaxSfb(const std::span<const uint16_t>& bands, const float* spec) const {
@@ -201,64 +150,55 @@ struct AacLcEncoder::Impl {
 
     void Quantize(const float* spec, const float* mag34, int count, int gain, int16_t* q) const {
         const float scale = (float)std::exp2((100 - gain) * 0.1875);
-        for (int i = 0; i < count; ++i) {
+        const __m128 vscale = _mm_set1_ps(scale);
+        const __m128 vbias = _mm_set1_ps(0.4054f);
+        const __m128 vcap = _mm_set1_ps(8190.0f);
+        const __m128 vzero = _mm_setzero_ps();
+        int i = 0;
+        for (; i + 4 <= count; i += 4) {
+            const __m128 m = _mm_min_ps(_mm_add_ps(_mm_mul_ps(_mm_loadu_ps(mag34 + i), vscale), vbias), vcap);
+            __m128i qi = _mm_cvttps_epi32(m);
+            const __m128i neg = _mm_castps_si128(_mm_cmplt_ps(_mm_loadu_ps(spec + i), vzero));
+            qi = _mm_sub_epi32(_mm_xor_si128(qi, neg), neg);
+            const __m128i packed = _mm_packs_epi32(qi, qi);
+            _mm_storel_epi64((__m128i*)(q + i), packed);
+        }
+        for (; i < count; ++i) {
             int value = (int)(mag34[i] * scale + 0.4054f);
             if (value > 8190) value = 8190;
             q[i] = (int16_t)(spec[i] < 0.0f ? -value : value);
         }
     }
 
-    int BandCost(const int16_t* q, int start, int end, int book) const {
-        const BookShape s = ShapeOf(book);
-        if ((end - start) % s.dim) return 0x3FFFFFFF;
-        int bits = 0;
-        for (int at = start; at < end; at += s.dim) {
-            int symbol = 0;
-            int values[4]{};
-            for (int j = 0; j < s.dim; ++j) {
-                int v = q[at + j];
-                if (std::abs(v) > s.max_value && book != 11) return 0x3FFFFFFF;
-                values[j] = v;
-                int digit = s.signs ? std::abs(v) : v + s.offset;
-                if (book == 11 && digit > 16) digit = 16;
-                symbol = symbol * s.base + digit;
-            }
-            if (symbol < 0 || symbol >= 289) return 0x3FFFFFFF;
-            bits += codes[book][symbol].length;
-            if (s.signs) {
-                for (int j = 0; j < s.dim; ++j) if (values[j]) ++bits;
-            }
-            if (book == 11) {
-                for (int j = 0; j < s.dim; ++j) {
-                    const int m = std::abs(values[j]);
-                    if (m >= 16) {
-                        int n = 4;
-                        while (n < 12 && m >= (1 << (n + 1))) ++n;
-                        bits += (n - 4) + 1 + n;
-                    }
-                }
-            }
-        }
-        return bits;
-    }
-
     int ChooseBook(const int16_t* q, int start, int end, int& out_cost) const {
         int peak = 0;
         for (int i = start; i < end; ++i) peak = std::max(peak, (int)std::abs(q[i]));
         if (!peak) { out_cost = 0; return 0; }
-        int first = 11, last = 11;
-        if (peak == 1 && (end - start) % 4 == 0) { first = 1; last = 2; }
-        else if (peak <= 2 && (end - start) % 4 == 0) { first = 3; last = 4; }
-        else if (peak <= 4) { first = 5; last = 6; }
-        else if (peak <= 7) { first = 7; last = 8; }
-        else if (peak <= 12) { first = 9; last = 10; }
-        int best = first, best_cost = BandCost(q, start, end, first);
-        if (last != first) {
-            const int cost = BandCost(q, start, end, last);
-            if (cost < best_cost) { best_cost = cost; best = last; }
+        int first = 11;
+        if (peak <= 2 && (end - start) % 4 == 0) first = peak == 1 ? 1 : 3;
+        else if (peak <= 4) first = 5;
+        else if (peak <= 7) first = 7;
+        else if (peak <= 12) first = 9;
+
+        const BookShape shape = kShapes[first / 2];
+        const Code* a = codes + kOffsets[first];
+        const Code* b = a + kCodeCounts[first];
+        int costA = 0, costB = 0;
+        for (int i = start; i < end; i += shape.dim) {
+            const int symbol = Symbol(q + i, shape);
+            costA += a[symbol].length;
+            if (first != 11) costB += b[symbol].length;
         }
-        out_cost = best_cost;
-        return best;
+        const bool second = first != 11 && costB < costA;
+        out_cost = second ? costB : costA;
+        if (!shape.offset) {
+            for (int i = start; i < end; ++i) {
+                out_cost += q[i] != 0;
+                const unsigned m = std::abs((int)q[i]);
+                if (m >= 16) out_cost += 2 * (int)nativeaudio::HighestBit(m) - 3;
+            }
+        }
+        return first + second;
     }
 
     int AnalyzeBands(const int16_t* q, const std::span<const uint16_t>& bands, int max_sfb,
@@ -291,7 +231,7 @@ struct AacLcEncoder::Impl {
     void WriteScaleFactors(BitWriter& bits, const uint8_t* books, int max_sfb) const {
         // All bands share global_gain, so every transmitted delta is zero; the
         // scalefactor codebook maps zero to symbol 60.
-        const Code zero = codes[0][60];
+        const Code zero = codes[60];
         for (int b = 0; b < max_sfb; ++b)
             if (books[b]) bits.Put(zero.bits, zero.length);
     }
@@ -301,20 +241,12 @@ struct AacLcEncoder::Impl {
         for (int b = 0; b < max_sfb; ++b) {
             const int book = books[b];
             if (!book) continue;
-            const BookShape s = ShapeOf(book);
+            const BookShape s = kShapes[(book - 1) / 2];
             for (int at = bands[b]; at < bands[b + 1]; at += s.dim) {
-                int symbol = 0;
-                int values[4]{};
-                for (int j = 0; j < s.dim; ++j) {
-                    const int v = q[at + j];
-                    values[j] = v;
-                    int digit = s.signs ? std::abs(v) : v + s.offset;
-                    if (book == 11 && digit > 16) digit = 16;
-                    symbol = symbol * s.base + digit;
-                }
-                const Code code = codes[book][symbol];
+                const int16_t* values = q + at;
+                const Code code = codes[kOffsets[book] + Symbol(values, s)];
                 bits.Put(code.bits, code.length);
-                if (s.signs) {
+                if (!s.offset) {
                     for (int j = 0; j < s.dim; ++j)
                         if (values[j]) bits.Put(values[j] < 0 ? 1u : 0u, 1);
                 }
@@ -322,11 +254,9 @@ struct AacLcEncoder::Impl {
                     for (int j = 0; j < s.dim; ++j) {
                         const int m = std::abs(values[j]);
                         if (m >= 16) {
-                            int n = 4;
-                            while (n < 12 && m >= (1 << (n + 1))) ++n;
-                            for (int u = 0; u < n - 4; ++u) bits.Put(1, 1);
-                            bits.Put(0, 1);
-                            bits.Put((uint32_t)(m - (1 << n)), (unsigned)n);
+                            const unsigned n = nativeaudio::HighestBit((unsigned)m);
+                            bits.Put(((1u << (n - 4)) - 1) << 1, n - 3);
+                            bits.Put((uint32_t)m, n);
                         }
                     }
                 }
@@ -358,7 +288,7 @@ struct AacLcEncoder::Impl {
     int EstimateRawBytes(const float spec[2][kFrameLen], const float mag34[2][kFrameLen],
                          const std::span<const uint16_t>& bands, int max_sfb, int gain) const {
         int bits = channels == 1 ? 18 : 21;
-        const int zero_len = codes[0][60].length;
+        const int zero_len = codes[60].length;
         const int line_count = max_sfb ? bands[max_sfb] : 0;
         int16_t q[kFrameLen];
         uint8_t books[kMaxBands]{};
@@ -400,10 +330,6 @@ struct AacLcEncoder::Impl {
         }
     }
 
-    size_t RawBytes(BitWriter& bits) const {
-        return (bits.Bits() + 3 + 7) / 8;  // ID_END and byte alignment
-    }
-
     // Smallest global gain that does not clamp the largest coded line. A lower
     // gain looks cheaper only because every oversized value stops growing at 8190,
     // so the rate search must not choose one.
@@ -432,9 +358,18 @@ struct AacLcEncoder::Impl {
         const int target_raw = std::max(16, (raw_only ? target_bytes : target_bytes - 7) - ext_cost_bytes);
         float mag34[2][kFrameLen]{};
         const int active = max_sfb ? bands[max_sfb] : 0;
-        for (int ch = 0; ch < channels; ++ch)
-            for (int i = 0; i < active; ++i)
+        const __m128 absMask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+        const __m128 gain32k = _mm_set1_ps(32768.0f);
+        const __m128 limit12 = _mm_set1_ps(1.0e12f);
+        for (int ch = 0; ch < channels; ++ch) {
+            int i = 0;
+            for (; i + 4 <= active; i += 4) {
+                const __m128 x = _mm_min_ps(_mm_mul_ps(_mm_and_ps(_mm_loadu_ps(spec[ch] + i), absMask), gain32k), limit12);
+                _mm_storeu_ps(mag34[ch] + i, _mm_sqrt_ps(_mm_mul_ps(x, _mm_sqrt_ps(x))));
+            }
+            for (; i < active; ++i)
                 mag34[ch][i] = (float)Pow34(std::fabs((double)spec[ch][i]) * 32768.0);
+        }
 
         // Drop high scalefactor bands only if the requested rate cannot fit the
         // full band at maximum gain.
@@ -458,19 +393,20 @@ struct AacLcEncoder::Impl {
         if (chosen_gain < 0) return false;
         int16_t q[2][kFrameLen];
         uint8_t books[2][kMaxBands]{};
-        BitWriter bits;
-        BuildElements(bits, spec, mag34, chosen_sfb, chosen_gain, q, books);
+        out_bits.Clear();
+        out_bits.Reserve((size_t)target_raw + 32);
+        BuildElements(out_bits, spec, mag34, chosen_sfb, chosen_gain, q, books);
 
         if (ext_payload && ext_bytes > 0) {
             if (ext_bytes > 269) return false;
-            bits.Put(6, 3);  // ID_FIL
+            out_bits.Put(6, 3);  // ID_FIL
             if (ext_bytes < 15) {
-                bits.Put((uint32_t)ext_bytes, 4);
+                out_bits.Put((uint32_t)ext_bytes, 4);
             } else {
-                bits.Put(15, 4);
-                bits.Put((uint32_t)(ext_bytes - 14), 8);
+                out_bits.Put(15, 4);
+                out_bits.Put((uint32_t)(ext_bytes - 14), 8);
             }
-            for (size_t i = 0; i < ext_bytes; ++i) bits.Put(ext_payload[i], 8);
+            for (size_t i = 0; i < ext_bytes; ++i) out_bits.Put(ext_payload[i], 8);
         }
 
         if (!raw_only) {
@@ -480,23 +416,23 @@ struct AacLcEncoder::Impl {
             int best_fill = 0;
             for (int payload = 0; payload <= 269; ++payload) {
                 const int header = payload < 15 ? 7 : 15;
-                const size_t total = bits.Bits() + header + (size_t)payload * 8 + 3;
+                const size_t total = out_bits.Bits() + header + (size_t)payload * 8 + 3;
                 if ((int)((total + 7) / 8) <= target_raw) best_fill = payload;
             }
             if (best_fill) {
-                bits.Put(6, 3);  // ID_FIL
+                out_bits.Put(6, 3);  // ID_FIL
                 if (best_fill < 15) {
-                    bits.Put((uint32_t)best_fill, 4);
+                    out_bits.Put((uint32_t)best_fill, 4);
                 } else {
-                    bits.Put(15, 4);
-                    bits.Put((uint32_t)(best_fill - 14), 8);
+                    out_bits.Put(15, 4);
+                    out_bits.Put((uint32_t)(best_fill - 14), 8);
                 }
-                for (int i = 0; i < best_fill; ++i) bits.Put(0, 8);
+                out_bits.PutZeros((uint32_t)best_fill * 8u);
             }
         }
-        bits.Put(7, 3);              // ID_END
-        bits.Align();
-        const std::vector<uint8_t>& raw = bits.BytesVector();
+        out_bits.Put(7, 3);              // ID_END
+        out_bits.Align();
+        const std::vector<uint8_t>& raw = out_bits.BytesVector();
         if (raw_only) {
             frame = raw;
             return true;
@@ -575,9 +511,6 @@ bool AacLcEncoder::Open(int sample_rate, int channels, int bitrate) {
     impl_->received = 0;
     impl_->InitTables();
     std::memset(impl_->history, 0, sizeof impl_->history);
-    sample_rate_ = sample_rate;
-    channels_ = channels;
-    bitrate_ = bitrate;
     ready_ = true;
     return true;
 }

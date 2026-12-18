@@ -100,7 +100,6 @@ inline V Set1(int c) { return _mm_set1_epi8((char)c); }
 inline V CmpEq(V a, V b) { return _mm_cmpeq_epi8(a, b); }
 inline V Min(V a, V b) { return _mm_min_epu8(a, b); }
 inline V Or(V a, V b) { return _mm_or_si128(a, b); }
-inline V And(V a, V b) { return _mm_and_si128(a, b); }
 inline V Xor(V a, V b) { return _mm_xor_si128(a, b); }
 inline V Zero() { return _mm_setzero_si128(); }
 inline uint32_t Mask(V v) { return (uint32_t)_mm_movemask_epi8(v); }
@@ -121,7 +120,6 @@ inline V Set1(int c) { return _mm256_set1_epi8((char)c); }
 inline V CmpEq(V a, V b) { return _mm256_cmpeq_epi8(a, b); }
 inline V Min(V a, V b) { return _mm256_min_epu8(a, b); }
 inline V Or(V a, V b) { return _mm256_or_si256(a, b); }
-inline V And(V a, V b) { return _mm256_and_si256(a, b); }
 inline V Xor(V a, V b) { return _mm256_xor_si256(a, b); }
 inline V Zero() { return _mm256_setzero_si256(); }
 inline uint32_t Mask(V v) { return (uint32_t)_mm256_movemask_epi8(v); }

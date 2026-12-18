@@ -667,22 +667,34 @@ std::vector<double> TasteWeights(const Library& library, const std::vector<Track
 std::vector<double> OrderWeights(const Library& library, const std::vector<TrackId>& candidates, TrackId from, uint32_t now,
                                  bool taste) {
 #ifdef CORDINAL_NO_GAMES
-    (void)library; (void)now; (void)taste;
-    return ListeningWeights(candidates, from);
+    (void)now;
+    auto weights = ListeningWeights(candidates, from);
+    if (taste)
+        for (size_t i = 0; i < candidates.size(); ++i)
+            if (library.Contains(candidates[i]) && library.Favorite(candidates[i])) weights[i] *= 1.5;
 #else
     if (!taste) return ListeningWeights(candidates, from);
     std::vector<double> weights = TasteWeights(library, candidates, from, now);
     // A shuffle of the whole list keeps a slice of plain shuffle, about one pick in seven: songs the
     // model has passed over still come up, and listens it did not steer are the fair test of them.
-    // Keep playing like this stays close to the song playing instead.
+    // Autoplay stays close to the song playing instead.
     if (from == kInvalidTrack && !weights.empty()) {
         double total = 0;
         for (double weight : weights) total += weight;
         if (total > 0)
             for (double& weight : weights) weight = (1 - kPlainShare) * weight / total + kPlainShare / weights.size();
     }
-    return weights;
 #endif
+    // A ratio works for interludes and hour-long recordings. Unknown lengths carry no signal.
+    if (taste && library.Contains(from) && library[from].durationMs) {
+        const double seed = library[from].durationMs;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (!library.Contains(candidates[i])) continue;
+            const double ms = library[candidates[i]].durationMs;
+            if (ms > 0) weights[i] *= 0.1 + 0.9 * std::min(seed, ms) / std::max(seed, ms);
+        }
+    }
+    return weights;
 }
 
 std::string EncodeTaste(const TasteState& state, const std::vector<uint32_t>& newId) {

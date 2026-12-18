@@ -1132,7 +1132,7 @@ struct Server::Impl {
         // RFC 6266: a plain fallback for old browsers, then the real name in UTF-8.
         std::string plain, encoded;
         for (unsigned char ch : name) {
-            plain += ch < 128 && ch != '"' && ch != '\\' && ch != '%' ? (char)ch : '_';
+            plain += ch >= 0x20 && ch <= 0x7e && ch != '"' && ch != '\\' && ch != '%' ? (char)ch : '_';
             if (isalnum(ch) || strchr("-._~", ch)) encoded += (char)ch;
             else { char hex[4]; snprintf(hex, sizeof(hex), "%%%02X", ch); encoded += hex; }
         }

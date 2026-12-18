@@ -4,6 +4,7 @@
 #include "native_audio.h"
 #include "audio_file.h"
 #include "audio_kernels.h"
+#include "audio_bits.h"
 #include "audio_lsb.h"
 #include <array>
 #include <bit>
@@ -34,7 +35,7 @@ uint32_t Exponent(unsigned log) {
 }
 int32_t SignedExponent(int log) { return (int32_t)(log<0?0u-Exponent((unsigned)-log):Exponent(log)); }
 unsigned Logarithm(uint32_t value) {
-    value+=value>>9;unsigned width=32-std::countl_zero(value);
+    value+=value>>9;unsigned width=BitWidth32(value);
     unsigned fraction=width<9?(value<<(9-width))&255:(value>>(width-9))&255;
     return width*256+Tables().logarithm[fraction];
 }
@@ -129,7 +130,7 @@ struct Entropy {
     }
     uint32_t Truncated(LittleBits& bits,uint32_t maximum) {
         if (maximum<2) return bits.Get(maximum);
-        unsigned width=32-std::countl_zero(maximum);
+        unsigned width=HighestBit(maximum)+1u;
         // Values below the cutoff take width-1 bits and the rest one more. Which applies is
         // data, so peek both and select without a branch.
         uint32_t cutoff=(uint32_t)((uint64_t(1)<<width)-maximum-1),window=bits.Peek(width);
@@ -204,7 +205,7 @@ struct Entropy {
             const uint32_t maximum=high-low;
             if (maximum<2) value=low+(maximum?w.Get(1):0);
             else {
-                const unsigned width=32-std::countl_zero(maximum);
+                const unsigned width=HighestBit(maximum)+1u;
                 const uint32_t cutoff=(uint32_t)((uint64_t(1)<<width)-maximum-1);
                 const uint32_t win=w.Peek(width);
                 const uint32_t v=win&((1u<<(width-1))-1),big=v>=cutoff;
@@ -452,7 +453,7 @@ bool Reconstruct(const Header& h,const Metadata& meta,std::vector<int32_t>& valu
             uint32_t raw=(uint32_t)values[i];
             if (sent) {
                 int n=sent;
-                if (width) n=std::min(n,(int)width-(int)(32-std::countl_zero(values[i]<0?~raw:raw)));
+                if (width) n=std::min(n,(int)width-(int)BitWidth32(values[i]<0?~raw:raw));
                 unsigned tail=n>0?extra.Get((unsigned)n):0;
                 raw=n>0?((raw<<n)|tail)<<(sent-n):raw<<sent;
             }

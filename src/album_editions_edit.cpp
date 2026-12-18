@@ -433,7 +433,12 @@ bool SetTrackMatch(uint32_t groupId, TrackId a, TrackId b, MatchStatus status, T
     uint32_t editionA = EditionOfTrackInGroup(*group, a), editionB = EditionOfTrackInGroup(*group, b);
     if (!editionA || !editionB || editionA == editionB) return false;
     std::erase_if(group->matches, [&](const TrackMatch& match) {
-        return (match.a == a && match.b == b) || (match.a == b && match.b == a);
+        if ((match.a == a && match.b == b) || (match.a == b && match.b == a)) return true;
+        if (status != MatchStatus::Confirmed || match.status != MatchStatus::Confirmed) return false;
+        if (match.a != a && match.b != a && match.a != b && match.b != b) return false;
+        const uint32_t ea = EditionOfTrackInGroup(*group, match.a);
+        const uint32_t eb = EditionOfTrackInGroup(*group, match.b);
+        return (ea == editionA && eb == editionB) || (ea == editionB && eb == editionA);
     });
     TrackMatch match;
     match.a = a;

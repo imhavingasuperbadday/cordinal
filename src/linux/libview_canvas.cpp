@@ -12,7 +12,6 @@
 #include "album_editions.h"
 #include "text.h"
 
-#include <bitset>
 #include <cmath>
 #include <cwctype>
 #include <random>
@@ -40,7 +39,6 @@ struct Album {
 struct Artist {
     StringPool::Handle name = 0;
     std::vector<int> albums;
-    int coverAlbum = 0;
     uint32_t appearances = 0;
 };
 enum class ItemKind { Section, Tile, Panel, AlbumGroup, ArtistTile };
@@ -340,7 +338,7 @@ void BuildGroups() {
             BrowserValues(v.albums[i].tracks[0], BrowseField::AlbumArtist, names);
             for (StringPool::Handle name : names) {
                 auto [it, added] = byArtist.try_emplace(name, (uint32_t)v.artists.size());
-                if (added) v.artists.push_back(Artist{name, {}, i, 0});
+                if (added) v.artists.push_back(Artist{name, {}, 0});
                 v.artists[it->second].albums.push_back(i);
             }
         }
@@ -363,7 +361,7 @@ void BuildGroups() {
                 }
                 for (StringPool::Handle h : trackPeople) {
                     auto [it, added] = byArtist.try_emplace(h, (uint32_t)v.artists.size());
-                    if (added) v.artists.push_back(Artist{h, {}, i, 0});
+                    if (added) v.artists.push_back(Artist{h, {}, 0});
                     Artist& ar = v.artists[it->second];
                     if (ar.albums.empty() || ar.albums.back() != i) ar.appearances += 1;
                 }
@@ -403,13 +401,8 @@ void LayoutItems(float W) {
         int cols;
         float gap;
         GridMetrics(W, TileArt(), cols, gap);
-        // Letter sections, once there are enough albums per letter to be worth a heading.
-        bool sections = g.settings.albumSort == ui::AlbumSort::Artist && g.playlists[g.active].sortColumn <= 0 && v.albums.size() >= 40;
-        if (sections) {
-            std::bitset<65536> letters;
-            for (const auto& a : v.albums) letters.set((uint16_t)a.letter);
-            sections = v.albums.size() >= letters.count() * 3;
-        }
+        const bool sections = g.settings.albumSort == ui::AlbumSort::Artist && g.playlists[g.active].sortColumn <= 0 &&
+                              ui::AlbumSections(v.albums, cols);
         wchar_t letter = 0;
         int col = 0, rowStart = 0;
         auto endRow = [&](int lastAlbum) {
@@ -706,6 +699,7 @@ void DrawTrackRow(const Album& a, int t, const Rect& r, bool hover, const Palett
     bool sel = v.selTrack.count(id) != 0, playing = id == g.playing && g.playing != kNone;
     if (sel) Fill(r, p.select);
     else if (hover) Fill(r, p.hover);
+    else if (g.settings.libraryMode == LibraryMode::AlbumTracks && t % 2) Fill(r, RowStripe(p));
     uint32_t text = sel ? p.selectText : playing ? p.playing : p.text, sub = sel ? p.selectText : p.sub;
     const float numW = a.multiDisc ? F(32) : F(22);
     const float numPad = a.multiDisc ? F(44) : F(34);
@@ -850,8 +844,12 @@ void DrawItem(const Item& item, int index, float ox, float oy, const Palette& p)
             bool sel = v.selArtist[it.index];
             if (sel || hover) Fill({rc.x - F(6), rc.y - F(6), rc.w + F(12), rc.h + F(6)}, sel ? p.select : p.hover);
             Rect art{rc.x, rc.y, rc.w, rc.w};
-            const Album& first = v.albums[ar.albums.empty() ? ar.coverAlbum : ar.albums[0]];
-            DrawAlbumCover(ArtTrackOf(first), first.album, ArtistName(ar.name), art, p);
+            const int coverIdx = ui::ArtistCoverIndex(ar.albums);
+            if (coverIdx < 0) DrawAlbumCover(kNone, 0, ArtistName(ar.name), art, p);
+            else {
+                const Album& first = v.albums[coverIdx];
+                DrawAlbumCover(ArtTrackOf(first), first.album, ArtistName(ar.name), art, p);
+            }
             uint32_t tc = sel ? p.selectText : p.text, sc = sel ? p.selectText : p.sub;
             DrawText(Font::Bold, Utf8(ArtistName(ar.name)), rc.x, art.B() + F(9), tc, rc.w);
             std::string sub;

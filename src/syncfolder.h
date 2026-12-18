@@ -107,6 +107,7 @@ private:
     bool merged_ = false;              // a merge ran this session
     size_t listenMark_ = SIZE_MAX;     // play log entries before it are published or from other PCs
     size_t pendingCount_ = 0;          // library size when waiting lines were last tried
+    uint32_t pendingRevision_ = UINT32_MAX;  // library revision when waiting lines were last tried
     // The folder's log files and sizes after the last pass, as a digest: an unchanged folder needs no
     // further reading. 0 = unknown.
     uint64_t seen_ = 0;

@@ -22,9 +22,6 @@ public:
     bool Open(int sample_rate, int channels, int bitrate);
     bool Ready() const { return ready_; }
     int SamplesPerFrame() const { return 1024; }
-    int SampleRate() const { return sample_rate_; }
-    int Channels() const { return channels_; }
-    int Bitrate() const { return bitrate_; }
 
     // Encodes one 1024-sample block per channel. One ADTS frame is produced per
     // call; the first two calls emit the codec's priming frames.
@@ -47,9 +44,6 @@ private:
     struct Impl;
     Impl* impl_ = nullptr;
     bool ready_ = false;
-    int sample_rate_ = 0;
-    int channels_ = 0;
-    int bitrate_ = 0;
 };
 
 }  // namespace cordinal::encode

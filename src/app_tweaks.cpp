@@ -2,10 +2,10 @@
 // Ctrl+,): two native trees, the pages on the left under their group captions with All settings and
 // Changed settings, and on the right every setting of the page or group chosen under its page and
 // heading, an on/off one as a check box and the rest as "Label : value", with the chosen one's help below.
-// One filter searches every page. A change applies at once and goes through the same menu command the
-// setting already has, so the window and the menus can never disagree about what a change does; Cancel
-// puts back what the window changed, Apply and OK keep it. Pages also list the windows and actions that
-// hold the rest of their area's settings.
+// One filter searches every page, its settings and its linked windows and actions. A change applies at
+// once and goes through the same menu command the setting already has, so the window and the menus can
+// never disagree about what a change does; Cancel puts back what the window changed, Apply and OK keep
+// it. Pages also list the windows and actions that hold the rest of their area's settings.
 #include "app.h"
 #include "app_pong.h"
 #include "sort.h"
@@ -166,12 +166,11 @@ const Tweak kTweaks[] = {
      L"Shuffle favors tracks you haven't repeatedly skipped in their first 30 seconds. A skip while flipping through "
      L"songs counts for less, and one just before you stop doesn't count.", TweakType::Bool, 0, 1, 0,
      [] { return (double)g.skipAwareShuffle; }, [](double v) { g.skipAwareShuffle = v != 0; }, IDM_SKIP_SHUFFLE},
-    {"playback.radio", L"Player", L"Radio", L"Keep playing like this",
-     L"Keeps choosing from the playing playlist, favoring what you tend to play after the current track.",
+    {"playback.radio", L"Player", L"Radio", L"Autoplay",
+     L"Keeps the queue full using listening history, favorites and songs of similar length.",
      TweakType::Bool, 0, 1, 0, [] { return (double)g.radio; }, [](double v) { g.radio = v != 0; }, IDM_RADIO},
-    {"playback.taste", L"Player", L"Taste", L"Choose by taste",
-     L"Track shuffle and Keep playing like this follow what you finish, rate, replay and come back to. Skips are judged by "
-     L"their moment, and artists by how often you finish them, not how many of their songs you have.",
+    {"playback.taste", L"Player", L"Taste", L"Personalize track shuffle",
+     L"Use your listening history when shuffling tracks.",
      TweakType::Bool, 0, 1, 0, [] { return (double)g.taste; }, [](double v) { g.taste = v != 0; }, IDM_TASTE},
     // The key and its settings.ini value predate ASIO: 0 and 1 are shared and exclusive as they always were.
     {"output.exclusive", L"Player", L"Exclusive", L"Output",
@@ -664,7 +663,7 @@ const Tweak kTweaks[] = {
       TweakType::Bool, 0, 1, 0, [] { return (double)online::Config().releaseRadar; },
       [](double v) { online::Config().releaseRadar = v != 0; }, 0, [] {}},
       {"online.discover_radio", L"Online", L"DiscoverRadio", L"Discover songs outside your library",
-       L"While Keep playing like this is on, every few songs plays one you don't own yet, from an artist related to the one playing. MusicBrainz chooses it and the audio is matched on YouTube; it is not added to your library until Ctrl+Alt+K keeps it.",
+       L"While Autoplay is on, every few songs plays one you don't own yet, from an artist related to the one playing. MusicBrainz chooses it and the audio is matched on YouTube; it is not added to your library until Ctrl+Alt+K keeps it.",
        TweakType::Bool, 0, 1, 0, [] { return (double)online::Config().discoverRadio; },
        [](double v) { online::Config().discoverRadio = v != 0; }, 0, [] {}},
       {"online.search_music", L"Online", L"SearchMusic", L"Search online for songs not in your library",
@@ -788,6 +787,12 @@ const Tweak kTweaks[] = {
      L"How the Album List panel groups the library: by folder, by artist and album, by album, or by genre.",
      TweakType::Choice, 0, 3, 0, [] { return (double)FoobarView(); },
      [](double v) { SetFoobarView((int)v); }, 0, [] { FoobarSync(); }, kFoobarViewNames, nullptr, kTweakLegacyLoad},
+#endif
+#ifndef CORDINAL_NO_ONLINE
+    {"view.spotify_cordinal_ui", L"Spotify", L"ShowCordinalUi", L"Show cordinal UI details",
+     L"Shows cordinal's status bar, waveform seek bar, EQ button, and Tracks / Radio / Shelf tabs inside the Spotify theme. Turn off for a pure Spotify look (keeps the top menu bar).",
+     TweakType::Bool, 0, 1, 0, [] { return (double)SpotifyShowCordinalUi(); },
+     [](double v) { SetSpotifyShowCordinalUi(v != 0); }, 0, [] { if (g.hwnd && SpotifyMode()) Layout(); }},
 #endif
     // Window layout: each choice shows or hides one part of the normal window's player, or sets
     // where it docks and how the waveform fills it. They update the live and startup layouts.
@@ -1013,6 +1018,7 @@ const Heading kHeadings[] = {
     {"view.seek_bar", L"Seek bar"}, {"view.album_colors", L"Colours"}, {"view.smooth_seek", L"Shape"},
     {"view.group_albums", L"Window"}, {"view.sound_effects", L"Sounds"}, {"view.wave_style", L"Dark Fountain"},
     {"view.apollo_analyzer", L"Apollo"}, {"view.foobar_view", L"Album List"},
+    {"view.spotify_cordinal_ui", L"Spotify"},
     {"window.player_dock", L"Arrangement"}, {"window.transport", L"Parts shown"},
     {"window.side_panel_width", L"Sizes and spacing"},
     {"theme.light_accent", L"Light theme"}, {"theme.dark_accent", L"Dark theme"},
@@ -1120,6 +1126,13 @@ std::wstring NumberText(double value) {
     return s == L"-0" ? L"0" : s;
 }
 
+// A float with its unit, with one space whether or not the unit carries its own.
+std::wstring FloatText(const Tweak& t, double value) {
+    std::wstring s = NumberText(value);
+    if (t.unit) s += (t.unit[0] == L' ' ? L"" : L" ") + std::wstring(t.unit);
+    return s;
+}
+
 Rgb DefaultColorForTweak(const Tweak& t) {
     const bool darkTweak = !strncmp(t.key, "theme.dark_", 11);
     const Palette& base = darkTweak ? DarkPalette() : LightPalette();
@@ -1179,7 +1192,7 @@ const Link& LinkOf(const TreeItem& item) { return kPages[item.index / kLinks].li
 
 std::wstring ValueText(const Tweak& t) {
     const double v = t.get();
-    if (t.type == TweakType::Float) return NumberText(v) + (t.unit ? std::wstring(L" ") + t.unit : L"");
+    if (t.type == TweakType::Float) return FloatText(t, v);
     if (t.type == TweakType::Color) {
         wchar_t text[32];
         const Rgb shown = v >= 0 ? (Rgb)std::clamp((int)std::lround(v), 0, 0xFFFFFF) : DefaultColorForTweak(t);
@@ -1338,12 +1351,29 @@ void ThemeTrees() {
 }
 
 constexpr const wchar_t* kHelpHint =
-    L" Double-click a setting or press Enter to change it, Delete to reset it, and Ctrl+Enter for OK.";
+    L" Double-click a setting or press Enter to change it, Delete to reset it, Esc to cancel and Ctrl+Enter for OK.";
+
+// How many settings and linked actions the filter found, and the keys that use the list.
+std::wstring SearchSummaryText(int settings, int links) {
+    std::wstring text;
+    if (settings) text = std::to_wstring(settings) + (settings == 1 ? L" setting" : L" settings");
+    if (links) {
+        if (!text.empty()) text += L" and ";
+        text += std::to_wstring(links) + (links == 1 ? L" action" : L" actions");
+    }
+    return text + (settings + links == 1 ? L" matches the filter." : L" match the filter.") +
+           L" Down goes to the best match; Escape clears the filter.";
+}
 
 std::wstring SettingHelp(const Tweak& t) {
-    return std::wstring(t.help) + L" Default: " +
-           (t.type == TweakType::Float ? NumberText(t.def) + (t.unit ? std::wstring(L" ") + t.unit : L"")
-                                       : TweakText(t, t.def)) + L".";
+    std::wstring text = t.help;
+    if (t.type == TweakType::Float) {
+        text += L" Range: " + NumberText(t.min) + L" to " + NumberText(t.max);
+        if (t.unit) text += (t.unit[0] == L' ' ? L"" : L" ") + std::wstring(t.unit);
+        text += L".";
+    }
+    text += L" Default: " + (t.type == TweakType::Float ? FloatText(t, t.def) : TweakText(t, t.def)) + L".";
+    return text;
 }
 
 int TextHeight(HDC dc, const std::wstring& text, int width) {
@@ -1366,10 +1396,13 @@ int HelpRoom(int width, const std::wstring& now) {
     if (known.width != width || known.font != g.font) {
         known = {width, g.font, 0};
         for (const Tweak& t : kTweaks)
-            if (TweakShown(t)) known.height = std::max(known.height, TextHeight(dc, SettingHelp(t), width));
+            if (TweakShown(t))
+                known.height = std::max(known.height, TextHeight(
+                    dc, SettingHelp(t) + L" (" + kPages[PageOf(t)].name + L")", width));
         for (const Page& page : kPages)
             known.height = std::max(known.height, TextHeight(dc, page.about + std::wstring(kHelpHint), width));
         known.height = std::max(known.height, TextHeight(dc, kChangedAbout + std::wstring(kHelpHint), width));
+        known.height = std::max(known.height, TextHeight(dc, SearchSummaryText(999, 99), width));
     }
     const int height = std::max(known.height, TextHeight(dc, now, width));
     SelectObject(dc, old);
@@ -1384,7 +1417,7 @@ void ShowHelp() {
     const int index = SelectedItem();
     std::wstring text;
     if (w.items.empty()) {
-        text = Searching()  ? L"No setting matches the filter."
+        text = Searching()  ? L"No setting or action matches the filter. Escape clears the filter."
                : w.changed ? L"No setting differs from its default."
                            : L"These settings have windows of their own.";
     } else if (index >= 0 && w.items[index].kind == TreeKind::Setting) {
@@ -1397,6 +1430,14 @@ void ShowHelp() {
         } else if (!strncmp(t.key, "window.", 7) && g.layout != g.defaultLayout) {
             text += L" Keep as default also saves temporary layout changes.";
         }
+        if (Searching()) text += std::wstring(L" (") + kPages[PageOf(t)].name + L")";
+    } else if (index < 0 && Searching()) {
+        int settings = 0, links = 0;
+        for (const TreeItem& item : w.items) {
+            if (item.kind == TreeKind::Setting) ++settings;
+            else if (item.kind == TreeKind::Link) ++links;
+        }
+        text = SearchSummaryText(settings, links);
     } else if (index < 0 && w.changed && !Searching()) {
         text = std::wstring(kChangedAbout) + kHelpHint;
     } else {
@@ -1431,6 +1472,15 @@ void EnableButton(HWND button, bool enabled) {
     EnableWindow(button, enabled);
 }
 
+// The reset button names what the tree lists, so it is never confused with Reset all.
+const wchar_t* ResetShownLabel() {
+    if (!Searching() && !w.changed && w.first > 0) {
+        if (w.first == w.last) return L"Reset &page";
+        return L"Reset &group";
+    }
+    return L"Reset &shown";
+}
+
 void RefreshValues() {
     if (!w.hwnd || !w.tree) return;
     ThemeTrees();
@@ -1462,6 +1512,7 @@ void RefreshValues() {
     bold(w.pageItems[0], total > 0);
     bold(w.changedItem, total > 0);
     w.filling = false;
+    SetTextIfChanged(w.resetPage, ResetShownLabel());
     EnableButton(w.resetAll, total > 0);
     EnableButton(w.resetPage, here);
     EnableButton(w.apply, !w.before.empty());
@@ -1593,54 +1644,80 @@ void ItemMenu(int index, POINT at) {
     }
 }
 
-// The settings of the pages chosen, or with a filter every matching one: each page under its name (one page
-// alone needs none), its settings under their headings, and its links last. Changed settings lists only the
-// settings that differ from their defaults (filtered too, when there is a filter) and no links; one reset
-// there stays listed until the view is chosen again, so the tree doesn't shift under the keyboard.
+// The settings of the pages chosen, or with a filter every matching setting and page link: each page under
+// its name (one page alone needs none), its settings under their headings, and its links last. A filter
+// ranks settings and links together by their best match, and leaves out links in Changed settings. Changed
+// settings lists only the settings that differ from their defaults (filtered too, when there is a filter)
+// and no links; one reset there stays listed until the view is chosen again, so the tree doesn't shift.
 void Rebuild(int keep) {
     const std::wstring query = WindowText(w.search);
+    const bool searching = !query.empty();
     auto wanted = [](int i) { return TweakShown(kTweaks[i]) && (!w.changed || TweakChanged(kTweaks[i])); };
-    std::vector<int> picks;
-    if (!query.empty()) {
+    struct Pick {
+        TreeKind kind;  // Setting or Link
+        int index;      // a kTweaks index, or page * kLinks + link
+        int page;
+    };
+    std::vector<Pick> picks;
+    if (searching) {
+        std::vector<Pick> all;
         std::vector<std::wstring> texts;
-        for (const Tweak& t : kTweaks)
+        for (int i = 0; i < (int)std::size(kTweaks); ++i) {
+            const Tweak& t = kTweaks[i];
+            all.push_back({TreeKind::Setting, i, PageOf(t)});
             texts.push_back(std::wstring(t.label) + L" " + kPages[PageOf(t)].name + L" " + KeyText(t) + L" " + t.help);
-        for (int i : RankMatches(texts, query))
-            if (wanted(i)) picks.push_back(i);
+        }
+        for (int page = 1; page < (int)std::size(kPages) && !w.changed; ++page)
+            for (int l = 0; l < kLinks; ++l)
+                if (const Link& link = kPages[page].links[l]; link.label) {
+                    all.push_back({TreeKind::Link, page * kLinks + l, page});
+                    texts.push_back(PlainLabel(link.label) + L" " + kPages[page].name);
+                }
+        for (int n : RankMatches(texts, query)) {
+            const Pick& pick = all[n];
+            if (pick.kind == TreeKind::Setting && !wanted(pick.index)) continue;
+            picks.push_back(pick);
+        }
     } else {
         for (int i = 0; i < (int)std::size(kTweaks); ++i)
-            if (wanted(i) && Listed(PageOf(kTweaks[i]))) picks.push_back(i);
+            if (wanted(i) && Listed(PageOf(kTweaks[i]))) picks.push_back({TreeKind::Setting, i, PageOf(kTweaks[i])});
+        for (int page = 1; page < (int)std::size(kPages) && !w.changed; ++page) {
+            if (!Listed(page)) continue;
+            for (int l = 0; l < kLinks; ++l)
+                if (kPages[page].links[l].label) picks.push_back({TreeKind::Link, page * kLinks + l, page});
+        }
     }
-    // Each page in turn: in their order, or filtered, the page of the best match first and each page's settings
+    // Each page in turn: in their order, or filtered, the page of the best match first and each page's rows
     // best first (RankMatches' order), so Down from the filter reaches the best match.
     std::vector<int> pages, order(std::size(kPages), INT_MAX);
-    for (int page = 1; page < (int)std::size(kPages) && query.empty(); ++page) order[page] = (int)pages.size(), pages.push_back(page);
-    for (int i : picks)
-        if (const int page = PageOf(kTweaks[i]); !query.empty() && page > 0 && order[page] == INT_MAX)
-            order[page] = (int)pages.size(), pages.push_back(page);
+    for (int page = 1; page < (int)std::size(kPages) && !searching; ++page) order[page] = (int)pages.size(), pages.push_back(page);
+    for (const Pick& pick : picks)
+        if (searching && pick.page > 0 && order[pick.page] == INT_MAX)
+            order[pick.page] = (int)pages.size(), pages.push_back(pick.page);
     std::stable_sort(picks.begin(), picks.end(),
-                     [&](int a, int b) { return order[PageOf(kTweaks[a])] < order[PageOf(kTweaks[b])]; });
+                     [&](const Pick& a, const Pick& b) { return order[a.page] < order[b.page]; });
     w.filling = true;
     SetWindowRedraw(w.tree, FALSE);
     TreeView_DeleteAllItems(w.tree);
     w.items.clear();
-    const bool onePage = query.empty() && w.first > 0 && w.first == w.last;
-    const bool links = query.empty() && !w.changed;
+    const bool onePage = !searching && w.first > 0 && w.first == w.last;
     HTREEITEM select = nullptr;
     size_t at = 0;
     for (int page : pages) {
         const size_t from = at;
-        while (at < picks.size() && PageOf(kTweaks[picks[at]]) == page) ++at;
-        if (!links ? from == at : !Listed(page)) continue;
-        int linked = 0;
-        for (const Link& link : kPages[page].links) linked += links && link.label;
-        if (from == at && !linked) continue;
+        while (at < picks.size() && picks[at].page == page) ++at;
+        if (from == at) continue;
         const HTREEITEM pageNode = onePage ? TVI_ROOT : InsertItem(TVI_ROOT, TreeKind::Node, page, kPages[page].name);
         HTREEITEM under = pageNode;
         const wchar_t* lastHeading = nullptr;
         for (size_t n = from; n < at; ++n) {
-            const int i = picks[n];
-            if (query.empty()) {
+            const Pick& pick = picks[n];
+            if (pick.kind == TreeKind::Link) {
+                InsertItem(pageNode, TreeKind::Link, pick.index);
+                continue;
+            }
+            const int i = pick.index;
+            if (!searching) {
                 const wchar_t* heading = HeadingOf(i);
                 if (heading && heading != lastHeading) under = InsertItem(pageNode, TreeKind::Node, page, heading);
                 lastHeading = heading;
@@ -1648,8 +1725,6 @@ void Rebuild(int keep) {
             const HTREEITEM item = InsertItem(under, TreeKind::Setting, i);
             if (i == keep) select = item;
         }
-        for (int l = 0; l < kLinks && links; ++l)
-            if (kPages[page].links[l].label) InsertItem(pageNode, TreeKind::Link, page * kLinks + l);
     }
     for (const TreeItem& item : w.items)
         if (item.kind == TreeKind::Node) TreeView_Expand(w.tree, item.item, TVE_EXPAND);
@@ -1697,8 +1772,8 @@ void LayoutPreferences() {
     if (!w.hwnd || !w.tree) return;
     RECT rc;
     GetClientRect(w.hwnd, &rc);
-    const int pad = S(8), gap = S(6), buttonW = S(84), buttonH = S(26), fieldH = S(24);
-    const int navW = std::clamp((int)rc.right / 4, S(170), S(230)), by = rc.bottom - pad - buttonH;
+    const int pad = S(8), gap = S(6), buttonW = S(84), resetW = S(90), buttonH = S(26), fieldH = S(24);
+    const int navW = std::clamp((int)rc.right / 4, S(164), S(230)), by = rc.bottom - pad - buttonH;
     MoveWindow(w.pageTree, pad, pad, navW, std::max(S(60), (int)rc.bottom - 2 * pad), TRUE);
     const int x = pad + navW + pad, width = std::max(S(120), (int)rc.right - x - pad);
     HDC dc = GetDC(w.hwnd);
@@ -1717,8 +1792,8 @@ void LayoutPreferences() {
     const int helpY = by - pad - helpH, treeY = pad + fieldH + pad;
     MoveWindow(w.tree, x, treeY, width, std::max(S(60), helpY - gap - treeY), TRUE);
     MoveWindow(w.help, x, helpY, width, helpH, TRUE);
-    MoveWindow(w.resetAll, x, by, buttonW, buttonH, TRUE);
-    MoveWindow(w.resetPage, x + buttonW + gap, by, buttonW, buttonH, TRUE);
+    MoveWindow(w.resetAll, x, by, resetW, buttonH, TRUE);
+    MoveWindow(w.resetPage, x + resetW + gap, by, resetW, buttonH, TRUE);
     int bx = rc.right - pad - buttonW;
     for (HWND button : {w.apply, w.close, w.ok}) {
         MoveWindow(button, bx, by, buttonW, buttonH, TRUE);
@@ -1749,7 +1824,7 @@ void OpenOn(const Tweak* wanted) {
 void EnterTree() {
     if (!TreeView_GetSelection(w.tree))
         for (const TreeItem& item : w.items)
-            if (item.kind == TreeKind::Setting) {
+            if (item.kind != TreeKind::Node) {
                 TreeView_SelectItem(w.tree, item.item);
                 TreeView_EnsureVisible(w.tree, item.item);
                 break;
@@ -1888,7 +1963,7 @@ LRESULT CALLBACK PreferencesProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                               kIdPageTree);
             w.filterLabel = make(0, WC_STATICW, L"&Filter:", SS_LEFT, 0);
             w.search = make(WS_EX_CLIENTEDGE, WC_EDITW, L"", ES_AUTOHSCROLL | WS_TABSTOP, kIdFilter);
-            SendMessageW(w.search, EM_SETCUEBANNER, TRUE, (LPARAM)L"Every page");
+            SendMessageW(w.search, EM_SETCUEBANNER, TRUE, (LPARAM)L"Settings and actions");
             SetWindowTheme(w.search, g.dark ? L"DarkMode_CFD" : L"Explorer", nullptr);
             SetWindowSubclass(w.search, FilterKeys, 0, 0);
             w.tree = make(WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"Settings",
@@ -2055,7 +2130,9 @@ std::wstring TweakText(const Tweak& t, double value) {
     }
     if (t.type == TweakType::Float) {
         wchar_t text[48];
-        swprintf_s(text, t.unit ? L"%.2f %ls" : L"%.2f", value, t.unit);
+        if (!t.unit) swprintf_s(text, L"%.2f", value);
+        else if (t.unit[0] == L' ') swprintf_s(text, L"%.2f%ls", value, t.unit);
+        else swprintf_s(text, L"%.2f %ls", value, t.unit);
         return text;
     }
     int i = std::clamp((int)value, 0, (int)t.max);
@@ -2073,7 +2150,8 @@ std::wstring TweakText(const Tweak& t, double value) {
 static bool TweakHasOwnIniRow(const Tweak& t) {
     const char* owned[] = {"library.cover_size", "library.browser_height", "view.apollo_analyzer",
                            "view.apollo_scope", "view.apollo_rebar", "view.apollo_opacity", "view.foobar_view",
-                           "view.seek_bar", "view.seek_shows", "view.wave_reflection"};
+                           "view.seek_bar", "view.seek_shows", "view.wave_reflection", "view.wave_style",
+                           "view.wave_moving", "view.wave_deltarune_colors", "view.wave_glow", "view.wave_black"};
     if (!strncmp(t.key, "window.", 7) && strcmp(t.key, "window.layout_bar") != 0 && strcmp(t.key, "window.quick_bar") != 0)
         return false;
     for (const char* key : owned)
@@ -2264,7 +2342,17 @@ void SaveTweaks() {
     }
 }
 
-bool PreferencesDialogMessage(MSG* msg) { return w.hwnd && IsDialogMessageW(w.hwnd, msg); }
+bool PreferencesDialogMessage(MSG* msg) {
+    if (!w.hwnd) return false;
+    // Ctrl+F belongs to the window's filter, not the main search behind it.
+    if ((msg->hwnd == w.hwnd || IsChild(w.hwnd, msg->hwnd)) && msg->message == WM_KEYDOWN && msg->wParam == 'F' &&
+        GetKeyState(VK_CONTROL) < 0) {
+        SetFocus(w.search);
+        SendMessageW(w.search, EM_SETSEL, 0, -1);
+        return true;
+    }
+    return IsDialogMessageW(w.hwnd, msg);
+}
 
 std::vector<PreferenceLink> PreferenceLinks() {
     std::vector<PreferenceLink> links;

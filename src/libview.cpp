@@ -10,8 +10,6 @@
 // have their own files (libview_internal.h).
 #include "libview_internal.h"
 
-#include <bitset>
-
 namespace app::lv {
 
 LibView v;
@@ -416,14 +414,8 @@ void LayoutItems() {
         int cols;
         float gap;
         GridMetrics(TileArt(), cols, gap);
-        // Letter sections in library order, once there are enough albums per letter to be worth a
-        // heading (a small library reads better as one continuous grid).
-        bool sections = g.albumSort == ui::AlbumSort::Artist && Active().sortColumn <= 0 && v.albums.size() >= 40;
-        if (sections) {
-            std::bitset<65536> letters;  // Every UTF-16 code unit, without one heap node per letter.
-            for (const auto& a : v.albums) letters.set(a.letter);
-            sections = v.albums.size() >= letters.count() * 3;
-        }
+        const bool sections = g.albumSort == ui::AlbumSort::Artist && Active().sortColumn <= 0 &&
+                              ui::AlbumSections(v.albums, cols);
         wchar_t letter = 0;
         int col = 0;
         int rowStart = 0;  // first album of the current row
@@ -485,13 +477,6 @@ void LayoutItems() {
 
 namespace app {
 using namespace lv;
-
-StringPool::Handle Split1(StringPool::Handle h) {
-    // The first value of a multi-value tag ("A; B" -> "A").
-    std::string_view s = g_lib.View(h);
-    size_t sep = s.find(';');
-    return sep == std::string_view::npos ? h : g_lib.Intern(s.substr(0, sep));
-}
 
 // Creates only the control. Direct2D, text formats and thumbnail threads are deferred until its
 // first paint, so the ordinary track list never pays for the album/artist renderer.
@@ -650,19 +635,6 @@ void LibViewChooseEdition(uint32_t group, uint32_t edition) {
     if (!found || !FindAlbumEdition(*found, edition)) return;
     v.chosenEdition[group] = edition;
     LibViewRebuild();
-}
-
-void LibViewShowGroup(uint32_t group) {
-    for (int i = 0; i < (int)v.albums.size(); ++i) {
-        if (v.albums[i].group != group) continue;
-        v.expanded = i;
-        v.focus = i;
-        LayoutItems();
-        for (const auto& item : v.items)
-            if (item.kind == ItemKind::Panel) EnsureVisible(item.rc);
-        InvalidateRect(v.hwnd, nullptr, FALSE);
-        return;
-    }
 }
 
 bool LibViewShowTrack(TrackId id) {

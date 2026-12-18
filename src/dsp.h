@@ -286,7 +286,6 @@ public:
     double HighLoudness() const;
     float Peak() const { return peak_; }
     const std::vector<double>& Blocks() const { return blocks_; }  // mean-square per 400 ms block
-    std::vector<double> TakeBlocks() { return std::move(blocks_); }
 
     static double Gated(const std::vector<double>& blocks);  // for album gain over many tracks
 
@@ -351,7 +350,6 @@ public:
     // Latency() frames of silence (a click); holding the last frame out keeps the waveform joined.
     void Prime(float left, float right);
     void Process(float* stereo, size_t frames);
-    float Reduction() const { return gain_; }  // the gain now applied, 1 = not limiting
     size_t Latency() const { return length_ ? length_ + kMeasureLag + 1 : 0; }  // frames
 
 private:

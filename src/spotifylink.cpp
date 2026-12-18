@@ -13,6 +13,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#ifdef _WIN32
+#include <chrono>
+#include <thread>
+#endif
 
 namespace spotify {
 namespace {
@@ -611,6 +615,7 @@ bool ParseListEmbed(std::string_view html, std::vector<WebTrack>& list, std::str
         if (!playlist) {
             unsigned disc = std::max(1u, (unsigned)Num(Member(&row, "discNumber")));
             discWas = std::max(discWas, disc);
+            track.discNo = disc;
             track.trackNo = (unsigned)Num(Member(&row, "trackNumber"));
             track.trackTotal = statedTotal;
         }
@@ -619,14 +624,22 @@ bool ParseListEmbed(std::string_view html, std::vector<WebTrack>& list, std::str
     }
     if (out.empty()) return false;
 
-    // WebTrack has no disc field, so a multi-disc set is numbered across the whole album
-    // in playing order; a single-disc set keeps the numbers the page states. A playlist
-    // is left at zero for the queue to number.
     if (!playlist) {
         const bool multiDisc = discWas > 1;
         for (size_t index = 0; index < out.size(); ++index) {
             out[index].trackTotal = std::max(out[index].trackTotal, (unsigned)out.size());
-            if (multiDisc || out[index].trackNo == 0) out[index].trackNo = (unsigned)index + 1;
+            if (multiDisc) {
+                out[index].discTotal = discWas;
+                if (out[index].trackNo == 0) {
+                    unsigned before = 0;
+                    for (size_t j = 0; j <= index; ++j)
+                        if (out[j].discNo == out[index].discNo) ++before;
+                    out[index].trackNo = before;
+                }
+            } else {
+                out[index].discNo = out[index].discTotal = 0;
+                if (out[index].trackNo == 0) out[index].trackNo = (unsigned)index + 1;
+            }
         }
     }
     list = std::move(out);
@@ -726,13 +739,26 @@ bool ParseAlbumState(std::string_view html, std::vector<WebTrack>& list, std::st
         if (a.track.trackNo != b.track.trackNo) return a.track.trackNo < b.track.trackNo;
         return NormText(a.track.title) < NormText(b.track.title);
     });
-    const bool multiDisc =
-        std::any_of(entries.begin(), entries.end(), [](const Entry& e) { return e.disc > 1; });
+    unsigned maxDisc = 1;
+    for (const Entry& e : entries) maxDisc = std::max(maxDisc, e.disc);
+    const bool multiDisc = maxDisc > 1;
     std::vector<WebTrack> out;
     out.reserve(entries.size());
     for (size_t index = 0; index < entries.size(); ++index) {
         WebTrack track = std::move(entries[index].track);
-        if (multiDisc || track.trackNo == 0) track.trackNo = (unsigned)index + 1;  // WebTrack has no disc
+        if (multiDisc) {
+            track.discNo = entries[index].disc;
+            track.discTotal = maxDisc;
+            if (track.trackNo == 0) {
+                unsigned before = 0;
+                for (size_t j = 0; j <= index; ++j)
+                    if (entries[j].disc == entries[index].disc) ++before;
+                track.trackNo = before;
+            }
+        } else {
+            track.discNo = track.discTotal = 0;
+            if (track.trackNo == 0) track.trackNo = (unsigned)index + 1;
+        }
         track.trackTotal = total;
         out.push_back(std::move(track));
     }
@@ -834,6 +860,33 @@ std::vector<int> RankMatches(const WebTrack& want, const std::vector<yt::Candida
     return order;
 }
 
+// A page request that stops when the worker's cancel flag is set. On Windows closing the
+// shared WinHTTP session interrupts a request in flight; Linux's HttpFetch watches the flag.
+web::HttpReply FetchPage(const std::string& url, const std::atomic<bool>& cancel) {
+#ifdef _WIN32
+    if (cancel.load()) return {};
+    online::Cancel request;
+    void* session = request.Session();
+    if (!session) return {};
+    std::atomic<bool> done{false};
+    std::thread watcher([&] {
+        while (!done.load()) {
+            if (cancel.load()) {
+                request.Stop();
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    });
+    web::HttpReply reply = web::HttpFetch(session, url, "GET", {}, kRequestHeaders, kEmbedTimeoutMs, kMaxEmbedBytes);
+    done = true;
+    watcher.join();
+    return reply;
+#else
+    return web::HttpFetch((void*)&cancel, url, "GET", {}, kRequestHeaders, kEmbedTimeoutMs, kMaxEmbedBytes);
+#endif
+}
+
 bool ReadEmbed(Kind kind, const std::string& id, const std::atomic<bool>& cancel,
                std::string& html, std::string& error) {
     html.clear();
@@ -855,8 +908,7 @@ bool ReadEmbed(Kind kind, const std::string& id, const std::atomic<bool>& cancel
         return false;
     }
     const std::string url = std::string("https://open.spotify.com/embed/") + route + "/" + id;
-    web::HttpReply reply = web::HttpFetch(nullptr, url, "GET", {}, kRequestHeaders, kEmbedTimeoutMs,
-                                         kMaxEmbedBytes);
+    web::HttpReply reply = FetchPage(url, cancel);
     if (cancel.load()) {
         error = "Reading the Spotify page was cancelled.";
         return false;
@@ -896,8 +948,7 @@ bool ReadAlbumPage(const std::string& id, const std::atomic<bool>& cancel,
     // precisely numbered track list; the embed page is the fallback when it cannot be
     // read (Puto reads them in this order too).
     const std::string url = "https://open.spotify.com/album/" + id;
-    web::HttpReply reply =
-        web::HttpFetch(nullptr, url, "GET", {}, kRequestHeaders, kEmbedTimeoutMs, kMaxEmbedBytes);
+    web::HttpReply reply = FetchPage(url, cancel);
     if (cancel.load()) {
         error = "Reading the Spotify page was cancelled.";
         return false;

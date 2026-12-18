@@ -1,10 +1,8 @@
 // cordinal ALAC (Apple Lossless) encoder.
 #include "alac_encoder.h"
-#include "bitwriter.h"
+#include "../audio_bits.h"
 
 #include <algorithm>
-#include <array>
-#include <bit>
 #include <cmath>
 #include <cstring>
 
@@ -13,49 +11,57 @@ namespace {
 
 constexpr unsigned kShift = 9;
 constexpr unsigned kFactor = 4;  // historyWeight * factor / 4 == 40
-constexpr unsigned kOrder = 4;   // fast, hits AlacDecoder's specialized RestoreOrder<4>
+constexpr unsigned kOrder = 4;   // fast, hits AlacDecoder's specialized Restore4Narrow
 
-inline int Sign(int64_t x) { return (x > 0) - (x < 0); }
-inline int64_t Wrap(int64_t x, unsigned bits) { return int64_t(uint64_t(x) << (64 - bits)) >> (64 - bits); }
-inline unsigned Log2Floor(uint32_t x) { return x ? (unsigned)(31 - std::countl_zero(x)) : 0u; }
+inline int32_t Wrap(int32_t x, unsigned bits) { return int32_t(uint32_t(x) << (32 - bits)) >> (32 - bits); }
 
-void PutGolomb(BitWriter& bw, uint64_t value, unsigned k, unsigned escape, uint32_t divisor) {
-    if (k == 1 && divisor == 1) {
-        if (value < 9) {
-            bw.Put((1u << (unsigned)value) - 1u, (unsigned)value);
-            bw.Put(0, 1);
-        } else {
-            bw.Put(0x1FFu, 9);
-            bw.Put((uint32_t)value, escape);
-        }
+// Exact reciprocals ceil(2^32 / ((1<<k) - 1)) for k = 2..14; exact for every value < 9 * divisor.
+constexpr uint32_t kGolombRecip[15] = {
+    0u, 0u, 1431655766u, 613566757u, 286331154u, 138547333u, 68174085u, 33818641u,
+    16843010u, 8405025u, 4198405u, 2098177u, 1048833u, 524353u, 262161u
+};
+
+// k is in 1..14. The unary prefix, stop bit and tail fit in one field, with no hardware divide.
+__forceinline void PutGolomb(BitWriter& bw, uint32_t value, unsigned k, unsigned escape) {
+    const uint32_t divisor = (1u << k) - 1u;
+    if (value >= 9u * divisor) {
+        bw.PutMasked((0x1FFull << escape) | value, 9u + escape);
         return;
     }
-    const uint64_t prefix = value / divisor;
-    const uint32_t rem = (uint32_t)(value % divisor);
-    if (prefix >= 9) {
-        bw.Put(0x1FFu, 9);
-        bw.Put((uint32_t)value, escape);
-        return;
+    uint32_t prefix, rem;
+    if (k == 1u) {
+        prefix = value;
+        rem = 0u;
+    } else {
+        prefix = (uint32_t)((uint64_t(value) * kGolombRecip[k]) >> 32);
+        rem = value - prefix * divisor;
     }
-    bw.Put((1u << (unsigned)prefix) - 1u, (unsigned)prefix);
-    bw.Put(0, 1);
-    if (rem == 0) bw.Put(0, k - 1);
-    else bw.Put(rem + 1u, k);
+    const unsigned tail = k - (rem == 0u);
+    bw.PutMasked((((1ull << prefix) - 1u) << (1u + tail)) | (rem ? rem + 1u : 0u), prefix + 1u + tail);
 }
 
-// Levinson-Durbin LPC estimate for initializing ALAC's adaptive predictor.
-void InitCoefs(const int64_t* x, uint32_t n, unsigned order, unsigned shift, int16_t* coefs) {
-    memset(coefs, 0, order * sizeof(int16_t));
-    if (n <= order + 4) return;
-    double r[13]{};
+// Single-pass Levinson-Durbin LPC estimate for initializing ALAC's adaptive predictor.
+void InitCoefs(const int32_t* x, uint32_t n, int16_t* coefs) {
+    constexpr unsigned order = kOrder;
+    double r0 = 0, r1 = 0, r2 = 0, r3 = 0, r4 = 0;
     const uint32_t limit = std::min<uint32_t>(n, 1024);
-    for (unsigned lag = 0; lag <= order; ++lag) {
-        double sum = 0;
-        for (uint32_t i = lag; i < limit; ++i) sum += (double)x[i] * (double)x[i - lag];
-        r[lag] = sum;
+    for (uint32_t i = 0; i < std::min(limit, order); ++i) {
+        const double v = (double)x[i];
+        r0 += v * v;
+        if (i >= 1) r1 += v * (double)x[i - 1];
+        if (i >= 2) r2 += v * (double)x[i - 2];
+        if (i >= 3) r3 += v * (double)x[i - 3];
     }
+    double p1 = limit > 3 ? (double)x[3] : 0, p2 = limit > 2 ? (double)x[2] : 0,
+           p3 = limit > 1 ? (double)x[1] : 0, p4 = limit > 0 ? (double)x[0] : 0;
+    for (uint32_t i = order; i < limit; ++i) {
+        const double v = (double)x[i];
+        r0 += v * v; r1 += v * p1; r2 += v * p2; r3 += v * p3; r4 += v * p4;
+        p4 = p3; p3 = p2; p2 = p1; p1 = v;
+    }
+    const double r[order + 1] = {r0, r1, r2, r3, r4};
     if (!(r[0] > 0.0)) return;
-    double a[13]{}, prev[13]{};
+    double a[order + 1]{}, prev[order + 1]{};
     double err = r[0];
     for (unsigned k = 1; k <= order; ++k) {
         double acc = r[k];
@@ -68,73 +74,70 @@ void InitCoefs(const int64_t* x, uint32_t n, unsigned order, unsigned shift, int
         memcpy(prev, a, sizeof(a));
         if (!(err > 0.0)) break;
     }
-    const double scale = (double)(1u << shift);
+    const double scale = (double)(1u << kShift);
     for (unsigned j = 0; j < order; ++j) {
         const long long v = std::llround(prev[j + 1] * scale);
         coefs[j] = (int16_t)std::clamp<long long>(v, -32768, 32767);
     }
 }
 
-// Forward adaptive predictor matching AlacDecoder::Predictor::RestoreOrder bit-for-bit.
-template <bool Wide>
-void PredictChannel(const int64_t* x, uint32_t n, unsigned width, unsigned order, unsigned shift,
-                    const int16_t* initCoefs, int64_t* res) {
-    if (!n) return;
+// Low bytes are stored separately. Even a 32-bit input leaves at most
+// 17 bits for prediction, including the side channel. Branchless register
+// adaptation matches AlacDecoder::Restore4Narrow bit-for-bit.
+void PredictChannel(const int32_t* x, uint32_t n, unsigned width, const int16_t* initCoefs, int32_t* res) {
+    const unsigned widthShift = 32 - width;
+    auto wrap32 = [widthShift](uint32_t v) -> int32_t { return (int32_t)(v << widthShift) >> widthShift; };
     res[0] = x[0];
-    if (!order) {
-        for (uint32_t i = 1; i < n; ++i) res[i] = x[i];
-        return;
-    }
-    int16_t coef[31]{};
-    memcpy(coef, initCoefs, order * sizeof(int16_t));
-    const int64_t rounding = shift ? (int64_t(1) << (shift - 1)) : 0;
-    const uint32_t warm = std::min(n, order + 1);
-    for (uint32_t i = 1; i < warm; ++i) res[i] = Wrap(x[i] - x[i - 1], width);
-    const bool narrowPred = (width + shift <= 32);
-    for (uint32_t i = order + 1; i < n; ++i) {
-        const int64_t base = x[i - order - 1];
-        int64_t prediction = rounding;
-        if (narrowPred) {
-            uint32_t sum = (uint32_t)prediction;
-            for (unsigned j = 0; j < order; ++j)
-                sum += (uint32_t)coef[j] * ((uint32_t)x[i - j - 1] - (uint32_t)base);
-            prediction = (int32_t)sum;
-        } else {
-            for (unsigned j = 0; j < order; ++j) prediction += (int64_t)coef[j] * (x[i - j - 1] - base);
-        }
-        const int64_t r = Wrap(x[i] - (base + (prediction >> shift)), width);
+    for (unsigned i = 1; i <= kOrder; ++i) res[i] = wrap32((uint32_t)x[i] - (uint32_t)x[i - 1]);
+    int32_t c0 = initCoefs[0], c1 = initCoefs[1], c2 = initCoefs[2], c3 = initCoefs[3];
+    int32_t base = x[0], s3 = x[1], s2 = x[2], s1 = x[3], s0 = x[4];
+    constexpr uint32_t kRounding = 1u << (kShift - 1);
+    constexpr int32_t kShiftMask = (1 << kShift) - 1;
+    for (uint32_t i = kOrder + 1; i < n; ++i) {
+        const int32_t cur = x[i];
+        const int32_t d0 = (int32_t)((uint32_t)s0 - (uint32_t)base);
+        const int32_t d1 = (int32_t)((uint32_t)s1 - (uint32_t)base);
+        const int32_t d2 = (int32_t)((uint32_t)s2 - (uint32_t)base);
+        const int32_t d3 = (int32_t)((uint32_t)s3 - (uint32_t)base);
+        const uint32_t sum = kRounding + (uint32_t)c0 * (uint32_t)d0 + (uint32_t)c1 * (uint32_t)d1
+                                       + (uint32_t)c2 * (uint32_t)d2 + (uint32_t)c3 * (uint32_t)d3;
+        const int32_t r = wrap32((uint32_t)cur - (uint32_t)base - (uint32_t)((int32_t)sum >> kShift));
         res[i] = r;
-        const int direction = Sign(r);
-        using Adaptive = std::conditional_t<Wide, int64_t, int32_t>;
-        Adaptive remaining = (Adaptive)(r * direction);
-        for (unsigned j = order; direction && j-- && remaining > 0;) {
-            const Adaptive diff = (Adaptive)(base - x[i - j - 1]);
-            const int adj = Sign(diff) * direction;
-            coef[j] = (int16_t)(coef[j] - adj);
-            remaining = (Adaptive)(remaining - direction * (Adaptive)(order - j) * ((adj * diff) >> shift));
-        }
+        const int32_t neg = r >> 31;
+        int32_t rem = (r ^ neg) - neg;
+        const int32_t bias = neg & kShiftMask;
+        auto adapt = [&](int32_t& c, int32_t d, int32_t dist) {
+            const int32_t active = -(rem > 0);
+            const int32_t sd = (d > 0) - (d < 0);
+            c = (int16_t)(c + (((sd ^ neg) - neg) & active));
+            const int32_t dn = d >> 31;
+            const int32_t absd = (d ^ dn) - dn;
+            rem -= dist * ((absd + bias) >> kShift);
+        };
+        adapt(c3, d3, 1); adapt(c2, d2, 2); adapt(c1, d1, 3); adapt(c0, d0, 4);
+        base = s3; s3 = s2; s2 = s1; s1 = s0; s0 = cur;
     }
 }
 
-void EncodeResiduals(BitWriter& bw, const int64_t* res, uint32_t n, unsigned width) {
+void EncodeResiduals(BitWriter& bw, const int32_t* res, uint32_t n, unsigned width) {
     uint32_t mean = AlacEncoder::kInitialHistory;
-    const uint32_t weight = AlacEncoder::kHistoryMult * kFactor / 4;
-    const unsigned riceLimit = AlacEncoder::kKModifier;
+    constexpr uint32_t weight = AlacEncoder::kHistoryMult * kFactor / 4;
+    constexpr unsigned riceLimit = AlacEncoder::kKModifier;
     unsigned signOffset = 0;
     for (uint32_t i = 0; i < n;) {
-        const unsigned k = std::min(Log2Floor((mean >> 9) + 3u), riceLimit);
-        const int64_t s = res[i];
-        const uint64_t v = s < 0 ? ((uint64_t)(-s) * 2u - 1u) : ((uint64_t)s * 2u);
-        const uint64_t code = v - signOffset;
-        PutGolomb(bw, code, k, width, (1u << k) - 1u);
-        mean = code > 65535u ? 65535u : (uint32_t)(weight * v + mean - (((uint64_t)weight * mean) >> 9));
+        const unsigned k = std::min(nativeaudio::HighestBit((mean >> 9) + 3u), riceLimit);
+        const int32_t s = res[i];
+        const uint32_t v = ((uint32_t)s << 1) ^ (uint32_t)(s >> 31);
+        const uint32_t code = v - signOffset;
+        PutGolomb(bw, code, k, width);
+        mean = code > 65535u ? 65535u : (uint32_t)(weight * v + mean - ((weight * mean) >> 9));
         signOffset = 0;
         ++i;
         if (mean < 128u && i < n) {
-            const unsigned kRun = mean ? (7u - Log2Floor(mean) + ((mean + 16u) >> 6)) : 8u;
+            const unsigned kRun = mean ? (7u - nativeaudio::HighestBit(mean) + ((mean + 16u) >> 6)) : 8u;
             uint32_t run = 0;
             while (i + run < n && run < 65535u && res[i + run] == 0) ++run;
-            PutGolomb(bw, run, kRun, 16, ((1u << kRun) - 1u) & ((1u << riceLimit) - 1u));
+            PutGolomb(bw, run, kRun, 16);
             i += run;
             signOffset = run < 65535u ? 1u : 0u;
             mean = 0;
@@ -142,120 +145,87 @@ void EncodeResiduals(BitWriter& bw, const int64_t* res, uint32_t n, unsigned wid
     }
 }
 
-void EncodeElementCompressed(BitWriter& bw, unsigned tag, unsigned instance, unsigned bits, uint32_t n,
-                             const int32_t* ch0, const int32_t* ch1, unsigned matrixShift, int matrixWeight) {
-    const unsigned pair = tag == 1 ? 2u : 1u;
-    const unsigned low = bits > 16 ? ((bits - 16 + 7) / 8) * 8 : 0u;  // 0 for 16b, 8 for 20/24b, 16 for 32b
-    const unsigned extraBytes = low / 8;
-    const bool partial = n != AlacEncoder::kFrameLength;
+struct Element {
+    unsigned tag, instance, bits, n, stride;
+    const int32_t* left;
+    const int32_t* right;
 
-    bw.Put(tag, 3);
-    bw.Put(instance, 4);
-    bw.Put(0, 12);
-    bw.Put(partial ? 1u : 0u, 1);
-    bw.Put(extraBytes, 2);
-    bw.Put(0, 1);  // compressed
-    if (partial) bw.Put(n, 32);
-
-    std::vector<int64_t> work[2];
-    work[0].resize(n);
-    if (pair == 2) work[1].resize(n);
-    std::vector<uint32_t> lows;
-    if (low) lows.resize((size_t)n * pair);
-    const uint32_t lowMask = low ? ((1u << low) - 1u) : 0u;
-
-    for (uint32_t i = 0; i < n; ++i) {
-        if (low) {
-            lows[(size_t)i * pair] = (uint32_t)ch0[i] & lowMask;
-            work[0][i] = ch0[i] >> low;
-            if (pair == 2) {
-                lows[(size_t)i * pair + 1] = (uint32_t)ch1[i] & lowMask;
-                work[1][i] = ch1[i] >> low;
-            }
-        } else {
-            work[0][i] = ch0[i];
-            if (pair == 2) work[1][i] = ch1[i];
-        }
+    void Header(BitWriter& bw, unsigned low, bool raw) const {
+        const bool partial = n != AlacEncoder::kFrameLength;
+        bw.Put(tag, 3);
+        bw.Put(instance, 4);
+        bw.Put(0, 12);
+        bw.Put(partial, 1);
+        bw.Put(low / 8, 2);
+        bw.Put(raw, 1);
+        if (partial) bw.Put(n, 32);
     }
 
-    if (pair == 2 && matrixWeight != 0) {
+    void Samples(BitWriter& bw, unsigned width) const {
         for (uint32_t i = 0; i < n; ++i) {
-            const int64_t L = work[0][i], R = work[1][i];
-            const int64_t diff = L - R;
-            const int64_t mid = R + ((diff * matrixWeight) >> matrixShift);
-            work[0][i] = mid;
-            work[1][i] = diff;
+            bw.Put((uint32_t)left[i * stride], width);
+            if (right) bw.Put((uint32_t)right[i * stride], width);
         }
     }
 
-    const unsigned width = bits - low + pair - 1;
-    const unsigned order = n > kOrder + 8 ? kOrder : 0u;
-    int16_t coefs[2][31]{};
-    std::vector<int64_t> res[2];
-    for (unsigned c = 0; c < pair; ++c) {
-        res[c].resize(n);
-        if (order) InitCoefs(work[c].data(), n, order, kShift, coefs[c]);
-        if (bits > 24) PredictChannel<true>(work[c].data(), n, width, order, kShift, coefs[c], res[c].data());
-        else PredictChannel<false>(work[c].data(), n, width, order, kShift, coefs[c], res[c].data());
+    void Compressed(BitWriter& bw, bool midSide, int32_t* work) const {
+        const unsigned low = bits > 16 ? ((bits - 16 + 7) / 8) * 8 : 0;
+        Header(bw, low, false);
+        bw.Put(midSide, 8);  // matrix shift
+        bw.Put(midSide, 8);  // matrix weight
+        const unsigned count = right ? 2 : 1;
+        const unsigned width = bits - low + count - 1;
+        const unsigned order = n > kOrder + 8 ? kOrder : 0;
+        int16_t coefs[2][kOrder]{};
+        for (uint32_t i = 0; i < n; ++i) {
+            const int32_t l = left[i * stride] >> low;
+            const int32_t r = right ? right[i * stride] >> low : 0;
+            work[i] = midSide ? (l + r) >> 1 : l;
+            if (right) work[n + i] = midSide ? l - r : r;
+        }
+        for (unsigned c = 0; c < count; ++c) {
+            if (order) InitCoefs(work + c * n, n, coefs[c]);
+            bw.Put(0, 4);
+            bw.Put(kShift, 4);
+            bw.Put(kFactor, 3);
+            bw.Put(order, 5);
+            for (unsigned j = 0; j < order; ++j) bw.Put((uint16_t)coefs[c][j], 16);
+        }
+        if (low) Samples(bw, low);
+        int32_t* residual = work + count * n;
+        for (unsigned c = 0; c < count; ++c) {
+            const int32_t* x = work + c * n;
+            if (order) PredictChannel(x, n, width, coefs[c], residual);
+            EncodeResiduals(bw, order ? residual : x, n, width);
+        }
     }
 
-    bw.Put(matrixShift, 8);
-    bw.Put((uint32_t)(uint8_t)(int8_t)matrixWeight, 8);
-    for (unsigned c = 0; c < pair; ++c) {
-        bw.Put(0, 4);       // mode 0
-        bw.Put(kShift, 4);  // shift
-        bw.Put(kFactor, 3); // quant/history factor
-        bw.Put(order, 5);   // order
-        for (unsigned j = 0; j < order; ++j) bw.Put((uint16_t)coefs[c][j], 16);
+    void Write(BitWriter& out, BitWriter& best, BitWriter& ms, int32_t* work) const {
+        best.Clear();
+        Compressed(best, false, work);
+        BitWriter* chosen = &best;
+        if (right) {
+            ms.Clear();
+            Compressed(ms, true, work);
+            if (ms.Bits() <= best.Bits()) chosen = &ms;
+        }
+        const size_t rawBits = 23u + (n != AlacEncoder::kFrameLength ? 32u : 0u) + n * (right ? 2 : 1) * bits;
+        if (chosen->Bits() >= rawBits) {
+            Header(out, 0, true);
+            Samples(out, bits);
+        } else if (!out.Bits()) {
+            std::swap(out, *chosen);
+        } else {
+            // Elements in a multichannel frame need not start on a byte boundary.
+            const size_t totalBits = chosen->Bits();
+            const size_t whole = totalBits / 8;
+            const unsigned rem = (unsigned)(totalBits % 8);
+            const auto& bytes = chosen->BytesVector();
+            for (size_t i = 0; i < whole; ++i) out.PutMasked(bytes[i], 8);
+            if (rem) out.PutMasked(bytes[whole] >> (8 - rem), rem);
+        }
     }
-    if (low) {
-        for (uint32_t v : lows) bw.Put(v, low);
-    }
-    for (unsigned c = 0; c < pair; ++c) EncodeResiduals(bw, res[c].data(), n, width);
-}
-
-void EncodeElementRaw(BitWriter& bw, unsigned tag, unsigned instance, unsigned bits, uint32_t n,
-                      const int32_t* ch0, const int32_t* ch1) {
-    const unsigned pair = tag == 1 ? 2u : 1u;
-    const bool partial = n != AlacEncoder::kFrameLength;
-    bw.Put(tag, 3);
-    bw.Put(instance, 4);
-    bw.Put(0, 12);
-    bw.Put(partial ? 1u : 0u, 1);
-    bw.Put(0, 2);  // extraBytes must be 0 when raw
-    bw.Put(1, 1);  // raw/uncompressed
-    if (partial) bw.Put(n, 32);
-    for (uint32_t i = 0; i < n; ++i) {
-        bw.Put((uint32_t)ch0[i], bits);
-        if (pair == 2) bw.Put((uint32_t)ch1[i], bits);
-    }
-}
-
-void EncodeElementBest(BitWriter& out, unsigned tag, unsigned instance, unsigned bits, uint32_t n,
-                       const int32_t* ch0, const int32_t* ch1) {
-    const unsigned pair = tag == 1 ? 2u : 1u;
-    BitWriter best;
-    // Try mid/side (shift=1, weight=1: hits decoder's SSE2 fast path) and independent (shift=0, weight=0).
-    if (pair == 2) {
-        BitWriter ms, lr;
-        EncodeElementCompressed(ms, tag, instance, bits, n, ch0, ch1, 1, 1);
-        EncodeElementCompressed(lr, tag, instance, bits, n, ch0, ch1, 0, 0);
-        best = ms.Bits() <= lr.Bits() ? std::move(ms) : std::move(lr);
-    } else {
-        EncodeElementCompressed(best, tag, instance, bits, n, ch0, ch1, 0, 0);
-    }
-    const size_t rawBits = 23u + (n != AlacEncoder::kFrameLength ? 32u : 0u) + (size_t)n * pair * bits;
-    if (best.Bits() >= rawBits) {
-        EncodeElementRaw(out, tag, instance, bits, n, ch0, ch1);
-        return;
-    }
-    // Copy exact bits from `best` into `out` (avoiding byte alignment mid-frame).
-    const size_t fullBytes = best.Bits() / 8;
-    const unsigned remBits = (unsigned)(best.Bits() % 8);
-    const std::vector<uint8_t> bytes = best.Finish();
-    for (size_t i = 0; i < fullBytes; ++i) out.Put(bytes[i], 8);
-    if (remBits) out.Put((uint32_t)(bytes[fullBytes] >> (8 - remBits)), remBits);
-}
+};
 
 // Inverse of AlacDecoder's channel map: maps ALAC planar slot -> WAVE/FLAC input channel index.
 constexpr uint8_t kWaveFromAlac[9][8] = {
@@ -297,26 +267,26 @@ void AlacEncoder::EncodeFrame(const int32_t* pcm, uint32_t n, std::string& packe
     packet.clear();
     if (!n || n > kFrameLength) return;
 
-    // Deinterleave WAVE/FLAC channels into ALAC element order.
-    std::array<std::vector<int32_t>, 8> planar;
-    for (unsigned c = 0; c < channels_; ++c) {
-        planar[c].resize(n);
-        const unsigned srcCh = kWaveFromAlac[channels_][c];
-        for (uint32_t i = 0; i < n; ++i) planar[c][i] = pcm[(size_t)i * channels_ + srcCh];
-    }
-
-    BitWriter bw;
+    // Reuse the channel planes, residual plane and bit writers across every frame and trial.
+    const size_t need = (size_t)(channels_ == 1 ? 2 : 3) * n;
+    if (work_.size() < need) work_.resize(need);
+    const size_t reserveBytes = (size_t)n * channels_ * (bits_ / 8) + 64;
+    outBw_.Clear(); outBw_.Reserve(reserveBytes);
+    bestBw_.Reserve(reserveBytes);
+    trialBw_.Reserve(reserveBytes);
+    const auto* map = kWaveFromAlac[channels_];
     unsigned ch = 0;
     unsigned inst[4]{};
     for (const auto& el : kElements[channels_]) {
         if (!el.count) break;
         const unsigned tag = el.tag;
-        EncodeElementBest(bw, tag, inst[tag]++, bits_, n, planar[ch].data(),
-                          el.count == 2 ? planar[ch + 1].data() : nullptr);
+        Element element{tag, inst[tag]++, bits_, n, channels_, pcm + map[ch],
+                        el.count == 2 ? pcm + map[ch + 1] : nullptr};
+        element.Write(outBw_, bestBw_, trialBw_, work_.data());
         ch += el.count;
     }
-    bw.Put(7, 3);  // ID_END
-    const std::vector<uint8_t> bytes = bw.Finish();
+    outBw_.PutMasked(7, 3);  // ID_END
+    const auto& bytes = outBw_.BytesVector();
     packet.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     if (packet.size() > maxFrameBytes_) maxFrameBytes_ = (uint32_t)packet.size();
 }

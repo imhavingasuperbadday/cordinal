@@ -47,6 +47,69 @@ std::vector<int> DragDivider(const std::vector<ColumnSpec>& cols, const std::vec
     return widths;
 }
 
+std::vector<int> DragLibraryRightEdge(const std::vector<ColumnSpec>& cols, const std::vector<int>& start, int dx) {
+    std::vector<int> widths = start;
+    if (cols.empty() || start.size() != cols.size() || dx == 0) return widths;
+
+    // Prefer the primary title column so compact metadata columns (stars, duration, format,
+    // waveform) keep their proportions when resizing the library width.
+    int primary = -1;
+    for (int i = 0; i < (int)cols.size(); ++i) {
+        if (cols[i].fixed) continue;
+        if (cols[i].type == 2 || cols[i].type == kColTitleArtist || cols[i].type == kColApolloTitle) {
+            primary = i;
+            break;
+        }
+    }
+    if (primary < 0) {
+        int bestSlack = -1;
+        for (int i = 0; i < (int)cols.size(); ++i) {
+            if (cols[i].fixed) continue;
+            int slack = start[i] - cols[i].least;
+            if (slack > bestSlack) {
+                bestSlack = slack;
+                primary = i;
+            }
+        }
+    }
+    if (primary < 0) return widths;
+
+    if (dx > 0) {
+        widths[primary] = start[primary] + dx;
+        return widths;
+    }
+
+    int rem = -dx;
+    int primaryTake = std::min(rem, std::max(0, widths[primary] - cols[primary].least));
+    widths[primary] -= primaryTake;
+    rem -= primaryTake;
+    if (rem > 0) {
+        int totalSlack = 0;
+        for (int i = 0; i < (int)cols.size(); ++i)
+            if (i != primary && !cols[i].fixed) totalSlack += std::max(0, widths[i] - cols[i].least);
+        if (totalSlack > 0) {
+            int shrink = std::min(rem, totalSlack);
+            int taken = 0;
+            for (int i = 0; i < (int)cols.size(); ++i) {
+                if (i == primary || cols[i].fixed) continue;
+                int slack = std::max(0, widths[i] - cols[i].least);
+                int cut = (int)((long long)shrink * slack / totalSlack);
+                widths[i] -= cut;
+                taken += cut;
+            }
+            int left = shrink - taken;
+            for (int i = (int)cols.size() - 1; i >= 0 && left > 0; --i) {
+                if (i == primary || cols[i].fixed) continue;
+                if (widths[i] > cols[i].least) {
+                    --widths[i];
+                    --left;
+                }
+            }
+        }
+    }
+    return widths;
+}
+
 int DividerAt(const std::vector<ColumnSpec>& cols, const std::vector<int>& widths, int x, int slop, int stretch) {
     int best = -1, bestDistance = slop + 1, edge = 0;
     for (int k = 0; k < (int)widths.size(); ++k) {

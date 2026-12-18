@@ -133,6 +133,7 @@ void ApplyFonts() {
     RadioFonts();
     OnlineBrowseFonts();
     ShelfFonts();
+    SpotifyFonts();
 }
 
 void FillSolid(HDC dc, const RECT& r, COLORREF c) {
@@ -332,6 +333,7 @@ void ApplyTheme() {
     SendMessageW(g.status, SB_SETBKCOLOR, 0, (LPARAM)SurfaceColor());
     ApolloTheme();
     ShelfThemeChanged();
+    SpotifyTheme();
     // Player arrangements can change even when both themes use the system font; an album's colour
     // changes neither the arrangement nor the frame.
     if (fontsChanged || (!g.startupTheme && !s_albumOnly)) Layout();
@@ -454,6 +456,7 @@ std::wstring EmptyViewText() {
 bool TranslateMainKey(MSG* msg) {
     if ((g.rename && msg->hwnd == g.rename) || InlineCellEditing()) return false;
     bool main = msg->hwnd == g.hwnd || IsChild(g.hwnd, msg->hwnd);
+    if (main && msg->message == WM_SYSKEYDOWN && SpotifyHandleKey((UINT)msg->wParam, true)) return true;
     if (main && msg->message == WM_KEYDOWN) {
         bool ctrl = GetKeyState(VK_CONTROL) < 0, alt = GetKeyState(VK_MENU) < 0;
         bool shift = GetKeyState(VK_SHIFT) < 0;
@@ -557,6 +560,7 @@ PaintSurface paintSurface;
 void TrimMemory() {
     ReleaseGroupArt();
     OnlineSearchTrimMemory();
+    SpotifyTrimMemory();
     ReleaseWaveformMemory();
     ReleasePlaybackMemory();
     paintSurface.Reset();  // sized for the largest panel that last painted; a paint makes a new one

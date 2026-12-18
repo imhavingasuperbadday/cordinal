@@ -27,9 +27,6 @@ int IniInt(const wchar_t* section, const wchar_t* key, int def);
 inline int IniInt(const wchar_t* section, const wchar_t* key, int def, int lo, int hi) {
     return std::clamp(IniInt(section, key, def), lo, hi);
 }
-inline bool IniBool(const wchar_t* section, const wchar_t* key, bool def) {
-    return IniInt(section, key, def ? 1 : 0) != 0;
-}
 float IniFloat(const wchar_t* section, const wchar_t* key, float def);
 inline float IniFloat(const wchar_t* section, const wchar_t* key, float def, float lo, float hi) {
     const float v = IniFloat(section, key, def);

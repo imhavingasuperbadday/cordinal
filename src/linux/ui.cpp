@@ -76,6 +76,10 @@ int g_preeditCursor = 0, g_preeditLen = 0;
 std::vector<Group> g_groups;
 std::vector<Line> g_lines;
 std::vector<int> g_lineOfRow;
+uint64_t folderSelIdentity = 0;
+std::unordered_set<int> folderSel;
+int folderAnchor = -1;
+FolderDragState g_folderDrag;
 
 // Album covers (the list's album headers and the views), by the album, its first track's folder and
 // the size asked for. The views can ask for thousands, so the least recently drawn are let go past
@@ -151,7 +155,22 @@ void FlattenMenu(const std::vector<MenuItem>& items, const std::string& path, st
     for (const MenuItem& item : items) {
         if (item.separator) continue;
         if (!item.sub.empty()) {
-            FlattenMenu(item.sub, path.empty() ? item.label : path + " \xE2\x80\xBA " + item.label, out);
+            // These groups shorten the menus. Keep saved shortcuts, pins and packs on their original paths.
+            bool group = (path == "Edit" && (item.label == "Clean up playlist" ||
+                                 item.label == "Tag tools")) ||
+                         (path == "Playback" && (item.label == "History and resume" ||
+                                 item.label == "Speed and pitch" ||
+                                 item.label == "Sound effects")) ||
+                         (path == "Playlist" && (item.label == "Auto-playlists" ||
+                                 item.label == "Playlist tabs" ||
+                                 item.label == "Now playing")) ||
+                         (path == "View" && (item.label == "Extensions" ||
+                                 item.label == "Online music")) ||
+                         (path == "File" && item.label == "Collection and backups") ||
+                         (path == "Library" && (item.label == "Online music" ||
+                                 item.label == "File tools" ||
+                                 item.label == "Copy and sync"));
+            FlattenMenu(item.sub, group ? path : path.empty() ? item.label : path + " \xE2\x80\xBA " + item.label, out);
         } else if (item.action != kNoAction && item.action != kPalette) {
             out.push_back({item.label, path, item.shortcut, item.enabled, item.checked});
             g_paletteItems.push_back(item);
@@ -184,7 +203,7 @@ uint64_t LastInputTicks() { return g_lastInput; }
 
 SDL_Texture* MiniCover() {
     TrackId shown = g.playing != kNone ? g.playing : g.settings.resumeOn ? g.resumeTrack : kNone;
-    return g_lib.Contains(shown) && g_cover && g_coverFor == shown ? g_cover : nullptr;
+    return g_lib.Contains(shown) && CoverVisibleFor(shown) ? g_cover : nullptr;
 }
 
 std::wstring FormatForTrack(const std::wstring& pattern, TrackId id, bool withPlayback) {

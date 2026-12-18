@@ -1324,7 +1324,7 @@ void TestEngine(const std::wstring& gapDir, const std::wstring& cueDir, const st
                 // Started at 0 it would need about 3 s to get there; started at the place it is there at once.
                 Pump(1500, [&] { return g.engine.Position() > 2.9; });
                 const double spotAt = g.engine.Position();
-                const bool continued = spotAt > 2.9 && spotAt < 3.8;
+                const bool continuedFromSpot = spotAt > 2.9 && spotAt < 3.8;
                 g.spots = wasSpots;
                 silence();
                 g.resumeOn = wasResumeOn;
@@ -1337,7 +1337,7 @@ void TestEngine(const std::wstring& gapDir, const std::wstring& cueDir, const st
                 g.playingPl = wasPlayingPl;
                 g.playingToken = wasPlayingToken;
                 g.decodingToken = wasDecodingToken;
-                Check(continued, L"choosing a song with a remembered place continues it at 3 s (was at %.2f s)", spotAt);
+                Check(continuedFromSpot, L"choosing a song with a remembered place continues it at 3 s (was at %.2f s)", spotAt);
                 Check(waited && stayed && carriedOn && played,
                       L"opening with the last session's song waits paused at 3 s and plays on from there when asked "
                       L"(paused %d at %.2f, then %.2f; carried to %.2f, resumed at %.2f)",

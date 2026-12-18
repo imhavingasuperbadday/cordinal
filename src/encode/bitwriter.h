@@ -1,108 +1,104 @@
-// MSB-first bit writer shared by cordinal's built-in encoders.
-// Bits are packed into whole bytes as soon as they are complete; the caller can
-// append raw bytes between aligned fields (frame headers, ADTS, padding).
+// Both bit orders keep up to 31 pending bits, so even a 32-bit field
+// fits in the accumulator and needs at most one whole-word write.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 namespace cordinal::encode {
 
-class BitWriter {
+template<bool LsbFirst>
+class BitStreamWriter {
 public:
-    void Put(uint32_t value, unsigned bits) {
-        if (!bits) return;
-        if (bits < 32) value &= (1u << bits) - 1u;
-        acc_ = (acc_ << bits) | value;
+    __forceinline void Put(uint32_t value, unsigned bits) {
+        const uint64_t field = value & ((1ull << bits) - 1);
+        PutMasked(field, bits);
+    }
+
+    // Fast path when `field` is already known to fit in `bits` (0 <= bits <= 32).
+    __forceinline void PutMasked(uint64_t field, unsigned bits) {
+        if constexpr (LsbFirst) acc_ |= field << count_;
+        else acc_ = (acc_ << bits) | field;
         count_ += bits;
-        while (count_ >= 8) {
-            count_ -= 8;
-            bytes_.push_back((uint8_t)(acc_ >> count_));
+        if (count_ >= 32) {
+            count_ -= 32;
+            const uint32_t word = (uint32_t)(LsbFirst ? acc_ : acc_ >> count_);
+            if constexpr (LsbFirst) acc_ >>= 32;
+            EmitWord(word);
         }
-        if (count_) acc_ &= (1ull << count_) - 1ull;
     }
 
-    // Append a byte-aligned span. The writer must already be aligned.
-    void Bytes(const void* data, size_t size) {
-        Align();
-        const auto* p = static_cast<const uint8_t*>(data);
-        bytes_.insert(bytes_.end(), p, p + size);
+    void PutZeros(uint32_t n) {
+        while (n >= 32) {
+            PutMasked(0, 32);
+            n -= 32;
+        }
+        if (n) PutMasked(0, n);
     }
 
-    void Byte(uint8_t value) { Bytes(&value, 1); }
+    void PutUnaryOnes(uint32_t n) requires LsbFirst {
+        while (n >= 32) {
+            PutMasked(UINT32_MAX, 32);
+            n -= 32;
+        }
+        PutMasked((1ull << n) - 1, n + 1);
+    }
 
     void Align() {
-        if (count_) {
-            bytes_.push_back((uint8_t)(acc_ << (8 - count_)));
-            acc_ = 0;
-            count_ = 0;
-        }
+        if (!count_) return;
+        const unsigned padded = (count_ + 7) & ~7u;
+        if constexpr (!LsbFirst) acc_ <<= padded - count_;
+        for (unsigned i = 0; i < padded; i += 8)
+            bytes_.push_back((uint8_t)(acc_ >> (LsbFirst ? i : padded - 8 - i)));
+        acc_ = 0;
+        count_ = 0;
     }
 
     size_t Bits() const { return bytes_.size() * 8 + count_; }
-    size_t BytesCount() const { AlignCheck(); return bytes_.size() + (count_ ? 1 : 0); }
-    bool Empty() const { return bytes_.empty() && !count_; }
+    void Reserve(size_t bytes) { bytes_.reserve(bytes); }
     void Clear() { bytes_.clear(); acc_ = 0; count_ = 0; }
-    const std::vector<uint8_t>& BytesVector() const { return bytes_; }
-    std::vector<uint8_t>& BytesVector() { return bytes_; }
 
-    // Returns the completed bytes, padding the final partial byte with zeros.
+    const std::vector<uint8_t>& BytesVector() {
+        Align();
+        return bytes_;
+    }
+
     std::vector<uint8_t> Finish() {
         Align();
         return std::move(bytes_);
     }
 
 private:
-    void AlignCheck() const {}
+#ifdef _MSC_VER
+    __declspec(noinline)
+#else
+    __attribute__((noinline))
+#endif
+    void EmitWord(uint32_t word) {
+        if constexpr (!LsbFirst) {
+#ifdef _MSC_VER
+            word = _byteswap_ulong(word);
+#else
+            word = __builtin_bswap32(word);
+#endif
+        }
+        const size_t at = bytes_.size();
+        if (at + 4 > bytes_.capacity()) bytes_.reserve(std::max<size_t>(at + 64, bytes_.capacity() * 2));
+        bytes_.resize(at + 4);
+        std::memcpy(bytes_.data() + at, &word, 4);
+    }
+
     uint64_t acc_ = 0;
     unsigned count_ = 0;
     std::vector<uint8_t> bytes_;
 };
 
-// LSB-first bit writer shared by TTA, WavPack and Ogg Vorbis encoders.
-class LsbBitWriter {
-public:
-    void Put(uint32_t value, unsigned bits) {
-        if (!bits) return;
-        if (bits < 32) value &= (1u << bits) - 1u;
-        acc_ |= (uint64_t)value << count_;
-        count_ += bits;
-        while (count_ >= 8) {
-            bytes_.push_back((uint8_t)(acc_ & 0xFFu));
-            acc_ >>= 8;
-            count_ -= 8;
-        }
-    }
-
-    // Writes `n` consecutive 1-bits followed by a single 0-bit.
-    void PutUnaryOnes(uint32_t n) {
-        while (n >= 24) {
-            Put(0xFFFFFFu, 24);
-            n -= 24;
-        }
-        if (n) Put((1u << n) - 1u, n);
-        Put(0, 1);
-    }
-
-    void Align() {
-        if (count_) {
-            bytes_.push_back((uint8_t)(acc_ & 0xFFu));
-            acc_ = 0;
-            count_ = 0;
-        }
-    }
-
-    size_t Bits() const { return bytes_.size() * 8 + count_; }
-    void Clear() { bytes_.clear(); acc_ = 0; count_ = 0; }
-    std::vector<uint8_t> Finish() {
-        Align();
-        return std::move(bytes_);
-    }
-
-private:
-    uint64_t acc_ = 0;
-    unsigned count_ = 0;
-    std::vector<uint8_t> bytes_;
-};
+using BitWriter = BitStreamWriter<false>;
+using LsbBitWriter = BitStreamWriter<true>;
 
 }  // namespace cordinal::encode

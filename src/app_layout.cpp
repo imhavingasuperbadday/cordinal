@@ -66,6 +66,9 @@ void LayoutLibrary(HDWP& dwp, RECT r, bool show) {
     if (g.libView) ShowWindow(g.libView, canvas ? SW_SHOWNA : SW_HIDE);
     ShowWindow(g.list, show && !canvas && !radio && !onlineBrowse && !shelf && !lyricsFocus ? SW_SHOWNA : SW_HIDE);
     if (OnlineSearchWindow()) ShowWindow(OnlineSearchWindow(), onlineSearch ? SW_SHOWNA : SW_HIDE);
+    if (HWND pane = FolderPane()) {
+        if (!show || radio || onlineBrowse || shelf || lyricsFocus) ShowWindow(pane, SW_HIDE);
+    }
     if (!show || canvas) ReleaseGroupArt();
     if (!onlineBrowse) OnlineBrowseUnloadVisuals();
     if (!shelf) ShelfUnloadVisuals();
@@ -157,6 +160,17 @@ void LayoutLibrary(HDWP& dwp, RECT r, bool show) {
         yL += h + S(5);
     }
     const int onlineH = onlineSearch ? OnlineSearchWantedHeight(bottom - yL) : 0;
+    bool folders = canvas && W >= S(240) && bottom - yL - onlineH >= S(2 * kFolderRowHeight) &&
+                   std::any_of(g.playlists.begin(), g.playlists.end(), [](const Playlist& pl) { return pl.Folder(); });
+    if (HWND pane = FolderPane(folders)) {
+        ShowWindow(pane, folders ? SW_SHOWNA : SW_HIDE);
+        if (folders) {
+            int height = std::min(4, (int)FolderRows(g.playlists).size()) * S(kFolderRowHeight);
+            height = std::min(height, (bottom - yL - onlineH) / 2);
+            place(pane, x0, yL, W, height);
+            yL += height;
+        }
+    }
     if (g.libView) place(g.libView, x0, yL, W, bottom - yL - onlineH);
     place(g.list, x0, yL, W, bottom - yL - onlineH);
     if (onlineSearch) place(OnlineSearchWindow(), x0, bottom - onlineH, W, onlineH);
@@ -227,14 +241,17 @@ void StripHoverTick() {
 }
 
 
-void Layout() {
+void Layout(bool splitterMove) {
+    RECT oldSplit = g.sideSplitting ? g.sideSplitRect : g.splitRect;
     if (layoutHold) {
         layoutNeeded = true;
         return;
     }
     layoutNeeded = false;
+    if (FolderPane() && (FoobarMode() || ApolloMode() || SpotifyMode())) ShowWindow(FolderPane(), SW_HIDE);
     FoobarSync();
     ApolloSync();
+    SpotifySync();
     RECT rc;
     GetClientRect(g.hwnd, &rc);
     int W = rc.right;
@@ -250,7 +267,8 @@ void Layout() {
     // The compact one keeps the slim now-playing row; the others show the Now playing panel.
     bool normal = g.size == ViewSize::Normal;
     // The normal window can hide its status bar and now playing line (app_custom.cpp, LayoutNormal).
-    bool status = normal && (g.layout.status || ApolloMode());  // Apollo always has its status bar
+    // In Pure Spotify mode (!SpotifyShowCordinalUi), the status bar hides to match Spotify exactly.
+    bool status = normal && (g.layout.status || ApolloMode()) && (!SpotifyMode() || SpotifyShowCordinalUi());
     ShowWindow(g.status, status ? SW_SHOWNA : SW_HIDE);
     ShowWindow(g.pointsChip, normal ? SW_SHOWNA : SW_HIDE);
     for (HWND h : {g.npTitle, g.npSub}) ShowWindow(h, normal || compact ? SW_SHOWNA : SW_HIDE);
@@ -309,9 +327,12 @@ void Layout() {
             LayoutLibrary(dwp, {0, y + large + S(6), W, bottom}, true);
         } else {
             // The normal window: the player docked where the layout says, around the Library.
-            int top = (g.layoutBar ? S(ui::kLayoutBarHeight) : 0) + (g.quickBar ? S(ui::kQuickBarHeight) : 0);
+            int top = (SpotifyMode() && !SpotifyShowCordinalUi())
+                          ? 0
+                          : ((g.layoutBar ? S(ui::kLayoutBarHeight) : 0) + (g.quickBar ? S(ui::kQuickBarHeight) : 0));
             if (FoobarMode()) LayoutFoobar(dwp, {0, top, W, bottom});
             else if (ApolloMode()) LayoutApollo(dwp, {0, top, W, bottom});
+            else if (SpotifyMode()) LayoutSpotify(dwp, {0, top, W, bottom});
             else LayoutNormal(dwp, {0, top, W, bottom});
         }
     }
@@ -321,9 +342,16 @@ void Layout() {
     for (auto& pane : g.panes) {
         RECT pr;
         GetClientRect(pane.list, &pr);
-        ListView_SetColumnWidth(pane.list, 0, std::max(S(60), (int)pr.right - S(48)));
+        int width = std::max(S(60), (int)pr.right - S(48));
+        if (ListView_GetColumnWidth(pane.list, 0) != width)
+            ListView_SetColumnWidth(pane.list, 0, width);
     }
-    InvalidateRect(g.hwnd, nullptr, TRUE);
+    // Moving the children exposes their old bounds. Only the divider needs extra paint.
+    RECT dirty;
+    if (splitterMove && UnionRect(&dirty, &oldSplit, g.sideSplitting ? &g.sideSplitRect : &g.splitRect))
+        InvalidateRect(g.hwnd, &dirty, FALSE);
+    else
+        InvalidateRect(g.hwnd, nullptr, TRUE);
 }
 
 }  // namespace app

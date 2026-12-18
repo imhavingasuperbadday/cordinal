@@ -25,3 +25,4 @@
 #include "app_discover.h"
 #include "app_search_online.h"
 #include "app_shelf.h"
+#include "app_spotify.h"

@@ -6,6 +6,7 @@
 #include "album_editions.h"
 #include "textcase.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <cwchar>
 #include <unordered_map>
@@ -166,20 +167,32 @@ bool ParseNum(std::wstring_view s, double& out) {
 
 bool ParseDurationSec(std::wstring_view s, std::string& out) {
     if (s.empty()) return false;
+    auto whole = [&](double v) {
+        if (!std::isfinite(v) || v < 0 || v > 1e9) return false;
+        out = std::to_string((int)std::lround(v));
+        return true;
+    };
     if (s.back() == L's' || s.back() == L'S') {
         s.remove_suffix(1);
         double v = 0;
-        if (!ParseNum(s, v)) return false;
-        out = std::to_string((int)std::lround(v));
-        return true;
+        return ParseNum(s, v) && whole(v);
     }
     if (s.back() == L'm' || s.back() == L'M') {
         s.remove_suffix(1);
         double v = 0;
-        if (!ParseNum(s, v)) return false;
-        out = std::to_string((int)std::lround(v * 60.0));
-        return true;
+        return ParseNum(s, v) && whole(v * 60.0);
     }
+    if (size_t first = s.find(L':'); first != std::wstring_view::npos) {
+        double a = 0, b = 0, c = 0;
+        const size_t second = s.find(L':', first + 1);
+        if (second == std::wstring_view::npos)
+            return ParseNum(s.substr(0, first), a) && ParseNum(s.substr(first + 1), b) &&
+                   whole(a * 60.0 + b);
+        return ParseNum(s.substr(0, first), a) && ParseNum(s.substr(first + 1, second - first - 1), b) &&
+               ParseNum(s.substr(second + 1), c) && whole(a * 3600.0 + b * 60.0 + c);
+    }
+    double v = 0;
+    if (!ParseNum(s, v) || !std::isfinite(v)) return false;
     out = ToUtf8(s);
     return true;
 }
@@ -216,8 +229,8 @@ bool AddNumericRule(RuleField f, std::wstring_view expr, bool isInt, bool isDura
     if (expr.starts_with(L">=")) { rules.push_back({f, RuleOp::AtLeast, fmt(expr.substr(2), 0), ""}); return true; }
     if (expr.starts_with(L"<=")) { rules.push_back({f, RuleOp::AtMost, fmt(expr.substr(2), 0), ""}); return true; }
     if (expr.starts_with(L"!=")) { rules.push_back({f, RuleOp::NotEquals, fmt(expr.substr(2), 0), ""}); return true; }
-    if (expr.starts_with(L">")) { rules.push_back({f, RuleOp::AtLeast, fmt(expr.substr(1), 0.1), ""}); return true; }
-    if (expr.starts_with(L"<")) { rules.push_back({f, RuleOp::AtMost, fmt(expr.substr(1), -0.1), ""}); return true; }
+    if (expr.starts_with(L">")) { rules.push_back({f, RuleOp::AtLeast, fmt(expr.substr(1), isDuration ? 1.0 : 0.1), ""}); return true; }
+    if (expr.starts_with(L"<")) { rules.push_back({f, RuleOp::AtMost, fmt(expr.substr(1), isDuration ? -1.0 : -0.1), ""}); return true; }
     if (expr.starts_with(L"=")) { rules.push_back({f, RuleOp::Equals, fmt(expr.substr(1), 0), ""}); return true; }
     rules.push_back({f, RuleOp::Equals, fmt(expr, 0), ""});
     return true;

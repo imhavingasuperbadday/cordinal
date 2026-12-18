@@ -46,6 +46,11 @@ void TestPreferencesWindow(testlog::Batch& batch, const std::wstring& scratch) {
         return item && TreeView_GetItem(in, &it) ? std::wstring(s) : std::wstring();
     };
     auto check = [&](HTREEITEM item) { return (TreeView_GetItemState(tree, item, TVIS_STATEIMAGEMASK) >> 12) & 15; };
+    auto controlText = [&](int id) {
+        HWND control = window ? GetDlgItem(window, id) : nullptr;
+        return control ? WindowText(control) : std::wstring();
+    };
+    auto helpBody = [&] { return controlText(99); };
     // Every node is open, so the visible items are all of them.
     auto leaves = [&] {
         std::vector<HTREEITEM> found;
@@ -78,7 +83,8 @@ void TestPreferencesWindow(testlog::Batch& batch, const std::wstring& scratch) {
     Check(window && tree && pageTree && apply && windows <= 12 && text(tree, night) == nightMode->label &&
               check(night) == (g.nightMode ? 2u : 1u) && GetFocus() == tree && WindowText(window) == L"Preferences: Effects" &&
               text(pageTree, sound) == L"Sound" && text(pageTree, TreeView_GetChild(pageTree, sound)) == L"Playback" &&
-              !IsWindowEnabled(apply) && find(tree, L"Volume shaping") && find(tree, L"Bitcrush"),
+              controlText(105) == L"Reset &page" && !IsWindowEnabled(apply) && find(tree, L"Volume shaping") &&
+              find(tree, L"Bitcrush"),
           L"Preferences opens on the asked setting's page, under its headings, as a tree of %d windows, the pages "
           L"grouped under their captions and an on/off setting a check box", windows);
     const bool nightBefore = g.nightMode;
@@ -94,6 +100,7 @@ void TestPreferencesWindow(testlog::Batch& batch, const std::wstring& scratch) {
 
     open("replaygain.preamp");
     const float preampBefore = g.rgPreamp;
+    const std::wstring preampHelp = helpBody();
     HTREEITEM gain = tree ? TreeView_GetSelection(tree) : nullptr;
     if (tree) SetFocus(tree);
     if (tree) SendMessageW(tree, WM_KEYDOWN, VK_F2, 0);  // as Enter and a double-click do
@@ -103,12 +110,15 @@ void TestPreferencesWindow(testlog::Batch& batch, const std::wstring& scratch) {
     if (tree) TreeView_EndEditLabelNow(tree, FALSE);
     Pump(500, [&] { return text(tree, gain) == L"Preamp : 3.5 dB"; });
     const bool typed = g.rgPreamp == 3.5f && text(tree, gain) == L"Preamp : 3.5 dB" && !editing.empty() &&
-                       editing.find(L':') == std::wstring::npos && apply && IsWindowEnabled(apply);
+                       editing.find(L':') == std::wstring::npos && apply && IsWindowEnabled(apply) &&
+                       preampHelp.find(L"Range: -24 to 24 dB.") != std::wstring::npos &&
+                       preampHelp.find(L"Default: 0 dB.") != std::wstring::npos;
     if (apply) SendMessageW(apply, BM_CLICK, 0, 0);
     const bool applied = apply && !IsWindowEnabled(apply);
     if (window) SendMessageW(window, WM_COMMAND, IDCANCEL, 0);
     Check(typed && applied && !ProcessWindow(L"CordinalPreferences") && g.rgPreamp == 3.5f,
-          L"a number is typed in place and shows as \"Label : value\", and Apply keeps it through Cancel");
+          L"a number is typed in place and shows as \"Label : value\", its help shows the range and default, "
+          L"and Apply keeps it through Cancel");
     SetTweak(*preamp, preampBefore);
 
     // Choosing another page ends the edit and rebuilds the tree before the typed value goes in: it still goes
@@ -210,9 +220,27 @@ void TestPreferencesWindow(testlog::Batch& batch, const std::wstring& scratch) {
     Check(fits, L"the trees, help and five buttons fit the smallest window without overlap at normal and double scaling");
 
     HWND filter = window ? GetDlgItem(window, 100) : nullptr;
+    bool ctrlF = false;
+    if (tree && filter) {  // Ctrl+F moves to the window's filter, not the main search behind it
+        SetFocus(tree);
+        BYTE state[256]{};
+        GetKeyboardState(state);
+        const BYTE control = state[VK_CONTROL];
+        state[VK_CONTROL] |= 0x80;
+        SetKeyboardState(state);
+        MSG key{};
+        key.hwnd = tree;
+        key.message = WM_KEYDOWN;
+        key.wParam = 'F';
+        ctrlF = PreferencesDialogMessage(&key) && GetFocus() == filter;
+        state[VK_CONTROL] = control;
+        SetKeyboardState(state);
+        SetFocus(tree);
+    }
     if (filter) SetWindowTextW(filter, L"night");
     const bool filtered = leaves().size() == 1 && text(pageTree, TreeView_GetSelection(pageTree)) == L"All settings" &&
-                          WindowText(window) == L"Preferences: All settings";
+                          WindowText(window) == L"Preferences: All settings" &&
+                          helpBody().rfind(L"1 setting matches the filter", 0) == 0 && controlText(105) == L"Reset &shown";
     // Down goes from the filter to the first match, not its page; Escape there clears the filter and
     // leaves the window open.
     if (tree) TreeView_SelectItem(tree, nullptr);
@@ -231,13 +259,25 @@ void TestPreferencesWindow(testlog::Batch& batch, const std::wstring& scratch) {
     sound = pageTree ? TreeView_GetRoot(pageTree) : nullptr;  // this window's own item
     if (sound) TreeView_SelectItem(pageTree, sound);
     const bool group = text(tree, TreeView_GetRoot(tree)) == L"Playback" && WindowText(window) == L"Preferences: Sound" &&
-                       leaves().size() > 10;
-    Check(filtered && down && best && escaped && group,
-          L"the filter covers every page, Down goes from it to the best match, Escape clears it, and a group lists "
-          L"each of its pages under its name");
+                       leaves().size() > 10 && controlText(105) == L"Reset &group";
+    Check(filtered && down && best && escaped && group && ctrlF,
+          L"the filter covers every page, Down goes from it to the best match, Escape clears it, Ctrl+F reaches "
+          L"it, and a group lists each of its pages under its name");
+
+    // The filter also finds the windows and actions a page links to, ranked with settings.
+    if (filter) SetWindowTextW(filter, L"equalizer");
+    const bool linkFound = find(tree, L"Equalizer...") != nullptr;
+    const bool linkSummary = helpBody().rfind(L"1 setting and 1 action match the filter", 0) == 0;
+    if (tree) TreeView_SelectItem(tree, nullptr);
+    if (filter) SetFocus(filter);
+    if (filter) SendMessageW(filter, WM_KEYDOWN, VK_DOWN, 0);
+    const bool linkBest = GetFocus() == tree && text(tree, TreeView_GetSelection(tree)) == L"Equalizer...";
+    if (filter) SetWindowTextW(filter, L"");
+    Check(linkFound && linkSummary && linkBest && controlText(105) == L"Reset &shown",
+          L"the filter finds page actions as well as settings, counts both, and reaches the best match with Down");
 
     // Changed settings lists what differs from its default; one reset there stays listed, no longer bold.
-    // (Reset page there would reset everything changed, Start with Windows' Run key too, so a test never does.)
+    // (Reset shown there would reset everything changed, Start with Windows' Run key too, so a test never does.)
     const bool nightOn = g.nightMode;
     SetTweak(*nightMode, nightMode->def == 0);
     int differ = 0;
@@ -247,7 +287,7 @@ void TestPreferencesWindow(testlog::Batch& batch, const std::wstring& scratch) {
     const bool changedView = (int)leaves().size() == differ && changedNight &&
                              WindowText(window) == L"Preferences: Changed settings" &&
                              (TreeView_GetItemState(pageTree, find(pageTree, L"Changed settings"), TVIS_BOLD) & TVIS_BOLD) &&
-                             IsWindowEnabled(GetDlgItem(window, 105));
+                             IsWindowEnabled(GetDlgItem(window, 105)) && controlText(105) == L"Reset &shown";
     if (changedNight) TreeView_SelectItem(tree, changedNight);
     if (tree) SendMessageW(tree, WM_KEYDOWN, VK_DELETE, 0);
     const bool stays = !TweakChanged(*nightMode) && find(tree, nightMode->label) &&
@@ -375,6 +415,11 @@ void TestWaveform(const std::wstring& scratch) {
     SendMessageW(g.seek, TBM_SETPOS, FALSE, 625);
     g.liveWaveform = true; WaveformTrackChanged(true); WaveformTick();
     bool live = LiveWaveformShown() && WaveformShown() && SendMessageW(g.seek, TBM_GETPOS, 0, 0) == 625;
+    ValidateRect(g.seek, nullptr);
+    SendMessageW(g.seek, WM_MOUSEMOVE, 0, MAKELPARAM(2, 2));
+    Check(!GetUpdateRect(g.seek, nullptr, FALSE), L"waveform hover moves the tip without repainting the bar");
+    Check(!IsWindowVisible(g.tips), L"crossing the waveform does not immediately open the tracking tip");
+    SendMessageW(g.seek, WM_MOUSELEAVE, 0, 0);
     if (const Tweak* frames = FindTweak("view.wave_60fps")) {
         const bool savedFrames = g.wave60Fps;
         SetTweak(*frames, 0);
@@ -1778,7 +1823,9 @@ void TestTweaks(const std::wstring& scratch) {
               listed(L"start with windows") == 1 && MenuCommandByName(L"Skip-aware shuffle") == IDM_SKIP_SHUFFLE &&
               MenuCommandByName(L"Web server") == IDM_WEB_SERVER,
           L"the palette still finds the settings and windows that moved from the menus to Preferences");
-    Check(MenuCommandByName(L"Playback > Keep playing like this (radio)") == IDM_RADIO &&
+    Check(MenuCommandByName(L"Playback > Autoplay") == IDM_RADIO &&
+              MenuCommandByName(L"Keep playing like this") == IDM_RADIO &&
+              MenuCommandByName(L"Playback > Keep playing like this (radio)") == IDM_RADIO &&
               MenuCommandByName(L"Keep playing like this (radio)") == IDM_RADIO,
           L"existing pack shortcuts keep working after the playback-order command was renamed");
     if (palette) DestroyWindow(palette);
@@ -1790,7 +1837,8 @@ void TestTweaks(const std::wstring& scratch) {
         if (HMENU sub = GetSubMenu(view, i); sub && Holds(sub, IDM_POINTS)) extras = sub;
     batch.Next(L"menus hold actions while settings live in Preferences, each with a row or a window there");
     Check(GetMenuItemCount(menus) == (int)std::size(ui::kMenuBar) && extras && Holds(extras, IDM_GAME_NAME_THAT_TRACK) &&
-              Holds(extras, IDM_GAME_WHICH_CAME_FIRST) && Holds(extras, IDM_GAME_CIRCLE_PONG) && Holds(extras, IDM_REVIEW),
+              Holds(extras, IDM_GAME_WHICH_CAME_FIRST) && Holds(extras, IDM_GAME_CIRCLE_PONG) &&
+              Holds(extras, IDM_GAME_GROVE) && Holds(extras, IDM_REVIEW),
           L"no Games menu: the games, points and Year in review share one View submenu");
     Check(Holds(GetSubMenu(menus, 0), IDM_WEB_SERVER) && !Holds(GetSubMenu(menus, 4), IDM_WEB_SERVER) &&
               Holds(GetSubMenu(menus, 0), IDM_LISTENBRAINZ) && !Holds(GetSubMenu(menus, 4), IDM_LISTENBRAINZ),
@@ -2132,14 +2180,14 @@ void TestThemes() {
               L"track feel: kinds (%d), fallbacks (%d), palettes (%d), glow (%d), aura (%d), smoother (%d/%d/%d), field (%d)",
               kindsOk, fallbacksOk, palettesOk, glowOk, auraOk, midStep, endStep, clearOk, fieldOk);
     }
-    batch.Next(L"a release offers Light, Dark, Apollo and the system theme; a saved theme it lacks opens as Light or Dark");
+    batch.Next(L"a release offers Light, Dark, Apollo, Spotify and the system theme; a saved theme it lacks opens as Light or Dark");
     bool offered = true;
-    for (ThemeMode t : {ThemeMode::System, ThemeMode::Light, ThemeMode::Dark, ThemeMode::Apollo})
+    for (ThemeMode t : {ThemeMode::System, ThemeMode::Light, ThemeMode::Dark, ThemeMode::Apollo, ThemeMode::Spotify})
         offered = offered && ThemeAvailable(t) && AvailableTheme(t) == t;
     for (ThemeMode t : {ThemeMode::Deltarune, ThemeMode::Foobar, ThemeMode::Paper, ThemeMode::Midnight, ThemeMode::Terminal})
         offered = offered && (kExtraThemes ? AvailableTheme(t) == t
                                            : !ThemeAvailable(t) && AvailableTheme(t) == (ThemeInfo(t).palette->dark ? ThemeMode::Dark : ThemeMode::Light));
-    Check(offered, L"a release offers Light, Dark, Apollo and the system theme; a saved theme it lacks opens as Light or Dark");
+    Check(offered, L"a release offers Light, Dark, Apollo, Spotify and the system theme; a saved theme it lacks opens as Light or Dark");
 
     // Secret Grey Door (Fun == 66): only manifests on the 1-in-10 hallway roll (or whisper) when
     // Fun == 66, draws distinct closed/open door and calm/startled Mystery Man frames, synthesizes

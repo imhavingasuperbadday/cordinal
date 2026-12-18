@@ -852,14 +852,6 @@ void AuditCoverArt(const Library& lib, const CoverReencoder& reencode, std::vect
     AuditCoverTracks(SnapshotCoverTracks(lib), reencode, out, cancel, progress);
 }
 
-std::vector<LintFinding> LintLibrary(const Library& lib, const CoverReencoder& reencode,
-                                     const std::atomic<bool>* cancel) {
-    std::vector<LintFinding> out;
-    FindMetadataIssues(lib, out);
-    if (!cancel || !cancel->load()) AuditCoverArt(lib, reencode, out, cancel);
-    return out;
-}
-
 std::vector<std::pair<TrackId, TagEdit>> CollectCheckedEdits(const std::vector<LintFinding>& findings) {
     struct RawEdit {
         TrackId track;

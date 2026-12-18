@@ -297,7 +297,14 @@ bool Read(const std::wstring& folder, LibraryArchive& data, std::string& setting
             (ini.size() >= 2 && (uint8_t)ini[0] == 255 && (uint8_t)ini[1] == 254 && ini.size() % 2 == 0) ||
                 ini.starts_with("# cordinal settings\n"),
             "The backup settings file has an unknown encoding.");
-        if (!migration::Import(files, data, error)) return false;
+        LibraryArchive fallback;
+        if (!migration::Import(files, fallback, error)) return false;
+        // The native archive carries side tables the CSV contract lacks (favorites, works,
+        // credits, lyrics, follow-ups and album editions); prefer it when present and valid.
+        LibraryArchive native;
+        const std::wstring cdb = Child(folder, L"profile/library.cdb");
+        if (Exists(cdb) && ReadLibraryArchive(cdb, native)) data = std::move(native);
+        else data = std::move(fallback);
         settings = std::move(ini);
         return true;
     } catch (const Error& e) {
@@ -346,6 +353,7 @@ bool Recover(const std::wstring& profile, std::wstring& error) {
             Move(previous, profile);
         }
         Require(DeleteFileW(journal.c_str()) != FALSE, "Couldn't clear the restore recovery journal.");
+        Discard(stage);
         return true;
     } catch (const Error& e) {
         return Failed(e, error);

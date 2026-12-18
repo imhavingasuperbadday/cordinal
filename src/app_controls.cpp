@@ -37,7 +37,7 @@ void CreateControls(HWND hwnd) {
     g.elapsed = make(0, WC_STATICW, L"", SS_RIGHT | SS_NOPREFIX, IDC_ELAPSED);
     g.time = make(0, WC_STATICW, L"", SS_LEFT | SS_NOPREFIX | SS_NOTIFY, IDC_TIME);
     g.speaker = make(0, WC_STATICW, L"\U0001F50A", SS_CENTER | SS_NOPREFIX | SS_NOTIFY, IDC_SPEAKER);
-    g.volume = make(0, TRACKBAR_CLASSW, L"Volume", TBS_HORZ | TBS_NOTICKS | TBS_BOTH | TBS_TOOLTIPS | WS_TABSTOP, IDC_VOLUME);
+    g.volume = make(0, TRACKBAR_CLASSW, L"Volume", TBS_HORZ | TBS_NOTICKS | TBS_BOTH | WS_TABSTOP, IDC_VOLUME);
     SendMessageW(g.volume, TBM_SETRANGEMAX, FALSE, 100);
     SendMessageW(g.volume, TBM_SETPOS, TRUE, g.volumePercent);
     SetWindowSubclass(g.seek, TrackbarSubclass, 0, 0);
@@ -93,6 +93,13 @@ void CreateControls(HWND hwnd) {
         ti.hwnd = hwnd;
         ti.uId = (UINT_PTR)g.fbButtons[i];
         ti.lpszText = const_cast<wchar_t*>(fbNames[i]);
+        SendMessageW(g.tips, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    }
+    {
+        TTTOOLINFOW ti{sizeof(ti)};
+        ti.uFlags = TTF_IDISHWND | TTF_TRACK | TTF_ABSOLUTE | TTF_TRANSPARENT;
+        ti.hwnd = hwnd;
+        ti.uId = (UINT_PTR)g.seek;
         SendMessageW(g.tips, TTM_ADDTOOLW, 0, (LPARAM)&ti);
     }
     if (g.saveSearch) {

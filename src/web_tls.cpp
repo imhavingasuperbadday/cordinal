@@ -299,7 +299,6 @@ std::shared_ptr<TlsIdentity> TlsIdentity::Create(const std::vector<std::string>&
         nullptr, &credentials, nullptr, nullptr, &id->credentials_, &expiry);
     if (s != SEC_E_OK) { error = "Windows couldn't use the server certificate (" + Code(s) + ")."; return {}; }
     id->acquired_ = true;
-    id->notAfter_ = Unix(leaf->pCertInfo->NotAfter);
     id->names_ = AltNames(leaf);
     id->chain_ = chain;
     return id;

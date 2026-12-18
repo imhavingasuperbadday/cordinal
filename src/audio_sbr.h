@@ -27,8 +27,6 @@ public:
                       float* out0, float* out1, unsigned& outChannels);
 
     bool Active() const { return active_; }
-    bool PsActive() const { return psActive_; }
-    unsigned OutputRate() const { return coreRate_ * 2; }
 
 private:
     struct Impl;

@@ -99,7 +99,6 @@ void ShowWebFetchLists(std::vector<WebFetchTrackList> lists);
 // albums of the artists played and hearted most, saved through the queue above.
 void ShowReleaseRadar();
 bool ReleaseRadarDialogMessage(MSG* msg);
-void StopReleaseRadar();
 // Copy to folder or device (app_copy.cpp).
 bool CopyCommand(int id);
 bool CopyBusy();

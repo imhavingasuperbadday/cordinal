@@ -86,13 +86,15 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(file, MF_STRING, IDM_EXPORT_M3U, L"&Save playlist as...\tCtrl+S");
 #ifndef CORDINAL_LITE
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(file, MF_STRING, IDM_EXPORT_COLLECTION, L"&Export collection...");
-    AppendMenuW(file, MF_STRING, IDM_IMPORT_COLLECTION, L"&Import collection...");
-    AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(file, MF_STRING, IDM_BACKUP, L"&Back up library and settings...");
-    AppendMenuW(file, MF_STRING, IDM_RESTORE_BACKUP, L"&Restore backup...");
-    AppendMenuW(file, MF_STRING, IDM_IMPORT_STATISTICS, L"Import pla&yback statistics...");
-    AppendMenuW(file, MF_STRING, IDM_RELOCATE_FOLDER, L"Re&locate missing folder...");
+    HMENU collection = CreatePopupMenu();
+    AppendMenuW(collection, MF_STRING, IDM_EXPORT_COLLECTION, L"&Export collection...");
+    AppendMenuW(collection, MF_STRING, IDM_IMPORT_COLLECTION, L"&Import collection...");
+    AppendMenuW(collection, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(collection, MF_STRING, IDM_BACKUP, L"&Back up library and settings...");
+    AppendMenuW(collection, MF_STRING, IDM_RESTORE_BACKUP, L"&Restore backup...");
+    AppendMenuW(collection, MF_STRING, IDM_IMPORT_STATISTICS, L"Import pla&yback statistics...");
+    AppendMenuW(collection, MF_STRING, IDM_RELOCATE_FOLDER, L"Re&locate missing folder...");
+    AppendMenuW(file, MF_POPUP, (UINT_PTR)collection, L"Collection and &backups");
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(file, MF_STRING, IDM_WEB_SERVER, L"&Web server...");
     AppendMenuW(file, MF_STRING, IDM_LISTENBRAINZ, L"S&crobbling...");
@@ -104,6 +106,17 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(file, MF_STRING, IDM_EXIT, L"E&xit");
 
+    // Lite keeps its commands directly on the menu.
+    auto menuGroup = [](HMENU parent, const wchar_t* label) {
+#ifdef CORDINAL_LITE
+        (void)label;
+        return parent;
+#else
+        HMENU popup = CreatePopupMenu();
+        AppendMenuW(parent, MF_POPUP, (UINT_PTR)popup, label);
+        return popup;
+#endif
+    };
     HMENU edit = CreatePopupMenu();
     AppendMenuW(edit, MF_STRING, IDM_UNDO, L"&Undo\tCtrl+Z");
     AppendMenuW(edit, MF_STRING, IDM_REDO, L"Re&do\tCtrl+Y");
@@ -114,22 +127,24 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(edit, MF_STRING, IDM_CLEAR, L"C&lear playlist");
     AppendMenuW(edit, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(edit, MF_STRING, IDM_RELOAD_TAGS, L"Rel&oad tags from files");
-    AppendMenuW(edit, MF_STRING, IDM_REMOVE_DUPES, L"Remove du&plicates");
-    AppendMenuW(edit, MF_STRING, IDM_REMOVE_DEAD, L"Remove dead &items");
+    HMENU cleanup = menuGroup(edit, L"Clean up &playlist");
+    AppendMenuW(cleanup, MF_STRING, IDM_REMOVE_DUPES, L"Remove du&plicates");
+    AppendMenuW(cleanup, MF_STRING, IDM_REMOVE_DEAD, L"Remove dead &items");
     AppendMenuW(edit, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(edit, MF_STRING, IDM_FIND, L"&Search\tCtrl+F");
     AppendMenuW(edit, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(edit, MF_STRING, IDM_PROPERTIES, L"Edit &tags...\tAlt+Enter");
-    AppendMenuW(edit, MF_STRING, IDM_EDIT_ALBUM_TAGS, L"Edit al&bum tags...");
+    HMENU tags = menuGroup(edit, L"Ta&g tools");
+    AppendMenuW(tags, MF_STRING, IDM_EDIT_ALBUM_TAGS, L"Edit al&bum tags...");
 #ifndef CORDINAL_LITE
-    AppendMenuW(edit, MF_STRING, IDM_MAKE_ALBUM, L"&Make album...");
+    AppendMenuW(tags, MF_STRING, IDM_MAKE_ALBUM, L"&Make album...");
 #endif
-    AppendMenuW(edit, MF_STRING, IDM_PARSE_TAGS, L"Gu&ess tags from title / filename...");
+    AppendMenuW(tags, MF_STRING, IDM_PARSE_TAGS, L"Gu&ess tags from title / filename...");
 #ifndef CORDINAL_LITE
-    AppendMenuW(edit, MF_STRING, IDM_TAG_ALBUM_MB, L"Tag album from MusicBrain&z...");
+    AppendMenuW(tags, MF_STRING, IDM_TAG_ALBUM_MB, L"Tag album from MusicBrain&z...");
 #endif
     AppendMenuW(edit, MF_STRING, IDM_FAVORITE, L"&Favorite\tCtrl+D");
-    AppendMenuW(edit, MF_STRING, IDM_TAG_UNDO, L"Undo last ta&g edit");
+    AppendMenuW(tags, MF_STRING, IDM_TAG_UNDO, L"Undo last ta&g edit");
     AppendHelperTools(edit, true);  // the tools of the helpers that are on, when there are any
 
     HMENU playback = CreatePopupMenu();
@@ -149,15 +164,15 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(playback, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(playback, MF_STRING, IDM_SHUFFLE, L"S&huffle\tCtrl+H");
     AppendMenuW(playback, MF_STRING, IDM_SHUFFLE_ALBUMS, L"Shuffle a&lbums");
-    AppendMenuW(playback, MF_STRING, IDM_RADIO, L"&Keep playing like this");
-    AppendMenuW(playback, MF_STRING, IDM_TASTE, L"Choose b&y taste");
+    AppendMenuW(playback, MF_STRING, IDM_RADIO, L"Autopla&y");
     AppendMenuW(playback, MF_STRING, IDM_REPEAT_BASE + (int)Repeat::Off, L"Repeat o&ff");
     AppendMenuW(playback, MF_STRING, IDM_REPEAT_BASE + (int)Repeat::All, L"&Repeat playlist\tCtrl+R");
     AppendMenuW(playback, MF_STRING, IDM_REPEAT_BASE + (int)Repeat::One, L"Repeat &track");
     AppendMenuW(playback, MF_STRING, IDM_STOP_AFTER, L"Stop &after current");
     AppendMenuW(playback, MF_STRING, IDM_QUEUE_CLEAR, L"Clear the &queue");
-    AppendMenuW(playback, MF_STRING, IDM_SPOTS, L"Pick up &where you left off...");
-    AppendMenuW(playback, MF_STRING, IDM_PLAY_HISTORY, L"Play h&istory...");
+    HMENU history = menuGroup(playback, L"H&istory and resume");
+    AppendMenuW(history, MF_STRING, IDM_SPOTS, L"Pick up &where you left off...");
+    AppendMenuW(history, MF_STRING, IDM_PLAY_HISTORY, L"Play h&istory...");
     AppendMenuW(playback, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(playback, MF_POPUP, (UINT_PTR)ReplayGainMenu(), L"Replay&Gain");
     HMENU speed = CreatePopupMenu(), tempo = CreatePopupMenu(), tuning = CreatePopupMenu();
@@ -179,28 +194,33 @@ HMENU BuildMenu(bool full) {
         AppendMenuW(tuning, MF_STRING, IDM_TUNING_BASE + i, tuningLabels[i]);
     AppendMenuW(tuning, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(tuning, MF_STRING, IDM_TUNING_CUSTOM, L"&Custom Hz...");
-    AppendMenuW(playback, MF_POPUP, (UINT_PTR)speed, L"Spee&d (pitch follows)");
-    AppendMenuW(playback, MF_POPUP, (UINT_PTR)tempo, L"Temp&o (pitch stays)");
-    AppendMenuW(playback, MF_POPUP, (UINT_PTR)tuning, L"Tuning (A4 H&z)");
+    HMENU rates = menuGroup(playback, L"Spee&d and pitch");
+    AppendMenuW(rates, MF_POPUP, (UINT_PTR)speed, L"Spee&d (pitch follows)");
+    AppendMenuW(rates, MF_POPUP, (UINT_PTR)tempo, L"Temp&o (pitch stays)");
+    AppendMenuW(rates, MF_POPUP, (UINT_PTR)tuning, L"Tuning (A4 H&z)");
     HMENU reverb = CreatePopupMenu();
     static const wchar_t* const reverbNames[] = {L"&Off", L"&Room", L"&Hall", L"&Plate"};
     for (int i = 0; i < (int)ReverbPreset::Count; ++i) AppendMenuW(reverb, MF_STRING, IDM_REVERB_BASE + i, reverbNames[i]);
     AppendMenuW(reverb, MF_SEPARATOR, 0, nullptr);
     static const wchar_t* const mixNames[] = {L"&Subtle (25%)", L"&Light (40%)", L"&Medium (55%)", L"S&trong (75%)"};
     for (int i = 0; i < (int)std::size(kReverbMixes); ++i) AppendMenuW(reverb, MF_STRING, IDM_REVERB_MIX_BASE + i, mixNames[i]);
-    AppendMenuW(playback, MF_POPUP, (UINT_PTR)reverb, L"Rever&b");
-    AppendMenuW(playback, MF_STRING, IDM_NIGHT_MODE, L"&Night mode");
-    AppendMenuW(playback, MF_STRING, IDM_BITCRUSH, L"Bit&crush");
+    HMENU effects = menuGroup(playback, L"Sound effe&cts");
+    AppendMenuW(effects, MF_POPUP, (UINT_PTR)reverb, L"Rever&b");
+    AppendMenuW(effects, MF_STRING, IDM_NIGHT_MODE, L"&Night mode");
+    AppendMenuW(effects, MF_STRING, IDM_BITCRUSH, L"Bit&crush");
     AppendMenuW(playback, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(playback, MF_STRING, IDM_EQUALIZER, L"&Equalizer...\tCtrl+E");
     AppendMenuW(playback, MF_STRING, IDM_HEADPHONES, L"Headphones and de&vice settings...");
 
     HMENU playlist = CreatePopupMenu();
     AppendMenuW(playlist, MF_STRING, IDM_NEW_PL, L"&New playlist\tCtrl+N");
-    AppendMenuW(playlist, MF_STRING, IDM_NEW_AUTO, L"New &auto-playlist...");
-    AppendMenuW(playlist, MF_STRING, IDM_SAVE_SEARCH_AUTO, L"Save searc&h as auto-playlist");
+    AppendMenuW(playlist, MF_STRING, IDM_NEW_FOLDER, L"Ne&w folder");
+    AppendMenuW(playlist, MF_STRING, IDM_SHOW_FAVORITES, L"&Favorites");
+    HMENU automatic = menuGroup(playlist, L"&Auto-playlists");
+    AppendMenuW(automatic, MF_STRING, IDM_NEW_AUTO, L"New &auto-playlist...");
+    AppendMenuW(automatic, MF_STRING, IDM_SAVE_SEARCH_AUTO, L"Save searc&h as auto-playlist");
     AppendMenuW(playlist, MF_STRING, IDM_QUEUE_SAVE_PLAYLIST, L"Save queue as &playlist");
-    AppendMenuW(playlist, MF_STRING, IDM_EDIT_AUTO, L"&Edit auto-playlist rules...");
+    AppendMenuW(automatic, MF_STRING, IDM_EDIT_AUTO, L"&Edit auto-playlist rules...");
     HMENU mixes = CreatePopupMenu();
     static const wchar_t* const mixMenuNames[] = {L"&Favorites", L"On Re&peat", L"For&gotten Favorites",
                                                   L"&Recently Added", L"Mix like this &song"};
@@ -213,21 +233,24 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(playlist, MF_STRING, IDM_REMOVE_PL, L"&Close playlist\tCtrl+W");
     AppendMenuW(playlist, MF_STRING, IDM_DUPLICATE_PL, L"&Duplicate playlist\tCtrl+Shift+D");
     AppendMenuW(playlist, MF_STRING, IDM_REOPEN_PL, L"Re&open closed playlist\tCtrl+Shift+T");
-    AppendMenuW(playlist, MF_STRING, IDM_MOVE_PL_LEFT, L"Move &left\tCtrl+Shift+PageUp");
-    AppendMenuW(playlist, MF_STRING, IDM_MOVE_PL_RIGHT, L"Move ri&ght\tCtrl+Shift+PageDown");
+    HMENU tabs = menuGroup(playlist, L"Playlist ta&bs");
+    AppendMenuW(tabs, MF_STRING, IDM_MOVE_PL_LEFT, L"Move &left\tCtrl+Shift+PageUp");
+    AppendMenuW(tabs, MF_STRING, IDM_MOVE_PL_RIGHT, L"Move ri&ght\tCtrl+Shift+PageDown");
     AppendMenuW(playlist, MF_STRING, IDM_PLAYING_PL, L"Reveal playing &track\tCtrl+J");
-    AppendMenuW(playlist, MF_STRING, IDM_PLAYING_SHOW_ALBUM, L"Show playing al&bum");
-    AppendMenuW(playlist, MF_STRING, IDM_PLAYING_SHOW_ARTIST, L"Show playing art&ist");
+    HMENU playing = menuGroup(playlist, L"Now play&ing");
+    AppendMenuW(playing, MF_STRING, IDM_PLAYING_SHOW_ALBUM, L"Show playing al&bum");
+    AppendMenuW(playing, MF_STRING, IDM_PLAYING_SHOW_ARTIST, L"Show playing art&ist");
+#ifdef CORDINAL_LITE
     AppendMenuW(playlist, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(playlist, MF_STRING, IDM_NEXT_PL, L"Ne&xt playlist\tCtrl+Tab");
-    AppendMenuW(playlist, MF_STRING, IDM_PREV_PL, L"Pre&vious playlist\tCtrl+Shift+Tab");
+#endif
+    AppendMenuW(tabs, MF_STRING, IDM_NEXT_PL, L"Ne&xt playlist\tCtrl+Tab");
+    AppendMenuW(tabs, MF_STRING, IDM_PREV_PL, L"Pre&vious playlist\tCtrl+Shift+Tab");
 
     HMENU library = CreatePopupMenu();
     AppendMenuW(library, MF_STRING, IDM_LIBRARY_FOLDERS, L"Library &folders...");
     AppendMenuW(library, MF_STRING, IDM_RESCAN, L"&Rescan folders");
 #ifndef CORDINAL_LITE
     AppendMenuW(library, MF_STRING, IDM_OPEN_SHELF, L"Shelf (&3D library)...\tCtrl+Shift+S");
-    AppendMenuW(library, MF_STRING, IDM_SYNC, L"Sync wit&h other PCs...");
 #endif
     AppendMenuW(library, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(library, MF_STRING, IDM_INBOX_ACCEPT_ALL, L"Add everything in the &Inbox");
@@ -235,22 +258,28 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(library, MF_STRING, IDM_RECENT_ADDITIONS, L"Remove recen&t additions (24 hours)...");
 #ifndef CORDINAL_LITE
     AppendMenuW(library, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(library, MF_STRING, IDM_ORGANIZE, L"Organi&ze files...");
-    AppendMenuW(library, MF_STRING, IDM_WEBFETCH, L"Save music from the &web...");
-    AppendMenuW(library, MF_STRING, IDM_RELEASE_RADAR, L"New releases &by your favorite artists...");
-    AppendMenuW(library, MF_STRING, IDM_KEEP_DISCOVERY, L"&Keep the discovered song\tCtrl+Alt+K");
-    AppendMenuW(library, MF_STRING, IDM_ORGANIZE_UNDO, L"&Undo last organize");
-    AppendMenuW(library, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(library, MF_STRING, IDM_CONVERT, L"Con&vert...");
-    AppendMenuW(library, MF_STRING, IDM_CONVERT_UNDO, L"Undo &last conversion");
-    AppendMenuW(library, MF_STRING, IDM_RIP_CD, L"Rip C&D...");
-    AppendMenuW(library, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(library, MF_STRING, IDM_COPY_TO, L"Cop&y to folder or device...");
-    AppendMenuW(library, MF_STRING, IDM_SEND_PHONE, L"Send t&o phone...");
-    AppendMenuW(library, MF_STRING, IDM_IPOD_SYNC, L"Sync to i&Pod...");
+    HMENU online = CreatePopupMenu();
+    AppendMenuW(online, MF_STRING, IDM_WEBFETCH, L"Save music from the &web...");
+    AppendMenuW(online, MF_STRING, IDM_RELEASE_RADAR, L"New releases &by your favorite artists...");
+    AppendMenuW(online, MF_STRING, IDM_KEEP_DISCOVERY, L"&Keep the discovered song\tCtrl+Alt+K");
+    AppendMenuW(online, MF_STRING, IDM_STEAM, L"Add &Steam soundtracks");
+    AppendMenuW(library, MF_POPUP, (UINT_PTR)online, L"&Online music");
+    HMENU files = CreatePopupMenu();
+    AppendMenuW(files, MF_STRING, IDM_ORGANIZE, L"Organi&ze files...");
+    AppendMenuW(files, MF_STRING, IDM_ORGANIZE_UNDO, L"&Undo last organize");
+    AppendMenuW(files, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(files, MF_STRING, IDM_CONVERT, L"Con&vert...");
+    AppendMenuW(files, MF_STRING, IDM_CONVERT_UNDO, L"Undo &last conversion");
+    AppendMenuW(files, MF_STRING, IDM_RIP_CD, L"Rip C&D...");
+    AppendMenuW(library, MF_POPUP, (UINT_PTR)files, L"File too&ls");
+    HMENU devices = CreatePopupMenu();
+    AppendMenuW(devices, MF_STRING, IDM_COPY_TO, L"Cop&y to folder or device...");
+    AppendMenuW(devices, MF_STRING, IDM_SEND_PHONE, L"Send t&o phone...");
+    AppendMenuW(devices, MF_STRING, IDM_IPOD_SYNC, L"Sync to i&Pod...");
+    AppendMenuW(devices, MF_STRING, IDM_SYNC, L"Sync wit&h other PCs...");
+    AppendMenuW(library, MF_POPUP, (UINT_PTR)devices, L"Cop&y and sync");
     AppendMenuW(library, MF_SEPARATOR, 0, nullptr);
     AppendEditionMenu(library);  // the same submenu a row's right-click shows
-    AppendMenuW(library, MF_SEPARATOR, 0, nullptr);
     HMENU missing = CreatePopupMenu();
     for (size_t i = 0; i < std::size(kMissingFields); ++i)
         AppendMenuW(missing, MF_STRING, IDM_MISSING_BASE + (UINT)i, FromUtf8(kMissingFields[i].label).c_str());
@@ -258,7 +287,6 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(library, MF_STRING, IDM_FETCH_COVERS, L"Fetch missing &covers...");
     AppendMenuW(library, MF_STRING, IDM_DUPLICATES, L"Find duplic&ates...");
     AppendMenuW(library, MF_STRING, IDM_LINT, L"Lint &my library...");
-    AppendMenuW(library, MF_STRING, IDM_STEAM, L"Add &Steam soundtracks");
 #endif
 
     HMENU view = CreatePopupMenu();
@@ -273,11 +301,13 @@ HMENU BuildMenu(bool full) {
     AppendPackThemes(themes);
     AppendMenuW(view, MF_POPUP, (UINT_PTR)themes, L"&Theme");
 #ifndef CORDINAL_LITE
-    AppendMenuW(view, MF_POPUP, (UINT_PTR)PacksMenu(), L"Pac&ks");
-    AppendMenuW(view, MF_POPUP, (UINT_PTR)HelpersMenu(), L"&Helpers");
+    HMENU extensions = menuGroup(view, L"E&xtensions");
+    AppendMenuW(extensions, MF_POPUP, (UINT_PTR)PacksMenu(), L"Pac&ks");
+    AppendMenuW(extensions, MF_POPUP, (UINT_PTR)HelpersMenu(), L"&Helpers");
     AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(view, MF_STRING, IDM_OPEN_RADIO, L"&Radio\tCtrl+Shift+R");
-    AppendMenuW(view, MF_STRING, IDM_OPEN_ONLINE, L"Online &browse\tCtrl+Shift+B");
+    HMENU browse = menuGroup(view, L"Online &music");
+    AppendMenuW(browse, MF_STRING, IDM_OPEN_RADIO, L"&Radio\tCtrl+Shift+R");
+    AppendMenuW(browse, MF_STRING, IDM_OPEN_ONLINE, L"Online &browse\tCtrl+Shift+B");
 #endif
     AppendMenuW(view, MF_STRING, IDM_GROUP_ALBUMS, L"&Group tracks by album");
     HMENU albumSort = CreatePopupMenu();
@@ -301,6 +331,7 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(extras, MF_STRING, IDM_GAME_NAME_THAT_TRACK, L"&Name That Track...");
     AppendMenuW(extras, MF_STRING, IDM_GAME_WHICH_CAME_FIRST, L"&Which Came First...");
     AppendMenuW(extras, MF_STRING, IDM_GAME_CIRCLE_PONG, L"&Circle Pong...");
+    AppendMenuW(extras, MF_STRING, IDM_GAME_GROVE, L"Cardinal &Grove...");
     AppendMenuW(extras, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(extras, MF_STRING, IDM_POINTS, L"cordinal &points...");
     AppendMenuW(extras, MF_STRING, IDM_REVIEW, L"&Year in review...");
@@ -407,7 +438,7 @@ void UpdateMainMenu(HMENU m) {
                                                      [](TrackId id) { return g_lib.Favorite(id); });
     const struct { UINT id; bool checked; } checks[] = {
         {IDM_SHUFFLE, g.shuffle == kShuffleTracks}, {IDM_SHUFFLE_ALBUMS, g.shuffle == kShuffleAlbums},
-        {IDM_RADIO, g.radio}, {IDM_TASTE, g.taste}, {IDM_MUTE, g.volumePercent == 0},
+        {IDM_RADIO, g.radio}, {IDM_MUTE, g.volumePercent == 0},
         {IDM_RG_ENABLE, g.rgOn}, {IDM_STOP_AFTER, g.stopAfterCurrent}, {IDM_NIGHT_MODE, g.nightMode}, {IDM_BITCRUSH, g.bitcrush.enabled},
         {IDM_EQUALIZER, g.eq.enabled || g.eq.crossfeed}, {IDM_ALWAYS_ON_TOP, g.alwaysOnTop},
         {IDM_GROUP_ALBUMS, g.groupAlbums}, {IDM_LYRICS, LyricsPanelShown()},
@@ -477,16 +508,18 @@ void UpdateMainMenu(HMENU m) {
         {IDM_RG_SCAN_ALL, replaygain::HasLibraryTracks() && !manualScan},
         {IDM_RG_CLEAR, selected && !manualScan},
         {IDM_RG_WRITE_TAGS, selected && !manualScan},
-        {IDM_FAVORITE, selected},
+        {IDM_FAVORITE, selected || (g.playing != kNone && g_lib.Contains(g.playing))},
         {IDM_KEEP_DISCOVERY, DiscoverCanKeep()},
         {IDM_MIX_BASE + (int)MixPreset::LikeThis, g.playing != kNone || selectedTracks.size() == 1},
     };
     for (const auto& item : enables) EnableMenuItem(m, item.id, MF_BYCOMMAND | (item.enabled ? MF_ENABLED : MF_GRAYED));
-    // Undo names what it will undo: the newest of the active playlist's last change, a tag edit, or an import.
+    // Undo names what it will undo: the newest of a playlist or folder change, a tag edit, or an import.
     std::wstring playlistUndo, redo, migUndo;
-    bool canPlUndo = CanStepPlaylistEdit(false, &playlistUndo), canRedo = CanStepPlaylistEdit(true, &redo);
+    uint64_t plTime = 0;
+    bool canPlUndo = CanStepPlaylistEdit(false, &playlistUndo, &plTime);
+    bool canRedo = CanStepPlaylistEdit(true, &redo);
     bool canMigUndo = CanUndoMigration(migUndo);
-    uint64_t plTime = canPlUndo ? Active().history.undo.back().when : 0;
+
     uint64_t tagTime = !undoDescription.empty() ? NewestTagEditTime() : 0;
     uint64_t migTime = canMigUndo ? NewestMigrationTime() : 0;
     bool canUndo = canPlUndo || !undoDescription.empty() || canMigUndo;

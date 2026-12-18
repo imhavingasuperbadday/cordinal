@@ -71,7 +71,6 @@ void DrawLiveSeek(const Palette& p);  // the waveforms' own 60 Hz partial frame
 void DrawLyrics(const Rect& area, const Palette& p, float mouseX = -1, float mouseY = -1);  // lyrics.cpp
 void DrawMini(const Palette& p);                      // mini.cpp
 void ReleaseFountainTexture();
-bool DrawLiveFountain(const Rect& area, double progress, const Palette& p);  // fountain.cpp
 // preferences_ui.cpp: the modeless startup-defaults card.
 void DrawStartupReview(const Palette& p, float mouseX, float mouseY);
 bool StartupReviewMouseDown(float x, float y, int button);  // true when the card took the click

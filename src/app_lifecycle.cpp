@@ -90,6 +90,7 @@ void StopAppWorkers(HWND hwnd) {
     DiscoverShutdown();
     OnlineChaptersShutdown();
     StopOnlineSearch();
+    StopSpotify();
     musicbrainz::Stop();
     StopHelpers();  // first: it ends helper programs that workers below may be waiting on
     StopLyrics();
@@ -104,6 +105,7 @@ void StopAppWorkers(HWND hwnd) {
     KillTimer(hwnd, kBusyTimer);
     KillTimer(hwnd, kSearchTimer);
     KillTimer(hwnd, kOnlineSearchTimer);
+    KillTimer(hwnd, kSpotifySearchTimer);
     KillTimer(hwnd, kPrefsTimer);
     g.scanner.Stop();
     StopTagWriter();

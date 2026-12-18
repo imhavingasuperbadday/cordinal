@@ -110,7 +110,6 @@ struct AlbumTrackIndex {
 };
 const AlbumTrackIndex& TrackAlbumIndex();
 
-uint32_t AlbumGroupsRevision();
 void AlbumGroupsChanged();
 void ResetAlbumGroups();
 AlbumGroup* FindAlbumGroup(uint32_t id);

@@ -3,9 +3,41 @@
 #include "app.h"
 #include "app_mystery.h"
 #include "app_pong.h"
+#include "grove_path.h"
 #include "asio.h"
 
 namespace app {
+
+#ifndef CORDINAL_NO_GAMES
+static void OpenCardinalGrove() {
+    const std::wstring script = GroveScript();
+    if (script.empty()) {
+        ShowMessage(L"Cardinal Grove needs the tools/grove folder beside the player or in its checkout.");
+        return;
+    }
+    // Use the installed interpreter on PATH, never the current music folder.
+    std::wstring env(32768, L'\0'), python(32768, L'\0');
+    DWORD n = GetEnvironmentVariableW(L"PATH", env.data(), (DWORD)env.size());
+    if (n && n < env.size()) {
+        n = SearchPathW(env.c_str(), L"pythonw.exe", nullptr, (DWORD)python.size(), python.data(), nullptr);
+        if (n && n < python.size()) {
+            python.resize(n);
+            std::wstring cmd = L"\"" + python + L"\" -I -B \"" + script + L"\" --game \"" + g.libraryPath +
+                               L"\" " + std::to_wstring((UINT_PTR)g.hwnd);
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(python.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                               nullptr, nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                return;
+            }
+        }
+    }
+    ShowMessage(L"Cardinal Grove couldn't start. Check that Python 3 and pythonw.exe are on PATH.");
+}
+#endif
 
 // Tooltips and look of the shuffle, repeat and resume buttons after a change.
 // g.buttons[3], [4] and [5] are those three toolbar buttons.
@@ -56,6 +88,7 @@ void SetRepeat(Repeat repeat) {
 // then the table of stateless commands, then the stateful switch.
 void OnCommand(int id, int code, HWND ctl) {
     if (ctl == g.search && code == EN_CHANGE) {
+        if (SpotifyMode()) { if (!g.restoringView && !g.closing) SpotifySearchChanged(); return; }
         if (RadioActive()) { if (!g.restoringView) RadioSearchChanged(); return; }
         if (OnlineBrowseActive()) { if (!g.restoringView) OnlineBrowseSearchChanged(); return; }
         if (ShelfActive()) { if (!g.restoringView) ShelfSearchChanged(); return; }
@@ -86,13 +119,12 @@ void OnCommand(int id, int code, HWND ctl) {
         if (id == IDM_SKIP_SHUFFLE) {
             g.skipAwareShuffle = !g.skipAwareShuffle;
             IniWrite(L"Player", L"SkipAwareShuffle", g.skipAwareShuffle ? L"1" : L"0");
-        } else if (id == IDM_RADIO) {
-            g.radio = !g.radio;
-            IniWrite(L"Player", L"Radio", g.radio ? L"1" : L"0");
-        } else {
+        } else if (id == IDM_TASTE) {
             g.taste = !g.taste;
             IniWrite(L"Player", L"Taste", g.taste ? L"1" : L"0");
-            ShowMessage(g.taste ? L"Choosing by taste." : L"Taste is off.");
+        } else {
+            g.radio = !g.radio;
+            IniWrite(L"Player", L"Radio", g.radio ? L"1" : L"0");
         }
         for (auto& [token, info] : g.tokens) info.radioNext = UINT32_MAX;
         g.shuffleQueue.clear();
@@ -214,7 +246,9 @@ void OnCommand(int id, int code, HWND ctl) {
         return;
     }
     if (id == IDM_FAVORITE) {
-        ToggleFavorites(SelectedTracks());
+        auto sel = SelectedTracks();
+        if (sel.empty() && g.playing != kNone && g_lib.Contains(g.playing)) sel.push_back(g.playing);
+        ToggleFavorites(sel);
         return;
     }
     if (id >= IDM_ALBUM_SORT_BASE && id < IDM_ALBUM_SORT_BASE + (int)ui::AlbumSort::Count) {
@@ -240,6 +274,26 @@ void OnCommand(int id, int code, HWND ctl) {
         SetWindowTextW(g.search, q.c_str());
         FlushSearch();
         InvalidateRect(g.hwnd, nullptr, FALSE);
+        return;
+    }
+    if (id == IDM_NEW_FOLDER || id == IDM_FILL_FOLDER || id == IDM_FILL_PL) {
+        auto ids = id == IDM_NEW_FOLDER ? std::vector<TrackId>{} : SelectedTracks();
+        const bool folder = id != IDM_FILL_PL;
+        if (folder && !ids.empty()) {
+            std::unordered_set<TrackId> seen;
+            std::erase_if(ids, [&](TrackId t) { return !seen.insert(t).second; });
+        }
+        EndRename(true);
+        g.playlists.push_back({UniquePlaylistName(folder ? L"New folder" : L"New playlist"),
+                               std::move(ids), PlaylistKind::Static, folder ? "folder:0-" : ""});
+        g.dirty = true;
+        int created = (int)g.playlists.size() - 1;
+        ActivatePlaylist(folder ? 0 : created);
+        BeginRename(created);
+        return;
+    }
+    if (id >= IDM_DEST_BASE && id < IDM_DEST_END) {
+        AppendToList(id - IDM_DEST_BASE, SelectedTracks());
         return;
     }
     if (id == IDM_QUEUE_SAVE_PLAYLIST) {
@@ -348,6 +402,15 @@ void OnCommand(int id, int code, HWND ctl) {
         {IDM_CROP, [] { RemoveTracks(true); }},
         {IDM_REMOVE_DUPES, RemoveDuplicates},
         {IDM_REMOVE_DEAD, RemoveDeadItems},
+        {IDM_SHOW_FAVORITES, [] { OpenMix(MixPreset::Favorites); }},
+        {IDM_PIN_FOLDER, [] {
+             if (!Active().Folder()) return;
+             Active().rules[8] = '+';
+             g.dirty = true;
+             RefreshTabs();
+         }},
+        {IDM_COLOR_FOLDER, [] { Active().CycleColor(); g.dirty = true; RefreshTabs(); }},
+        {IDM_DELETE_FOLDER, [] { if (Active().Folder()) RemovePlaylist(g.active); }},
         {IDM_NEW_PL, [] { NewPlaylist(L"New Playlist"); BeginRename(g.active); }},
         {IDM_RENAME_PL, [] {
              bool removable = Active().kind != PlaylistKind::Library && Active().kind != PlaylistKind::Inbox;
@@ -358,7 +421,7 @@ void OnCommand(int id, int code, HWND ctl) {
         {IDM_REMOVE_PL, [] {
              if (RadioActive()) CloseRadio();
              else if (OnlineBrowseActive()) CloseOnlineBrowse();
-             else RemovePlaylist(g.active);
+             else RemovePlaylist(g.active, true);
          }},
         {IDM_NEXT_PL, [] { ActivatePlaylist((g.active + 1) % (int)g.playlists.size()); }},
         {IDM_PREV_PL, [] { ActivatePlaylist((g.active + (int)g.playlists.size() - 1) % (int)g.playlists.size()); }},
@@ -447,6 +510,7 @@ void OnCommand(int id, int code, HWND ctl) {
         {IDM_LINT, ShowLint},
         {IDM_GAME_WHICH_CAME_FIRST, [] { ShowGames(1); }},
         {IDM_GAME_CIRCLE_PONG, ShowCirclePong},
+        {IDM_GAME_GROVE, OpenCardinalGrove},
 #endif
         {IDM_ABOUT, ShowAbout},
         {IDM_COLUMNS_RESET, ResetColumns},
@@ -569,11 +633,15 @@ void OnCommand(int id, int code, HWND ctl) {
             if (CommandRegion(id, g.engine.Position())) return;
             break;
         case IDC_NP_TITLE:
-            if (code == STN_CLICKED && !Resume()) RevealPlayingTrack();
+            if (code == STN_CLICKED && !Resume()) {
+                if (SpotifyMode()) SpotifyOpenPlayingAlbum();
+                else RevealPlayingTrack();
+            }
             break;
         case IDC_NP_SUB:
             if (code == STN_CLICKED && !Resume()) {
-                OnCommand((GetKeyState(VK_SHIFT) < 0) ? IDM_PLAYING_SHOW_ARTIST : IDM_PLAYING_SHOW_ALBUM, 0, nullptr);
+                if (SpotifyMode()) SpotifyOpenPlayingArtist();
+                else OnCommand((GetKeyState(VK_SHIFT) < 0) ? IDM_PLAYING_SHOW_ARTIST : IDM_PLAYING_SHOW_ALBUM, 0, nullptr);
             }
             break;
         case IDC_SPEAKER:

@@ -414,7 +414,6 @@ void UpdateControlRects(const Rect& area) {
 
 bool LyricsShown() { return g.settings.lyricsPanel; }
 bool LyricsExpanded() { return g.settings.lyricsPanel && p.expanded; }
-float LyricsWidth() { return LyricsShown() ? S(300) : 0; }
 
 void ToggleLyricsExpanded() {
     if (!LyricsShown()) return;

@@ -1,11 +1,12 @@
 // cordinal Monkey's Audio (APE v3.99, Normal level 2000) lossless encoder.
 #include "ape_encoder.h"
+#include "../audio_bits.h"
 #include "../cord_codec.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstring>
+#include <emmintrin.h>
 
 namespace cordinal::encode {
 namespace {
@@ -112,7 +113,7 @@ struct ResidualEncoder {
         if (pivot < 65536u) {
             r.Uniform(remainder, pivot);
         } else {
-            const unsigned extra = (unsigned)(32 - std::countl_zero(pivot) - 16);
+            const unsigned extra = nativeaudio::HighestBit(pivot) - 15u;
             r.Uniform(remainder >> extra, (pivot >> extra) + 1u);
             r.Uniform(remainder & ((1u << extra) - 1u), 1u << extra);
         }
@@ -120,41 +121,48 @@ struct ResidualEncoder {
     }
 };
 
-// Forward 16-tap adaptive FIR filter (v3.99 Normal, order=16, precision=11).
-class ForwardFir {
+// Forward 16-tap adaptive FIR filter (v3.99 Normal, order=16, precision=11), SSE2 register-resident.
+class alignas(16) ForwardFir {
 public:
     static constexpr unsigned kOrder = 16;
     static constexpr unsigned kPrecision = 11;
 
+    ForwardFir() {
+        const __m128i z = _mm_setzero_si128();
+        w0_ = w1_ = h0_ = h1_ = a0_ = a1_ = z;
+    }
+
     int32_t Step(int32_t target) {
-        int32_t dot = 0;
-        for (unsigned j = 0; j < kOrder; ++j) dot += (int32_t)weights_[j] * (int32_t)history_[j];
+        __m128i prod = _mm_add_epi32(_mm_madd_epi16(w0_, h0_), _mm_madd_epi16(w1_, h1_));
+        prod = _mm_add_epi32(prod, _mm_shuffle_epi32(prod, _MM_SHUFFLE(2, 3, 0, 1)));
+        prod = _mm_add_epi32(prod, _mm_shuffle_epi32(prod, _MM_SHUFFLE(1, 0, 3, 2)));
+        const int32_t dot = _mm_cvtsi128_si32(prod);
         constexpr int64_t kHalf = int64_t(1) << (kPrecision - 1);
         const int32_t residual = Wrap((int64_t)target - (((int64_t)dot + kHalf) >> kPrecision));
-        const int dir = Opposite(residual);
-        if (dir > 0) {
-            for (unsigned j = 0; j < kOrder; ++j) weights_[j] = (int16_t)(weights_[j] + adapt_[j]);
-        } else if (dir < 0) {
-            for (unsigned j = 0; j < kOrder; ++j) weights_[j] = (int16_t)(weights_[j] - adapt_[j]);
-        }
-        // Shift history & adaptation buffers by 1 and push `target`.
-        memmove(history_, history_ + 1, (kOrder - 1) * sizeof(int16_t));
-        memmove(adapt_, adapt_ + 1, (kOrder - 1) * sizeof(int16_t));
-        history_[kOrder - 1] = (int16_t)std::clamp(target, -32768, 32767);
+        // |adapt| <= 32, so branchless signed multiply by dir in {-1, 0, +1} is exact.
+        const __m128i vDir = _mm_set1_epi16((short)Opposite(residual));
+        w0_ = _mm_add_epi16(w0_, _mm_mullo_epi16(a0_, vDir));
+        w1_ = _mm_add_epi16(w1_, _mm_mullo_epi16(a1_, vDir));
+        // Shift history left by 1 and push clamped target.
+        const int16_t hNew = (int16_t)std::clamp(target, -32768, 32767);
+        h0_ = _mm_or_si128(_mm_srli_si128(h0_, 2), _mm_slli_si128(h1_, 14));
+        h1_ = _mm_insert_epi16(_mm_srli_si128(h1_, 2), hNew, 7);
+        // Shift adapt left by 1, push new adapt, and arithmetically halve lanes 7, 13, 14.
         const uint32_t mag = target < 0 ? (0u - (uint32_t)target) : (uint32_t)target;
         const unsigned scale = 8u << ((mag > (uint64_t)average_ * 3u) + (mag > average_ + average_ / 3u));
-        adapt_[kOrder - 1] = (int16_t)(Opposite(target) * (int)scale);
+        const int16_t aNew = (int16_t)(Opposite(target) * (int)scale);
         average_ += (int32_t)(mag - average_) / 16;
-        adapt_[kOrder - 2] >>= 1;
-        adapt_[kOrder - 3] >>= 1;
-        adapt_[kOrder - 9] >>= 1;
+        const int16_t a8 = (int16_t)_mm_extract_epi16(a1_, 0);
+        a0_ = _mm_insert_epi16(_mm_srli_si128(a0_, 2), a8 >> 1, 7);
+        const __m128i a1s = _mm_srli_si128(a1_, 2);
+        const __m128i mask56 = _mm_set_epi16(0, -1, -1, 0, 0, 0, 0, 0);
+        a1_ = _mm_or_si128(_mm_andnot_si128(mask56, a1s), _mm_and_si128(mask56, _mm_srai_epi16(a1s, 1)));
+        a1_ = _mm_insert_epi16(a1_, aNew, 7);
         return residual;
     }
 
 private:
-    int16_t weights_[kOrder]{};
-    int16_t history_[kOrder]{};
-    int16_t adapt_[kOrder]{};
+    __m128i w0_, w1_, h0_, h1_, a0_, a1_;
     uint32_t average_ = 0;
 };
 
@@ -271,22 +279,44 @@ void ApeEncoder::EncodeFrame(const int32_t* pcm, uint32_t n, std::string& out) {
     const unsigned width = bits_ / 8;
     const uint32_t bias = bits_ == 8 ? 128u : 0u;
     uint32_t crc = 0xFFFFFFFFu;
-    bool allZero = true;
     uint8_t packBuf[2048 * 6];
+    int32_t orAll = 0;
     for (uint32_t base = 0; base < n; base += 2048) {
         const uint32_t chunk = std::min<uint32_t>(2048, n - base);
+        const int32_t* src = pcm + (size_t)base * channels_;
+        const uint32_t count = chunk * channels_;
         size_t pos = 0;
-        for (uint32_t i = 0; i < chunk * channels_; ++i) {
-            const int32_t s = pcm[(size_t)base * channels_ + i];
-            if (s != 0) allZero = false;
-            const uint32_t v = (uint32_t)s + bias;
-            for (unsigned b = 0; b < width; ++b) packBuf[pos++] = (uint8_t)((v >> (b * 8)) & 0xFFu);
+        if (width == 2) {
+            for (uint32_t i = 0; i < count; ++i) {
+                const int32_t s = src[i];
+                orAll |= s;
+                packBuf[pos] = (uint8_t)s;
+                packBuf[pos + 1] = (uint8_t)(s >> 8);
+                pos += 2;
+            }
+        } else if (width == 3) {
+            for (uint32_t i = 0; i < count; ++i) {
+                const int32_t s = src[i];
+                orAll |= s;
+                packBuf[pos] = (uint8_t)s;
+                packBuf[pos + 1] = (uint8_t)(s >> 8);
+                packBuf[pos + 2] = (uint8_t)(s >> 16);
+                pos += 3;
+            }
+        } else {
+            for (uint32_t i = 0; i < count; ++i) {
+                const int32_t s = src[i];
+                orAll |= s;
+                packBuf[pos++] = (uint8_t)((uint32_t)s + bias);
+            }
         }
         crc = cord::Crc32Update(crc, packBuf, pos);
     }
+    const bool allZero = (orAll == 0);
     const uint32_t storedCrc = (~crc) >> 1;
 
     std::vector<uint8_t> logical;
+    if (!allZero) logical.reserve((size_t)n * channels_ * width / 2 + 128);
     auto putWord = [&](uint32_t w) {
         logical.push_back((uint8_t)(w >> 24));
         logical.push_back((uint8_t)(w >> 16));

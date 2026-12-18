@@ -604,7 +604,7 @@ struct PsState {
     unsigned iccMode = 0;
     bool enableIpdOpd = false;
     bool frameClass = false;
-    unsigned numEnv = 0, numEnvPrev = 0;
+    unsigned numEnv = 0;
     int border[6]{0, 32};
     int iidPar[5][34]{}, iidPrev[34]{};
     int iccPar[5][34]{}, iccPrev[34]{};

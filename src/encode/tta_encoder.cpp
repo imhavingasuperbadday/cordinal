@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <emmintrin.h>
 
 namespace cordinal::encode {
 namespace {
@@ -31,19 +32,27 @@ struct TtaChannel {
 
 // Inverse of TtaDecoder::Filter: turns filtered target `in` into the coded LMS residual while
 // keeping qm/dx/dl/error bit-identical to the decoder.
-inline int32_t FilterEncode(TtaChannel& c, int32_t in, unsigned shift, uint32_t round) {
-    uint32_t* qm = reinterpret_cast<uint32_t*>(c.qm);
-    const uint32_t up = 0u - (uint32_t)(c.error > 0);
-    const uint32_t down = 0u - (uint32_t)(c.error < 0);
-    uint32_t sum = round;
-    for (unsigned i = 0; i < 8; ++i) {
-        qm[i] += ((uint32_t)c.dx[i] & up) - ((uint32_t)c.dx[i] & down);
-        sum += (uint32_t)c.dl[i] * qm[i];
-    }
-    for (unsigned i = 0; i < 4; ++i) {
-        c.dx[i] = c.dx[i + 1];
-        c.dl[i] = c.dl[i + 1];
-    }
+__forceinline int32_t FilterEncode(TtaChannel& c, int32_t in, unsigned shift, uint32_t round) {
+    const __m128i vUp = _mm_set1_epi32(-(int)(c.error > 0));
+    const __m128i vDown = _mm_set1_epi32(-(int)(c.error < 0));
+    const __m128i dx0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.dx));
+    const __m128i dx1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.dx + 4));
+    __m128i qm0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.qm));
+    __m128i qm1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.qm + 4));
+    qm0 = _mm_add_epi32(qm0, _mm_sub_epi32(_mm_and_si128(dx0, vUp), _mm_and_si128(dx0, vDown)));
+    qm1 = _mm_add_epi32(qm1, _mm_sub_epi32(_mm_and_si128(dx1, vUp), _mm_and_si128(dx1, vDown)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(c.qm), qm0);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(c.qm + 4), qm1);
+
+    const uint32_t* qm = reinterpret_cast<const uint32_t*>(c.qm);
+    const uint32_t sum = round
+        + ((uint32_t)c.dl[0] * qm[0] + (uint32_t)c.dl[1] * qm[1])
+        + ((uint32_t)c.dl[2] * qm[2] + (uint32_t)c.dl[3] * qm[3])
+        + ((uint32_t)c.dl[4] * qm[4] + (uint32_t)c.dl[5] * qm[5])
+        + ((uint32_t)c.dl[6] * qm[6] + (uint32_t)c.dl[7] * qm[7]);
+
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(c.dx), _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.dx + 1)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(c.dl), _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.dl + 1)));
     c.dx[4] = (c.dl[4] >> 30) | 1;
     c.dx[5] = ((c.dl[5] >> 30) | 2) & ~1;
     c.dx[6] = ((c.dl[6] >> 30) | 2) & ~1;
@@ -52,28 +61,32 @@ inline int32_t FilterEncode(TtaChannel& c, int32_t in, unsigned shift, uint32_t 
     const int32_t residual = WrapSub(in, (int32_t)sum >> shift);
     c.error = residual;
 
-    c.dl[4] = WrapNeg(c.dl[5]);
-    c.dl[5] = WrapNeg(c.dl[6]);
-    c.dl[6] = WrapSub(in, c.dl[7]);
+    const int32_t d6 = WrapSub(in, c.dl[7]);
+    const int32_t d5 = WrapAdd(WrapNeg(c.dl[6]), d6);
+    c.dl[4] = WrapAdd(WrapNeg(c.dl[5]), d5);
+    c.dl[5] = d5;
+    c.dl[6] = d6;
     c.dl[7] = in;
-    c.dl[5] = WrapAdd(c.dl[5], c.dl[6]);
-    c.dl[4] = WrapAdd(c.dl[4], c.dl[5]);
     return residual;
 }
 
-inline void EncodeResidual(TtaChannel& c, int32_t residual, LsbBitWriter& bw) {
+__forceinline void EncodeResidual(TtaChannel& c, int32_t residual, LsbBitWriter& bw) {
     const uint32_t value = residual > 0 ? ((uint32_t)residual * 2u - 1u)
                                         : ((uint32_t)(0u - (uint32_t)residual) * 2u);
     const uint32_t thresh = kRice.one[c.k0];
     if (value < thresh) {
-        bw.Put(0, 1);
-        if (c.k0) bw.Put(value, c.k0);
+        bw.PutMasked((uint64_t)value << 1, c.k0 + 1u);
     } else {
         const uint32_t v1 = value - thresh;
         const uint32_t k = c.k1;
         const uint32_t unary = (k < 32 ? (v1 >> k) : 0u) + 1u;
-        bw.PutUnaryOnes(unary);
-        if (k) bw.Put(v1, k);
+        if (unary + 1u + k <= 32u) {
+            const uint64_t rem = k ? (v1 & ((1ull << k) - 1u)) : 0ull;
+            bw.PutMasked(((1ull << unary) - 1u) | (rem << (unary + 1u)), unary + 1u + k);
+        } else {
+            bw.PutUnaryOnes(unary);
+            if (k) bw.Put(v1, k);
+        }
         c.sum1 += v1 - (c.sum1 >> 4);
         if (c.k1 > 0 && c.sum1 < kRice.sixteen[c.k1]) --c.k1;
         else if (c.sum1 > kRice.sixteen[c.k1 + 1]) ++c.k1;
@@ -137,29 +150,37 @@ void TtaEncoder::EncodeFrame(const int32_t* pcm, uint32_t n, std::string& frame)
 
     std::array<TtaChannel, 8> state{};
     LsbBitWriter bw;
-    int32_t vals[8]{};
+    bw.Reserve((size_t)n * channels_ * (bits_ / 8u) + 64);
 
-    for (uint32_t i = 0; i < n; ++i) {
-        const int32_t* src = pcm + (size_t)i * channels_;
-        if (channels_ == 1) {
-            vals[0] = src[0];
-        } else {
+    auto encodeSample = [&](TtaChannel& ch, int32_t sample) {
+        const uint64_t prev = (uint64_t)(int64_t)ch.predictor;
+        const int32_t pred = (int32_t)(((prev << predShift) - prev) >> predShift);
+        const int32_t filtered = WrapSub(sample, pred);
+        ch.predictor = sample;
+        EncodeResidual(ch, FilterEncode(ch, filtered, shift, round), bw);
+    };
+
+    if (channels_ == 2) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const int32_t l = pcm[(size_t)i * 2];
+            const int32_t r = pcm[(size_t)i * 2 + 1];
+            const int32_t diff = WrapSub(r, l);
+            encodeSample(state[0], diff);
+            encodeSample(state[1], WrapSub(r, diff / 2));
+        }
+    } else if (channels_ == 1) {
+        for (uint32_t i = 0; i < n; ++i) encodeSample(state[0], pcm[i]);
+    } else {
+        int32_t vals[8]{};
+        for (uint32_t i = 0; i < n; ++i) {
+            const int32_t* src = pcm + (size_t)i * channels_;
             for (unsigned c = 0; c + 1 < channels_; ++c) vals[c] = WrapSub(src[c + 1], src[c]);
             vals[channels_ - 1] = WrapSub(src[channels_ - 1], vals[channels_ - 2] / 2);
-        }
-        for (unsigned c = 0; c < channels_; ++c) {
-            TtaChannel& ch = state[c];
-            const int32_t sample = vals[c];
-            const uint64_t prev = (uint64_t)(int64_t)ch.predictor;
-            const int32_t pred = (int32_t)(((prev << predShift) - prev) >> predShift);
-            const int32_t filtered = WrapSub(sample, pred);
-            ch.predictor = sample;
-            const int32_t residual = FilterEncode(ch, filtered, shift, round);
-            EncodeResidual(ch, residual, bw);
+            for (unsigned c = 0; c < channels_; ++c) encodeSample(state[c], vals[c]);
         }
     }
 
-    const std::vector<uint8_t> bytes = bw.Finish();
+    const std::vector<uint8_t>& bytes = bw.BytesVector();
     frame.reserve(bytes.size() + 4);
     frame.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     const uint32_t crc = cord::Crc32(bytes.data(), bytes.size());

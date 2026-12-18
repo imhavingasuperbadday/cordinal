@@ -175,8 +175,4 @@ bool DrawFountain(const Rect& area, double progress, const Palette& palette,
     SDL_FRect target{area.x, area.y, area.w, area.h};
     return SDL_RenderTexture(g.renderer, texture, nullptr, &target);
 }
-
-bool DrawLiveFountain(const Rect& area, double progress, const Palette& palette) {
-    return DrawFountain(area, progress, palette, nullptr, 0, true, false);
-}
 }  // namespace lx

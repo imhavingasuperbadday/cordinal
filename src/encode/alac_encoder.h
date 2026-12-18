@@ -5,6 +5,7 @@
 // mid/side decorrelation, Levinson-Durbin initialized adaptive integer LPC prediction,
 // adaptive Golomb-Rice residual coding with zero-run compression, and verbatim fallback.
 #pragma once
+#include "bitwriter.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -36,6 +37,8 @@ private:
     unsigned channels_ = 0;
     unsigned bits_ = 0;
     uint32_t maxFrameBytes_ = 0;
+    std::vector<int32_t> work_;
+    BitWriter outBw_, bestBw_, trialBw_;
 };
 
 }  // namespace cordinal::encode

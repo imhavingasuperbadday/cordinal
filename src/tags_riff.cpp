@@ -430,15 +430,14 @@ static void ParseMatroskaAttachments(sv b, ArtSink& art) {
     }
 }
 
-static void ParseMatroskaChapters(sv b, ArtSink& art) {
-    if (!art.chapters) return;
+static void ParseMatroskaChapters(sv b, ArtSink& art, int depth = 0) {
+    if (!art.chapters || depth > 32) return;
     Ebml e{b};
     uint32_t id;
     sv v;
-    int order = (int)art.chapters->size();
     while (e.Next(id, v)) {
         if (id == 0x45B9) {
-            ParseMatroskaChapters(v, art);
+            ParseMatroskaChapters(v, art, depth + 1);
         } else if (id == 0xB6) {
             double start = -1.0;
             sv title, cv, dv;
@@ -451,7 +450,7 @@ static void ParseMatroskaChapters(sv b, ArtSink& art) {
                     while (de.Next(did, dv)) if (did == 0x85 && title.empty()) title = dv;
                 }
             }
-            if (start >= 0.0) (*art.chapters)[order++] = {start, std::string(title)};
+            if (start >= 0.0) (*art.chapters)[(int)art.chapters->size()] = {start, std::string(title)};
         }
     }
 }

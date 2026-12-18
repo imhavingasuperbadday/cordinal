@@ -385,7 +385,7 @@ function Test-LiteIncluded($File) {
 }
 $common += $themeDefine + $liteDefines
 $size = @('/O1', '/Oi', '/Gy', '/Gw', '/D_USE_STD_VECTOR_ALGORITHMS=0')
-$hot = @('/O2', '/Ob2', '/Oi', '/Gy', '/Gw', '/D_USE_STD_VECTOR_ALGORITHMS=0')
+$hot = @('/O1', '/Ob2', '/GL', '/Oi', '/Gy', '/Gw', '/D_USE_STD_VECTOR_ALGORITHMS=0')
 $unicode = @('/DUNICODE', '/D_UNICODE')
 $slowCodecs = @('audio_pcm', 'cord_encode', 'engine', 'audio_ac3', 'audio_sbr', 'audio_wma',
     'audio_tta', 'audio_wavpack', 'audio_ape', 'audio_alac')
@@ -422,7 +422,7 @@ $noUnwindNames = @(
     'app_lifecycle', 'app_lightweight', 'app_lint', 'app_lyrics', 'app_memory', 'app_menus', 'app_mini', 'app_mystery', 'app_organize',
     'app_packfiles', 'app_packs', 'app_palette', 'app_panels', 'app_playback', 'app_playlists', 'app_points', 'app_pong',
     'app_preferences', 'app_radio', 'app_recent', 'app_region', 'app_releaseradar', 'app_review', 'app_rip',
-    'app_search_online', 'app_send', 'app_settings', 'app_shelf', 'app_sizes', 'app_spots', 'app_sync', 'app_tabs', 'app_tabstrip', 'app_tageditor', 'app_tagparse',
+    'app_search_online', 'app_send', 'app_settings', 'app_shelf', 'app_sizes', 'app_spotify', 'app_spots', 'app_sync', 'app_tabs', 'app_tabstrip', 'app_tageditor', 'app_tagparse',
     'app_taskbar', 'app_toast', 'app_tray', 'app_tweaks', 'app_ui', 'app_ui_controls', 'app_ui_menu',
     'app_ui_trackbar', 'app_waveform', 'app_web', 'app_webfetch', 'app_window', 'app_workers', 'art',
     'asio_output', 'atmosphere', 'audio_kernels', 'audio_output', 'battery', 'battery_win', 'cdrip', 'chapters_online', 'chapters_user', 'column_layout', 'convert', 'cord_export', 'cover_fade',
@@ -460,13 +460,13 @@ $ipodSources = @(Get-ChildItem -LiteralPath 'src\ipod' -Filter *.cpp -File) +
     @(Get-ChildItem -LiteralPath 'src\ipod\gpod\src' -Filter *.cpp -File)
 Add-Group 'ipod' 'ipod' ($common + $size + $unicode + @('/Ob0', '/GL', '/MP', '/I', 'src', '/I', 'src\ipod\gpod\include')) `
     @($ipodSources | Where-Object { Test-LiteIncluded $_ })
-# Hot codec cores and the playback engine keep /O2 /Ob2; whole-program decisions would undo their
-# hot-loop inlining. Lite favours size (/O1 /Ob0 /GL, no unwind) across all codecs to stay under 1 MB packed.
+# Fold shared codec helpers at link time to stay under the native image budget. Keep /Ob2 for
+# automatic inlining in the decode loops. Lite continues to use /Ob0.
 Add-Group 'slow' '' ($(if ($Lite) { $noEhCommon } else { $common }) + $size + $unicode + @($(if ($Lite) { '/Ob0' } else { '/Ob2' }), '/GL', '/MP')) `
     @($appSources | Where-Object { $slowCodecs -contains $_.BaseName })
 Add-Group 'hot' '' ($(if ($Lite) { $noEhCommon } else { $common }) + $(if ($Lite) { $size + @('/Ob0', '/GL') } else { $hot }) + $unicode + @('/MP')) `
     @($appSources | Where-Object { $hotCodecs -contains $_.BaseName })
-# Shared MDCT/FFT code keeps speed optimization without whole-program optimisation (size in lite).
+# Shared MDCT/FFT code follows the hot codecs.
 Add-Group 'mdct' '' ($(if ($Lite) { $noEhCommon } else { $common }) + $(if ($Lite) { $size + @('/Ob0', '/GL') } else { $hot })) `
     @($appSources | Where-Object { $_.BaseName -eq 'audio_mdct' })
 # Only this translation unit contains AVX2 instructions; SSE2 remains the baseline (omitted in lite).
@@ -475,7 +475,10 @@ Add-Group 'avx' '' (@('/nologo', '/std:c++20', '/O2', '/Ob2', '/arch:AVX2', '/Gy
     @(if (!$Lite) { $appSources | Where-Object { $_.BaseName -eq 'audio_avx' } })
 # Test code and the shipping forwarder get their own object folders; /I src resolves "app.h".
 Add-Group 'tests' 'tests' ($common + $size + $unicode + @('/Ob0', '/GL', '/MP', '/I', 'src', '/I', 'src\ipod\gpod\include')) `
-    @(Get-ChildItem -LiteralPath 'src\tests' -Filter *.cpp -File | Where-Object { Test-LiteIncluded $_ })
+    @(Get-ChildItem -LiteralPath 'src\tests' -Filter *.cpp -File | Where-Object {
+        # Linux self-tests are empty on Windows. Linking them repacks both executables on each edit.
+        $_.Name -notlike 'selftest_linux_*.cpp' -and (Test-LiteIncluded $_)
+    })
 $allStubs = @(Get-ChildItem -LiteralPath 'src\stub' -Filter *.cpp -File)
 Add-Group 'stub' 'stub' ($common + $size + $unicode + @('/Ob0', '/GL', '/MP', '/I', 'src')) `
     @($allStubs | Where-Object { $_.BaseName -ne 'lite_off' })
@@ -515,6 +518,11 @@ $sourceSetHash = Get-SetHash @($groups.Keys | ForEach-Object {
     $groups[$_].Sources | ForEach-Object { Get-Relative $_.FullName }
 })
 $sourceSetChanged = $sourceSetHash -ne $(if ($old) { $old.sources } else { '' })
+# A compile checkpoint can be newer than either executable, especially after test-only or a
+# stopped build. Carry each pending link across checkpoints until that target is published.
+$playerNeedsLink = $sourceSetChanged -or !$old -or $null -eq $old.playerNeedsLink -or [bool]$old.playerNeedsLink
+$testNeedsLink = $sourceSetChanged -or !$old -or $null -eq $old.testNeedsLink -or [bool]$old.testNeedsLink
+$testNeedsPublish = [bool]$old.testNeedsPublish
 
 # Per-source flags hash so editing one group or $noUnwindNames only recompiles the affected files.
 $fileFlags = @{}
@@ -575,6 +583,9 @@ function Save-Manifest([bool]$Complete) {
         packing = if ($Complete) { $packingHash } else { $(if ($old) { $old.packing } else { '' }) }
         resources = if ($Complete -or !$resourceStale) { $resourceHash } else { $(if ($old) { $old.resources } else { '' }) }
         sources = if ($Complete -or $TestOnly) { $sourceSetHash } else { $(if ($old) { $old.sources } else { '' }) }
+        playerNeedsLink = $playerNeedsLink
+        testNeedsLink = $testNeedsLink
+        testNeedsPublish = $testNeedsPublish
         compiled = $compiled
     } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
 }
@@ -595,6 +606,8 @@ foreach ($name in $groups.Keys) {
     })
     if (!$stale) { continue }
 
+    if ($name -ne 'tests') { $playerNeedsLink = $true }
+    if ($name -ne 'stub') { $testNeedsLink = $true }
     Initialize-Msvc
     Write-Host ("Compiling {0} file(s) [{1}]" -f $stale.Count, $name)
     $depDir = Join-Path $group.ObjDir 'deps'
@@ -602,7 +615,7 @@ foreach ($name in $groups.Keys) {
     $batchStart = [DateTime]::UtcNow.AddSeconds(-1)
     $clCode = Invoke-Tool 'cl.exe' (@($group.Flags) + @('/c', "/Fo$($group.ObjDir)\", '/sourceDependencies', $depDir) +
         @($stale | ForEach-Object { Get-NativeRelative $_.FullName })) -AllowFailure
-    $recordedAny = $false
+    $recordedDeps = [Collections.Generic.List[string]]::new()
     foreach ($source in $stale) {
         $obj = Join-Path $group.ObjDir ($source.BaseName + '.obj')
         $depJson = Join-Path $depDir ($source.Name + '.json')
@@ -619,11 +632,17 @@ foreach ($name in $groups.Keys) {
             deps = $depList
             depsHash = Get-DepsHash $depList
         }
-        $recordedAny = $true
+        $recordedDeps.Add($depJson)
     }
-    if ($recordedAny) { Save-Manifest $false }
+    if ($recordedDeps.Count) {
+        Save-Manifest $false
+        # The checkpoint now owns the dependency list. Raw compiler sidecars are temporary.
+        foreach ($json in $recordedDeps) {
+            try { [IO.File]::Delete((Join-Path $root $json)) }
+            catch { Write-Warning "Could not remove temporary dependency data: $json" }
+        }
+    }
     if ($clCode -ne 0) { Fail "cl.exe failed with exit code $clCode." }
-    if ($name -eq 'tests') { $testLinked = $true } else { $appLinked = $true }
 }
 
 if ($resourceStale) {
@@ -631,15 +650,14 @@ if ($resourceStale) {
     Write-Host 'Compiling resources [cordinal.rc]'
     Invoke-Tool 'rc.exe' (@('/nologo', "/fo$resPath") + $themeDefine + $liteDefines + @('src\cordinal.rc')) | Out-Null
     $resourceStale = $false
+    $playerNeedsLink = $true
+    $testNeedsLink = $true
     Save-Manifest $false
-    $appLinked = $true
 }
 
 $tCompileEnd = $timer.Elapsed.TotalSeconds
 $tLinkStart = $tCompileEnd
 # --- link --------------------------------------------------------------------------------------
-
-if ($sourceSetChanged) { $appLinked = $true }
 
 $appObjects = @()
 foreach ($name in @('app', 'ipod', 'encode', 'slow', 'hot', 'mdct', 'avx', 'ui', 'lite_stub')) {
@@ -698,13 +716,11 @@ function Invoke-PlayerLink([string[]]$Extra = @()) {
         Set-Content -LiteralPath $codeOrderLinked -Value $linkedWith -NoNewline -Encoding ascii
     }
 }
-if (!$TestOnly -and ($appLinked -or !(Test-Path -LiteralPath $appExe))) {
+if (!$TestOnly -and ($playerNeedsLink -or !(Test-Path -LiteralPath $appExe))) {
     Initialize-Msvc
     Write-Host "Linking $appExe"
     Invoke-PlayerLink
-    $testLinked = $true
-} elseif ($TestOnly -and $appLinked) {
-    $testLinked = $true
+    $appLinked = $true
 }
 if ($orderCode) {
     $python = @(if ($env:CDPACK_PYTHON) { $env:CDPACK_PYTHON } else { 'py.exe'; '-3.14' })
@@ -730,6 +746,7 @@ if ($StockNrv -and !(Test-CallFilter $appExe)) {
         Write-Host "Relinking $appName so stock UPX can filter its calls (first: $name)"
         Set-Content -LiteralPath $orderFile -Value $name -Encoding ascii
         Invoke-PlayerLink @("/ORDER:@$orderFile")
+        $appLinked = $true
         if (Test-CallFilter $appExe) { $usable = $true; break }
     }
     if (!$usable) {
@@ -737,7 +754,7 @@ if ($StockNrv -and !(Test-CallFilter $appExe)) {
             'about 200 KB larger (docs/size.md).')
     }
 }
-if ($testLinked -or !(Test-Path -LiteralPath $testExe)) {
+if ($testNeedsLink -or !(Test-Path -LiteralPath $testExe)) {
     Initialize-Msvc
     Write-Host "Linking $testExe"
     Invoke-Tool 'link.exe' (@('/nologo', '/SUBSYSTEM:CONSOLE', '/MANIFEST:NO', '/DEBUG:NONE',
@@ -752,38 +769,40 @@ $tPackStart = $tLinkEnd
 
 $pubApp = Join-Path $publishDir $appName
 $pubTest = Join-Path $publishDir $testName
-$modeChanged = $oldMode -ne $mode
-$packingChanged = !$old -or $old.packing -ne $packingHash
-if ($Fast) {
-    # Fast dev builds live in build\fast\ (or build\lite-fast\) so they never overwrite a published exe.
+$modeChanged = !$TestOnly -and $oldMode -ne $mode
+$packingChanged = !$TestOnly -and (!$old -or $old.packing -ne $packingHash)
+$testNeedsPublish = !$Fast -and ($testLinked -or $testNeedsPublish)
+$packedThisRun = $false
+if ($Fast -or $TestOnly) {
+    # Fast and test-only builds stay in their development directories.
 } elseif ($Unpacked) {
-    if (!$TestOnly -and ($appLinked -or $modeChanged -or !(Test-Path -LiteralPath $pubApp))) {
+    if ($appLinked -or $modeChanged -or !(Test-Path -LiteralPath $pubApp)) {
         Copy-Item -LiteralPath $appExe -Destination $pubApp -Force
     }
-    if ($testLinked -or $modeChanged -or !(Test-Path -LiteralPath $pubTest)) {
+    if ($testNeedsPublish -or $modeChanged -or !(Test-Path -LiteralPath $pubTest)) {
         Copy-Item -LiteralPath $testExe -Destination $pubTest -Force
     }
-} elseif ($appLinked -or $testLinked -or $modeChanged -or $packingChanged -or
+} elseif ($appLinked -or $testNeedsPublish -or $modeChanged -or $packingChanged -or
     !(Test-Path -LiteralPath $pubApp) -or
     !(Test-Path -LiteralPath $pubTest)) {
     Write-Host 'Packing the published pair'
     & (Join-Path $PSScriptRoot 'pack-release.ps1') -Experimental:$Experimental `
         -ExperimentalAddresses:$ExperimentalAddresses -Cdpack:$Cdpack -StockNrv:$StockNrv -Lite:$Lite
+    $packedThisRun = $true
 }
 
 # Sandbox workspaces can label new files Low integrity. Windows then launches even a double-clicked
 # player at Low integrity, which cannot save its normal AppData profile. Publish at Medium instead,
 # but only for binaries actually written during this build (saves 2-4 process spawns on no-op builds).
 $writtenTargets = [Collections.Generic.List[string]]::new()
-$packedThisRun = !$Fast -and !$Unpacked -and ($appLinked -or $testLinked -or $modeChanged -or $packingChanged)
 if ($Fast) {
     if ($appLinked) { $writtenTargets.Add($appExe) }
     if ($testLinked) { $writtenTargets.Add($testExe) }
 } elseif ($TestOnly) {
-    if ($testLinked -or $modeChanged) { $writtenTargets.Add($testExe); $writtenTargets.Add($pubTest) }
+    if ($testLinked) { $writtenTargets.Add($testExe) }
 } else {
     if ($appLinked -or $modeChanged -or $packedThisRun) { $writtenTargets.Add($appExe); $writtenTargets.Add($pubApp) }
-    if ($testLinked -or $modeChanged -or $packedThisRun) { $writtenTargets.Add($testExe); $writtenTargets.Add($pubTest) }
+    if ($testNeedsPublish -or $modeChanged -or $packedThisRun) { $writtenTargets.Add($testExe); $writtenTargets.Add($pubTest) }
 }
 foreach ($exe in ($writtenTargets | Select-Object -Unique)) {
     if (!(Test-Path -LiteralPath $exe)) { continue }
@@ -791,12 +810,16 @@ foreach ($exe in ($writtenTargets | Select-Object -Unique)) {
     if ($LASTEXITCODE -ne 0) { Fail "icacls failed for $exe." }
 }
 
-if ($appLinked -or $testLinked -or $modeChanged -or $packingChanged -or $rebuildAll -or !(Test-Path -LiteralPath $manifestPath)) {
+if ($appLinked -or $testLinked -or (!$TestOnly -and $testNeedsPublish) -or
+    $modeChanged -or $packingChanged -or $rebuildAll -or !(Test-Path -LiteralPath $manifestPath)) {
+    if ($appLinked) { $playerNeedsLink = $false }
+    if ($testLinked) { $testNeedsLink = $false }
+    if (!$TestOnly) { $testNeedsPublish = $false }
     Save-Manifest (!$TestOnly)
 }
 
-$sizeTarget = if ($Fast) { $(if ($TestOnly) { $testExe } else { $appExe }) }
-              elseif ($TestOnly) { $pubTest }
+$sizeTarget = if ($TestOnly) { $testExe }
+              elseif ($Fast) { $appExe }
               else { $pubApp }
 if (Test-Path -LiteralPath $sizeTarget) {
     $size = (Get-Item -LiteralPath $sizeTarget).Length

@@ -145,7 +145,7 @@ int TabAtPoint(HWND tabs, POINT point) {
 RECT TabCloseRect(HWND tabs, int index) {
     RECT rect{};
     int pl = PlaylistOfTab(index);
-    if (pl > 0 && g.playlists[pl].kind != PlaylistKind::Inbox && !IsAutoTab(index) &&
+    if (pl > 0 && g.playlists[pl].kind != PlaylistKind::Inbox && !IsAutoTab(index) && !g.playlists[pl].FolderShortcut() &&
         TabCtrl_GetItemRect(tabs, index, &rect)) {
         rect.left = std::max(rect.left, rect.right - S(22));
         rect.right -= S(3);
@@ -161,6 +161,15 @@ LRESULT CALLBACK TabsSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
     POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     if (msg == WM_LBUTTONDOWN) {
         int hit = TabAtPoint(h, point);
+        int index = PlaylistOfTab(hit);
+        RECT bounds{};
+        if (index >= 0 && g.playlists[index].Folder() && TabCtrl_GetItemRect(h, hit, &bounds) &&
+            point.x < bounds.left + S(23)) {
+            g.playlists[index].CycleColor();
+            g.dirty = true;
+            InvalidateRect(h, &bounds, FALSE);
+            return 0;
+        }
         auto close = TabCloseRect(h, hit);
         if (hit >= 0 && PtInRect(&close, point)) {
             g_tabClosePressed = hit;
@@ -179,6 +188,7 @@ LRESULT CALLBACK TabsSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
         g_tabDragTo = hit;
         g_tabDragStart = point;
         LRESULT result = DefSubclassProc(h, msg, wp, lp);
+        if (index != PlaylistOfTab(hit)) g_tabDragFrom = -1;
         if (hit >= 0) { SetFocus(h); SetCapture(h); }
         return result;
     }
@@ -190,7 +200,7 @@ LRESULT CALLBACK TabsSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
         if (GetCapture() == h) ReleaseCapture();
         if (close >= 0) {
             auto rect = TabCloseRect(h, close);
-            if (PtInRect(&rect, point)) RemovePlaylist(PlaylistOfTab(close));
+            if (PtInRect(&rect, point)) RemovePlaylist(PlaylistOfTab(close), true);
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
@@ -203,13 +213,22 @@ LRESULT CALLBACK TabsSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
         InvalidateRect(h, nullptr, FALSE);
     }
     if (msg == WM_MBUTTONUP) {
-        if (int tab = TabAtPoint(h, point); !IsAutoTab(tab)) RemovePlaylist(PlaylistOfTab(tab));
+        if (int tab = TabAtPoint(h, point); !IsAutoTab(tab)) RemovePlaylist(PlaylistOfTab(tab), true);
         return 0;
     }
     if (msg == WM_LBUTTONDBLCLK) {
         if (GetCapture() == h) ReleaseCapture();
         int hit = TabAtPoint(h, point);
-        if (hit >= 0) BeginRename(PlaylistOfTab(hit));
+        int index = PlaylistOfTab(hit);
+        RECT bounds{};
+        if (index >= 0 && g.playlists[index].Folder() && TabCtrl_GetItemRect(h, hit, &bounds) &&
+            point.x < bounds.left + S(23)) {
+            g.playlists[index].CycleColor();
+            g.dirty = true;
+            InvalidateRect(h, &bounds, FALSE);
+            return 0;
+        }
+        if (hit >= 0) BeginRename(index);
         else { NewPlaylist(L"New Playlist"); BeginRename(g.active); }
         return 0;
     }
@@ -307,13 +326,24 @@ LRESULT CALLBACK TabsSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
             item.pszText = text;
             item.cchTextMax = (int)std::size(text);
             TabCtrl_GetItem(h, i, &item);
-            bool closable = PlaylistOfTab(i) > 0 && g.playlists[PlaylistOfTab(i)].kind != PlaylistKind::Inbox && !IsAutoTab(i);
+            const int index = PlaylistOfTab(i);
+            if (index < 0) continue;
+            const Playlist& pl = g.playlists[index];
+            bool closable = !pl.FolderShortcut() && index > 0 && g.playlists[PlaylistOfTab(i)].kind != PlaylistKind::Inbox && !IsAutoTab(i);
             // The label keeps its place whether or not the close box shows over its end.
             RECT tr = r;
             tr.left += S(6);
             tr.right -= S(6);
+            if (pl.Folder()) {
+                const Rgb colors[] = {P().accent, P().amber, P().error, P().ok, P().accent2};
+                const auto color = Ref(colors[pl.rules[7] - '0']);
+                int x = tr.left, y = (tr.top + tr.bottom) / 2;
+                FillSolid(dc, {x, y - S(5), x + S(6), y}, color);
+                FillSolid(dc, {x, y - S(3), x + S(13), y + S(5)}, color);
+                tr.left += S(18);
+            }
             // "Name (12)": the count follows the name in the faint color, without the brackets.
-            std::wstring name = text, count;
+            std::wstring name = pl.Folder() ? text + 5 : text, count;
             if (size_t open = name.rfind(L" ("); open != std::wstring::npos && name.size() > open + 3 && name.back() == L')') {
                 count = name.substr(open + 2, name.size() - open - 3);
                 name.resize(open);

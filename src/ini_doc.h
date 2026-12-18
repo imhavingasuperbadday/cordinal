@@ -79,6 +79,7 @@ struct Doc {
         String name;                // empty for lines above the first [header]
         bool header = false;        // false only for the unsectioned preamble
         std::vector<String> lines;  // raw lines as read or written
+        String rawHeader;           // the original header line (indent/comment preserved) when known
     };
 
     std::vector<Section> sections;
@@ -100,6 +101,7 @@ struct Doc {
                 Section s;
                 s.name = String(detail::Trim(trimmed.substr(0, trimmed.find(Char(']')))));
                 s.header = true;
+                s.rawHeader = String(line);
                 sections.push_back(std::move(s));
             } else {
                 sections.back().lines.emplace_back(line);
@@ -113,9 +115,13 @@ struct Doc {
         String text;
         for (const Section& s : sections) {
             if (s.header) {
-                text.push_back(Char('['));
-                text.append(s.name);
-                text.push_back(Char(']'));
+                if (!s.rawHeader.empty()) {
+                    text.append(s.rawHeader);
+                } else {
+                    text.push_back(Char('['));
+                    text.append(s.name);
+                    text.push_back(Char(']'));
+                }
                 text.append(eol);
             }
             for (const String& line : s.lines) {
@@ -179,10 +185,13 @@ struct Doc {
         Section* s = FindSection(section);
         if (!s) {
             if (section.empty()) {
-                sections.insert(sections.begin(), Section{String{}, false, {}});
+                sections.insert(sections.begin(), Section{});
                 s = &sections.front();
             } else {
-                sections.push_back(Section{String(section), true, {}});
+                Section added;
+                added.name = String(section);
+                added.header = true;
+                sections.push_back(std::move(added));
                 s = &sections.back();
             }
         }
@@ -209,22 +218,34 @@ struct Doc {
     bool DeleteKey(View section, View key) {
         Section* s = FindSection(section);
         if (!s) return false;
-        String* line = FindLine(*s, key);
-        if (!line) return false;
-        s->lines.erase(s->lines.begin() + (line - s->lines.data()));
-        return true;
+        bool removed = false;
+        for (size_t i = 0; i < s->lines.size();) {
+            View trimmed = detail::Trim(View(s->lines[i]));
+            View k, v;
+            if (!detail::IsCommentLine(trimmed) && detail::SplitLine(View(s->lines[i]), k, v) && !k.empty() &&
+                detail::SameName(k, key)) {
+                s->lines.erase(s->lines.begin() + (ptrdiff_t)i);
+                removed = true;
+            } else {
+                ++i;
+            }
+        }
+        return removed;
     }
 
     bool DeleteSection(View section) {
-        for (size_t i = 0; i < sections.size(); ++i) {
+        bool removed = false;
+        for (size_t i = 0; i < sections.size();) {
             const bool match = section.empty() ? !sections[i].header
                                                : (sections[i].header && detail::SameName(View(sections[i].name), section));
             if (match) {
-                sections.erase(sections.begin() + i);
-                return true;
+                sections.erase(sections.begin() + (ptrdiff_t)i);
+                removed = true;
+            } else {
+                ++i;
             }
         }
-        return false;
+        return removed;
     }
 
     std::vector<std::pair<String, String>> Entries(View section) const {
@@ -258,10 +279,13 @@ struct Doc {
             }
         } else {
             if (section.empty()) {
-                sections.insert(sections.begin(), Section{String{}, false, {}});
+                sections.insert(sections.begin(), Section{});
                 s = &sections.front();
             } else {
-                sections.push_back(Section{String(section), true, {}});
+                Section added;
+                added.name = String(section);
+                added.header = true;
+                sections.push_back(std::move(added));
                 s = &sections.back();
             }
         }

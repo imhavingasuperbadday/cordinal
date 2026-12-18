@@ -701,7 +701,7 @@ bool ReadAht(Channel& ch,Bits& b,unsigned end,uint32_t& random) {
 // One frame's spectral extension state. Bands and coordinates are reused across blocks;
 // `active` says which channels take part.
 struct SpxState {
-    bool inUse=false,gotBands=false;
+    bool inUse=false;
     unsigned copyStart=0,begin=0,end=0,beginSub=0,endSub=0,bands=0,begCode=0;
     std::array<uint8_t,18> strc{};
     std::array<unsigned,18> bandSize{};
@@ -717,7 +717,6 @@ struct CplState {
     std::array<uint8_t,18> bandStr{};
     std::array<uint8_t,23> ecplStr{};
     std::array<unsigned,18> bandForSub{};
-    std::array<unsigned,23> ecplBandStart{};
     std::array<std::array<float,18>,5> coord{};
     std::array<std::array<float,23>,5> amp{};
     std::array<std::array<bool,18>,5> hasCoord{};

@@ -985,14 +985,6 @@ bool SDL_WriteSurfacePixel(SDL_Surface* s, int x, int y, Uint8 r, Uint8 g, Uint8
     return true;
 }
 
-bool SDL_SaveBMP(SDL_Surface* s, const char* file) {
-    if (!s || !file) return false;
-    std::vector<uint32_t> px((size_t)s->w * s->h);
-    for (int y = 0; y < s->h; ++y)
-        for (int x = 0; x < s->w; ++x) px[(size_t)y * s->w + x] = ReadARGB(s, x, y);
-    return WriteBmp(file, s->w, s->h, px.data(), s->w);
-}
-
 bool SDL_SavePNG(SDL_Surface* s, const char* file) {
     if (!s || !file) return false;
     std::vector<uint32_t> px((size_t)s->w * s->h);

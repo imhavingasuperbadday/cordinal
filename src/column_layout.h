@@ -37,6 +37,12 @@ bool DividerMoves(const std::vector<ColumnSpec>& cols, int k, int stretch = -1);
 std::vector<int> DragDivider(const std::vector<ColumnSpec>& cols, const std::vector<int>& start, int k, int dx,
                              int stretch = -1);
 
+// Resizes the library columns as a whole from the right edge by `dx` pixels from `start`.
+// Widens or narrows the primary text column (Title / Title & Artist) first so compact columns keep
+// their proportions; any further narrowing trims remaining slack from other flexible columns down
+// to their `least` width so nothing clips.
+std::vector<int> DragLibraryRightEdge(const std::vector<ColumnSpec>& cols, const std::vector<int>& start, int dx);
+
 // The draggable divider within `slop` pixels of `x` (measured from the first column's left edge), or -1.
 int DividerAt(const std::vector<ColumnSpec>& cols, const std::vector<int>& widths, int x, int slop, int stretch = -1);
 

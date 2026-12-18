@@ -77,6 +77,15 @@ const Palette& ApolloPalette() {
     return p;
 }
 
+// Spotify-inspired dark shell: pure black outer chrome (#000000), charcoal cards (#121212),
+// raised dark pills (#1E1E1E), crisp white/neutral-gray text, and the signature green (#1DB954)
+// reserved for primary actions, active playback, and saved checkmarks.
+const Palette& SpotifyPalette() {
+    static const Palette p{true,     0x121212, 0x000000, 0x1E1E1E, 0x2A2A2A, 0xFFFFFF, 0xB3B3B3, 0x727272,
+                           0x1DB954, 0x1ED760, 0x242424, 0x282828, 0xFFFFFF, 0x1DB954, 0xF15E6C, 0xF5B749, 0x1DB954};
+    return p;
+}
+
 namespace {
 std::vector<Theme>& PackThemes() {
     static std::vector<Theme> themes;
@@ -102,6 +111,8 @@ const Theme& ThemeInfo(ThemeMode mode) {
         {L"&Terminal", &TerminalPalette(), L"Consolas", 0, 13, L">", L"> "},
         // Apollo's playlist and status bar are Tahoma 8 pt (11 px); its window is app_apollo.cpp.
         {L"&Apollo", &ApolloPalette(), L"Tahoma", 0, 11},
+        // Spotify-style stream-and-download shell: left rail, Home shelves, in-place pages (app_spotify.cpp).
+        {L"&Spotify", &SpotifyPalette()},
     };
     static_assert(std::size(themes) == (size_t)ThemeMode::Count);
     int i = (int)mode;

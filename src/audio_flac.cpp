@@ -3,9 +3,11 @@
 // bits and every stereo assignment. Frames are authenticated before being emitted.
 #include "native_audio.h"
 #include "audio_file.h"
+#include "audio_bits.h"
 #include "audio_packets.h"
 #include "audio_kernels.h"
 #include <array>
+#include <type_traits>
 #include <bit>
 #include <cmath>
 #include <emmintrin.h>
@@ -17,11 +19,12 @@ using namespace nativeaudio;
 // below (and the slice-by-8 table derived at first open) expand it, so no
 // bit-at-a-time loop remains on the hot path.
 template<unsigned Polynomial, unsigned Width> constexpr auto CrcTable() {
-    std::array<uint16_t, 256> table{};
+    using Entry = std::conditional_t<Width == 8, uint8_t, uint16_t>;
+    std::array<Entry, 256> table{};
     for (unsigned i = 0; i < 256; ++i) {
         unsigned v = i << (Width - 8);
         for (int j = 0; j < 8; ++j) v = (v << 1) ^ ((v & (1u << (Width - 1))) ? Polynomial : 0);
-        table[i] = (uint16_t)(v & ((1u << Width) - 1));
+        table[i] = (Entry)v;
     }
     return table;
 }
@@ -57,15 +60,15 @@ void InitRiceGroups() {
     }();
     (void)ready;
 }
+}
+
+namespace nativeaudio {
 uint8_t Crc8(const uint8_t* p, size_t n) {
     uint8_t v = 0;
     for (size_t i = 0; i < n; ++i) v = (uint8_t)crc8Table[v ^ p[i]];
     return v;
 }
-}
 
-// Declared in audio_bits.h, whose Bits would clash with the frame reader below.
-namespace nativeaudio {
 uint16_t Crc16(const uint8_t* p, size_t n) {
     static const bool ready=[] {
         auto* cs = new CrcSlices{};
@@ -128,7 +131,14 @@ public:
         for (;;) {
             if (!available_) Fill();
             if (!available_) { good_ = false; return 0; }
-            unsigned run = std::min<unsigned>(std::countl_zero(cache_), available_);
+            if (!cache_) {
+                zeros += available_;
+                if (zeros > limit) { good_ = false; return 0; }
+                available_ = 0;
+                continue;
+            }
+            unsigned run = 63 - HighestBit(cache_);
+            if (run > available_) run = available_;
             zeros += run;
             if (zeros > limit) { good_ = false; return 0; }
             if (run < available_) {
@@ -143,9 +153,10 @@ public:
     }
     __forceinline uint32_t Rice(unsigned k,uint32_t limit) {
         if (available_<32) Fill();
-        unsigned q=std::countl_zero(cache_);
-        if (q<=limit && q+1+k<64 && q+1+k<=available_) {
-            unsigned consumed=q+1+k;
+        // A zero window also takes the slow path, which can span refills.
+        unsigned q=63-HighestBit(cache_|1);
+        const unsigned consumed=q+1+k;
+        if (consumed<=32 && consumed<=available_) {
             uint32_t v=(q<<k)|((uint32_t)(cache_>>(64-consumed))&((1u<<k)-1));
             cache_<<=consumed;available_-=consumed;
             return v;
@@ -167,17 +178,12 @@ public:
     bool Good() const { return good_; }
 private:
     __forceinline void Fill() {
-        if (!available_ && end_ - p_ >= 8) {
-            uint64_t w; memcpy(&w, p_, 8);
-#ifdef _MSC_VER
-            cache_ = _byteswap_uint64(w);
-#else
-            cache_ = __builtin_bswap64(w);
-#endif
-            p_ += 8; available_ = 64;
-        } else if (end_ - p_ >= 4 && available_ <= 32) {
-            cache_ |= (uint64_t)U32(p_, true) << (32 - available_);
-            p_ += 4; available_ += 32;
+        if (end_ - p_ >= 8) {
+            // Keep 56..63 bits, advancing only by whole bytes. Any low
+            // bits beyond that overlap the next load at the same position.
+            cache_ |= U64(p_, true) >> available_;
+            p_ += (63 - available_) >> 3;
+            available_ |= 56;
         } else while (p_ < end_ && available_ <= 56) {
             cache_ |= (uint64_t)*p_++ << (56 - available_); available_ += 8;
         }
@@ -255,14 +261,8 @@ template<class T> bool Residual(Bits& bits, T* samples, unsigned n, unsigned ord
             for (unsigned i = start; i < end; ++i) samples[i] = (T)b.Signed(raw);
         } else {
             const uint32_t maxUnary = (UINT32_MAX - 1) >> k;
-            unsigned i=start;
-            if (k<3) for (;i+2<=end;) {
-                if (unsigned count=b.SmallRice(samples+i,k)) { i+=count;continue; }
-                uint32_t v=b.Rice(k,maxUnary);
-                if (!b.Good() || v==UINT32_MAX) { bits = b; return false; }
-                samples[i++]=(T)((int64_t)(v>>1)^-(int64_t)(v&1));
-            }
-            for (; i < end; ++i) {
+            for (unsigned i=start; i < end; ++i) {
+                if (k<3 && i+1<end && b.SmallRice(samples+i,k)) { ++i; continue; }
                 uint32_t v = b.Rice(k,maxUnary);
                 if (!b.Good() || v == UINT32_MAX) { bits = b; return false; }
                 samples[i] = (T)((int64_t)(v >> 1) ^ -(int64_t)(v & 1));
@@ -274,42 +274,53 @@ template<class T> bool Residual(Bits& bits, T* samples, unsigned n, unsigned ord
     return true;
 }
 
-// Dot product for the tail case of LPC restoration; the recursion unrolls per
-// predictor order at compile time.
-template<unsigned Order,class Sum,class T> __forceinline Sum LpcDot(const int* coefficients,const T* sample) {
-    if constexpr (!Order) return 0;
-    else return LpcDot<Order-1,Sum>(coefficients,sample)+(Sum)coefficients[Order-1]*(Sum)sample[-(int)Order];
+// Compile-time pairwise dot product over taps [I..Order-1] using non-aliasing local coefficients.
+template<unsigned I, unsigned Order> __forceinline int64_t LpcDotTail(const int64_t* c, const int32_t* s) {
+    if constexpr (I >= Order) return 0;
+    else if constexpr (I + 1 == Order) return c[I] * s[-1 - (int)I];
+    else return (c[I] * s[-1 - (int)I] + c[I + 1] * s[-2 - (int)I]) + LpcDotTail<I + 2, Order>(c, s);
 }
-// Reconstruct an LPC subframe. Orders 1..8 keep a sliding window of the last
-// eight samples; wider orders recompute the dot product directly. Any sample
-// outside the declared bit depth fails the frame.
-template<unsigned Order,class Sum,class T> bool RestoreLpc(T* s,unsigned n,const int* coefficients,unsigned shift,int64_t low,int64_t high) {
+
+// Reconstruct an LPC subframe for 32-bit samples (bits <= 24). Copying coefficients into locals
+// prevents aliasing reloads against `s`; orders 1..8 keep a register sliding window and orders
+// 9..12 unroll pairwise so s[i-1] enters the dependency chain last. Any sample outside [low, high] fails.
+template<unsigned Order> bool RestoreLpc32(int32_t* s,unsigned n,const int* coefficients,unsigned shift,int64_t low,int64_t high) {
+    const uint64_t range=(uint64_t)(high-low);
+    int64_t coef[Order];
+    for (unsigned j=0;j<Order;++j) coef[j]=coefficients[j];
     if constexpr (Order<=8) {
-        Sum a=(Sum)s[Order-1],b=Order>1?(Sum)s[Order-2]:0,c=Order>2?(Sum)s[Order-3]:0,d=Order>3?(Sum)s[Order-4]:0;
-        Sum e=Order>4?(Sum)s[Order-5]:0,f=Order>5?(Sum)s[Order-6]:0,g=Order>6?(Sum)s[Order-7]:0,h=Order>7?(Sum)s[Order-8]:0;
+        int64_t a=s[Order-1], b=Order>1?s[Order-2]:0, c=Order>2?s[Order-3]:0, d=Order>3?s[Order-4]:0;
+        int64_t e=Order>4?s[Order-5]:0, f=Order>5?s[Order-6]:0, g=Order>6?s[Order-7]:0, h=Order>7?s[Order-8]:0;
         for (unsigned i=Order;i<n;++i) {
-            Sum sum=(Sum)coefficients[0]*a;
-            if constexpr (Order>1) sum+=(Sum)coefficients[1]*b;
-            if constexpr (Order>2) sum+=(Sum)coefficients[2]*c;
-            if constexpr (Order>3) sum+=(Sum)coefficients[3]*d;
-            if constexpr (Order>4) sum+=(Sum)coefficients[4]*e;
-            if constexpr (Order>5) sum+=(Sum)coefficients[5]*f;
-            if constexpr (Order>6) sum+=(Sum)coefficients[6]*g;
-            if constexpr (Order>7) sum+=(Sum)coefficients[7]*h;
-            int64_t v=(int64_t)(sum>>shift)+s[i];
-            if (v<low || v>high) return false;
-            s[i]=(T)v;h=g;g=f;f=e;e=d;d=c;c=b;b=a;a=(Sum)v;
+            // Even 32 products of 15-bit coefficients and 33-bit samples fit.
+            // Add the most recent sample last to shorten the dependency chain.
+            int64_t s0=0,s1=0;
+            if constexpr (Order>7) s0+=coef[7]*h;
+            if constexpr (Order>6) s1+=coef[6]*g;
+            if constexpr (Order>5) s0+=coef[5]*f;
+            if constexpr (Order>4) s1+=coef[4]*e;
+            if constexpr (Order>3) s0+=coef[3]*d;
+            if constexpr (Order>2) s1+=coef[2]*c;
+            if constexpr (Order>1) s0+=coef[1]*b;
+            int64_t sum=(s0+s1)+coef[0]*a;
+            int64_t v=(sum>>shift)+s[i];
+            if ((uint64_t)(v-low)>range) return false;
+            s[i]=(int32_t)v;h=g;g=f;f=e;e=d;d=c;c=b;b=a;a=v;
         }
-    } else for (unsigned i=Order;i<n;++i) {
-        int64_t v=(int64_t)(LpcDot<Order,Sum>(coefficients,s+i)>>shift)+s[i];
-        if (v<low || v>high) return false;
-        s[i]=(T)v;
+    } else {
+        for (unsigned i=Order;i<n;++i) {
+            int64_t sum=LpcDotTail<1,Order>(coef,s+i)+coef[0]*s[i-1];
+            int64_t v=(sum>>shift)+s[i];
+            if ((uint64_t)(v-low)>range) return false;
+            s[i]=(int32_t)v;
+        }
     }
     return true;
 }
 // Integrating the finite differences restores a fixed predictor with only adds.
 // The differences use 64 bits even for 32-bit samples, including 33-bit side channels.
 template<unsigned Order,class T> bool RestoreFixed(T* s,unsigned n,int64_t low,int64_t high) {
+    const uint64_t range=(uint64_t)(high-low);
     int64_t a=0,b=0,c=0,d=0;
     if constexpr (Order>0) a=s[Order-1];
     if constexpr (Order>1) b=a-s[Order-2];
@@ -321,7 +332,7 @@ template<unsigned Order,class T> bool RestoreFixed(T* s,unsigned n,int64_t low,i
         if constexpr (Order>2) v=c+=v;
         if constexpr (Order>1) v=b+=v;
         if constexpr (Order>0) v=a+=v;
-        if (v<low || v>high) return false;
+        if ((uint64_t)(v-low)>range) return false;
         s[i]=(T)v;
     }
     return true;
@@ -368,23 +379,33 @@ template<class T> bool Subframe(Bits& b, T* s, unsigned n, unsigned depth) {
             if (!restored) return false;
         } else {
             bool restored=true;
-            int64_t magnitude=0;
-            for (unsigned j=0;j<order;++j) magnitude+=std::abs(coefficients[j]);
-            bool narrow=sizeof(T)==4 && magnitude*(int64_t(1)<<(bits-1))<=INT32_MAX;
-            switch (order) {
-#define LPC_CASE(N) case N: restored=narrow?RestoreLpc<N,int32_t>(s,n,coefficients,shift,low,high):RestoreLpc<N,int64_t>(s,n,coefficients,shift,low,high); break;
-            LPC_CASE(1) LPC_CASE(2) LPC_CASE(3) LPC_CASE(4)
-            LPC_CASE(5) LPC_CASE(6) LPC_CASE(7) LPC_CASE(8)
-            LPC_CASE(9) LPC_CASE(10) LPC_CASE(11) LPC_CASE(12)
+            if constexpr (sizeof(T)==4) {
+                switch (order) {
+#define LPC_CASE(N) case N: restored=RestoreLpc32<N>(s,n,coefficients,shift,low,high); break;
+                LPC_CASE(1) LPC_CASE(2) LPC_CASE(3) LPC_CASE(4)
+                LPC_CASE(5) LPC_CASE(6) LPC_CASE(7) LPC_CASE(8)
+                LPC_CASE(9) LPC_CASE(10) LPC_CASE(11) LPC_CASE(12)
 #undef LPC_CASE
-            default:
-            for (unsigned i = order; i < n; ++i) {
-                int64_t sum = 0;
-                for (unsigned j = 0; j < order; ++j) sum += (int64_t)coefficients[j] * s[i - j - 1];
-                int64_t v = (sum >> shift) + s[i];
-                if (v < low || v > high) return false;
-                s[i] = (T)v;
-            }
+                default: {
+                    const uint64_t range=(uint64_t)(high-low);
+                    for (unsigned i = order; i < n; ++i) {
+                        int64_t sum = 0;
+                        for (unsigned j = 0; j < order; ++j) sum += (int64_t)coefficients[j] * s[i - j - 1];
+                        int64_t v = (sum >> shift) + s[i];
+                        if ((uint64_t)(v - low) > range) { restored = false; break; }
+                        s[i] = (T)v;
+                    }
+                }
+                }
+            } else {
+                const uint64_t range=(uint64_t)(high-low);
+                for (unsigned i = order; i < n; ++i) {
+                    int64_t sum = 0;
+                    for (unsigned j = 0; j < order; ++j) sum += (int64_t)coefficients[j] * s[i - j - 1];
+                    int64_t v = (sum >> shift) + s[i];
+                    if ((uint64_t)(v - low) > range) { restored = false; break; }
+                    s[i] = (T)v;
+                }
             }
             if (!restored) return false;
         }
@@ -427,6 +448,9 @@ public:
     }
 private:
     struct Point { uint64_t sample, offset; };
+    Point FindFrame(uint64_t offset, uint64_t end, uint64_t firstSample, uint64_t endSample);
+    Point ProbeSeek(Point low, Point high, uint64_t target);
+    bool SeekFrom(Point point, uint64_t target);
     bool Frame();
     template<class T> bool DecodeFrame(const uint8_t* p, size_t bytes, const Header& h, size_t& used);
     // Pull and copy frames from `buffer` (`width` values per frame) until the request is filled
@@ -447,32 +471,50 @@ private:
     std::vector<int32_t> exactPcm_;
 };
 
-// Without a seek table, find a nearby frame by its authenticated header and use its own sample
-// number for the preview. The complete decode still starts at the exact requested position.
+FlacDecoder::Point FlacDecoder::FindFrame(uint64_t offset, uint64_t end, uint64_t firstSample, uint64_t endSample) {
+    const size_t window = std::clamp<size_t>(maxFrame_, 65536, 262144);
+    const size_t length = (size_t)std::min<uint64_t>(window, end - offset);
+    const uint8_t* data = file_.View(offset, length);
+    if (!data) return {};
+    for (size_t i = 0; i + 6 <= length; ++i) {
+        Header h;
+        if (data[i] != 255 || !ParseHeader(data + i, length - i, rate_, bits_, channels_, h) || h.frames > maxBlock_)
+            continue;
+        const uint64_t sample = h.variable ? h.number : h.number * fixedBlock_;
+        if (sample >= firstSample && sample < endSample && h.frames <= total_ - sample) return {sample, offset + i};
+    }
+    return {};
+}
+
+// A byte estimate usually gets close. Alternate with bisection so changes in compression ratio
+// don't stall the search. A header only gives us a candidate, which SeekFrom checks by decoding.
+FlacDecoder::Point FlacDecoder::ProbeSeek(Point low, Point high, uint64_t target) {
+    uint64_t end = high.offset;
+    for (unsigned attempt = 0; attempt < 16 && target - low.sample > maxBlock_ && end > low.offset + 1; ++attempt) {
+        uint64_t guess = low.offset + (end - low.offset) / 2;
+        if (!(attempt & 1)) {
+            const double fraction = double(target - low.sample - maxBlock_) / double(high.sample - low.sample);
+            guess = std::clamp(low.offset + (uint64_t)((high.offset - low.offset) * fraction), low.offset + 1, end - 1);
+        }
+        const Point found = FindFrame(guess, end, low.sample + 1, high.sample);
+        if (!found.offset) end = guess;
+        else if (found.sample > target) { high = found; end = found.offset; }
+        else low = found;
+    }
+    return low;
+}
+
+// Without a seek table, use a nearby frame's actual position for the waveform preview.
 bool FlacDecoder::PreviewSeek(double& seconds) {
     if (FastSeek()) return Seek(seconds);
     if (!CanPreview() || !std::isfinite(seconds) || seconds < 0) return false;
     const uint64_t bytes = file_.Size() - start_;
     const double target = std::clamp((seconds * rate_ + media_.skip) / (double)total_, 0.0, 0.999999999);
     const uint64_t offset = start_ + (uint64_t)(bytes * target);
-    const size_t length = (size_t)std::min<uint64_t>(65536, file_.Size() - offset);
-    const uint8_t* data = file_.View(offset, length);
-    if (!data) return false;
-    for (size_t i = 0; i + 6 <= length; ++i) {
-        Header h;
-        if (data[i] != 255 || !ParseHeader(data + i, length - i, rate_, bits_, channels_, h) || h.frames > maxBlock_)
-            continue;
-        const uint64_t sample = h.variable ? h.number : h.number * fixedBlock_;
-        if (sample < media_.skip || sample >= total_) continue;
-        offset_ = offset + i;
-        pos_ = nextSample_ = sample;
-        cursor_ = buffered_ = 0;
-        failed_ = false;
-        if (!Frame()) return false;  // Frame validates the complete frame, not just the header.
-        seconds = (double)(sample - media_.skip) / rate_;
-        return true;
-    }
-    return false;
+    const Point point = FindFrame(offset, file_.Size(), media_.skip, total_);
+    if (!point.offset || !SeekFrom(point, point.sample)) return false;
+    seconds = (double)(point.sample - media_.skip) / rate_;
+    return true;
 }
 
 // Open a native FLAC stream or a FLAC track muxed in Matroska or Ogg. Metadata blocks
@@ -585,18 +627,55 @@ bool FlacDecoder::Open(File file, const std::wstring& path) {
     if (!Frame()) return false;
     if (!total_) {
         // STREAMINFO can omit the total. Locate the last complete frame using its
-        // header and CRC rather than decoding the whole song just to open it.
-        uint64_t tail = file_.Size() > maxFrame_ ? file_.Size() - maxFrame_ : start_;
+        // header and CRC rather than decoding the whole song just to open it. Ignore
+        // trailing tag blocks, and bound the number of candidate headers CRC-checked so
+        // crafted fake headers can't turn the tail scan into quadratic work.
+        uint64_t end = file_.Size();
+        for (int pass = 0; pass < 4 && end > start_; ++pass) {
+            if (end - start_ >= 128) {
+                const uint8_t* tag = file_.View(end - 128, 3);
+                if (tag && tag[0] == 'T' && tag[1] == 'A' && tag[2] == 'G') {
+                    end -= 128;
+                    continue;
+                }
+            }
+            if (end - start_ >= 32) {
+                const uint8_t* foot = file_.View(end - 32, 32);
+                if (foot && !memcmp(foot, "APETAGEX", 8)) {
+                    const uint32_t version = U32(foot + 8, false);
+                    const uint32_t size = U32(foot + 12, false);
+                    if ((version == 1000 || version == 2000) && size >= 32 && size <= end - start_) {
+                        uint64_t begin = end - size;
+                        const uint8_t* mark = file_.View(begin, 8);
+                        if (!mark || memcmp(mark, "APETAGEX", 8) != 0) {
+                            if (begin < start_ + 32) break;
+                            const uint8_t* head = file_.View(begin - 32, 8);
+                            if (!head || memcmp(head, "APETAGEX", 8) != 0) break;
+                            begin -= 32;
+                        }
+                        end = begin;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        const uint64_t span = end > start_ ? end - start_ : 0;
+        const uint64_t window = std::min<uint64_t>(span, maxFrame_);
+        uint64_t tail = end - window;
         tail = std::max(tail, start_);
-        size_t n = (size_t)(file_.Size() - tail);
+        size_t n = (size_t)(end - tail);
         p = file_.View(tail, n);
         if (!p) return false;
-        for (size_t i = n; i-- > 0;) {
+        int candidates = 0;
+        for (size_t i = n; i-- > 0 && candidates < 64;) {
             Header h;
-            if (ParseHeader(p + i, n - i, rate_, bits_, channels_, h) &&
-                Crc16(p + i, n - i) == 0) {
-                total_ = (h.variable ? h.number : h.number * fixedBlock_) + h.frames;
-                break;
+            if (ParseHeader(p + i, n - i, rate_, bits_, channels_, h)) {
+                ++candidates;
+                if (Crc16(p + i, n - i) == 0) {
+                    total_ = (h.variable ? h.number : h.number * fixedBlock_) + h.frames;
+                    break;
+                }
             }
         }
         if (!total_) return false;
@@ -746,9 +825,18 @@ template<class S> size_t FlacDecoder::Copy(S* out, const std::vector<S>& buffer,
     return done;
 }
 
-// Seek to a sample. A target already in the current buffer just moves the
-// cursor; otherwise the nearest index point is used and frames are decoded
-// forward to the exact sample.
+bool FlacDecoder::SeekFrom(Point point, uint64_t target) {
+    failed_ = false;
+    offset_ = point.offset; nextSample_ = pos_ = point.sample; buffered_ = cursor_ = 0;
+    while (Frame()) {
+        if (target < nextSample_) { cursor_ = (size_t)(target - pos_); pos_ = target; return true; }
+        pos_ = nextSample_; cursor_ = buffered_;
+    }
+    return false;
+}
+
+// The current buffer and the seek table handle nearby seeks. For a long gap in a native stream,
+// find a closer frame on disk, with the index as a fallback if the probe can't find usable audio.
 bool FlacDecoder::Seek(double seconds) {
     if (!std::isfinite(seconds)) return false;
     uint64_t target = seconds <= 0 ? media_.skip : seconds >= Duration() ? total_ : media_.skip+(uint64_t)(seconds * rate_);
@@ -758,16 +846,14 @@ bool FlacDecoder::Seek(double seconds) {
     }
     failed_ = false;
     if (target == total_) { offset_ = packets_?media_.Count():file_.Size(); buffered_ = cursor_ = 0; pos_ = nextSample_ = total_; return true; }
-    auto point = std::upper_bound(seek_.begin(), seek_.end(), target,
-                                  [](uint64_t sample, const Point& p) { return sample < p.sample; });
-    if (point != seek_.begin()) --point;
-    offset_ = point->offset; nextSample_ = pos_ = point->sample; buffered_ = cursor_ = 0;
-    while (pos_ <= target) {
-        if (!Frame()) return false;
-        if (target < nextSample_) { cursor_ = (size_t)(target - pos_); pos_ = target; return true; }
-        pos_ = nextSample_; cursor_ = buffered_;
+    const auto next = std::upper_bound(seek_.begin(), seek_.end(), target,
+                                       [](uint64_t sample, const Point& p) { return sample < p.sample; });
+    const Point indexed = *(next == seek_.begin() ? next : next - 1);
+    if (!packets_ && target - indexed.sample > rate_) {
+        const Point nearby = ProbeSeek(indexed, next == seek_.end() ? Point{total_, file_.Size()} : *next, target);
+        if (nearby.offset != indexed.offset && SeekFrom(nearby, target)) return true;
     }
-    return false;
+    return SeekFrom(indexed, target);
 }
 } // namespace
 

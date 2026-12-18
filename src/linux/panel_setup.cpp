@@ -4,6 +4,7 @@
 #include "panels_internal.h"
 
 #include "audio_output.h"
+#include "shelf_ui.h"
 #include "libview.h"
 #include "listenbrainz.h"
 #include "speakers.h"
@@ -1334,6 +1335,8 @@ bool QuickTokenActiveLx(const std::string& token) {
     if (token == "shuffle") return g.settings.shuffle != kShuffleOff;
     if (token == "stop_after") return g.stopAfterCurrent;
     if (token == "layout_bar") return g.settings.layoutBar;
+    if (token == "mini") return MiniActive();
+    if (token == "shelf") return ShelfActive();
     return false;
 }
 
@@ -1371,12 +1374,13 @@ std::vector<MenuItem> QuickBarCustomizeItems(int clickedIndex) {
         items.push_back(std::move(rm));
         items.push_back(Separator());
     }
+    std::vector<MenuItem> widgets;
     for (int i = 0; i < (int)std::size(ui::kQuickBarWidgets); ++i) {
         MenuItem it = Item(ui::kQuickBarWidgets[i].label, kQuickBarWidget, {}, has(ui::kQuickBarWidgets[i].id));
         it.arg = i;
-        items.push_back(std::move(it));
+        widgets.push_back(std::move(it));
     }
-    items.push_back(Separator());
+    items.push_back(Submenu("Show buttons", std::move(widgets)));
     MenuItem sep = Item("Add separator", kQuickBarTokenOp);
     sep.arg = 4;
     MenuItem rst = Item("Reset quick top bar", kQuickBarTokenOp);
@@ -1426,6 +1430,8 @@ void RunQuickTokenLx(const std::string& token) {
         g.redraw = true;
     } else if (token == "layout_bar") {
         RunLayoutAction(kLayoutBar, 0);
+    } else if (token == "shelf") {
+        ToggleShelf();
     }
 }
 

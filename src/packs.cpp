@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cwctype>
 #include <iterator>
+#include <set>
 
 namespace {
 
@@ -326,19 +327,25 @@ bool ReadPackZip(const std::string& zip, std::vector<PackEntry>& out, std::wstri
     }
     if (eocd == std::string::npos) return false;
     error = L"its file list is damaged";
-    size_t count = Le16(zip, eocd + 10), dir = Le32(zip, eocd + 16);
-    if (count > 1024) return false;
+    size_t count = Le16(zip, eocd + 10), dir = Le32(zip, eocd + 16), dirSize = Le32(zip, eocd + 12);
+    if (count > 1024 || dir > eocd || dirSize > eocd - dir) return false;
     size_t total = 0;
+    std::set<std::wstring> seen;
     for (size_t i = 0, at = dir; i < count; ++i) {
-        if (at + 46 > zip.size() || Le32(zip, at) != 0x02014B50) return false;
+        if (at + 46 > eocd || Le32(zip, at) != 0x02014B50) return false;
         uint32_t method = Le16(zip, at + 10), crc = Le32(zip, at + 16), packed = Le32(zip, at + 20), size = Le32(zip, at + 24);
-        size_t nameLen = Le16(zip, at + 28), next = at + 46 + nameLen + Le16(zip, at + 30) + Le16(zip, at + 32);
+        size_t nameLen = Le16(zip, at + 28);
+        size_t next = at + 46 + nameLen + Le16(zip, at + 30) + Le16(zip, at + 32);
         size_t local = Le32(zip, at + 42);
-        if (at + 46 + nameLen > zip.size()) return false;
+        if (at + 46 + nameLen > eocd || next > eocd || next < at + 46) return false;
         std::wstring name = textcase::Fold(Utf8(zip.substr(at + 46, nameLen)));
         std::replace(name.begin(), name.end(), L'\\', L'/');
         at = next;
         if (name.empty() || name.back() == L'/') continue;
+        if (!seen.insert(name).second) {
+            error = name + L" is listed twice";
+            return false;
+        }
         if ((method != 0 && method != 8) || (method == 0 && packed != size)) {
             error = name + L" is compressed in a way packs can't read (store or deflate it)";
             return false;

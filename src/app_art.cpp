@@ -43,8 +43,6 @@ void BeginFrames() {
 }
 }  // namespace
 
-bool ArtFadeActive() { return !s_fade.from.Empty(); }
-
 bool ArtFadeTimer(WPARAM id) {
     if (id != kArtFadeTimer) return false;
     if (s_fade.from.Empty() || s_fade.waiting || GetTickCount64() - s_fade.start >= (ULONGLONG)coverfade::kTotalMs)
@@ -142,6 +140,7 @@ void LoadArtFor(TrackId id, bool refresh) {
             // g.art is cleared below, so the fade's copy can take the pixels instead of duplicating them.
             s_fade.from = std::move(g.art);
         }
+        g.disc = ArtImage{};  // covered by the fade until the new track's art arrives
         s_fade.waiting = true;
         if (id == kNone) BeginFrames();  // nothing to wait for: straight to the placeholder
     } else if (g.artFor != id) {
@@ -163,7 +162,9 @@ void LoadArtFor(TrackId id, bool refresh) {
     }
     g.artFor = id;
     s_artLoaded = false;
-    g.art = g.disc = ArtImage{};
+    // Keep the outgoing cover on screen until the next track's art arrives, so changing tracks
+    // doesn't flash the placeholder. Stopping or radio has nothing to wait for.
+    if (id == kNone) g.art = g.disc = ArtImage{};
     g.artJpeg.clear();
     ++g.artGeneration;
     {

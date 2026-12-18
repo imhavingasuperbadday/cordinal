@@ -10,6 +10,7 @@
 #include "tagwriter.h"
 #include "native_audio.h"
 #include "encode/flac_encoder.h"
+#include "encode/mp3_encoder.h"
 
 #include <limits>
 #include <tuple>
@@ -521,9 +522,35 @@ void TestCordConversion(const std::wstring& root, const std::wstring& scratch) {
     Check(exported.done.size() == 3 && exported.failed.empty() && exported.log.empty() && !CanUndoConvert(logDir) && restored.Passed(),
           L"FLAC export restores audio, tags, covers and ReplayGain without originals or undo history%ls", restored.failed.c_str());
 
+    // Compare both bit orders with a bit at a time across every field width,
+    // including pending bits when a writer is copied for a trial.
+    auto writerMatches = [](auto writer, bool lsb) {
+        std::vector<uint8_t> expected;
+        size_t pos = 0;
+        for (unsigned i = 0; i < 256; ++i) {
+            const uint32_t value = 0x9E3779B9u * (i + 1);
+            const unsigned width = i % 33;
+            writer.Put(value, width);
+            for (unsigned j = 0; j < width; ++j, ++pos) {
+                if (pos % 8 == 0) expected.push_back(0);
+                const unsigned bit = (value >> (lsb ? j : width - j - 1)) & 1;
+                expected.back() |= (uint8_t)(bit << (lsb ? pos % 8 : 7 - pos % 8));
+            }
+            auto trial = writer;
+            if (writer.Bits() != pos || trial.Finish() != expected) return false;
+        }
+        return writer.Finish() == expected;
+    };
+    Check(writerMatches(cordinal::encode::BitWriter{}, false) && writerMatches(cordinal::encode::LsbBitWriter{}, true),
+          L"encoder bit writers preserve field order, partial bytes and trial copies");
+    cordinal::encode::LsbBitWriter unary;
+    unary.PutUnaryOnes(65);
+    Check(unary.Bits() == 66 && unary.Finish() == std::vector<uint8_t>({255, 255, 255, 255, 255, 255, 255, 255, 1}),
+          L"long unary runs end with a zero across word boundaries");
+
     testlog::Cases formats;
     for (const auto [bits, channels, frames, rate] : {std::tuple{8u, 1u, 1u, 44100u}, {16u, 2u, 8301u, 44100u},
-          {20u, 3u, 8192u, 12345u}, {24u, 6u, 8193u, 192000u}, {32u, 8u, 8301u, 123450u},
+          {20u, 3u, 8192u, 12345u}, {24u, 2u, 4101u, 48000u}, {24u, 6u, 8193u, 192000u}, {32u, 8u, 8301u, 123450u},
           {4u, 2u, 4097u, 123451u}, {16u, 1u, 0u, 44100u}}) {
         const std::wstring name = std::to_wstring(bits) + L"-" + std::to_wstring(channels) + L"-" + std::to_wstring(frames);
         const std::wstring from = dir + L"\\export-" + name + L".cord", to = dir + L"\\export-" + name + L".flac";
@@ -689,6 +716,30 @@ void TestCordConversion(const std::wstring& root, const std::wstring& scratch) {
 
     batch.Next(L"WAV, MP3 and AAC copies keep tags, lyrics and covers, decode completely and never "
                L"overwrite files");
+
+    // Mono still needs four scalefactor reuse flags before the first granule.
+    // End padding would give the right frame size but shift both granules.
+    {
+        cordinal::encode::Mp3Encoder mono;
+        std::vector<float> tone(mono.SamplesPerFrame());
+        for (size_t i = 0; i < tone.size(); ++i) tone[i] = (float)(0.5 * std::sin(2 * 3.14159265358979 * i / 48));
+        const float* channel = tone.data();
+        std::string stream;
+        std::vector<uint8_t> frame;
+        bool ok = mono.Open(48000, 1, 96);
+        for (unsigned i = 0; i < 8 && ok; ++i) {
+            frame.clear();
+            ok = mono.Encode(&channel, frame);
+            if (ok) stream.append((const char*)frame.data(), frame.size());
+        }
+        const auto monoPath = dir + L"\\mono.mp3";
+        WriteTestBytes(monoPath, stream);
+        unsigned rate = 0;
+        const auto decoded = DecodeAll(monoPath, rate);
+        Check(ok && rate == 48000 && decoded.size() == tone.size() * 8 * 2 &&
+                  *std::max_element(decoded.begin(), decoded.end()) > 0.01f,
+              L"mono MP3 side information places both granules correctly");
+    }
 
     testlog::Cases copies;
     for (const auto target : {CordExport::Wav, CordExport::Aiff, CordExport::Alac, CordExport::Tta, CordExport::WavPack,

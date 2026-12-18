@@ -135,7 +135,11 @@ void Resampler::Convert(const float* in,size_t frames,std::vector<float>& out,bo
         else { out.resize(frames*2);if (frames) memcpy(out.data(),in,frames*2*sizeof(float)); }
         return;
     }
-    hist_.insert(hist_.end(), in, in + frames * 2);
+    if (frames) {
+        const size_t oldSize = hist_.size();
+        hist_.resize(oldSize + frames * 2);
+        memcpy(hist_.data() + oldSize, in, frames * 2 * sizeof(float));
+    }
     const size_t available = hist_.size() / 2;
     const float* h = hist_.data();
     const size_t begin=append?out.size():0;
@@ -179,7 +183,9 @@ void Resampler::Convert(const float* in,size_t frames,std::vector<float>& out,bo
     size_t keepFrom = idx_ > (size_t)(taps_ / 2 - 1) ? idx_ - (taps_ / 2 - 1) : 0;
     keepFrom = std::min(keepFrom, hist_.size() / 2);
     if (keepFrom > 0) {
-        hist_.erase(hist_.begin(), hist_.begin() + (std::ptrdiff_t)(keepFrom * 2));
+        const size_t keepFloats = hist_.size() - keepFrom * 2;
+        if (keepFloats) memmove(hist_.data(), hist_.data() + keepFrom * 2, keepFloats * sizeof(float));
+        hist_.resize(keepFloats);
         idx_ -= keepFrom;
     }
 }

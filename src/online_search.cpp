@@ -298,6 +298,14 @@ std::string DeezerCoverUrl(const web::JsonValue& obj) {
     return {};
 }
 
+std::string DeezerPictureUrl(const web::JsonValue& obj) {
+    for (const char* key : {"picture_big", "picture_medium", "picture_xl"}) {
+        const std::string& url = obj.String(key);
+        if (url.starts_with("https://")) return url;
+    }
+    return {};
+}
+
 std::string ValidReleaseDate(std::string_view raw) {
     if (raw.size() < 4) return {};
     for (size_t i = 0; i < 4; ++i)
@@ -443,7 +451,7 @@ bool AlbumStrongMatch(const SearchTrack& album, std::string_view clean, const st
 }
 
 void PushParsedAlbum(std::vector<SearchTrack>& out, const char* source, uint64_t albumId, std::string_view title,
-                     std::string_view artist, std::string artworkUrl, unsigned trackCount) {
+                     std::string_view artist, std::string artworkUrl, unsigned trackCount, uint16_t year = 0) {
     if (!albumId) return;
     std::string cleanTitle = TrimUtf8(title);
     if (cleanTitle.empty()) return;
@@ -456,6 +464,7 @@ void PushParsedAlbum(std::vector<SearchTrack>& out, const char* source, uint64_t
     a.artist = TrimUtf8(artist);
     a.artworkUrl = std::move(artworkUrl);
     a.trackCount = trackCount;
+    a.year = year;
     a.isAlbum = true;
     out.push_back(std::move(a));
 }
@@ -652,6 +661,10 @@ WebTrack SearchTrack::ToWebTrack() const {
     w.album = album;
     w.artworkUrl = artworkUrl;
     w.durationSec = durationSec;
+    w.trackNo = trackNo;
+    w.trackTotal = trackTotal;
+    w.discNo = discNo;
+    w.discTotal = discTotal;
     return w;
 }
 
@@ -827,23 +840,27 @@ void PushParsedTrack(std::vector<SearchTrack>& out, SearchTrack& t, std::string_
     out.push_back(std::move(t));
 }
 
+void ParseDeezerTrackObj(const web::JsonValue& item, std::vector<SearchTrack>& out) {
+    SearchTrack t;
+    t.source = "deezer";
+    t.id = item.String("id");
+    const web::JsonValue& album = item["album"];
+    t.albumId = ParseAlbumId(TrimUtf8(album.String("id")));
+    t.durationSec = ParseUInt(item.String("duration"));
+    t.rank = ParseUInt(item.String("rank"));
+    t.trackNo = ParseUInt(item.String("track_position"));
+    t.discNo = ParseUInt(item.String("disk_number"));
+    t.artworkUrl = DeezerCoverUrl(album);
+    PushParsedTrack(out, t, item.String("title"), item["artist"].String("name"), album.String("title"));
+}
+
 std::vector<SearchTrack> ParseDeezerSearchTracks(std::string_view json) {
     std::vector<SearchTrack> out;
     web::JsonValue root;
     if (!web::ParseJson(json, root) || root.kind != web::JsonValue::Kind::Object) return out;
     const web::JsonValue& data = root["data"];
     if (data.kind != web::JsonValue::Kind::Array) return out;
-    for (const auto& item : data.items) {
-        SearchTrack t;
-        t.source = "deezer";
-        t.id = item.String("id");
-        const web::JsonValue& album = item["album"];
-        t.albumId = ParseAlbumId(TrimUtf8(album.String("id")));
-        t.durationSec = ParseUInt(item.String("duration"));
-        t.rank = ParseUInt(item.String("rank"));
-        t.artworkUrl = DeezerCoverUrl(album);
-        PushParsedTrack(out, t, item.String("title"), item["artist"].String("name"), album.String("title"));
-    }
+    for (const auto& item : data.items) ParseDeezerTrackObj(item, out);
     return out;
 }
 
@@ -858,7 +875,8 @@ std::vector<SearchTrack> ParseDeezerSearchAlbums(std::string_view json) {
         if (item["album"].kind == web::JsonValue::Kind::Object || !item.String("duration").empty()) continue;
         const uint64_t aid = ParseAlbumId(TrimUtf8(item.String("id")));
         PushParsedAlbum(out, "deezer", aid, item.String("title"), item["artist"].String("name"),
-                        DeezerCoverUrl(item), ParseUInt(item.String("nb_tracks")));
+                        DeezerCoverUrl(item), ParseUInt(item.String("nb_tracks")),
+                        ParseYear4(TrimUtf8(item.String("release_date"))));
     }
     return out;
 }
@@ -877,6 +895,7 @@ std::vector<SearchPlaylist> ParseDeezerSearchPlaylists(std::string_view json) {
         p.id = pid;
         p.title = std::move(title);
         p.creator = TrimUtf8(item["user"].String("name"));
+        p.coverUrl = DeezerPictureUrl(item);
         p.trackCount = ParseUInt(item.String("nb_tracks"));
         out.push_back(std::move(p));
     }
@@ -893,7 +912,7 @@ std::vector<SearchArtist> ParseDeezerSearchArtists(std::string_view json) {
         const uint64_t aid = ParseAlbumId(TrimUtf8(item.String("id")));
         std::string name = TrimUtf8(item.String("name"));
         if (!aid || name.empty()) continue;
-        out.push_back({aid, std::move(name)});
+        out.push_back({aid, std::move(name), DeezerPictureUrl(item)});
     }
     return out;
 }
@@ -911,6 +930,8 @@ std::vector<SearchTrack> ParseDeezerAlbumTrackList(std::string_view json, const 
         t.albumId = album.albumId;
         t.durationSec = ParseUInt(item.String("duration"));
         t.rank = ParseUInt(item.String("rank"));
+        t.trackNo = ParseUInt(item.String("track_position"));
+        t.discNo = ParseUInt(item.String("disk_number"));
         t.artworkUrl = album.artworkUrl;
         std::string artist = TrimUtf8(item["artist"].String("name"));
         if (artist.empty()) artist = album.artist;
@@ -935,6 +956,8 @@ std::vector<SearchTrack> ParseItunesSearchTracks(std::string_view json) {
         const unsigned ms = ParseUInt(item.String("trackTimeMillis"));
         t.durationSec = ms ? (ms + 500) / 1000 : 0;
         t.year = ParseYear4(TrimUtf8(item.String("releaseDate")));
+        t.trackNo = ParseUInt(item.String("trackNumber"));
+        t.discNo = ParseUInt(item.String("discNumber"));
         t.artworkUrl = UpgradeItunesArt(item.String("artworkUrl100"));
         PushParsedTrack(out, t, item.String("trackName"), item.String("artistName"), item.String("collectionName"));
     }
@@ -952,7 +975,8 @@ std::vector<SearchTrack> ParseItunesSearchAlbums(std::string_view json) {
         if ((!wt.empty() && wt != "collection") || !item.String("trackId").empty()) continue;
         const uint64_t cid = ParseAlbumId(TrimUtf8(item.String("collectionId")));
         PushParsedAlbum(out, "itunes", cid, item.String("collectionName"), item.String("artistName"),
-                        UpgradeItunesArt(item.String("artworkUrl100")), ParseUInt(item.String("trackCount")));
+                        UpgradeItunesArt(item.String("artworkUrl100")), ParseUInt(item.String("trackCount")),
+                        ParseYear4(TrimUtf8(item.String("releaseDate"))));
     }
     return out;
 }
@@ -1604,6 +1628,254 @@ bool FetchSearchAlbum(const SearchTrack& track, Cancel& cancel, WebFetchTrackLis
     error = cleanAlbum.empty() ? "Couldn't find the full tracklist for that album."
                                : "Couldn't find the full tracklist for \"" + cleanAlbum + "\".";
     return false;
+}
+
+bool FetchArtistProfile(const std::string& artistName, uint64_t artistId, Cancel& cancel, ArtistProfile& out,
+                        std::string& error, const SearchFetchFn& fetch) {
+    out = {};
+    error.clear();
+    const std::string clean = TrimUtf8(artistName);
+    if (!artistId && clean.empty()) {
+        error = "No artist specified.";
+        return false;
+    }
+    auto doGet = [&](const std::string& url) { return SearchGet(fetch, cancel, url); };
+    bool anyAnswered = false;
+
+    if (!artistId) {
+        const Reply r = doGet("https://api.deezer.com/search/artist?limit=5&q=" + UrlEncode(clean));
+        if (cancel.Stopped()) { error = "cancelled"; return false; }
+        if (r.status == 200) {
+            anyAnswered = true;
+            std::vector<SearchArtist> found = ParseDeezerSearchArtists(r.body);
+            for (const SearchArtist& a : found) {
+                if (SameLoose(a.name, clean)) {
+                    out.id = a.id;
+                    out.name = a.name;
+                    out.pictureUrl = a.pictureUrl;
+                    break;
+                }
+            }
+            if (!out.id && !found.empty()) {
+                out.id = found[0].id;
+                out.name = found[0].name;
+                out.pictureUrl = found[0].pictureUrl;
+            }
+        }
+    } else {
+        out.id = artistId;
+        out.name = clean;
+        const Reply r = doGet("https://api.deezer.com/artist/" + std::to_string(artistId));
+        if (cancel.Stopped()) { error = "cancelled"; return false; }
+        if (r.status == 200) {
+            anyAnswered = true;
+            web::JsonValue root;
+            if (web::ParseJson(r.body, root) && root.kind == web::JsonValue::Kind::Object) {
+                if (std::string n = TrimUtf8(root.String("name")); !n.empty()) out.name = std::move(n);
+                if (std::string pic = DeezerPictureUrl(root); !pic.empty()) out.pictureUrl = std::move(pic);
+            }
+        }
+    }
+
+    if (out.id && !cancel.Stopped()) {
+        const std::string base = "https://api.deezer.com/artist/" + std::to_string(out.id);
+        const Reply top = doGet(base + "/top?limit=15");
+        if (cancel.Stopped()) { error = "cancelled"; return false; }
+        if (top.status == 200) {
+            anyAnswered = true;
+            out.topTracks = ParseDeezerSearchTracks(top.body);
+            DedupeSearchTracks(out.topTracks, 12);
+        }
+        const Reply alb = doGet(base + "/albums?limit=24");
+        if (cancel.Stopped()) { error = "cancelled"; return false; }
+        if (alb.status == 200) {
+            anyAnswered = true;
+            out.albums = ParseDeezerSearchAlbums(alb.body);
+            for (SearchTrack& a : out.albums)
+                if (a.artist.empty()) a.artist = out.name;
+            DedupeSearchTracks(out.albums, 20);
+        }
+        const Reply rel = doGet(base + "/related?limit=10");
+        if (cancel.Stopped()) { error = "cancelled"; return false; }
+        if (rel.status == 200) {
+            anyAnswered = true;
+            out.related = ParseDeezerSearchArtists(rel.body);
+        }
+    }
+
+    // Fallback to iTunes songs & albums when Deezer didn't find anything.
+    if (out.topTracks.empty() && out.albums.empty() && !clean.empty() && !cancel.Stopped()) {
+        const std::string enc = UrlEncode(clean);
+        const Reply tr = doGet("https://itunes.apple.com/search?media=music&entity=song&limit=15&term=" + enc);
+        if (cancel.Stopped()) { error = "cancelled"; return false; }
+        if (tr.status == 200) {
+            anyAnswered = true;
+            out.topTracks = ParseItunesSearchTracks(tr.body);
+            DedupeSearchTracks(out.topTracks, 12);
+        }
+        const Reply al = doGet("https://itunes.apple.com/search?media=music&entity=album&limit=12&term=" + enc);
+        if (cancel.Stopped()) { error = "cancelled"; return false; }
+        if (al.status == 200) {
+            anyAnswered = true;
+            out.albums = ParseItunesSearchAlbums(al.body);
+            DedupeSearchTracks(out.albums, 12);
+        }
+        if (out.name.empty()) out.name = clean;
+    }
+
+    if (out.name.empty()) out.name = clean;
+    if (!anyAnswered) {
+        error = "Couldn't reach Deezer or iTunes for that artist.";
+        return false;
+    }
+    return !out.topTracks.empty() || !out.albums.empty() || !out.related.empty();
+}
+
+bool FetchOnlinePlaylist(uint64_t playlistId, Cancel& cancel, PlaylistDetail& out, std::string& error,
+                         const SearchFetchFn& fetch) {
+    out = {};
+    error.clear();
+    if (!playlistId) {
+        error = "Invalid playlist.";
+        return false;
+    }
+    const Reply r = SearchGet(fetch, cancel, "https://api.deezer.com/playlist/" + std::to_string(playlistId));
+    if (cancel.Stopped()) { error = "cancelled"; return false; }
+    if (r.status != 200) {
+        error = "Couldn't load playlist.";
+        return false;
+    }
+    web::JsonValue root;
+    if (!web::ParseJson(r.body, root) || root.kind != web::JsonValue::Kind::Object) {
+        error = "Playlist reply was unreadable.";
+        return false;
+    }
+    out.id = playlistId;
+    out.title = TrimUtf8(root.String("title"));
+    out.creator = TrimUtf8(root["creator"].String("name"));
+    if (out.creator.empty()) out.creator = TrimUtf8(root["user"].String("name"));
+    out.coverUrl = DeezerPictureUrl(root);
+    const web::JsonValue& data = root["tracks"]["data"];
+    if (data.kind == web::JsonValue::Kind::Array)
+        for (const auto& item : data.items) ParseDeezerTrackObj(item, out.tracks);
+    DedupeSearchTracks(out.tracks, 50);
+    if (out.tracks.empty()) {
+        error = "Playlist had no playable tracks.";
+        return false;
+    }
+    return true;
+}
+
+bool FetchHomeFeed(const std::vector<std::string>& seedArtists, const import::OwnedIndex& owned, Cancel& cancel,
+                   HomeFeed& out, const SearchFetchFn& fetch) {
+    out = {};
+    auto doGet = [&](const std::string& url) { return SearchGet(fetch, cancel, url); };
+    bool anyAnswered = false;
+
+    // 1. Charts (tracks, albums, curated playlists) — one call returns all three.
+    {
+        const Reply r = doGet("https://api.deezer.com/chart/0?limit=12");
+        if (cancel.Stopped()) { out.error = "cancelled"; return false; }
+        if (r.status == 200) {
+            anyAnswered = true;
+            web::JsonValue root;
+            if (web::ParseJson(r.body, root) && root.kind == web::JsonValue::Kind::Object) {
+                if (root["tracks"]["data"].kind == web::JsonValue::Kind::Array)
+                    for (const auto& item : root["tracks"]["data"].items) ParseDeezerTrackObj(item, out.chartTracks);
+                if (root["albums"]["data"].kind == web::JsonValue::Kind::Array) {
+                    for (const auto& item : root["albums"]["data"].items) {
+                        const uint64_t aid = ParseAlbumId(TrimUtf8(item.String("id")));
+                        PushParsedAlbum(out.chartAlbums, "deezer", aid, item.String("title"),
+                                        item["artist"].String("name"), DeezerCoverUrl(item),
+                                        ParseUInt(item.String("nb_tracks")),
+                                        ParseYear4(TrimUtf8(item.String("release_date"))));
+                    }
+                }
+                if (root["playlists"]["data"].kind == web::JsonValue::Kind::Array) {
+                    for (const auto& item : root["playlists"]["data"].items) {
+                        const uint64_t pid = ParseAlbumId(TrimUtf8(item.String("id")));
+                        std::string title = TrimUtf8(item.String("title"));
+                        if (!pid || title.empty()) continue;
+                        out.chartPlaylists.push_back({pid, std::move(title), TrimUtf8(item["user"].String("name")),
+                                                      DeezerPictureUrl(item), ParseUInt(item.String("nb_tracks"))});
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Personalized shelves from top library artists: New releases, Because you listen to [Artist],
+    //    and Discover Weekly (unowned tracks from related artists).
+    const size_t maxSeeds = std::min<size_t>(seedArtists.size(), 3);
+    for (size_t s = 0; s < maxSeeds && !cancel.Stopped(); ++s) {
+        const std::string seed = TrimUtf8(seedArtists[s]);
+        if (seed.empty()) continue;
+        const Reply ar = doGet("https://api.deezer.com/search/artist?limit=3&q=" + UrlEncode(seed));
+        if (cancel.Stopped()) { out.error = "cancelled"; return false; }
+        if (ar.status != 200) continue;
+        anyAnswered = true;
+        std::vector<SearchArtist> matches = ParseDeezerSearchArtists(ar.body);
+        SearchArtist artist;
+        for (const SearchArtist& m : matches)
+            if (SameLoose(m.name, seed)) { artist = m; break; }
+        if (!artist.id && !matches.empty()) artist = matches[0];
+        if (!artist.id) continue;
+
+        // Newest albums by this favorite artist -> "New releases for you".
+        const Reply al = doGet("https://api.deezer.com/artist/" + std::to_string(artist.id) + "/albums?limit=6");
+        if (cancel.Stopped()) { out.error = "cancelled"; return false; }
+        if (al.status == 200) {
+            std::vector<SearchTrack> albums = ParseDeezerSearchAlbums(al.body);
+            // Put the newest release first without pulling in std::sort.
+            for (size_t i = 1; i < albums.size(); ++i)
+                for (size_t j = i; j > 0 && albums[j - 1].year < albums[j].year; --j)
+                    std::swap(albums[j - 1], albums[j]);
+            for (size_t i = 0; i < albums.size() && i < 3; ++i) {
+                if (albums[i].artist.empty()) albums[i].artist = artist.name;
+                out.newReleases.push_back(std::move(albums[i]));
+            }
+        }
+
+        // Related artists -> "Because you listen to [Artist]" + Discover Weekly picks.
+        if (out.becauseShelves.size() < 2) {
+            const Reply rel = doGet("https://api.deezer.com/artist/" + std::to_string(artist.id) + "/related?limit=8");
+            if (cancel.Stopped()) { out.error = "cancelled"; return false; }
+            if (rel.status == 200) {
+                std::vector<SearchArtist> related = ParseDeezerSearchArtists(rel.body);
+                if (!related.empty()) {
+                    HomeShelf shelf;
+                    shelf.title = "Because you listen to " + artist.name;
+                    shelf.seedArtist = artist.name;
+                    shelf.artists = related;
+                    // Pull top tracks from the first 2 related artists for Discover Weekly.
+                    for (size_t ri = 0; ri < related.size() && ri < 2 && !cancel.Stopped(); ++ri) {
+                        const Reply rt = doGet("https://api.deezer.com/artist/" + std::to_string(related[ri].id) +
+                                               "/top?limit=5");
+                        if (cancel.Stopped()) { out.error = "cancelled"; return false; }
+                        if (rt.status == 200) {
+                            std::vector<SearchTrack> tracks = ParseDeezerSearchTracks(rt.body);
+                            for (size_t ti = 0; ti < tracks.size() && ti < 3; ++ti)
+                                out.discoverWeekly.push_back(std::move(tracks[ti]));
+                        }
+                    }
+                    out.becauseShelves.push_back(std::move(shelf));
+                }
+            }
+        }
+    }
+
+    for (size_t i = 1; i < out.newReleases.size(); ++i)
+        for (size_t j = i; j > 0 && out.newReleases[j - 1].year < out.newReleases[j].year; --j)
+            std::swap(out.newReleases[j - 1], out.newReleases[j]);
+    DedupeSearchTracks(out.newReleases, 12);
+    DedupeSearchTracks(out.discoverWeekly, 20);
+    FilterUnownedTracks(out.discoverWeekly, owned);
+    DedupeSearchTracks(out.chartTracks, 12);
+    DedupeSearchTracks(out.chartAlbums, 12);
+
+    out.ok = anyAnswered;
+    if (!anyAnswered) out.error = "Couldn't reach Deezer for Home recommendations.";
+    return out.ok;
 }
 
 }  // namespace online

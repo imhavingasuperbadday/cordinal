@@ -496,6 +496,25 @@ void TestAudioHash(const std::wstring& media, const std::wstring& scratch) {
     Check(duplicates::Better(g_lib, ib, ia) && duplicates::Better(g_lib, ia, im) && duplicates::Better(g_lib, ia, iw),
           L"DUPLICATES lossless beats lossy, FLAC beats WAV, and history breaks a tie");
     g_lib[ib].playCount = 0;
+    {
+        Library durations;
+        auto addSame = [&](const wchar_t* name, uint32_t ms) {
+            TrackId id = durations.Add(scratch + L"\\" + name);
+            Track& t = durations[id];
+            t.flags = Track::kInLibrary | Track::kLoaded;
+            t.artist = durations.Intern("Same Artist");
+            t.title = durations.Intern("Length Chain");
+            t.durationMs = ms;
+            return id;
+        };
+        const TrackId d1 = addSame(L"durare1.flac", 100000);
+        const TrackId d2 = addSame(L"durare2.flac", 100800);
+        const TrackId d3 = addSame(L"durare3.flac", 101600);
+        const auto chainGroups = duplicates::Find(durations);
+        Check(chainGroups.size() == 1 && chainGroups[0].tracks.size() == 2 &&
+                  groupOf(chainGroups, d1) && groupOf(chainGroups, d2) && !groupOf(chainGroups, d3),
+              L"DUPLICATES same-song duration is bounded by the group's first length, not chained neighbours");
+    }
 
     batch.Next(L"DUPLICATES a clean-up moves history to the copy kept and undo returns it");
     g_lib[iw].playCount = 2;

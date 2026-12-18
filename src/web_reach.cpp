@@ -56,6 +56,9 @@ bool ValidUrn(std::string_view text) {
 bool UrlHostIPv4(std::string_view url, std::string& hostOut, bool allowLoopback = false) {
     if (!url.starts_with("http://")) return false;
     std::string_view rest = url.substr(7);
+    size_t authorityEnd = rest.find_first_of("/?#");
+    std::string_view authority = rest.substr(0, authorityEnd);
+    if (authority.find('@') != std::string_view::npos || authority.find('%') != std::string_view::npos) return false;
     size_t end = rest.find_first_of(":/?#");
     std::string host(rest.substr(0, end));
     in_addr a{};

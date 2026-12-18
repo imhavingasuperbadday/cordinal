@@ -128,6 +128,24 @@ void TestWaveformPreviews(const std::wstring& root, const std::wstring& scratch)
     Check(sampled && shaped,
           L"unindexed FLAC previews use real decoded frames at their actual positions, including track ranges");
 
+    auto linear = OpenFlacDecoder(path);
+    auto seeking = OpenFlacDecoder(path);
+    if (Ready(linear && seeking, L"unindexed FLAC opens for exact seeking")) {
+        const auto rate = linear->Rate();
+        const auto frames = (size_t)std::llround(linear->Duration() * rate);
+        std::vector<float> reference(frames * 2);
+        bool complete = linear->Read(reference.data(), frames) == frames && !linear->Failed();
+        testlog::Cases jumps;
+        for (double seconds : {19.5, 7.853, 17.031, 0.0, 11.149}) {
+            const size_t at = (size_t)(seconds * rate);
+            float pcm[1024];
+            bool same = complete && at + 512 <= frames && seeking->Seek((at + 0.25) / rate) &&
+                        seeking->Read(pcm, 512) == 512 && !std::memcmp(pcm, reference.data() + at * 2, sizeof(pcm));
+            jumps.Add(same, std::to_wstring(seconds));
+        }
+        Check(jumps.Passed(), L"unindexed FLAC seeks match linear decoding sample for sample%ls", jumps.failed.c_str());
+    }
+
     const std::wstring ogg = root + L"\\media\\sine.ogg";
     auto vorbis = OpenVorbisDecoder(ogg);
     testlog::Cases pages;
@@ -665,6 +683,21 @@ void TestBitWindows() {
         }
         lsb.Add(littleSame, name);
     }
+    {
+        // A fully buffered 63-bit run followed by its terminating zero consumes all 64 bits at once.
+        uint8_t data[11];
+        std::fill(data, data + 8, (uint8_t)0xFF);
+        data[8] = 0x7F;
+        data[9] = 0xAA;
+        data[10] = 0x55;
+        nativeaudio::LittleBits bits(std::span<const uint8_t>(data, sizeof data));
+        const uint32_t first = bits.Get(8);
+        const unsigned run = bits.Ones(100);
+        const uint32_t after = bits.Get(8);
+        const uint32_t last = bits.Get(8);
+        lsb.Add(first == 0xFF && run == 63 && after == 0xAA && last == 0x55 && bits.Good(),
+                L"LittleBits counts a 63-bit run across the final buffered bit");
+    }
     testlog::Check(msb.Passed(), L"FastBits matches the bounded cursor's bits, position and overrun failure on every "
                    L"packet length%ls", msb.failed.c_str());
     testlog::Check(padded.Passed(), L"BitWindow matches the bounded cursor's bits and position over a padded buffer%ls",
@@ -925,6 +958,25 @@ void TestOggTails(const std::wstring& root, const std::wstring& scratch) {
         cases.Add(cut && cut->Duration() > 0 && cut->Duration() < duration && cutFrames > 0 && cutFrames < frames &&
                       !cut->Failed(),
                   std::wstring(name) + L" cut off mid-page");
+        // A download that ends exactly on a page boundary before the EOS page is also a playable cut.
+        size_t boundary = 0;
+        for (size_t at = 0; at + 27 <= bytes.size();) {
+            const unsigned laces = (unsigned char)bytes[at + 26];
+            if (at + 27 + laces > bytes.size()) break;
+            size_t payload = 0;
+            for (unsigned i = 0; i < laces; ++i) payload += (unsigned char)bytes[at + 27 + i];
+            const size_t page = 27 + laces + payload;
+            if (at + page > bytes.size()) break;
+            if ((unsigned char)bytes[at + 5] & 4) { boundary = at; break; }
+            at += page;
+        }
+        const std::wstring boundaryFile = stem + L"-boundary" + (vorbis ? L".ogg" : L".opus");
+        auto cropped = boundary && WriteTestBytes(boundaryFile, std::string_view(bytes).substr(0, boundary))
+                           ? open(boundaryFile) : nullptr;
+        const uint64_t croppedFrames = cropped ? drain(*cropped) : 0;
+        cases.Add(cropped && cropped->Duration() > 0 && cropped->Duration() < duration && croppedFrames > 0 &&
+                      croppedFrames < frames && !cropped->Failed(),
+                  std::wstring(name) + L" cut off exactly at a page boundary");
         std::string damaged = bytes;
         damaged[damaged.size() / 2] ^= 0x5A;
         const std::wstring badFile = stem + L"-bad" + (vorbis ? L".ogg" : L".opus");

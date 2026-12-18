@@ -27,7 +27,6 @@ public:
 
     // bitrate_kbps: target average bitrate (e.g. 160 or 224 kb/s).
     bool Open(int bitrate_kbps);
-    bool Ready() const { return ready_; }
 
     // Build the SV8 "SH" (Stream Header) packet for `total_samples` real 48 kHz frames.
     std::string StreamHeaderPacket(uint64_t total_samples) const;

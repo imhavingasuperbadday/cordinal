@@ -1613,19 +1613,6 @@ bool FindFont(const std::string& pattern, Match* out) {
     return true;
 }
 
-std::vector<std::string> Families(const std::string& pattern) {
-    std::lock_guard<std::mutex> lock(g_lock);
-    Index& index = Current();
-    Pattern p = ParsePattern(pattern);
-    Substitute(p, index.config);
-    std::vector<std::string> out;
-    for (const PatternValue& v : p.el["family"])
-        if (v.v.type == Value::Str) out.push_back(v.v.s + (v.bind == Bind::Strong ? " (strong)" : ""));
-    for (const PatternValue& v : p.el["lang"])
-        if (v.v.type == Value::Str) out.push_back("lang " + v.v.s + (v.bind == Bind::Strong ? " (strong)" : ""));
-    return out;
-}
-
 IndexInfo Info() {
     std::lock_guard<std::mutex> lock(g_lock);
     return Current().info;

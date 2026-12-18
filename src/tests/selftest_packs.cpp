@@ -128,7 +128,8 @@ void TestPacks(const std::wstring& scratch) {
         Check(files::Remove(to) == 0 && !files::Exists(to),
               L"pack cleanup removes read-only files and the enclosing tree");
         batch.Next(L"pack staging preserves extended-length Unicode paths, follows links and publishes by rename");
-        std::wstring longDir = L"\\\\?\\" + root;
+        const std::wstring longRoot = L"\\\\?\\" + root;
+        std::wstring longDir = longRoot;
         for (int i = 0; i < 22; ++i) longDir += L"\\long-directory";
         const std::wstring longCopy = longDir + L"-copy";
         Check(files::CreateDirectories(longDir) == 0 && WriteTestBytes(longDir + L"\\\x96EA.bin", "long path") &&
@@ -153,7 +154,7 @@ void TestPacks(const std::wstring& scratch) {
         Check(files::Move(outside, root + L"\\moved") == 0 && !files::Exists(outside) &&
                   ReadTestBytes(root + L"\\moved\\keep.bin") == "keep",
               L"pack publication renames a completed directory without changing its bytes");
-        files::Remove(root);
+        Check(files::Remove(longRoot) == 0, L"pack file checks leave no staging tree");
     }
 
     // $define: arguments bind to %param%, built-ins can't be replaced, and recursion stays bounded.
@@ -241,6 +242,9 @@ void TestPacks(const std::wstring& scratch) {
     Check(!ReadPackZip(MakeZip({{"a.ini", "x"}}, 0, true), entries, error) && error.find(L"checksum") != std::wstring::npos,
           L"a damaged entry fails its checksum");
     Check(!ReadPackZip("not a zip at all, just text", entries, error), L"text is not a .cordpack");
+    Check(!ReadPackZip(MakeZip({{"Theme.ini", "a"}, {"theme.ini", "b"}}), entries, error) &&
+              error.find(L"listed twice") != std::wstring::npos,
+          L"duplicate archive entries are refused instead of aliasing one name");
 
     // Theme sounds: named in [sounds], or found at sounds/<name>.wav; a WAV decodes to stereo.
     const std::string wav = MakeSineWav(0.1, 1);

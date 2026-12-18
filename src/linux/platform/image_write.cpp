@@ -1,4 +1,4 @@
-// BMP and PNG writers for SDL_SaveBMP / SDL_SavePNG (screenshots and the --capture-ui pictures).
+// PNG writer for SDL_SavePNG (screenshots and the --capture-ui pictures).
 // PNG's zlib stream is our own: LZ77 over a 32 KiB window with hash chains, coded with the fixed
 // Huffman tables of RFC 1951, which is small and good enough for screenshots.
 #include "platform/platform.h"
@@ -186,32 +186,6 @@ bool WritePng(const std::string& path, int w, int h, const uint32_t* px, int str
     Chunk(file, "IDAT", z);
     Chunk(file, "IEND", {});
     return WriteFile(path, file);
-}
-
-// 24-bit bottom-up BMP, as SDL writes surfaces without alpha.
-bool WriteBmp(const std::string& path, int w, int h, const uint32_t* px, int stride) {
-    const uint32_t rowBytes = ((uint32_t)w * 3 + 3) & ~3u, size = 54 + rowBytes * (uint32_t)h;
-    std::vector<uint8_t> f(size, 0);
-    auto le32 = [&](size_t at, uint32_t v) {
-        for (int i = 0; i < 4; ++i) f[at + i] = (uint8_t)(v >> (8 * i));
-    };
-    f[0] = 'B', f[1] = 'M';
-    le32(2, size);
-    le32(10, 54);
-    le32(14, 40);
-    le32(18, (uint32_t)w);
-    le32(22, (uint32_t)h);
-    f[26] = 1, f[28] = 24;
-    le32(34, rowBytes * (uint32_t)h);
-    le32(38, 2835), le32(42, 2835);
-    for (int y = 0; y < h; ++y) {
-        uint8_t* o = &f[54 + (size_t)(h - 1 - y) * rowBytes];
-        for (int x = 0; x < w; ++x) {
-            const uint32_t p = px[(size_t)y * stride + x];
-            o[3 * x] = (uint8_t)p, o[3 * x + 1] = (uint8_t)(p >> 8), o[3 * x + 2] = (uint8_t)(p >> 16);
-        }
-    }
-    return WriteFile(path, f);
 }
 
 }  // namespace lx::platform

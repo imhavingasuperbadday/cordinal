@@ -43,11 +43,15 @@ struct Exclusive {
     ~Exclusive() { ReleaseSRWLockExclusive(&store.lock); }
 };
 
-std::string ReadAll(const std::wstring& path) {
-    std::string bytes;
-    if (!path.empty() && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
-        backup::ReadBytes(path, bytes);
-    return bytes;
+enum class DiskRead { Missing, Ok, Error };
+DiskRead ReadAll(const std::wstring& path, std::string& bytes) {
+    bytes.clear();
+    if (path.empty()) return DiskRead::Missing;
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? DiskRead::Missing : DiskRead::Error;
+    }
+    return backup::ReadBytes(path, bytes) ? DiskRead::Ok : DiskRead::Error;
 }
 
 // Text as the profile API reads it: UTF-16 with a byte-order mark, UTF-8 with one, else the ANSI code page.
@@ -100,11 +104,18 @@ bool WriteAtomically(const std::wstring& path, const std::string& bytes) {
               FlushFileBuffers(h);
     CloseHandle(h);
     // ReplaceFile keeps the original's attributes and permissions, and refuses a read-only settings.ini.
-    if (ok && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+    if (ok && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
         ok = ReplaceFileW(path.c_str(), temp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr);
-    else if (ok)
+        // If the old file vanished during the failed replacement, put the new file in its place rather
+        // than deleting the only copy of this save.
+        if (!ok && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW(temp.c_str()) != INVALID_FILE_ATTRIBUTES)
+            ok = MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH);
+    } else if (ok) {
         ok = MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH);
-    if (!ok) DeleteFileW(temp.c_str());
+    }
+    // Never remove the temporary when the destination is absent: it is the only remaining copy.
+    if (!ok && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) DeleteFileW(temp.c_str());
     return ok;
 }
 
@@ -134,8 +145,15 @@ bool Save() {
         fastBytes = SerializeDoc(store.doc);
     }
 
-    const std::string diskBytes = ReadAll(path);
-    const bool diskChanged = !diskBytes.empty() && ini::Fingerprint(diskBytes) != baseFp;
+    std::string diskBytes;
+    const DiskRead read = ReadAll(path, diskBytes);
+    if (read == DiskRead::Error) {
+        Exclusive hold;
+        if (path == store.path) store.failed = true;
+        LeaveCriticalSection(&store.writing);
+        return false;
+    }
+    const bool diskChanged = read == DiskRead::Ok && ini::Fingerprint(diskBytes) != baseFp;
     ini::Doc<wchar_t> mergedDoc;
     std::string bytes;
     if (diskChanged) {
@@ -187,7 +205,9 @@ void Follow() {
         if (store.loaded && store.path == path) return;
     }
     Save();
-    Load(path, ReadAll(path));
+    std::string bytes;
+    ReadAll(path, bytes);
+    Load(path, bytes);
 }
 
 // Called with the lock held, after an edit.
@@ -318,7 +338,8 @@ bool IniFlush() {
 void IniRefresh() {
     if (g.safeMode) return;
     Follow();
-    const std::string bytes = ReadAll(g.iniPath);
+    std::string bytes;
+    if (ReadAll(g.iniPath, bytes) == DiskRead::Error) return;
     const uint64_t fp = ini::Fingerprint(bytes);
     Exclusive hold;
     if (fp == store.fingerprint) return;

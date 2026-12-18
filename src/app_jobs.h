@@ -42,7 +42,6 @@ void EnsureVisibleArt();  // reloads cover pixels if they were dropped while hid
 // true; otherwise it draws nothing. `tile` names the placeholder the change ends on when there is no art.
 bool PaintArtFade(HDC dc, const RECT& r, const std::wstring& tile);
 bool ArtFadeTimer(WPARAM id);  // WM_TIMER on g.hwnd: true when it was the change's frame timer
-bool ArtFadeActive();          // waiting for the next cover or running
 void AppendFiles(int playlist, const std::vector<std::wstring>& files, bool playFirst);
 void OnImportResult(LPARAM lp);
 bool NoteUnwatchedFolders(const std::vector<std::wstring>& folders);

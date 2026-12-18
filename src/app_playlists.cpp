@@ -29,6 +29,7 @@ PlaylistPosition RememberPosition();
 void RestorePosition(const PlaylistPosition& position);
 
 namespace {
+void ResetListInteraction();
 
 // One formatted cell. The characters live in g_cellChars; the index stores slot + 1, and 0 is empty.
 struct CellSlot {
@@ -515,6 +516,7 @@ static void CompleteNowPlayingAlbum(PlaylistPosition* live) {
 // suppressed so the view doesn't flash; when preserveSelection is set, the selection, focus and
 // scroll are remembered and restored around the rebuild.
 void RebuildView(bool preserveSelection) {
+    ResetListInteraction();
     PlaylistPosition position;
     if (preserveSelection) position = RememberPosition();
     SendMessageW(g.list, WM_SETREDRAW, FALSE, 0);
@@ -535,8 +537,14 @@ void RebuildView(bool preserveSelection) {
     if (words.empty()) g.view.reserve(items.size());
     g.npAlbumTrack = NowPlayingAlbumTrack();
     const Track* album = g.npAlbumTrack != kNone ? &g_lib[g.npAlbumTrack] : nullptr;
+    std::unordered_set<TrackId> foldered;
+    if (g.active == 0 && words.empty() && !CanvasActive() && !FoobarMode() && !ApolloMode() && !SpotifyMode()) {
+        for (const auto& pl : g.playlists)
+            if (pl.Folder()) foldered.insert(pl.items.begin(), pl.items.end());
+    }
     for (uint32_t i = 0; i < (uint32_t)items.size(); ++i) {
-        bool match = !album || (items[i] < g_lib.Count() && SameAlbum(g_lib[items[i]], *album));
+        bool match = (!album || (items[i] < g_lib.Count() && SameAlbum(g_lib[items[i]], *album))) &&
+                     (foldered.empty() || !foldered.count(items[i]));
         if (!match) continue;
         if (!words.empty()) {
             TrackId id = items[i];
@@ -766,21 +774,43 @@ void RemoveDeadItems() {
     ShowMessage(L"Removed " + std::to_wstring(before - items.size()) + L" dead item(s).");
 }
 
-bool CanStepPlaylistEdit(bool redo, std::wstring* description) {
-    const auto& stack = redo ? Active().history.redo : Active().history.undo;
-    if (!Active().Editable() || stack.empty()) return false;
+int UndoTargetPlaylist(bool redo) {
+    auto has = [&](const Playlist& pl) {
+        return pl.Editable() && !(redo ? pl.history.redo : pl.history.undo).empty();
+    };
+    if (has(Active())) return g.active;
+    if (g.active != 0) return -1;
+    int best = -1;
+    uint64_t bestWhen = 0;
+    for (int i = 0; i < (int)g.playlists.size(); ++i) {
+        if (!g.playlists[i].Folder() || !has(g.playlists[i])) continue;
+        uint64_t w = (redo ? g.playlists[i].history.redo : g.playlists[i].history.undo).back().when;
+        if (w >= bestWhen) { bestWhen = w; best = i; }
+    }
+    return best;
+}
+
+bool CanStepPlaylistEdit(bool redo, std::wstring* description, uint64_t* when) {
+    int target = UndoTargetPlaylist(redo);
+    if (target < 0) return false;
+    const auto& stack = redo ? g.playlists[target].history.redo : g.playlists[target].history.undo;
+    if (when) *when = stack.back().when;
     if (description) *description = (redo ? L"Redo " : L"Undo ") + stack.back().what;
     return true;
 }
 
-// Puts the active playlist back as it was before (or after) its last change. Playback keeps its
-// place: the playing occurrence follows its track to wherever it is in the restored list.
+// Puts the active playlist (or most recently edited folder when viewing Library) back as it was
+// before or after its last change. Playback keeps its place: the playing occurrence follows its
+// track to wherever it is in the restored list.
 void StepPlaylistEdit(bool redo) {
+    int target = UndoTargetPlaylist(redo);
+    if (target < 0) return;
     std::wstring description;
-    if (!CanStepPlaylistEdit(redo, &description)) return;
+    CanStepPlaylistEdit(redo, &description);
     std::vector<uint32_t> mapping;
-    if (!(redo ? ::RedoPlaylistEdit(Active(), mapping) : ::UndoPlaylistEdit(Active(), mapping))) return;
-    RemapOccurrences(g.active, mapping);
+    if (!(redo ? ::RedoPlaylistEdit(g.playlists[target], mapping) : ::UndoPlaylistEdit(g.playlists[target], mapping)))
+        return;
+    RemapOccurrences(target, mapping);
     g.compactPending = true;
     ClearSelection();
     RebuildView();
@@ -912,6 +942,18 @@ void ApplyFollowUp(bool clear) {
                 MenuTitle(pair.from, false) + L".");
 }
 
+// Keep Lite's row and tab commands directly on the menu.
+static HMENU ContextGroup(HMENU parent, const wchar_t* label) {
+#ifdef CORDINAL_LITE
+    (void)label;
+    return parent;
+#else
+    HMENU group = CreatePopupMenu();
+    AppendMenuW(parent, MF_POPUP, (UINT_PTR)group, label);
+    return group;
+#endif
+}
+
 // A row's right-click menu for the selection. Every item has its own access key, so one letter runs
 // it (the self-test checks), and the same command keeps the same name it has in the menu bar.
 HMENU BuildListContextMenu() {
@@ -922,6 +964,20 @@ HMENU BuildListContextMenu() {
     SetMenuDefaultItem(m, IDM_PLAY_SEL, FALSE);
     AppendMenuW(m, MF_STRING | en, IDM_QUEUE_NEXT, L"Play ne&xt\tCtrl+Enter");
     AppendMenuW(m, MF_STRING | en, IDM_QUEUE_ADD, L"Add to &queue\tCtrl+Q");
+    HMENU dest = CreatePopupMenu();
+    AppendMenuW(dest, MF_STRING, IDM_FILL_PL, L"New &playlist");
+    AppendMenuW(dest, MF_STRING, IDM_FILL_FOLDER, L"New &folder");
+    for (int i = 0; i < (int)g.playlists.size() && i < IDM_DEST_END - IDM_DEST_BASE; ++i) {
+        const auto& pl = g.playlists[i];
+        if (pl.kind != PlaylistKind::Static) continue;
+        std::wstring label;
+        for (wchar_t c : pl.name) {
+            label += c;
+            if (c == L'&') label += c;
+        }
+        AppendMenuW(dest, MF_STRING, IDM_DEST_BASE + i, label.c_str());
+    }
+    AppendMenuW(m, MF_POPUP | en, (UINT_PTR)dest, L"&+ Add to playlist or folder");
     AppendFollowUpItems(m, selected);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     PlaylistKind kind = Active().kind;
@@ -951,13 +1007,15 @@ HMENU BuildListContextMenu() {
     AppendMenuW(gain, MF_STRING | rg, IDM_RG_WRITE_TAGS, L"&Write ReplayGain tags");
     AppendMenuW(m, MF_POPUP | en, (UINT_PTR)gain, L"Replay&Gain");
     AppendMenuW(m, MF_STRING | en, IDM_SHOW_IN_EXPLORER, L"S&how in Explorer");
-    AppendMenuW(m, MF_STRING | (en == MF_ENABLED && !OrganizeBusy() ? MF_ENABLED : MF_GRAYED), IDM_ORGANIZE, L"&Organize files...");
-    AppendMenuW(m, MF_STRING | (en == MF_ENABLED && !ConvertBusy() ? MF_ENABLED : MF_GRAYED), IDM_CONVERT, L"Con&vert...");
-    AppendMenuW(m, MF_STRING | (en == MF_ENABLED && !CopyBusy() ? MF_ENABLED : MF_GRAYED), IDM_COPY_TO, L"Cop&y to folder or device...");
-    AppendMenuW(m, MF_STRING | en, IDM_SEND_PHONE, L"Se&nd to phone...");
+    HMENU files = ContextGroup(m, L"File t&ools");
+    AppendMenuW(files, MF_STRING | (en == MF_ENABLED && !OrganizeBusy() ? MF_ENABLED : MF_GRAYED), IDM_ORGANIZE, L"&Organize files...");
+    AppendMenuW(files, MF_STRING | (en == MF_ENABLED && !ConvertBusy() ? MF_ENABLED : MF_GRAYED), IDM_CONVERT, L"Con&vert...");
+    AppendMenuW(files, MF_STRING | (en == MF_ENABLED && !CopyBusy() ? MF_ENABLED : MF_GRAYED), IDM_COPY_TO, L"Cop&y to folder or device...");
+    AppendMenuW(files, MF_STRING | en, IDM_SEND_PHONE, L"Se&nd to phone...");
     AppendMenuW(m, MF_STRING | en, IDM_PROPERTIES, L"Edit &tags...\tAlt+Enter");
-    AppendMenuW(m, MF_STRING | en, IDM_EDIT_ALBUM_TAGS, L"Edit al&bum tags...");
-    AppendMenuW(m, MF_STRING | en, IDM_MAKE_ALBUM, L"&Make album...");
+    HMENU tags = ContextGroup(m, L"Al&bum and tags");
+    AppendMenuW(tags, MF_STRING | en, IDM_EDIT_ALBUM_TAGS, L"Edit al&bum tags...");
+    AppendMenuW(tags, MF_STRING | en, IDM_MAKE_ALBUM, L"&Make album...");
 #ifndef CORDINAL_LITE
     if (en == MF_ENABLED) {
         HMENU sh = CreatePopupMenu();
@@ -977,8 +1035,8 @@ HMENU BuildListContextMenu() {
         AppendMenuW(m, MF_POPUP, (UINT_PTR)sh, L"She&lf");
     }
 #endif
-    AppendMenuW(m, MF_STRING | en, IDM_PARSE_TAGS, L"G&uess tags from title / filename...");
-    AppendMenuW(m, MF_STRING | en, IDM_TAG_ALBUM_MB, L"Tag album from MusicBrain&z...");
+    AppendMenuW(tags, MF_STRING | en, IDM_PARSE_TAGS, L"G&uess tags from title / filename...");
+    AppendMenuW(tags, MF_STRING | en, IDM_TAG_ALBUM_MB, L"Tag album from MusicBrain&z...");
     // The cover as a submenu: a file or the clipboard's picture becomes the album's cover at once;
     // only an online search needs the picker window. Dropping an image on a row does the same.
     HMENU cover = CreatePopupMenu();
@@ -993,11 +1051,11 @@ HMENU BuildListContextMenu() {
     AppendMenuW(m, MF_POPUP | en, (UINT_PTR)cover, L"&Cover");
     AppendMenuW(m, MF_STRING | en, IDM_ARTIST_INFO, L"Arti&st info...");
     AppendHelperTools(m, en == MF_ENABLED);
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendEditionMenu(m);
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, IDM_ADD_FILES, L"&Add files...");
-    AppendMenuW(m, MF_STRING, IDM_ADD_FOLDER, L"Import fol&der once...");
+    AppendMenuW(tags, MF_SEPARATOR, 0, nullptr);
+    AppendEditionMenu(tags);
+    AppendMenuW(files, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(files, MF_STRING, IDM_ADD_FILES, L"&Add files...");
+    AppendMenuW(files, MF_STRING, IDM_ADD_FOLDER, L"Import fol&der once...");
     ApplyShortcutLabels(m);
     return m;
 }
@@ -1018,19 +1076,34 @@ HMENU BuildTabContextMenu(int index) {
     HMENU m = CreatePopupMenu();
     UINT en = index >= 0 && g.playlists[index].kind != PlaylistKind::Library &&
               g.playlists[index].kind != PlaylistKind::Inbox ? MF_ENABLED : MF_GRAYED;
-    AppendMenuW(m, MF_STRING, IDM_NEW_PL, L"&New playlist");
-    AppendMenuW(m, MF_STRING, IDM_NEW_AUTO, L"New &auto-playlist...");
-    if (index >= 0 && g.playlists[index].kind == PlaylistKind::Auto) AppendMenuW(m, MF_STRING, IDM_EDIT_AUTO, L"&Edit rules...");
+    HMENU create = ContextGroup(m, L"&New");
+    AppendMenuW(create, MF_STRING, IDM_NEW_PL, L"&New playlist");
+    AppendMenuW(create, MF_STRING, IDM_NEW_FOLDER, L"Ne&w folder");
+    AppendMenuW(m, MF_STRING, IDM_SHOW_FAVORITES, L"&Favorites");
+    if (index >= 0 && g.playlists[index].Folder()) {
+        if (g.playlists[index].FolderShortcut())
+            AppendMenuW(m, MF_STRING, IDM_PIN_FOLDER, L"Open as &Tab");
+        AppendMenuW(m, MF_STRING, IDM_COLOR_FOLDER, L"Change folder co&lor");
+        AppendMenuW(m, MF_STRING, IDM_DELETE_FOLDER, L"D&elete folder");
+    }
+    AppendMenuW(create, MF_STRING, IDM_NEW_AUTO, L"New &auto-playlist...");
+    AppendMenuW(m, MF_STRING | (g.closedPlaylists.empty() ? MF_GRAYED : MF_ENABLED), IDM_REOPEN_PL, L"Re&open closed\tCtrl+Shift+T");
+    if (index < 0) {
+        ApplyShortcutLabels(m);
+        return m;
+    }
+    if (g.playlists[index].kind == PlaylistKind::Auto) AppendMenuW(m, MF_STRING, IDM_EDIT_AUTO, L"&Edit rules...");
     AppendMenuW(m, MF_STRING | en, IDM_RENAME_PL, L"&Rename");
     AppendMenuW(m, MF_STRING | en, IDM_REMOVE_PL, L"&Close\tCtrl+W");
     AppendMenuW(m, MF_STRING, IDM_DUPLICATE_PL, L"&Duplicate\tCtrl+Shift+D");
-    AppendMenuW(m, MF_STRING | (g.closedPlaylists.empty() ? MF_GRAYED : MF_ENABLED), IDM_REOPEN_PL, L"Re&open closed\tCtrl+Shift+T");
-    AppendMenuW(m, MF_STRING | (index > 1 ? MF_ENABLED : MF_GRAYED), IDM_MOVE_PL_LEFT, L"Move &left");
-    AppendMenuW(m, MF_STRING | (index > 0 && index + 1 < (int)g.playlists.size() ? MF_ENABLED : MF_GRAYED), IDM_MOVE_PL_RIGHT, L"Move ri&ght");
+    HMENU moveTab = ContextGroup(m, L"Mo&ve tab");
+    AppendMenuW(moveTab, MF_STRING | (index > 1 ? MF_ENABLED : MF_GRAYED), IDM_MOVE_PL_LEFT, L"Mo&ve left");
+    AppendMenuW(moveTab, MF_STRING | (index > 0 && index + 1 < (int)g.playlists.size() ? MF_ENABLED : MF_GRAYED), IDM_MOVE_PL_RIGHT, L"Move ri&ght");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, IDM_EXPORT_M3U, L"&Save as...");
-    AppendMenuW(m, MF_STRING | (index >= 0 && !CopyBusy() ? MF_ENABLED : MF_GRAYED), IDM_COPY_PL, L"Cop&y to folder or device...");
-    AppendMenuW(m, MF_STRING | (index >= 0 ? MF_ENABLED : MF_GRAYED), IDM_SEND_PHONE_PL, L"Send to &phone...");
+    HMENU send = ContextGroup(m, L"&Save and send");
+    AppendMenuW(send, MF_STRING, IDM_EXPORT_M3U, L"&Save as...");
+    AppendMenuW(send, MF_STRING | (!CopyBusy() ? MF_ENABLED : MF_GRAYED), IDM_COPY_PL, L"Cop&y to folder or device...");
+    AppendMenuW(send, MF_STRING, IDM_SEND_PHONE_PL, L"Send to &phone...");
     ApplyShortcutLabels(m);
     return m;
 }
@@ -1082,7 +1155,7 @@ void CellText(int row, int col, std::wstring& out) {
 // Where the playing row was last painted and how wide its underline was.
 RECT g_playedRow{};
 int g_playedWidth = -1;
-// Moodbar hover scrub cursor and transient status-bar hover cue (Jump to / Resume at).
+// The Mood timestamp follows the pointer. Resume still uses the status bar.
 int g_moodHoverRow = -1, g_moodHoverX = -1, g_resumeHoverRow = -1;
 bool g_hoverCueShown = false;
 
@@ -1092,8 +1165,33 @@ void RepaintListRow(int row) {
     if (ListView_GetItemRect(g.list, row, &rr, LVIR_BOUNDS)) InvalidateRect(g.list, &rr, FALSE);
 }
 
+void MoodTip(POINT pt, std::wstring text) {
+    if (!g.tips) return;
+    static bool visible = false;
+    TTTOOLINFOW tool{sizeof(tool)};
+    tool.hwnd = g.list;
+    tool.uFlags = TTF_TRACK | TTF_ABSOLUTE | TTF_TRANSPARENT;
+    if (text.empty()) {
+        if (!visible) return;
+        visible = false;
+        SendMessageW(g.tips, TTM_TRACKACTIVATE, FALSE, (LPARAM)&tool);
+        SendMessageW(g.tips, TTM_DELTOOLW, 0, (LPARAM)&tool);
+        return;
+    }
+    ClientToScreen(g.list, &pt);
+    SendMessageW(g.tips, TTM_TRACKPOSITION, 0, MAKELPARAM(pt.x + S(14), pt.y + S(18)));
+    tool.lpszText = text.data();
+    if (visible) {
+        SendMessageW(g.tips, TTM_UPDATETIPTEXTW, 0, (LPARAM)&tool);
+    } else if (SendMessageW(g.tips, TTM_ADDTOOLW, 0, (LPARAM)&tool)) {
+        visible = true;
+        SendMessageW(g.tips, TTM_TRACKACTIVATE, TRUE, (LPARAM)&tool);
+    }
+}
+
 void ClearListHoverCue() {
     if (g_moodHoverRow >= 0) {
+        MoodTip({}, {});
         int old = g_moodHoverRow;
         g_moodHoverRow = g_moodHoverX = -1;
         RepaintListRow(old);
@@ -1186,6 +1284,11 @@ LRESULT CALLBACK InlineEditSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT
 
 int g_lastClickRow = -1, g_lastClickSub = -1;
 ULONGLONG g_lastClickTick = 0;
+
+void ResetListInteraction() {
+    g_lastClickRow = -1;
+    ClearListHoverCue();
+}
 
 bool MoodCellFrac(int row, int sub, int x, double& frac) {
     RECT r{};
@@ -1822,7 +1925,7 @@ void UpdateTrackDrag(POINT pt) {
     // Over the queue editor the tracks would be queued, so the list's mark goes.
     POINT screen = pt;
     ClientToScreen(g.list, &screen);
-    DropSpot spot = QueueDragOver(&screen) ? DropSpot{0, -1, false} : DropSpotAt(pt);
+    DropSpot spot = QueueDragOver(&screen) || FolderDragOver(&screen) ? DropSpot{0, -1, false} : DropSpotAt(pt);
     if (spot.markRow == g_trackDrag.markRow && spot.after == g_trackDrag.markAfter) return;
     g_trackDrag.markRow = spot.markRow;
     g_trackDrag.markAfter = spot.after;
@@ -1839,8 +1942,13 @@ void EndTrackDrag(bool drop, POINT pt) {
     std::vector<TrackId> ids;
     for (int s : g_trackDrag.sources)
         if (s >= 0 && s < (int)Active().items.size()) ids.push_back(Active().items[s]);
-    if (!drop) QueueDragOver(nullptr);
-    else if (!QueueDrop(ids)) MoveTrackBlockImpl(g_trackDrag.sources, DropSpotAt(pt).item);
+    ClientToScreen(g.list, &pt);
+    FolderDragOver(nullptr);
+    if (!drop || DropInFolder(pt, ids)) QueueDragOver(nullptr);
+    else if (!QueueDrop(ids)) {
+        ScreenToClient(g.list, &pt);
+        MoveTrackBlockImpl(g_trackDrag.sources, DropSpotAt(pt).item);
+    }
     g_trackDrag.sources.clear();
     g_trackDrag.markRow = -1;
 }
@@ -2035,6 +2143,17 @@ LONG ListColumnsRight() {
     return r.right;
 }
 
+namespace {
+bool g_libEdgeHover = false;
+
+void InvalidateLibraryRightEdge(HWND h, LONG right) {
+    RECT rc{};
+    GetClientRect(h, &rc);
+    RECT strip{std::max(rc.left, right - S(2)), rc.top, std::min(rc.right, right + S(4)), rc.bottom};
+    if (strip.right > strip.left) InvalidateRect(h, &strip, FALSE);
+}
+}  // namespace
+
 // Past the last row and right of the last column the list is plain background: the list theme would
 // draw column lines down an empty or short playlist, and the rows' custom draw never reaches the
 // space beside the columns. The 2.5D circles pass through both.
@@ -2056,11 +2175,45 @@ void PaintListBlank(HDC dc) {
         FillSolid(dc, r, WindowBg());
         DrawListAtmosphere(dc, r, WindowBg());
     }
+    if ((g_libEdgeHover || IsLibraryWidthDragging()) && !ColumnsFollowListWidth()) {
+        LONG right = ListColumnsRight();
+        if (right > client.left && right < client.right) {
+            int w = IsLibraryWidthDragging() ? std::max(1, S(2)) : 1;
+            RECT line{right, top, std::min(client.right, right + w), client.bottom};
+            FillSolid(dc, line, Ref(IsLibraryWidthDragging() ? P().accent : P().border));
+        }
+    }
 }
 
 // Mouse tracking for the track drag begun by LVN_BEGINDRAG. The list would otherwise keep the
 // messages (it captures the mouse itself), so the drag lives in this subclass.
 LRESULT CALLBACK ListSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_MOUSEWHEEL || msg == WM_VSCROLL || msg == WM_HSCROLL || msg == LVM_SCROLL ||
+        msg == WM_SIZE || msg == WM_SHOWWINDOW || msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN)
+        ClearListHoverCue();
+    if (msg == WM_ERASEBKGND) return 1;
+    if (IsLibraryWidthDragging()) {
+        if (msg == WM_MOUSEMOVE) {
+            UpdateLibraryWidthDrag(GET_X_LPARAM(lp));
+            return 0;
+        }
+        if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) {
+            EndLibraryWidthDrag(true);
+            if (msg == WM_LBUTTONUP && GetCapture() == h) ReleaseCapture();
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+            EndLibraryWidthDrag(false);
+            if (GetCapture() == h) ReleaseCapture();
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        if (msg == WM_SETCURSOR) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+            return TRUE;
+        }
+    }
     if (g_trackDrag.active) {
         if (msg == WM_MOUSEMOVE) {
             UpdateTrackDrag({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
@@ -2084,6 +2237,14 @@ LRESULT CALLBACK ListSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
         }
     }
     POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    if (msg == WM_LBUTTONDOWN && !g_trackDrag.active && !FolderDragging() && OnLibraryRightEdge(pt)) {
+        g_libEdgeHover = true;
+        BeginLibraryWidthDrag(pt.x);
+        SetCapture(h);
+        InvalidateLibraryRightEdge(h, ListColumnsRight());
+        return 0;
+    }
+    if (FolderMouse(msg, wp, lp)) return msg == WM_SETCURSOR ? TRUE : 0;
     if (msg == WM_LBUTTONDOWN && !g_trackDrag.active) {
         LVHITTESTINFO hit{};
         hit.pt = pt;
@@ -2098,6 +2259,11 @@ LRESULT CALLBACK ListSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
     } else if (msg == WM_MOUSEMOVE && !g_trackDrag.active) {
         TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, h, 0};
         TrackMouseEvent(&tme);
+        bool edgeHover = !FolderDragging() && OnLibraryRightEdge(pt);
+        if (edgeHover != g_libEdgeHover) {
+            g_libEdgeHover = edgeHover;
+            InvalidateLibraryRightEdge(h, ListColumnsRight());
+        }
         if (ListFeelActive()) {
             RECT area = ListAtmosphereArea();
             const float aw = (float)std::max(1L, area.right - area.left);
@@ -2114,6 +2280,7 @@ LRESULT CALLBACK ListSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
         TrackId id = hit.iItem >= 0 ? RowTrack(hit.iItem) : kNone;
         double frac = 0;
         if (id != kNone && ColumnType(hit.iSubItem) == kColMood && MoodCellFrac(hit.iItem, hit.iSubItem, pt.x, frac)) {
+            if (g_hoverCueShown) ClearListHoverCue();
             int oldRow = g_moodHoverRow;
             g_moodHoverRow = hit.iItem;
             g_moodHoverX = pt.x;
@@ -2121,16 +2288,9 @@ LRESULT CALLBACK ListSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
             if (oldRow >= 0 && oldRow != hit.iItem) RepaintListRow(oldRow);
             RepaintListRow(hit.iItem);
             double dur = g_lib[id].Duration();
-            if (dur > 0) {
-                g_hoverCueShown = true;
-                SetStatusPart(0, L"Jump to " + FormatDuration(frac * dur));
-            }
+            MoodTip(pt, dur > 0 ? FormatDuration(frac * dur) : L"");
         } else {
-            if (g_moodHoverRow >= 0) {
-                int oldRow = g_moodHoverRow;
-                g_moodHoverRow = g_moodHoverX = -1;
-                RepaintListRow(oldRow);
-            }
+            if (g_moodHoverRow >= 0) ClearListHoverCue();
             double spotAt = -1;
             if (id != kNone && g.resumeOn && id != g.playing) {
                 for (const auto& [spot, at] : g.spots)
@@ -2147,6 +2307,10 @@ LRESULT CALLBACK ListSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
             }
         }
     } else if (msg == WM_MOUSELEAVE) {
+        if (g_libEdgeHover) {
+            g_libEdgeHover = false;
+            InvalidateLibraryRightEdge(h, ListColumnsRight());
+        }
         SetGroupHover(-1, false);
         ClearListHoverCue();
         if (g_listFeel) g_listFeel->SetPointer(0.5f, 0.5f, false);
@@ -2157,6 +2321,10 @@ LRESULT CALLBACK ListSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
         POINT cur{};
         GetCursorPos(&cur);
         ScreenToClient(h, &cur);
+        if (!FolderDragging() && OnLibraryRightEdge(cur)) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+            return TRUE;
+        }
         LVHITTESTINFO hit{};
         hit.pt = cur;
         ListView_SubItemHitTest(h, &hit);
@@ -2204,6 +2372,7 @@ LRESULT CALLBACK ListSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
     if (msg == WM_NCDESTROY) {
         EndInlineCellEdit(false);
         StopListAtmosphere();
+        EndLibraryWidthDrag(false);
         EndTrackDrag(false, {});
         RemoveWindowSubclass(h, ListSubclass, 0);
     }
@@ -2250,7 +2419,7 @@ LRESULT OnListNotify(NMHDR* hdr) {
                 // Past the last row the list is plain background: the list theme would draw its
                 // column lines down an empty or short playlist. A drag's insertion mark after the
                 // last row is left alone.
-                if (g_trackDrag.active) return CDRF_DODEFAULT;
+                if (g_trackDrag.active || FolderDragging()) return CDRF_DODEFAULT;
                 PaintListBlank(cd->nmcd.hdc);
                 return CDRF_DODEFAULT;
             }
@@ -2258,6 +2427,7 @@ LRESULT OnListNotify(NMHDR* hdr) {
                 // Every row is painted here, in palette colors in both themes: album headers by
                 // DrawGroupRow, tracks by DrawTrackRow (every other one striped).
                 int row = (int)cd->nmcd.dwItemSpec;
+                if (DrawFolderLine(cd->nmcd.hdc, row, cd->nmcd.rc)) return CDRF_SKIPDEFAULT;
                 if (HeaderGroupOfRow(row) >= 0) {
                     DrawGroupRow(cd->nmcd.hdc, row, cd->nmcd.rc);
                     return CDRF_SKIPDEFAULT;

@@ -67,21 +67,17 @@ using HWND = HWND__*;
 #define MAX_PATH 260
 #define LF_FACESIZE 32
 #define IS_HIGH_SURROGATE(ch) ((ch) >= 0xD800 && (ch) <= 0xDBFF)
-#define IS_LOW_SURROGATE(ch) ((ch) >= 0xDC00 && (ch) <= 0xDFFF)
 #define INFINITE 0xFFFFFFFFu
 #define WAIT_OBJECT_0 0u
 #define WAIT_TIMEOUT 258u
-#define WAIT_FAILED 0xFFFFFFFFu
 
 #define S_OK ((HRESULT)0)
-#define S_FALSE ((HRESULT)1)
 #define E_FAIL ((HRESULT)0x80004005)
 #define SUCCEEDED(hr) (((HRESULT)(hr)) >= 0)
 #define FAILED(hr) (((HRESULT)(hr)) < 0)
 
 #define INVALID_HANDLE_VALUE ((HANDLE)(intptr_t)-1)
 #define INVALID_FILE_ATTRIBUTES 0xFFFFFFFFu
-#define INVALID_FILE_SIZE 0xFFFFFFFFu
 
 #define WM_APP 0x8000u
 #define WM_USER 0x0400u
@@ -133,11 +129,8 @@ struct OVERLAPPED {  // only the offset of a positional read or write is used (n
 #define FILE_ATTRIBUTE_SYSTEM 0x4u
 #define FILE_ATTRIBUTE_DIRECTORY 0x10u
 #define FILE_ATTRIBUTE_NORMAL 0x80u
-#define FILE_ATTRIBUTE_TEMPORARY 0x100u
 #define FILE_ATTRIBUTE_REPARSE_POINT 0x400u
 #define FILE_FLAG_SEQUENTIAL_SCAN 0x08000000u
-#define FILE_FLAG_RANDOM_ACCESS 0x10000000u
-#define FILE_FLAG_WRITE_THROUGH 0x80000000u
 #define FILE_FLAG_BACKUP_SEMANTICS 0x02000000u
 #define FILE_FLAG_DELETE_ON_CLOSE 0x04000000u
 #define FILE_BEGIN 0u
@@ -158,7 +151,6 @@ struct OVERLAPPED {  // only the offset of a positional read or write is used (n
 #define ERROR_NOT_ENOUGH_MEMORY 8L
 #define ERROR_WRITE_PROTECT 19L
 #define ERROR_SHARING_VIOLATION 32L
-#define ERROR_HANDLE_EOF 38L
 #define ERROR_HANDLE_DISK_FULL 39L
 #define ERROR_FILE_EXISTS 80L
 #define ERROR_INVALID_PARAMETER 87L
@@ -167,7 +159,6 @@ struct OVERLAPPED {  // only the offset of a positional read or write is used (n
 #define ERROR_DIR_NOT_EMPTY 145L
 #define ERROR_ALREADY_EXISTS 183L
 #define ERROR_FILENAME_EXCED_RANGE 206L
-#define ERROR_MORE_DATA 234L
 #define ERROR_NO_MORE_FILES 18L
 #define ERROR_BAD_PATHNAME 161L
 #define ERROR_NOT_SAME_DEVICE 17L
@@ -214,7 +205,6 @@ HANDLE FindFirstFileExW(LPCWSTR pattern, FINDEX_INFO_LEVELS level, void* data, F
 BOOL FindNextFileW(HANDLE h, WIN32_FIND_DATAW* data);
 BOOL FindClose(HANDLE h);
 BOOL MoveFileExW(LPCWSTR from, LPCWSTR to, DWORD flags);
-BOOL MoveFileW(LPCWSTR from, LPCWSTR to);
 BOOL CopyFileW(LPCWSTR from, LPCWSTR to, BOOL failIfExists);
 // The progress routine is asked between 1 MB chunks; PROGRESS_CANCEL stops the copy and removes `to`.
 #define COPY_FILE_FAIL_IF_EXISTS 0x1u
@@ -226,7 +216,6 @@ BOOL CopyFileExW(LPCWSTR from, LPCWSTR to, LPPROGRESS_ROUTINE progress, void* da
 // FILE_ATTRIBUTE_NORMAL makes the file writable by its owner; FILE_ATTRIBUTE_READONLY takes that away.
 BOOL SetFileAttributesW(LPCWSTR path, DWORD attributes);
 BOOL DeleteFileW(LPCWSTR path);
-#define REPLACEFILE_WRITE_THROUGH 1u
 #define REPLACEFILE_IGNORE_MERGE_ERRORS 2u
 // Replaces `replaced` with `replacement` (an atomic rename on Linux).
 BOOL ReplaceFileW(LPCWSTR replaced, LPCWSTR replacement, LPCWSTR backup, DWORD flags, void*, void*);
@@ -240,7 +229,6 @@ int StrCmpLogicalW(LPCWSTR a, LPCWSTR b);  // natural order: "2" before "10", ig
 HRESULT PathCreateFromUrlW(LPCWSTR url, LPWSTR out, DWORD* size, DWORD flags);
 DWORD GetModuleFileNameW(HMODULE module, LPWSTR out, DWORD size);
 DWORD GetLastError();
-void SetLastError(DWORD error);
 #define FORMAT_MESSAGE_ALLOCATE_BUFFER 0x100u
 #define FORMAT_MESSAGE_IGNORE_INSERTS 0x200u
 #define FORMAT_MESSAGE_FROM_SYSTEM 0x1000u
@@ -269,7 +257,6 @@ int CompareStringOrdinal(LPCWSTR a, int aLen, LPCWSTR b, int bLen, BOOL ignoreCa
 #define SORT_DIGITSASNUMBERS 8u
 #define LINGUISTIC_IGNORECASE 0x10u
 int CompareStringEx(LPCWSTR locale, DWORD flags, LPCWSTR a, int aLen, LPCWSTR b, int bLen, void*, void*, LPARAM);
-#define FIND_FROMSTART 0x00400000u
 int FindNLSStringEx(LPCWSTR locale, DWORD flags, LPCWSTR text, int length, LPCWSTR value, int valueLength,
                     int* foundLength, void*, void*, LPARAM);
 
@@ -281,7 +268,6 @@ inline int _wcsicmp(const wchar_t* a, const wchar_t* b) { return wcscasecmp(a, b
 inline int _wcsnicmp(const wchar_t* a, const wchar_t* b, size_t n) { return wcsncasecmp(a, b, n); }
 inline int _stricmp(const char* a, const char* b) { return strcasecmp(a, b); }
 inline int _strnicmp(const char* a, const char* b, size_t n) { return strncasecmp(a, b, n); }
-inline int lstrcmpiW(const wchar_t* a, const wchar_t* b) { return wcscasecmp(a, b); }
 inline int _wtoi(const wchar_t* s) { return (int)wcstol(s, nullptr, 10); }
 inline long long _wtoi64(const wchar_t* s) { return wcstoll(s, nullptr, 10); }
 inline double _wtof(const wchar_t* s) { return wcstod(s, nullptr); }
@@ -305,12 +291,6 @@ int wcsncpy_s(wchar_t (&dst)[N], const wchar_t* src, size_t count) {
     dst[n] = 0;
     return 0;
 }
-template <size_t N>
-int strcpy_s(char (&dst)[N], const char* src) {
-    strncpy(dst, src, N - 1);
-    dst[N - 1] = 0;
-    return 0;
-}
 template <size_t N, class... A>
 int swprintf_s(wchar_t (&dst)[N], const wchar_t* fmt, A... args) {
     return swprintf(dst, N, fmt, args...);
@@ -324,12 +304,10 @@ int sprintf_s(char (&dst)[N], const char* fmt, A... args) {
     return snprintf(dst, N, fmt, args...);
 }
 #define sscanf_s sscanf
-#define swscanf_s swscanf
 inline int _wfopen_s(FILE** f, const wchar_t* path, const wchar_t* mode) {
     *f = fopen(compat::Narrow(path).c_str(), compat::Narrow(mode).c_str());
     return *f ? 0 : errno;
 }
-#define _countof(a) (sizeof(a) / sizeof((a)[0]))
 
 // --- events, waits, time -------------------------------------------------------------------
 HANDLE CreateEventW(SECURITY_ATTRIBUTES* sa, BOOL manualReset, BOOL initialState, LPCWSTR name);
@@ -358,15 +336,6 @@ inline int _localtime64_s(struct tm* out, const __time64_t* t) {
     time_t v = (time_t)*t;
     return localtime_r(&v, out) ? 0 : 1;
 }
-inline int _gmtime64_s(struct tm* out, const __time64_t* t) {
-    time_t v = (time_t)*t;
-    return gmtime_r(&v, out) ? 0 : 1;
-}
-inline __time64_t _time64(__time64_t* t) {
-    __time64_t v = (__time64_t)time(nullptr);
-    if (t) *t = v;
-    return v;
-}
 inline __time64_t _mkgmtime64(struct tm* t) { return (__time64_t)timegm(t); }
 DWORD GetCurrentProcessId();
 DWORD GetCurrentThreadId();
@@ -374,8 +343,6 @@ HANDLE GetCurrentThread();
 #define THREAD_PRIORITY_LOWEST (-2)
 #define THREAD_PRIORITY_BELOW_NORMAL (-1)
 #define THREAD_PRIORITY_NORMAL 0
-#define THREAD_PRIORITY_ABOVE_NORMAL 1
-#define THREAD_PRIORITY_HIGHEST 2
 #define THREAD_PRIORITY_TIME_CRITICAL 15
 #define THREAD_MODE_BACKGROUND_BEGIN 0x10000
 #define THREAD_MODE_BACKGROUND_END 0x20000

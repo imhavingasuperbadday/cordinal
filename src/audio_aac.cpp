@@ -111,25 +111,15 @@ float Scale(int n) {
     }();
     return (*table)[n+1024];
 }
-// Expand each codebook symbol into base-5/base-33 digits, offset per book so the digits
-// become signed quantized values. Built once on first use.
-const auto& SpectralTuples() {
-    static const auto table=[] {
-        std::array<std::array<std::array<int8_t,4>,289>,12> v{};
-        for (unsigned book=1;book<12;++book) {
-            unsigned dim=book<5?4:2, base=book<5?3:book<7?9:book<9?8:book<11?13:17;
-            int offset=book<3?1:book<7 && book>=5?4:0;
-            unsigned count=dim==4?81:base*base;
-            for (unsigned symbol=0;symbol<count;++symbol) {
-                unsigned index=symbol;
-                for (unsigned j=dim;j--;) { v[book][symbol][j]=(int8_t)(int(index%base)-offset); index/=base; }
-            }
-        }
-        return v;
-    }();
-    return table;
+// Expand a codebook symbol into its base-3/base-17 digits, offset per book into signed
+// quantized values. Computed on demand to avoid keeping a 14 KB lookup table in .rdata;
+// the hot path resolves directly through SignedSpectralLookup() and SignedPowers().
+inline void DecodeTuple(unsigned book,unsigned symbol,int* out) {
+    const unsigned dim=book<5?4u:2u;
+    const unsigned base=book<5?3u:book<7?9u:book<9?8u:book<11?13u:17u;
+    const int offset=book<3?1:(book>=5 && book<7)?4:0;
+    for (unsigned j=dim;j--;) { out[j]=int(symbol%base)-offset; symbol/=base; }
 }
-const std::array<float,8192>& Powers();
 struct SignedPowerTables {
     std::array<std::array<float,4>,625> quads;
     std::array<std::array<float,2>,1089> pairs;
@@ -137,7 +127,7 @@ struct SignedPowerTables {
 // Pre-multiplied |value|^(4/3) pairs and quads for the signed codebooks' fast path.
 const SignedPowerTables& SignedPowers() {
     static const auto* const tables=[] {
-        auto v=std::make_unique<SignedPowerTables>();const auto& powers=Powers();
+        auto v=std::make_unique<SignedPowerTables>();const float* powers=InverseQuantPowers();
         for (unsigned i=0;i<v->quads.size();++i) {
             unsigned code=i;
             for (unsigned j=4;j--;) { int q=int(code%5)-2;code/=5;v->quads[i][j]=(q<0?-1:1)*powers[std::abs(q)]; }
@@ -156,13 +146,13 @@ const SignedPowerTables& SignedPowers() {
 const auto& SignedSpectralLookup() {
     static const auto* const tables=[] {
         auto v=std::make_unique<std::array<std::array<uint16_t,4096>,12>>();
-        const auto& books=Books(); const auto& tuples=SpectralTuples();
+        const auto& books=Books();
         for (unsigned book=1;book<12;++book) for (unsigned prefix=0;prefix<4096;++prefix) {
             int node=0; unsigned bits=0;
             while (node>=0 && bits<12) node=books[book].nodes[node].child[(prefix>>(11-bits++))&1];
             if (node>=0) continue;
             unsigned symbol=-node-1,dim=book<5?4:2;
-            int values[4];for (unsigned j=0;j<dim;++j) values[j]=tuples[book][symbol][j];
+            int values[4]; DecodeTuple(book,symbol,values);
             if (book==11 && (values[0]==16 || values[1]==16)) continue;
             if (book==3 || book==4 || book>=7) for (unsigned j=0;j<dim;++j) if (values[j]) {
                 if (bits==12) { bits=13;break; }
@@ -180,7 +170,7 @@ const auto& SignedSpectralLookup() {
 // escape sequences, in bitstream order. False on a codeword the book does not contain or an
 // overlong escape. The caller has just refilled the window; its Safe() test covers the two escape refills.
 template<unsigned Dim,bool Signs,bool Escape> __forceinline bool WindowTuple(FastBits& f,const PrefixBook& book,
-    const std::array<int8_t,4>* tuples,const float* powers,float scale,float* out) {
+    unsigned bookIndex,const float* powers,float scale,float* out) {
     unsigned first=book.fast[f.Peek(PrefixBook::lookupBits)];
     int symbol;
     if (first&31) { f.Drop(first&31); symbol=int(first>>5); }
@@ -194,7 +184,7 @@ template<unsigned Dim,bool Signs,bool Escape> __forceinline bool WindowTuple(Fas
         symbol=-at-1;
     }
     int value[4];
-    for (unsigned j=0;j<Dim;++j) value[j]=tuples[symbol][j];
+    DecodeTuple(bookIndex,(unsigned)symbol,value);
     if constexpr (Signs) for (unsigned j=0;j<Dim;++j) if (value[j] && f.Get(1)) value[j]=-value[j];
     if constexpr (Escape) for (unsigned j=0;j<Dim;++j) if (value[j]==16 || value[j]==-16) {
         f.Refill();
@@ -211,7 +201,7 @@ template<unsigned Dim,bool Signs,bool Escape> __forceinline bool WindowTuple(Fas
 // Decode a band's lines from the register window. Most codewords resolve in the signed lookup:
 // one table load names the scaled tuple and its length. False reports a damaged stream.
 template<unsigned Dim,bool Signs,bool Escape> __forceinline bool WindowBand(FastBits& f,FastBits::Tail& tail,const PrefixBook& book,
-    const std::array<int8_t,4>* tuples,const float* powers,const uint16_t* lookup,const SignedPowerTables& signedPowers,
+    unsigned bookIndex,const float* powers,const uint16_t* lookup,const SignedPowerTables& signedPowers,
     float scale,float* out,unsigned count) {
     const __m128 gain=_mm_set1_ps(scale);
     for (unsigned at=0;at<count;at+=Dim) {
@@ -222,14 +212,9 @@ template<unsigned Dim,bool Signs,bool Escape> __forceinline bool WindowBand(Fast
             if constexpr (Dim==4) _mm_storeu_ps(out+at,_mm_mul_ps(_mm_loadu_ps(signedPowers.quads[entry>>4].data()),gain));
             else _mm_storel_epi64((__m128i*)(out+at),_mm_castps_si128(_mm_mul_ps(
                 _mm_castsi128_ps(_mm_loadl_epi64((const __m128i*)signedPowers.pairs[entry>>4].data())),gain)));
-        } else if (!WindowTuple<Dim,Signs,Escape>(f,book,tuples,powers,scale,out+at)) return false;
+        } else if (!WindowTuple<Dim,Signs,Escape>(f,book,bookIndex,powers,scale,out+at)) return false;
     }
     return true;
-}
-// x^(4/3), the AAC inverse-quantization nonlinearity, evaluated once for 0..8191.
-const std::array<float,8192>& Powers() {
-    static const auto* const table=[] { auto v=std::make_unique<std::array<float,8192>>(); for (unsigned i=0;i<v->size();++i) (*v)[i]=(float)std::pow((double)i,4.0/3); return v.release(); }();
-    return *table;
 }
 // Filterbank window: sine for the low-overlap mode, else a Kaiser-Bessel-derived window
 // (alpha 6 for 128 points, 4 for 1024) accumulated to full double precision.
@@ -373,7 +358,7 @@ private:
         for (int shortBlock = 0; shortBlock < 2; ++shortBlock)
             for (int k = 0; k < 2; ++k) window_[shortBlock][k] = Window(shortBlock ? 128 : 1024, k != 0);
         simd_ = FastAudioKernels();
-        (void)Books(); (void)Powers(); (void)SpectralTuples(); (void)SignedPowers(); (void)SignedSpectralLookup(); (void)Scale(0);
+        (void)Books(); (void)SignedPowers(); (void)SignedSpectralLookup(); (void)Scale(0);
 
         bool useSbr = explicitSbr;
         if (useSbr && extRate && extRate != rate * 2) return false;
@@ -498,7 +483,7 @@ private:
     bool Spectrum(Bits& b,Channel& c,const std::vector<std::pair<unsigned,unsigned>>& pulses) {
         if (!pulses.empty()) return PulsedSpectrum(b,c,pulses);
         const Ics& info=c.info; unsigned window=0, size=info.sequence==2?128:1024;
-        const auto& books=Books(); const auto& tuples=SpectralTuples(); const float* powers=Powers().data();
+        const auto& books=Books(); const float* powers=InverseQuantPowers();
         const auto& lookup=SignedSpectralLookup();
         const auto& signedPowers=SignedPowers();
         c.spectrum.fill(0);
@@ -511,15 +496,15 @@ private:
             const unsigned start=info.bands[s],count=info.bands[s+1]-start;
             if (count%(book<5?4:2)) return false;
             const float scale=Scale(info.sf[g][s]-100)*(1.0f/32768);
-            const auto* tuple=tuples[book].data(); const uint16_t* table=lookup[book].data();
+            const uint16_t* table=lookup[book].data();
             for (unsigned w=0;w<info.group[g];++w) {
                 float* dst=c.spectrum.data()+(window+w)*size+start;
                 bool ok;
-                if (book<3) ok=WindowBand<4,false,false>(f,tail,books[book],tuple,powers,table,signedPowers,scale,dst,count);
-                else if (book<5) ok=WindowBand<4,true,false>(f,tail,books[book],tuple,powers,table,signedPowers,scale,dst,count);
-                else if (book<7) ok=WindowBand<2,false,false>(f,tail,books[book],tuple,powers,table,signedPowers,scale,dst,count);
-                else if (book<11) ok=WindowBand<2,true,false>(f,tail,books[book],tuple,powers,table,signedPowers,scale,dst,count);
-                else ok=WindowBand<2,true,true>(f,tail,books[book],tuple,powers,table,signedPowers,scale,dst,count);
+                if (book<3) ok=WindowBand<4,false,false>(f,tail,books[book],book,powers,table,signedPowers,scale,dst,count);
+                else if (book<5) ok=WindowBand<4,true,false>(f,tail,books[book],book,powers,table,signedPowers,scale,dst,count);
+                else if (book<7) ok=WindowBand<2,false,false>(f,tail,books[book],book,powers,table,signedPowers,scale,dst,count);
+                else if (book<11) ok=WindowBand<2,true,false>(f,tail,books[book],book,powers,table,signedPowers,scale,dst,count);
+                else ok=WindowBand<2,true,true>(f,tail,books[book],book,powers,table,signedPowers,scale,dst,count);
                 if (!ok) return false;
             }
         }
@@ -534,7 +519,7 @@ private:
         // A pulse may point at a band that was skipped (zero or noise codebook), so clear first.
         std::array<int,1024> quant;
         quant.fill(0);
-        const auto& books=Books(); const auto& tuples=SpectralTuples(); const auto& powers=Powers();
+        const auto& books=Books(); const float* powers=InverseQuantPowers();
         c.spectrum.fill(0);
         bool noise=false;
         for (unsigned g=0;g<info.groups;++g) {
@@ -543,8 +528,8 @@ private:
                 unsigned dim=book<5?4:2;
                 bool signs=book==3 || book==4 || book>=7;
                 for (unsigned w=0;w<info.group[g];++w) for (unsigned at=info.bands[s];at<info.bands[s+1];at+=dim) {
-                    int index=books[book].Read(b), v[4];
-                    for (unsigned j=0;j<4;++j) v[j]=tuples[book][index][j];
+                    int index=books[book].Read(b), v[4]{};
+                    DecodeTuple(book,(unsigned)index,v);
                     if (signs) for (unsigned j=0;j<dim;++j) if (v[j] && b.Get(1)) v[j]=-v[j];
                     if (book==11) for (unsigned j=0;j<dim;++j) if (v[j]==16 || v[j]==-16) {
                         unsigned n=4; while (b.Get(1) && n<13) ++n;

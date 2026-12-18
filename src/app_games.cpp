@@ -76,7 +76,6 @@ struct Games {
     uint32_t albumsRevision = 0;
     int left = -1, right = -1, picked = -1;  // picked: -1 = not yet, 0 left, 1 right
     ArtImage covers[2];
-    UINT_PTR advanceTimer = 0;
 } q;
 
 std::mt19937& Rng() { return g.rng; }

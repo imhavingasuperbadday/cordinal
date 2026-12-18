@@ -78,7 +78,23 @@ int CheckWindowLayouts() {
             if (item.label == label) return &item;
         return nullptr;
     };
+    const auto player = FullBarMenu(ui::kLayoutMenu, true);
+    const auto* tools = find(player, "Layout tools");
+    check(tools && find(tools->sub, "Quick top bar") && find(tools->sub, "Start from a preset") &&
+          find(player, "Waveform") && find(player, "Player position") && find(player, "Customize layout..."),
+          "the player keeps its controls up front and groups layout tools");
+    OpenHeaderMenu(0, 0);
+    const auto& header = g_popups.front().items;
+    const auto* details = find(header, "File details");
+    const auto* bitrate = details ? find(details->sub, "Bitrate") : nullptr;
+    check(find(header, "Mood") && find(header, "Favorite") && find(header, "Rating") &&
+          bitrate && bitrate->action == kColumnToggle && bitrate->arg == 17 && !find(header, "Bitrate"),
+          "the header groups file columns without changing their toggle commands");
+    CloseMenus();
     const auto view = BarMenu(ui::kViewMenu), layout = BarMenu(ui::kLayoutMenu);
+    const auto* games = find(view, "Games and stats");
+    const auto* grove = games ? find(games->sub, "Cardinal Grove...") : nullptr;
+    check(grove && grove->action == kCardinalGrove, "Games and stats opens Cardinal Grove");
     check(Plain(ui::kMenuBar[ui::kLayoutMenu]) == "Layout" && Plain(ui::kMenuBar[ui::kHelpMenu]) == "Help" &&
               find(layout, "Start from a preset") && find(layout, "Start from a blank canvas") && find(layout, "Show") &&
               find(layout, "Window size") && find(layout, "Big mode panels") && find(layout, "Mini player") &&
@@ -92,12 +108,18 @@ int CheckWindowLayouts() {
     {
         g.settings.essentialMenus = true;
         bool exact = true, tidy = true;
+        auto countCommands = [](auto& self, const std::vector<MenuItem>& menu) -> size_t {
+            size_t count = 0;
+            for (const auto& item : menu)
+                if (!item.separator) count += item.sub.empty() ? 1 : self(self, item.sub);
+            return count;
+        };
         size_t fullCount = 0, keptCount = 0;
         for (int m : BarMenus()) {
             std::vector<std::string> expected, got;
-            for (const MenuItem& item : FullBarMenu(m))
+            const auto full = FullBarMenu(m);
+            for (const MenuItem& item : full)
                 if (!item.separator) {
-                    ++fullCount;
                     if (m == ui::kLayoutMenu || item.action == kUndo || item.action == kRedo ||
                         item.label.rfind("Cancel ", 0) == 0 || ui::EssentialMenuItem(item.label.c_str()))
                         expected.push_back(item.label);
@@ -107,13 +129,21 @@ int CheckWindowLayouts() {
                 if (!trimmed[i].separator) got.push_back(trimmed[i].label);
                 else if (m != ui::kLayoutMenu && (i == 0 || i + 1 == trimmed.size() || trimmed[i - 1].separator)) tidy = false;
             }
-            keptCount += got.size();
+            if (m != ui::kLayoutMenu) {
+                fullCount += countCommands(countCommands, full);
+                keptCount += countCommands(countCommands, trimmed);
+            }
             exact = exact && got == expected;
         }
-        const bool hidden = !find(BarMenu(4), "Convert...");
+        const auto library = FullBarMenu(4);
+        const auto* files = find(library, "File tools");
+        check(files && find(files->sub, "Convert...") && !find(library, "Convert..."),
+              "Library groups Convert under File tools");
+        const auto essential = BarMenu(4);
+        const bool hidden = !find(essential, "File tools") && !find(essential, "Convert...");
         const auto commands = MenuCommands();
         const bool paletteKeeps = std::any_of(commands.begin(), commands.end(),
-                                              [](const PaletteCommand& c) { return c.label == "Convert..."; });
+                                              [](const PaletteCommand& c) { return c.label == "Convert..." && c.path == "Library"; });
         g.settings.essentialMenus = false;
         check(exact && tidy && keptCount * 2 < fullCount && hidden && paletteKeeps,
               "Essentials menus keep only the listed commands, tidily, and the palette keeps the rest");

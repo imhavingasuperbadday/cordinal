@@ -804,10 +804,12 @@ bool ApolloAnalyzer() { return IniInt(L"Apollo", L"Analyzer", 1) != 0; }
 bool ApolloScope() { return IniInt(L"Apollo", L"Oscilloscope", 1) != 0; }
 int ApolloSkin() { return std::clamp(IniInt(L"Apollo", L"Rebar", 0), 0, kSkins); }
 int ApolloOpacity() { return std::clamp(IniInt(L"Apollo", L"RebarOpacity", 40), 0, 100); }
-void SetApolloAnalyzer(bool on) { ap.analyzer = on; SaveApollo(); g.engine.SetScope(ap.on && (ap.analyzer || ap.scope)); }
-void SetApolloScope(bool on) { ap.scope = on; SaveApollo(); g.engine.SetScope(ap.on && (ap.analyzer || ap.scope)); }
-void SetApolloSkin(int skin) { ap.skin = std::clamp(skin, 0, kSkins); SaveApollo(); }
-void SetApolloOpacity(int opacity) { ap.opacity = std::clamp(opacity, 0, 100); SaveApollo(); }
+// Each setter writes only its own key: Preferences can change one before the Apollo window exists,
+// when the rest of ap's cache still holds defaults and must not overwrite saved values.
+void SetApolloAnalyzer(bool on) { ap.analyzer = on; IniWrite(L"Apollo", L"Analyzer", on ? L"1" : L"0"); g.engine.SetScope(ap.on && (ap.analyzer || ap.scope)); }
+void SetApolloScope(bool on) { ap.scope = on; IniWrite(L"Apollo", L"Oscilloscope", on ? L"1" : L"0"); g.engine.SetScope(ap.on && (ap.analyzer || ap.scope)); }
+void SetApolloSkin(int skin) { ap.skin = std::clamp(skin, 0, kSkins); IniWrite(L"Apollo", L"Rebar", std::to_wstring(ap.skin)); }
+void SetApolloOpacity(int opacity) { ap.opacity = std::clamp(opacity, 0, 100); IniWrite(L"Apollo", L"RebarOpacity", std::to_wstring(ap.opacity)); }
 
 void ApolloSync() {
     bool on = ApolloMode() && g.hwnd && g.list;

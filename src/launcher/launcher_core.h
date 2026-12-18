@@ -9,15 +9,12 @@
 
 namespace launcher {
 
-inline constexpr const wchar_t* kRepoOwner = L"imhavingasuperbadday";
-inline constexpr const wchar_t* kRepoName = L"cordinal";
 inline constexpr const wchar_t* kReleasesApiHost = L"api.github.com";
 inline constexpr const wchar_t* kReleasesApiPath = L"/repos/imhavingasuperbadday/cordinal/releases/latest";
 inline constexpr const wchar_t* kReleasesPageUrl = L"https://github.com/imhavingasuperbadday/cordinal/releases/latest";
-inline constexpr const wchar_t* kRepoPageUrl = L"https://github.com/imhavingasuperbadday/cordinal";
 inline constexpr const wchar_t* kFullExeName = L"cordinal.exe";
 inline constexpr const wchar_t* kLiteExeName = L"cordinal-lite.exe";
-inline constexpr const wchar_t* kLauncherUserAgent = L"cordinal-launcher/0.1.21 (https://github.com/imhavingasuperbadday/cordinal)";
+inline constexpr const wchar_t* kLauncherUserAgent = L"cordinal-launcher/0.1.23 (https://github.com/imhavingasuperbadday/cordinal)";
 
 enum class Edition { Ask = 0, Lite = 1, Full = 2 };
 

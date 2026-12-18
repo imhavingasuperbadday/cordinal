@@ -84,7 +84,6 @@ public:
     bool BeginScratch(double startSeconds);
     void SetScratchPosition(double seconds);
     void EndScratch(bool resumePlay);
-    bool Scratching() const;
 
     void SetVolume(float linear);
     // Exclusive output plays each track at its own sample rate with nothing in between (no

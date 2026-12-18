@@ -125,7 +125,7 @@ std::vector<Group> Find(const Library& library) {
     });
     for (size_t i = 0; i < songs.size();) {
         size_t j = i + 1;
-        while (j < songs.size() && songs[j].key == songs[i].key && songs[j].ms - songs[j - 1].ms <= 1000) ++j;
+        while (j < songs.size() && songs[j].key == songs[i].key && songs[j].ms - songs[i].ms <= 1000) ++j;
         if (j - i >= 2) {
             Group g{false, {}};
             for (size_t k = i; k < j; ++k) g.tracks.push_back(songs[k].id);

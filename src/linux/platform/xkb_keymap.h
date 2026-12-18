@@ -24,7 +24,6 @@ public:
     uint32_t Keysym(uint32_t code, uint32_t mods, uint32_t group) const;
     uint32_t LevelKeysym(uint32_t code, uint32_t group, uint32_t level) const;  // level 0 = base
     bool Repeats(uint32_t code) const;
-    size_t KeyCount() const { return keys_.size(); }
 
     // Real-modifier masks for the modifier state SDL reports.
     uint32_t shift = 1, lock = 2, control = 4, alt = 0, super = 0, numLock = 0, level3 = 0;

@@ -8,6 +8,12 @@
 #include <cmath>
 #include <immintrin.h>
 
+#ifdef _MSC_VER
+#define AVX_NOINLINE __declspec(noinline)
+#else
+#define AVX_NOINLINE __attribute__((noinline))
+#endif
+
 namespace nativeaudio {
 #pragma float_control(precise, off, push)
 void AudioMpegLong8Avx2(const float* in,unsigned type,float* overlap,float* subbands,
@@ -187,8 +193,7 @@ __forceinline int16_t ApeAdaptValue(bool modern, int32_t value, uint32_t& averag
     average += (int32_t)(magnitude - average) / 16;
     return (int16_t)(ApeOpposite(value) * (int)scale);
 }
-template<bool Modern>
-void ApeFir16Impl(int16_t* weight, int16_t* history, int16_t* adaptation, unsigned precision, uint32_t& average,
+void ApeFir16Impl(int16_t* weight, int16_t* history, int16_t* adaptation, unsigned precision, bool modern, uint32_t& average,
     int32_t* values, size_t count) {
     __m128i w0 = _mm_loadu_si128((const __m128i*)weight);
     __m128i w1 = _mm_loadu_si128((const __m128i*)(weight + 8));
@@ -207,14 +212,14 @@ void ApeFir16Impl(int16_t* weight, int16_t* history, int16_t* adaptation, unsign
         const int32_t value = (int32_t)(uint32_t)(r + ((int64_t(dot) + half) >> precision));
         values[i] = value;
         const int16_t newH = (int16_t)std::clamp(value, -32768, 32767);
-        const int16_t newA = ApeAdaptValue(Modern, value, avg);
+        const int16_t newA = ApeAdaptValue(modern, value, avg);
         h0 = _mm_alignr_epi8(h1, h0, 2);
         h1 = _mm_insert_epi16(_mm_srli_si128(h1, 2), newH, 7);
         a0 = _mm_alignr_epi8(a1, a0, 2);
         a1 = _mm_insert_epi16(_mm_srli_si128(a1, 2), newA, 7);
         a0 = _mm_blend_epi16(a0, _mm_srai_epi16(a0, 1), 0x80);
-        if constexpr (Modern) a1 = _mm_blend_epi16(a1, _mm_srai_epi16(a1, 1), 0x60);
-        else a1 = _mm_blend_epi16(a1, _mm_srai_epi16(a1, 1), 0x08);
+        a1 = modern ? _mm_blend_epi16(a1, _mm_srai_epi16(a1, 1), 0x60)
+                    : _mm_blend_epi16(a1, _mm_srai_epi16(a1, 1), 0x08);
     }
     _mm_storeu_si128((__m128i*)weight, w0);
     _mm_storeu_si128((__m128i*)(weight + 8), w1);
@@ -224,8 +229,7 @@ void ApeFir16Impl(int16_t* weight, int16_t* history, int16_t* adaptation, unsign
     _mm_storeu_si128((__m128i*)(adaptation + 8), a1);
     average = avg;
 }
-template<bool Modern>
-void ApeFir32Impl(int16_t* weight, int16_t* history, int16_t* adaptation, unsigned precision, uint32_t& average,
+void ApeFir32Impl(int16_t* weight, int16_t* history, int16_t* adaptation, unsigned precision, bool modern, uint32_t& average,
     int32_t* values, size_t count) {
     __m128i w0 = _mm_loadu_si128((const __m128i*)weight);
     __m128i w1 = _mm_loadu_si128((const __m128i*)(weight + 8));
@@ -255,7 +259,7 @@ void ApeFir32Impl(int16_t* weight, int16_t* history, int16_t* adaptation, unsign
         const int32_t value = (int32_t)(uint32_t)(r + ((int64_t(dot) + half) >> precision));
         values[i] = value;
         const int16_t newH = (int16_t)std::clamp(value, -32768, 32767);
-        const int16_t newA = ApeAdaptValue(Modern, value, avg);
+        const int16_t newA = ApeAdaptValue(modern, value, avg);
         h0 = _mm_alignr_epi8(h1, h0, 2);
         h1 = _mm_alignr_epi8(h2, h1, 2);
         h2 = _mm_alignr_epi8(h3, h2, 2);
@@ -265,8 +269,8 @@ void ApeFir32Impl(int16_t* weight, int16_t* history, int16_t* adaptation, unsign
         a2 = _mm_alignr_epi8(a3, a2, 2);
         a3 = _mm_insert_epi16(_mm_srli_si128(a3, 2), newA, 7);
         a2 = _mm_blend_epi16(a2, _mm_srai_epi16(a2, 1), 0x80);
-        if constexpr (Modern) a3 = _mm_blend_epi16(a3, _mm_srai_epi16(a3, 1), 0x60);
-        else a3 = _mm_blend_epi16(a3, _mm_srai_epi16(a3, 1), 0x08);
+        a3 = modern ? _mm_blend_epi16(a3, _mm_srai_epi16(a3, 1), 0x60)
+                    : _mm_blend_epi16(a3, _mm_srai_epi16(a3, 1), 0x08);
     }
     _mm_storeu_si128((__m128i*)weight, w0); _mm_storeu_si128((__m128i*)(weight + 8), w1);
     _mm_storeu_si128((__m128i*)(weight + 16), w2); _mm_storeu_si128((__m128i*)(weight + 24), w3);
@@ -276,9 +280,8 @@ void ApeFir32Impl(int16_t* weight, int16_t* history, int16_t* adaptation, unsign
     _mm_storeu_si128((__m128i*)(adaptation + 16), a2); _mm_storeu_si128((__m128i*)(adaptation + 24), a3);
     average = avg;
 }
-template<bool Modern>
 void ApeFirLargeImpl(int16_t* weight, int16_t* history, int16_t* adaptation, unsigned order,
-    unsigned precision, uint32_t& average, int32_t* values, size_t count) {
+    unsigned precision, bool modern, uint32_t& average, int32_t* values, size_t count) {
     const unsigned frozen = order - 32;
     const int64_t half = int64_t(1) << (precision - 1);
     uint32_t avg = average;
@@ -341,7 +344,7 @@ void ApeFirLargeImpl(int16_t* weight, int16_t* history, int16_t* adaptation, uns
             const int32_t value = (int32_t)(uint32_t)(values[i + m] + ((int64_t(dot) + half) >> precision));
             values[i + m] = value;
             const int16_t newH = (int16_t)std::clamp(value, -32768, 32767);
-            const int16_t newA = ApeAdaptValue(Modern, value, avg);
+            const int16_t newA = ApeAdaptValue(modern, value, avg);
             h0 = _mm_alignr_epi8(h1, h0, 2);
             h1 = _mm_alignr_epi8(h2, h1, 2);
             h2 = _mm_alignr_epi8(h3, h2, 2);
@@ -351,8 +354,8 @@ void ApeFirLargeImpl(int16_t* weight, int16_t* history, int16_t* adaptation, uns
             a2 = _mm_alignr_epi8(a3, a2, 2);
             a3 = _mm_insert_epi16(_mm_srli_si128(a3, 2), newA, 7);
             a2 = _mm_blend_epi16(a2, _mm_srai_epi16(a2, 1), 0x80);
-            if constexpr (Modern) a3 = _mm_blend_epi16(a3, _mm_srai_epi16(a3, 1), 0x60);
-            else a3 = _mm_blend_epi16(a3, _mm_srai_epi16(a3, 1), 0x08);
+            a3 = modern ? _mm_blend_epi16(a3, _mm_srai_epi16(a3, 1), 0x60)
+                        : _mm_blend_epi16(a3, _mm_srai_epi16(a3, 1), 0x08);
         }
         _mm_storeu_si128((__m128i*)tw, w0); _mm_storeu_si128((__m128i*)(tw + 8), w1);
         _mm_storeu_si128((__m128i*)(tw + 16), w2); _mm_storeu_si128((__m128i*)(tw + 24), w3);
@@ -367,8 +370,8 @@ void ApeFirLargeImpl(int16_t* weight, int16_t* history, int16_t* adaptation, uns
         const int32_t value = (int32_t)(uint32_t)(r + ((int64_t(dot) + half) >> precision));
         values[i] = value;
         history[i + order] = (int16_t)std::clamp(value, -32768, 32767);
-        adaptation[i + order] = ApeAdaptValue(Modern, value, avg);
-        if constexpr (Modern) {
+        adaptation[i + order] = ApeAdaptValue(modern, value, avg);
+        if (modern) {
             adaptation[i + order - 1] >>= 1;
             adaptation[i + order - 2] >>= 1;
             adaptation[i + order - 8] >>= 1;
@@ -389,16 +392,9 @@ void ApeFirLargeImpl(int16_t* weight, int16_t* history, int16_t* adaptation, uns
 } // namespace
 void ApeFirChunkAvx2(int16_t* weight, int16_t* history, int16_t* adaptation, unsigned order,
     unsigned precision, bool modern, uint32_t& average, int32_t* values, size_t count) {
-    if (order == 16) {
-        if (modern) ApeFir16Impl<true>(weight, history, adaptation, precision, average, values, count);
-        else ApeFir16Impl<false>(weight, history, adaptation, precision, average, values, count);
-    } else if (order == 32) {
-        if (modern) ApeFir32Impl<true>(weight, history, adaptation, precision, average, values, count);
-        else ApeFir32Impl<false>(weight, history, adaptation, precision, average, values, count);
-    } else {
-        if (modern) ApeFirLargeImpl<true>(weight, history, adaptation, order, precision, average, values, count);
-        else ApeFirLargeImpl<false>(weight, history, adaptation, order, precision, average, values, count);
-    }
+    if (order == 16) ApeFir16Impl(weight, history, adaptation, precision, modern, average, values, count);
+    else if (order == 32) ApeFir32Impl(weight, history, adaptation, precision, modern, average, values, count);
+    else ApeFirLargeImpl(weight, history, adaptation, order, precision, modern, average, values, count);
     _mm256_zeroupper();
 }
 // Thirty-two taps per iteration in two accumulators. Pair sums and the accumulators wrap modulo
@@ -469,29 +465,97 @@ void AudioResampleLayoutAvx2(float* table,unsigned taps,unsigned rows) {
 template<bool Prepared> static void ResampleAvx2(const float* history,const float* table,unsigned taps,size_t frames,unsigned step,unsigned remainder,
     unsigned denominator,size_t& index,uint64_t& numerator,float* output) {
     size_t at=index;uint64_t num=numerator;const double phaseScale=256.0/denominator;
-    const __m256i low=_mm256_setr_epi32(0,0,1,1,2,2,3,3),high=_mm256_setr_epi32(4,4,5,5,6,6,7,7);
-    for (size_t frame=0;frame<frames;++frame) {
+    const size_t halfMinus1=taps/2-1;
+    auto advance=[&] {
+        num+=remainder;at+=step;
+        if (num>=denominator) { num-=denominator; ++at; }
+    };
+    auto store=[](float* dst,__m256 sum) {
+        __m128 halves=_mm_add_ps(_mm256_castps256_ps128(sum),_mm256_extractf128_ps(sum,1));
+        __m128 stereo=_mm_add_ps(halves,_mm_movehl_ps(halves,halves));
+        _mm_storel_epi64((__m128i*)dst,_mm_castps_si128(stereo));
+    };
+    size_t frame=0;
+    if constexpr (Prepared) {
+        // Every denominator output frames land on the same rational phase, advancing the input
+        // by inPeriod frames. Process four frames per phase in L1-sized slabs so each filter row
+        // is loaded and unpacked once per four frames instead of once per frame, with bit-exact
+        // per-frame accumulation order.
+        const size_t outPeriod=denominator;
+        const size_t inPeriod=(size_t)denominator*step+remainder;
+        const size_t maxPeriods=std::max<size_t>(4,(2048/std::max<size_t>(1,inPeriod))&~size_t(3));
+        const size_t inStride=inPeriod*2,outStride=outPeriod*2;
+        while (frames-frame>=4*outPeriod) {
+            const size_t periods=std::min((frames-frame)/outPeriod,maxPeriods)&~size_t(3);
+            for (size_t phaseIdx=0;phaseIdx<outPeriod;++phaseIdx) {
+                const float* row=table+(size_t)num*taps;
+                const float* baseIn=history+(at-halfMinus1)*2;
+                float* baseOut=output+(frame+phaseIdx)*2;
+                for (size_t p=0;p<periods;p+=4) {
+                    const float* s0=baseIn+p*inStride;
+                    const float* s1=s0+inStride;
+                    const float* s2=s1+inStride;
+                    const float* s3=s2+inStride;
+                    const float* r=row;
+                    __m256 a0=_mm256_setzero_ps(),b0=a0,a1=a0,b1=a0,a2=a0,b2=a0,a3=a0,b3=a0;
+                    for (unsigned rem=taps;rem;rem-=8,r+=8,s0+=16,s1+=16,s2+=16,s3+=16) {
+                        const __m256 w=_mm256_loadu_ps(r);
+                        const __m256 wlo=_mm256_unpacklo_ps(w,w);
+                        const __m256 whi=_mm256_unpackhi_ps(w,w);
+                        a0=_mm256_fmadd_ps(_mm256_loadu_ps(s0),wlo,a0);
+                        a1=_mm256_fmadd_ps(_mm256_loadu_ps(s1),wlo,a1);
+                        a2=_mm256_fmadd_ps(_mm256_loadu_ps(s2),wlo,a2);
+                        a3=_mm256_fmadd_ps(_mm256_loadu_ps(s3),wlo,a3);
+                        b0=_mm256_fmadd_ps(_mm256_loadu_ps(s0+8),whi,b0);
+                        b1=_mm256_fmadd_ps(_mm256_loadu_ps(s1+8),whi,b1);
+                        b2=_mm256_fmadd_ps(_mm256_loadu_ps(s2+8),whi,b2);
+                        b3=_mm256_fmadd_ps(_mm256_loadu_ps(s3+8),whi,b3);
+                    }
+                    float* o=baseOut+p*outStride;
+                    store(o,_mm256_add_ps(a0,b0));
+                    store(o+outStride,_mm256_add_ps(a1,b1));
+                    store(o+outStride*2,_mm256_add_ps(a2,b2));
+                    store(o+outStride*3,_mm256_add_ps(a3,b3));
+                }
+                advance();
+            }
+            at+=(periods-1)*inPeriod;
+            frame+=periods*outPeriod;
+        }
+    }
+    for (;frame<frames;frame+=Prepared?2:1) {
         unsigned p=(unsigned)num;__m256 blend;
         if constexpr (!Prepared) {
             double phase=(unsigned)num*phaseScale;p=(unsigned)phase;blend=_mm256_set1_ps((float)(phase-p));
         }
-        const float* first=table+p*taps;const float* samples=history+(at-(taps/2-1))*2;
-        __m256 a=_mm256_setzero_ps(),b=a;
+        const float* first=table+p*taps;
+        const float* samples=history+(at-halfMinus1)*2;
+        advance();
+        // Interleave two independent convolutions without changing either
+        // sum's rounding. An odd final frame reuses its own valid inputs.
+        const bool pair=Prepared && frame+1<frames;
+        const float* second=pair?table+num*taps:first;
+        const float* next=pair?history+(at-halfMinus1)*2:samples;
+        __m256 a=_mm256_setzero_ps(),b=a,c=a,d=a;
         for (unsigned k=0;k<taps;k+=8) {
-            __m256 row=_mm256_loadu_ps(first+k);
-            __m256 w=row;
-            if constexpr (!Prepared) w=_mm256_fmadd_ps(_mm256_sub_ps(_mm256_loadu_ps(first+taps+k),row),blend,row);
-            __m256 lo,hi;
-            if constexpr (Prepared) { lo=_mm256_unpacklo_ps(w,w);hi=_mm256_unpackhi_ps(w,w); }
-            else { lo=_mm256_permutevar8x32_ps(w,low);hi=_mm256_permutevar8x32_ps(w,high); }
-            a=_mm256_fmadd_ps(_mm256_loadu_ps(samples+k*2),lo,a);
-            b=_mm256_fmadd_ps(_mm256_loadu_ps(samples+k*2+8),hi,b);
+            __m256 w=_mm256_loadu_ps(first+k);
+            if constexpr (!Prepared) {
+                w=_mm256_fmadd_ps(_mm256_sub_ps(_mm256_loadu_ps(first+taps+k),w),blend,w);
+                w=_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(w),0xD8));
+            }
+            a=_mm256_fmadd_ps(_mm256_loadu_ps(samples+k*2),_mm256_unpacklo_ps(w,w),a);
+            b=_mm256_fmadd_ps(_mm256_loadu_ps(samples+k*2+8),_mm256_unpackhi_ps(w,w),b);
+            if constexpr (Prepared) {
+                __m256 v=_mm256_loadu_ps(second+k);
+                c=_mm256_fmadd_ps(_mm256_loadu_ps(next+k*2),_mm256_unpacklo_ps(v,v),c);
+                d=_mm256_fmadd_ps(_mm256_loadu_ps(next+k*2+8),_mm256_unpackhi_ps(v,v),d);
+            }
         }
-        __m256 sum=_mm256_add_ps(a,b);
-        __m128 halves=_mm_add_ps(_mm256_castps256_ps128(sum),_mm256_extractf128_ps(sum,1));
-        __m128 stereo=_mm_add_ps(halves,_mm_movehl_ps(halves,halves));
-        _mm_storel_epi64((__m128i*)(output+frame*2),_mm_castps_si128(stereo));
-        num+=remainder;at+=step;if (num>=denominator) { num-=denominator;++at; }
+        store(output+frame*2,_mm256_add_ps(a,b));
+        if (pair) {
+            store(output+frame*2+2,_mm256_add_ps(c,d));
+            advance();
+        }
     }
     index=at;numerator=num;_mm256_zeroupper();
 }
@@ -811,25 +875,6 @@ void AudioFft15Avx2(float* work,float* out,const float* roots,const float* twidd
     _mm256_zeroupper();
 }
 
-// Recursive even/odd DCT split, vectorized at every stage that is at least eight
-// wide. factors[] holds the per-stage rotation constants.
-template<unsigned N> __forceinline void Dct2Avx(const float* in,float* out,const float* factors) {
-    if constexpr (N == 1) *out = *in;
-    else {
-        constexpr unsigned half = N/2;
-        float sum[half],diff[half],even[half],odd[half];
-        unsigned j = 0;
-        if constexpr (half >= 8) for (; j+8 <= half; j += 8) {
-            __m256 a = _mm256_loadu_ps(in+j);
-            __m256 b = _mm256_permutevar8x32_ps(_mm256_loadu_ps(in+N-j-8),_mm256_setr_epi32(7,6,5,4,3,2,1,0));
-            _mm256_storeu_ps(sum+j,_mm256_add_ps(a,b));
-            _mm256_storeu_ps(diff+j,_mm256_mul_ps(_mm256_sub_ps(a,b),_mm256_loadu_ps(factors+half+j)));
-        }
-        for (; j < half; ++j) { sum[j] = in[j]+in[N-1-j]; diff[j] = (in[j]-in[N-1-j])*factors[half+j]; }
-        Dct2Avx<half>(sum,even,factors); Dct2Avx<half>(diff,odd,factors);
-        for (j = 0; j < half; ++j) { out[j*2] = even[j]; out[j*2+1] = odd[j]+(j+1 < half ? odd[j+1] : 0); }
-    }
-}
 // Rotate the 32 DCT outputs into the 1024-sample history, duplicate that half,
 // then run the 512-tap window as 32 overlapping dot products. `head` is the write
 // position; the history has two identical halves so wrapped reads stay contiguous.
@@ -857,13 +902,6 @@ static void MpegWindow(const float* dct,float* history,unsigned head,float* out)
         _mm256_storeu_ps(out+j,_mm256_add_ps(_mm256_add_ps(a,b),_mm256_add_ps(c,sumD)));
     }
 }
-// One 32-subband polyphase step for Layer I/II; the Layer III entry point batches
-// 18 of these.
-void AudioMpegSynthesisAvx2(const float* in,float* history,unsigned head,const float* factors,float* out) {
-    float dct[32]; Dct2Avx<32>(in,dct,factors);
-    MpegWindow(dct,history,head,out);
-    _mm256_zeroupper();
-}
 // 8x8 float transpose with unpack/shuffle moves only; no memory round-trip.
 static void Transpose8(__m256* x) {
     __m256 a0=_mm256_unpacklo_ps(x[0],x[1]),a1=_mm256_unpackhi_ps(x[0],x[1]);
@@ -879,9 +917,9 @@ static void Transpose8(__m256* x) {
     x[2]=_mm256_permute2f128_ps(b2,b6,0x20);x[6]=_mm256_permute2f128_ps(b2,b6,0x31);
     x[3]=_mm256_permute2f128_ps(b3,b7,0x20);x[7]=_mm256_permute2f128_ps(b3,b7,0x31);
 }
-// Same recursion as Dct2Avx, but each "sample" is a YMM lane, so eight time slots
-// are transformed together. factors are broadcast scalars.
-template<unsigned N> __forceinline void Dct2Batch(const __m256* in,__m256* out,const float* factors) {
+// Eight-point DCT-II across 8 time slots in YMM lanes. Keeping the 8-point base out-of-line
+// keeps every 8-point transform in registers and trims ~10 KB of unrolled code from synthesis.
+template<unsigned N> __forceinline void Dct2Small(const __m256* in,__m256* out,const float* factors) {
     if constexpr (N==1) *out=*in;
     else {
         constexpr unsigned half=N/2;
@@ -890,40 +928,73 @@ template<unsigned N> __forceinline void Dct2Batch(const __m256* in,__m256* out,c
             sum[j]=_mm256_add_ps(in[j],in[N-1-j]);
             diff[j]=_mm256_mul_ps(_mm256_sub_ps(in[j],in[N-1-j]),_mm256_set1_ps(factors[half+j]));
         }
-        Dct2Batch<half>(sum,even,factors);Dct2Batch<half>(diff,odd,factors);
+        Dct2Small<half>(sum,even,factors);Dct2Small<half>(diff,odd,factors);
         for (unsigned j=0;j<half;++j) {
             out[j*2]=even[j];
             out[j*2+1]=j+1<half?_mm256_add_ps(odd[j],odd[j+1]):odd[j];
         }
     }
 }
+AVX_NOINLINE static void Dct2Batch8(const __m256* in,__m256* out,const float* factors) {
+    Dct2Small<8>(in,out,factors);
+}
+AVX_NOINLINE static void Dct2Batch32(const __m256* in,__m256* out,const float* factors) {
+    __m256 s16[16],d16[16],e16[16],o16[16];
+    for (unsigned j=0;j<16;++j) {
+        s16[j]=_mm256_add_ps(in[j],in[31-j]);
+        d16[j]=_mm256_mul_ps(_mm256_sub_ps(in[j],in[31-j]),_mm256_set1_ps(factors[16+j]));
+    }
+    auto dct16=[&](const __m256* src,__m256* dst) {
+        __m256 s8[8],d8[8],e8[8],o8[8];
+        for (unsigned j=0;j<8;++j) {
+            s8[j]=_mm256_add_ps(src[j],src[15-j]);
+            d8[j]=_mm256_mul_ps(_mm256_sub_ps(src[j],src[15-j]),_mm256_set1_ps(factors[8+j]));
+        }
+        Dct2Batch8(s8,e8,factors);
+        Dct2Batch8(d8,o8,factors);
+        for (unsigned j=0;j<8;++j) {
+            dst[j*2]=e8[j];
+            dst[j*2+1]=j+1<8?_mm256_add_ps(o8[j],o8[j+1]):o8[j];
+        }
+    };
+    dct16(s16,e16);
+    dct16(d16,o16);
+    for (unsigned j=0;j<16;++j) {
+        out[j*2]=e16[j];
+        out[j*2+1]=j+1<16?_mm256_add_ps(o16[j],o16[j+1]):o16[j];
+    }
+}
+// One 32-subband polyphase step for Layer I/II, reusing the compact batched DCT-II.
+void AudioMpegSynthesisAvx2(const float* in,float* history,unsigned head,const float* factors,float* out) {
+    __m256 input[32],result[32];float dct[32];
+    for (unsigned k=0;k<32;++k) input[k]=_mm256_broadcast_ss(in+k);
+    Dct2Batch32(input,result,factors);
+    for (unsigned k=0;k<32;++k) dct[k]=_mm_cvtss_f32(_mm256_castps256_ps128(result[k]));
+    MpegWindow(dct,history,head,out);
+    _mm256_zeroupper();
+}
 // Layer III calls this once per granule: 18 independent synthesis filterbanks,
-// batched eight slots at a time with the last two done singly. The history head
-// still advances in exact stream order so overlap-add stays correct.
+// batched up to eight slots at a time (8 + 8 + 2). The history head advances in
+// exact stream order so overlap-add stays correct.
 void AudioMpegSynthesis18Avx2(const float* in,float* history,unsigned& head,const float* factors,float* out) {
-    // Transform eight independent time slots in SIMD lanes. The stateful
-    // polyphase window still advances in exact stream order.
-    for (unsigned at=0;at<16;at+=8) {
+    for (unsigned at=0;at<18;at+=8) {
+        const unsigned lanes=std::min(8u,18u-at);
         __m256 input[32],result[32];float dct[8][32];
         for (unsigned band=0;band<32;band+=8) {
-            __m256 tile[8];
-            for (unsigned t=0;t<8;++t) tile[t]=_mm256_loadu_ps(in+(at+t)*32+band);
+            __m256 tile[8]{};
+            for (unsigned t=0;t<lanes;++t) tile[t]=_mm256_loadu_ps(in+(at+t)*32+band);
             Transpose8(tile);
             for (unsigned j=0;j<8;++j) input[band+j]=tile[j];
         }
-        Dct2Batch<32>(input,result,factors);
+        Dct2Batch32(input,result,factors);
         for (unsigned band=0;band<32;band+=8) {
             __m256 tile[8];for (unsigned j=0;j<8;++j) tile[j]=result[band+j];
             Transpose8(tile);
-            for (unsigned t=0;t<8;++t) _mm256_storeu_ps(dct[t]+band,tile[t]);
+            for (unsigned t=0;t<lanes;++t) _mm256_storeu_ps(dct[t]+band,tile[t]);
         }
-        for (unsigned t=0;t<8;++t) {
+        for (unsigned t=0;t<lanes;++t) {
             head=(head-64)&1023;MpegWindow(dct[t],history,head,out+(at+t)*32);
         }
-    }
-    for (unsigned t=16;t<18;++t) {
-        float dct[32];Dct2Avx<32>(in+t*32,dct,factors);
-        head=(head-64)&1023;MpegWindow(dct,history,head,out+t*32);
     }
     _mm256_zeroupper();
 }
@@ -1246,8 +1317,23 @@ template<unsigned Taps> struct Fixed {
         return r;
     }
     // Both directions' shared step: the weights adapt to the residual's sign, the input joins the
-    // history, and the next sample's dot product is taken.
+    // history, and the next sample's dot product is taken. Keep the 256-tap loop out-of-line so it
+    // isn't duplicated across every Reconstruct / RebuildPair / FilterPreset instantiation.
     __forceinline void Step(int64_t r, int64_t in, __m256i factor) {
+        if constexpr (Taps == 16) StepInline(r, in, factor);
+        else StepLarge(r, in, factor);
+    }
+    __forceinline void StepInline(int64_t r, int64_t in, __m256i factor) {
+        const __m256i sign = FastCascade::Sign(r);
+        rw = _mm256_add_epi16(rw, NewestSteps(factor, sign));
+        const __m256i sum = _mm256_madd_epi16(rw, Shift(rh, 0));
+        const uint32_t rest = (uint32_t)Sum(sum);
+        const int32_t newestWeight = (int16_t)_mm256_extract_epi16(rw, 15);
+        int16_t step;
+        const int16_t joined = Advance(in, step);
+        dot = (int32_t)(rest + (uint32_t)(newestWeight * joined));
+    }
+    AVX_NOINLINE void StepLarge(int64_t r, int64_t in, __m256i factor) {
         const __m256i sign = FastCascade::Sign(r);
         rw = _mm256_add_epi16(rw, NewestSteps(factor, sign));
         const unsigned before = cursor, after = (before + 1) & (Taps - 1);
@@ -1560,3 +1646,82 @@ double nativeaudio::TruePeakAvx2(const double* x, size_t frames, const double* c
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC pop_options
 #endif
+
+// Single-pass AVX2/FMA autocorrelation for FLAC lags 0..12 over zero-padded x[0..n+11].
+void nativeaudio::AudioFlacAutocorrAvx2(const double* x, size_t n, double* r) {
+    __m256d v0a = _mm256_setzero_pd(), v1a = v0a, v2a = v0a;
+    __m256d v0b = v0a, v1b = v0a, v2b = v0a;
+    double r12a = 0.0, r12b = 0.0;
+    size_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        const __m256d x0 = _mm256_broadcast_sd(x + i);
+        const __m256d x1 = _mm256_broadcast_sd(x + i + 1);
+        v0a = _mm256_fmadd_pd(x0, _mm256_loadu_pd(x + i), v0a);
+        v1a = _mm256_fmadd_pd(x0, _mm256_loadu_pd(x + i + 4), v1a);
+        v2a = _mm256_fmadd_pd(x0, _mm256_loadu_pd(x + i + 8), v2a);
+        r12a += x[i] * x[i + 12];
+        v0b = _mm256_fmadd_pd(x1, _mm256_loadu_pd(x + i + 1), v0b);
+        v1b = _mm256_fmadd_pd(x1, _mm256_loadu_pd(x + i + 5), v1b);
+        v2b = _mm256_fmadd_pd(x1, _mm256_loadu_pd(x + i + 9), v2b);
+        r12b += x[i + 1] * x[i + 13];
+    }
+    for (; i < n; ++i) {
+        const __m256d xi = _mm256_broadcast_sd(x + i);
+        v0a = _mm256_fmadd_pd(xi, _mm256_loadu_pd(x + i), v0a);
+        v1a = _mm256_fmadd_pd(xi, _mm256_loadu_pd(x + i + 4), v1a);
+        v2a = _mm256_fmadd_pd(xi, _mm256_loadu_pd(x + i + 8), v2a);
+        r12a += x[i] * x[i + 12];
+    }
+    _mm256_storeu_pd(r, _mm256_add_pd(v0a, v0b));
+    _mm256_storeu_pd(r + 4, _mm256_add_pd(v1a, v1b));
+    _mm256_storeu_pd(r + 8, _mm256_add_pd(v2a, v2b));
+    r[12] = r12a + r12b;
+    _mm256_zeroupper();
+}
+
+// Vectorized FLAC LPC residual folding (pure FIR, order <= 12).
+// narrow32: caller guarantees sum(|q[j]|) * max(|y|) < 2^31 (always true for <=16-bit audio
+// including 17-bit side channels with precision <= 12), so 8-wide int32 AVX2 is exact.
+// Otherwise 4-wide exact double FMA holds products up to 46 bits without rounding.
+bool nativeaudio::AudioFlacResidualAvx2(const int32_t* y, size_t n, unsigned order, const int32_t* q,
+                                        unsigned shift, bool narrow32, uint32_t* u) {
+    size_t i = order;
+    uint64_t outside = 0;
+    if (narrow32) {
+        __m256i cq[12];
+        for (unsigned j = 0; j < order; ++j) cq[j] = _mm256_set1_epi32(q[j]);
+        const __m128i vshift = _mm_cvtsi32_si128((int32_t)shift);
+        for (; i + 8 <= n; i += 8) {
+            __m256i p = _mm256_setzero_si256();
+            for (unsigned j = 0; j < order; ++j)
+                p = _mm256_add_epi32(p, _mm256_mullo_epi32(_mm256_loadu_si256((const __m256i*)(y + i - 1 - j)), cq[j]));
+            const __m256i r = _mm256_sub_epi32(_mm256_loadu_si256((const __m256i*)(y + i)), _mm256_sra_epi32(p, vshift));
+            const __m256i folded = _mm256_xor_si256(_mm256_slli_epi32(r, 1), _mm256_srai_epi32(r, 31));
+            _mm256_storeu_si256((__m256i*)(u + i), folded);
+        }
+    } else {
+        __m256d cq[12];
+        for (unsigned j = 0; j < order; ++j) cq[j] = _mm256_set1_pd((double)q[j]);
+        for (; i + 4 <= n; i += 4) {
+            __m256d p = _mm256_setzero_pd();
+            for (unsigned j = 0; j < order; ++j)
+                p = _mm256_fmadd_pd(_mm256_cvtepi32_pd(_mm_loadu_si128((const __m128i*)(y + i - 1 - j))), cq[j], p);
+            double lanes[4];
+            _mm256_storeu_pd(lanes, p);
+            for (unsigned k = 0; k < 4; ++k) {
+                const int64_t r = (int64_t)y[i + k] - ((int64_t)lanes[k] >> shift);
+                outside |= (uint64_t)(r + INT32_MAX) > 2ull * INT32_MAX;
+                u[i + k] = (uint32_t)((r << 1) ^ (r >> 63));
+            }
+        }
+    }
+    for (; i < n; ++i) {
+        int64_t p = 0;
+        for (unsigned j = 0; j < order; ++j) p += (int64_t)q[j] * y[i - 1 - j];
+        const int64_t r = (int64_t)y[i] - (p >> shift);
+        outside |= (uint64_t)(r + INT32_MAX) > 2ull * INT32_MAX;
+        u[i] = (uint32_t)((r << 1) ^ (r >> 63));
+    }
+    _mm256_zeroupper();
+    return !outside;
+}

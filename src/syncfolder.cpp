@@ -639,14 +639,36 @@ std::unique_ptr<Scan> ScanFolder(ScanInput& in) {
         std::string tail;
         if (ReadRange(ownPath, st->written, std::min(ownSize - st->written, kReadCap), tail)) {
             std::string_view rest = tail;
-            if (!st->outbox.empty() && rest.starts_with(st->outbox)) {
-                rest.remove_prefix(st->outbox.size());
-                st->written += st->outbox.size();
-                st->outbox.clear();
+            // A failed append may have left complete lines of the pending outbox in the log. Skip
+            // those (they were already applied here), keeping any partial final line for the normal
+            // failed-write handling, so they aren't applied and appended a second time.
+            if (!st->outbox.empty()) {
+                std::string toParse;
+                size_t outPos = 0, pos = 0;
+                while (pos < rest.size()) {
+                    const size_t nl = rest.find('\n', pos);
+                    if (nl == std::string_view::npos) break;
+                    const size_t len = nl + 1 - pos;
+                    if (outPos < st->outbox.size()) {
+                        const size_t outNl = st->outbox.find('\n', outPos);
+                        const size_t outLen = outNl == std::string::npos ? st->outbox.size() - outPos : outNl + 1 - outPos;
+                        if (len == outLen && rest.substr(pos, len) == std::string_view(st->outbox).substr(outPos, outLen)) {
+                            outPos += outLen;
+                            pos = nl + 1;
+                            continue;
+                        }
+                    }
+                    toParse.append(rest.data() + pos, len);
+                    pos = nl + 1;
+                }
+                if (outPos) st->outbox.erase(0, outPos);
+                uint64_t used = 0;
+                ParseLines(toParse, st->log, scan->events, used, nullptr);
+            } else {
+                uint64_t used = 0;
+                ParseLines(rest, st->log, scan->events, used, nullptr);
             }
-            uint64_t used = 0;
-            ParseLines(rest, st->log, scan->events, used, nullptr);
-            scan->ownTail = rest.size();  // a partial line is a failed write: past it, not into it
+            scan->ownTail = tail.size();  // a partial line is a failed write: past it, not into it
             scan->changed = true;
         }
     }
@@ -698,6 +720,15 @@ uint64_t TagFnv(std::string_view artist, std::string_view album, std::string_vie
 
 uint64_t PathKey(const Library& lib, const Track& t) {
     return PathFnv(lib.View(t.file), PathFnv("/", PathFnv(lib.View(t.dir), 1469598103934665603ull)));
+}
+
+// Shadows follow a track's metadata identity rather than its path, so renaming or relocating a
+// file doesn't make this PC publish its whole play count again. The same artist/album/title and
+// length the event matcher uses are enough to recognise the track.
+uint64_t StableKey(const Library& lib, const Track& t) {
+    const uint64_t tags = TagFnv(lib.View(t.artist), lib.View(t.album), lib.View(t.title));
+    const uint64_t mixed = tags ^ ((uint64_t)t.durationMs * 1099511628211ull);
+    return mixed * 1099511628211ull ^ 0x9e3779b97f4a7c15ull;
 }
 
 // Library folders as UTF-8 without a trailing separator.
@@ -928,13 +959,15 @@ bool Sync::Merge(Live live, Scan& scan, Changes& changes) {
     for (TrackId id = 0; id < (TrackId)lib.Count(); ++id) {
         const Track& t = lib[id];
         const bool fav = lib.Favorite(id);
-        const uint64_t key = PathKey(lib, t);
-        if (!clearedSpots.empty() && has(clearedSpots, key)) {  // left the list here: clear it everywhere
-            SpotState& s = st.spots[key];
+        const uint64_t pathKey = PathKey(lib, t);
+        const uint64_t key = StableKey(lib, t);
+        if (!clearedSpots.empty() && has(clearedSpots, pathKey)) {  // left the list here: clear it everywhere
+            SpotState& s = st.spots[pathKey];
             s = {0, After(s.time, now)};
             Seal(out, Line("S") << s.time << 0 << keyText(id));
         }
         const Shadow* old = st.tracks.Find(key);
+        if (!old) old = st.tracks.Find(pathKey);  // carry a shadow saved under the oldest path-keyed state
         if (!old && !t.playCount && !t.skipCount && !t.rating && !fav) continue;
         Shadow s = old ? *old : Shadow{};
         if (!old) {
@@ -1024,6 +1057,9 @@ bool Sync::Merge(Live live, Scan& scan, Changes& changes) {
             }
             if (known && (e.time == 0 || e.time <= known->time)) return;
             if (local >= 0 && (live.playlists[local].kind == PlaylistKind::Auto) != e.autoList) return;
+            // A newer L after an X in the same pass means the playlist was recreated; cancel the
+            // pending removal so the player doesn't delete what this line just restored.
+            std::erase(changes.playlistsRemoved, FromUtf8(e.name));
             std::vector<TrackId> items;
             if (!e.autoList)
                 for (const Key& k : e.items)
@@ -1057,7 +1093,7 @@ bool Sync::Merge(Live live, Scan& scan, Changes& changes) {
             return;
         }
         Track& t = lib[id];
-        Shadow& s = st.tracks.Get(PathKey(lib, t));
+        Shadow& s = st.tracks.Get(StableKey(lib, t));
         const Track before = t;
         const bool favBefore = lib.Favorite(id);
         switch (e.kind) {
@@ -1134,8 +1170,9 @@ bool Sync::Merge(Live live, Scan& scan, Changes& changes) {
     // Lines that waited for their track are tried again once the library has grown.
     std::vector<Pending> waiting = std::move(st.pending);
     st.pending.clear();
-    if (lib.Count() != pendingCount_ || !merged_) {
+    if (lib.Count() != pendingCount_ || lib.Revision() != pendingRevision_ || !merged_) {
         pendingCount_ = lib.Count();
+        pendingRevision_ = lib.Revision();
         for (Pending& p : waiting) {
             Event e;
             if (p.received + 60 * kDay < now || !ParseEvent(p.line, e)) {

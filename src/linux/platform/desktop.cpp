@@ -337,7 +337,7 @@ void WatchScheme() {
 
 // --- URLs -----------------------------------------------------------------------------------------------------
 
-bool SpawnXdgOpen(const std::string& url) {
+bool SpawnDesktop(std::vector<std::string> args) {
     // Not with the player's preload (an audio or overlay library meant for this process).
     std::vector<std::string> env;
     for (char** e = environ; e && *e; ++e)
@@ -345,13 +345,14 @@ bool SpawnXdgOpen(const std::string& url) {
     std::vector<char*> envp;
     for (std::string& e : env) envp.push_back(e.data());
     envp.push_back(nullptr);
-    std::string prog = "xdg-open", arg = url;
-    char* argv[] = {prog.data(), arg.data(), nullptr};
+    std::vector<char*> argv;
+    for (auto& arg : args) argv.push_back(arg.data());
+    argv.push_back(nullptr);
     pid_t pid = 0;
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
-    int rc = posix_spawnp(&pid, "xdg-open", &fa, nullptr, argv, envp.data());
+    int rc = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), envp.data());
     posix_spawn_file_actions_destroy(&fa);
     if (rc != 0) return false;
     std::thread([pid] {
@@ -376,6 +377,9 @@ bool PortalOpenUri(const std::string& url, const std::string& parent) {
 }
 
 }  // namespace
+bool StartGrove(const std::string& script, const std::string& library) {
+    return SpawnDesktop({"python3", "-I", "-B", script, "--game", library, "0"});
+}
 }  // namespace lx::platform
 
 using namespace lx::platform;
@@ -439,7 +443,7 @@ bool SDL_OpenURL(const char* url) {
     }
     std::thread([u, parent, file] {
         if (!file && PortalOpenUri(u, parent)) return;
-        if (!SpawnXdgOpen(u)) fprintf(stderr, "cordinal: couldn't open %s (no desktop portal and no xdg-open)\n", u.c_str());
+        if (!SpawnDesktop({"xdg-open", u})) fprintf(stderr, "cordinal: couldn't open %s (no desktop portal and no xdg-open)\n", u.c_str());
     }).detach();
     return true;
 }

@@ -44,6 +44,8 @@ extern char** environ;
 namespace web {
 namespace {
 
+constexpr char kHttpUserAgent[] = "cordinal/0.1.23";
+
 bool Random(void* out, size_t size) {
     for (size_t at = 0; at < size;) {
         ssize_t n = getrandom((char*)out + at, size - at, 0);
@@ -290,7 +292,6 @@ std::shared_ptr<TlsIdentity> TlsIdentity::Create(const std::vector<std::string>&
         credentials->chain.push_back({(unsigned char*)certificate.data(), certificate.size()});
     credentials->secret = credentials->key.Private();
     id->context_ = credentials.release();
-    id->notAfter_ = leaf.notAfter;
     id->names_ = std::move(leaf.names);
     return id;
 }
@@ -1059,11 +1060,13 @@ bool RadioHttpStream(const std::string& initial, const std::atomic<bool>& cancel
         }
         // A live stream has no end, so curl gets no overall time limit; the reads below keep theirs.
         if (viaCurl) {
-            if (!stream.Curl(url, "GET", "User-Agent: cordinal/0.1.22\r\nIcy-MetaData: 1\r\n" + requestHeaders, {}, 0))
+            if (!stream.Curl(url, "GET", std::string("User-Agent: ") + kHttpUserAgent + "\r\nIcy-MetaData: 1\r\n" + requestHeaders,
+                             {}, 0))
                 return false;
         } else {
             std::string request = "GET " + target + " HTTP/1.1\r\nHost: " + authority +
-                "\r\nUser-Agent: cordinal/0.1.17\r\nIcy-MetaData: 1\r\nAccept-Encoding: identity\r\nConnection: close\r\n" + requestHeaders + "\r\n";
+                "\r\nUser-Agent: " + kHttpUserAgent +
+                "\r\nIcy-MetaData: 1\r\nAccept-Encoding: identity\r\nConnection: close\r\n" + requestHeaders + "\r\n";
             if (!stream.Write(request)) return false;
         }
         std::string raw; size_t end = std::string::npos;

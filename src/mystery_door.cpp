@@ -31,8 +31,6 @@ uint32_t UniformRange(uint32_t h, uint32_t range) {
     return (uint32_t)(((uint64_t)h * (uint64_t)range) >> 32);
 }
 
-uint32_t NextHash(uint32_t x) { return Mix32(x); }
-
 // Exact 36x49 pixel geometry of spr_shortcut_door_0.png (from DELTARUNE / Undertale's grey door):
 //   '.' transparent, '1' outer outline, '2' inner border, '3' frame & knob, '4' door leaf, '5' inset panels.
 constexpr const char* kDoorRows[kDoorH] = {
@@ -253,8 +251,6 @@ void LoadFun(int savedFun, uint32_t seed) {
     s_fun = rolled;
 }
 
-void RerollFun(uint32_t seed) { LoadFun(s_fun == kTargetFun ? 0 : s_fun, seed); }
-
 int FunValue() { return s_fun; }
 int FunToSave() { return s_fun; }
 
@@ -455,27 +451,6 @@ std::vector<float> RenderGasterThemeClip(unsigned rate) {
         stereo[i * 2 + 1] = std::clamp(r, -0.85f, 0.85f);
     }
     return stereo;
-}
-
-// Entry 17 Gaster voice blip: low warbling FM/chordal pulse (~70 ms).
-std::vector<float> RenderGasterBlipClip(unsigned rate, uint32_t seed) {
-    const size_t frames = (size_t)(rate * 0.070);
-    std::vector<float> out(frames * 2, 0.0f);
-    const uint32_t h = NextHash(seed ? seed : 66u);
-    const double baseFreq = 115.0 + (h % 95u);
-    const double modFreq = 19.0 + ((h >> 8) % 27u);
-    for (size_t i = 0; i < frames; ++i) {
-        const double t = (double)i / rate;
-        const double env = std::min(1.0, t / 0.004) * std::exp(-t * 28.0);
-        const double fm = std::sin(2 * kPi * modFreq * t) * 2.4;
-        const double w = std::sin(2 * kPi * baseFreq * t + fm) * 0.55 +
-                         std::sin(2 * kPi * (baseFreq * 1.498) * t - fm * 0.5) * 0.35;
-        // Quantize slightly for that unmistakable Entry 17 robotic speech crunch.
-        const float s = (float)(std::round(w * env * 6.0) / 6.0 * 0.45);
-        out[i * 2] = s;
-        out[i * 2 + 1] = s;
-    }
-    return out;
 }
 
 // Iconic snd_mysterygo vanish warble (~0.85 s): fast dual-tone shimmering sweep fading into silence.

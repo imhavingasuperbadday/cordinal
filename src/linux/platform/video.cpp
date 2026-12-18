@@ -257,12 +257,6 @@ void RunOnMainThread(std::function<void()> fn) {
 
 SDL_Window* WindowById(SDL_WindowID id) { return id ? Find(id) : nullptr; }
 
-SDL_Window* WindowFromNative(NativeWindow* n) {
-    for (SDL_Window* w : S().windows)
-        if (w->native.get() == n) return w;
-    return nullptr;
-}
-
 void PushEvent(const SDL_Event& e, std::string text) {
     State& s = S();
     {

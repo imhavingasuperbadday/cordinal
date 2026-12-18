@@ -129,7 +129,7 @@ void PaintPlayerBar(HWND bar, HDC printDC = nullptr) {
         POINT cursor;
         GetCursorPos(&cursor);
         ScreenToClient(bar, &cursor);
-        draw.uItemState = GetCapture() == bar ? CDIS_SELECTED : PtInRect(&draw.rc, cursor) ? CDIS_HOT : 0;
+        draw.uItemState = GetCapture() == bar ? CDIS_SELECTED : PtInRect(bar == g.volume ? &client : &draw.rc, cursor) ? CDIS_HOT : 0;
         DrawTrackbar(&draw);
         if (g.showFocusBoxes && GetFocus() == bar && !(SendMessageW(bar, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS))
             DrawFocusRect(mem, &client);
@@ -253,6 +253,49 @@ LRESULT DrawTrackbar(NMCUSTOMDRAW* cd) {
         }
         return cd->dwItemSpec == TBCD_TICS ? CDRF_SKIPDEFAULT : CDRF_DODEFAULT;
     }
+    if (SpotifyMode() && !SpotifyShowCordinalUi() && (bar == g.seek || bar == g.volume)) {
+        // Pure Spotify sliders: slim 4 px rounded pill bar (#4D4D4D track, crisp white fill,
+        // turning Spotify green with a circular white thumb on hover/drag).
+        if (cd->dwItemSpec == TBCD_CHANNEL) {
+            RECT all;
+            GetClientRect(bar, &all);
+            FillSolid(dc, all, ControlBg(bar));
+            RECT t = PlayerBarTrack(bar);
+            const int h = std::max(3, S(4)), cy = (all.top + all.bottom) / 2;
+            t.top = cy - h / 2;
+            t.bottom = t.top + h;
+            int lo = (int)SendMessageW(bar, TBM_GETRANGEMIN, 0, 0), hi = (int)SendMessageW(bar, TBM_GETRANGEMAX, 0, 0);
+            int pos = (int)SendMessageW(bar, TBM_GETPOS, 0, 0);
+            double frac = hi > lo ? std::clamp((double)(pos - lo) / (hi - lo), 0.0, 1.0) : 0;
+            POINT cur{};
+            GetCursorPos(&cur);
+            ScreenToClient(bar, &cur);
+            const bool hot = PtInRect(&all, cur) != FALSE || GetCapture() == bar;
+            const bool enabled = IsWindowEnabled(bar) != FALSE;
+            auto drawPillBar = [&](RECT r, COLORREF col) {
+                if (r.right <= r.left) return;
+                HBRUSH br = CreateSolidBrush(col);
+                HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, GetStockObject(NULL_PEN));
+                RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, h, h);
+                SelectObject(dc, ob); SelectObject(dc, op);
+                DeleteObject(br);
+            };
+            drawPillBar(t, Ref(0x4D4D4D));
+            RECT f = t;
+            f.right = f.left + (int)std::lround((t.right - t.left) * frac);
+            if (enabled && f.right > f.left) drawPillBar(f, Ref(hot ? P().accent : P().text));
+            if (enabled && hot) {
+                const int d = S(12), cx = f.right;
+                HBRUSH br = CreateSolidBrush(Ref(P().text));
+                HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, GetStockObject(NULL_PEN));
+                Ellipse(dc, cx - d / 2, cy - d / 2, cx - d / 2 + d, cy - d / 2 + d);
+                SelectObject(dc, ob); SelectObject(dc, op);
+                DeleteObject(br);
+            }
+            return CDRF_SKIPDEFAULT;
+        }
+        return CDRF_SKIPDEFAULT;
+    }
     if (FoobarMode() && (bar == g.seek || bar == g.volume)) {
         // foobar2000's sliders: a sunken groove and a small blue thumb (none on a stopped seek bar).
         if (cd->dwItemSpec == TBCD_CHANNEL) {
@@ -366,6 +409,26 @@ LRESULT DrawTrackbar(NMCUSTOMDRAW* cd) {
             SelectObject(dc, op);
             return CDRF_SKIPDEFAULT;
         }
+        if (bar == g.volume && FlatPlayerBar(bar) && enabled) {
+            RECT bounds{};
+            GetClientRect(bar, &bounds);
+            wchar_t label[8];
+            swprintf_s(label, L"%d%%", (int)SendMessageW(bar, TBM_GETPOS, 0, 0));
+            HGDIOBJ oldFont = SelectObject(dc, g.font);
+            SIZE size{};
+            GetTextExtentPoint32W(dc, label, (int)wcslen(label), &size);
+            int width = std::min<int>(bounds.right, size.cx + S(6));
+            bounds.left = std::clamp((int)(r.left + r.right - width) / 2, 0, (int)bounds.right - width);
+            bounds.right = bounds.left + width;
+            FillSolid(dc, bounds, ControlBg(bar));
+            int mode = SetBkMode(dc, TRANSPARENT);
+            COLORREF oldColor = SetTextColor(dc, Ref(hot || pressed ? P().text : P().sub));
+            DrawTextW(dc, label, -1, &bounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SetTextColor(dc, oldColor);
+            SetBkMode(dc, mode);
+            SelectObject(dc, oldFont);
+            return CDRF_SKIPDEFAULT;
+        }
         int w = std::max(2, S(ui::kSliderThumbWidth)), hgt = std::min<int>(S(ui::kSliderThumbHeight), r.bottom - r.top);
         int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
         FillSolid(dc, {cx - w / 2, cy - hgt / 2, cx - w / 2 + w, cy - hgt / 2 + hgt},
@@ -401,7 +464,66 @@ int DragBarTo(HWND h, POINT pt, WORD code = TB_THUMBTRACK) {
     return pos;
 }
 
+static HWND s_tipBar;
+static constexpr UINT_PTR kBarTipTimer = 0xF0A3;
+static bool tipPending;
+static POINT tipPoint;
+
+static void UpdateBarTip(HWND bar, POINT pt, bool show) {
+    if (bar != g.seek || !g.tips) return;
+    RECT bounds{};
+    GetClientRect(bar, &bounds);
+    double duration = show ? CurrentDuration() : 0;
+    TTTOOLINFOW tool{sizeof(tool)};
+    tool.hwnd = GetParent(bar);
+    tool.uId = (UINT_PTR)bar;
+    tool.uFlags = TTF_IDISHWND | TTF_TRACK | TTF_ABSOLUTE | TTF_TRANSPARENT;
+    if (!show || !PtInRect(&bounds, pt) || duration <= 0) {
+        if (s_tipBar == bar) {
+            s_tipBar = nullptr;
+            SendMessageW(g.tips, TTM_TRACKACTIVATE, FALSE, (LPARAM)&tool);
+        }
+        return;
+    }
+    std::wstring value = FormatDuration(BarFracAt(bar, pt) * duration);
+    static wchar_t lastTime[32];
+    tool.lpszText = value.data();
+    ClientToScreen(bar, &pt);
+    SendMessageW(g.tips, TTM_TRACKPOSITION, 0, MAKELPARAM(pt.x + S(12), pt.y + S(16)));
+    if (s_tipBar != bar || value != lastTime) {
+        wcsncpy_s(lastTime, value.c_str(), _TRUNCATE);
+        SendMessageW(g.tips, TTM_UPDATETIPTEXTW, 0, (LPARAM)&tool);
+    }
+    if (s_tipBar != bar) {
+        TRACKMOUSEEVENT leave{sizeof(leave), TME_LEAVE, bar, 0};
+        TrackMouseEvent(&leave);
+        s_tipBar = bar;
+        SendMessageW(g.tips, TTM_TRACKACTIVATE, TRUE, (LPARAM)&tool);
+    }
+}
+
 LRESULT CALLBACK TrackbarSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (h == g.volume && msg == WM_MOUSEMOVE) {
+        TRACKMOUSEEVENT leave{sizeof(leave), TME_LEAVE, h, 0};
+        TrackMouseEvent(&leave);
+    }
+    if (h == g.seek && msg == WM_TIMER && wp == kBarTipTimer) {
+        if (tipPending) {
+            KillTimer(h, kBarTipTimer);
+            tipPending = false;
+            UpdateBarTip(h, tipPoint, true);
+        }
+        return 0;
+    }
+    if (h == g.seek && tipPending && (msg == WM_MOUSELEAVE || msg == WM_NCDESTROY ||
+        msg == WM_CANCELMODE || msg == WM_LBUTTONDOWN || (msg == WM_SHOWWINDOW && !wp) ||
+        (msg == WM_ENABLE && !wp))) {
+        KillTimer(h, kBarTipTimer);
+        tipPending = false;
+    }
+    if (s_tipBar == h && (msg == WM_MOUSELEAVE || msg == WM_NCDESTROY || msg == WM_CANCELMODE ||
+                          (msg == WM_SHOWWINDOW && !wp) || (msg == WM_ENABLE && !wp)))
+        UpdateBarTip(h, {}, false);
     if (msg == WM_LBUTTONDOWN) {
         // The stock bar pages on a channel click, so the click never landed where it was aimed,
         // and its own capture then moved the bar a second time: two seeks, the second one wrong,
@@ -420,6 +542,7 @@ LRESULT CALLBACK TrackbarSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_P
             SetCapture(h);
             // Seek immediately on mouse-down so clicking part of a track doesn't wait for release.
             s_barDownPos = DragBarTo(h, pt, h == g.seek ? TB_THUMBPOSITION : TB_THUMBTRACK);
+            UpdateBarTip(h, pt, true);
             return 0;
         }
     } else if (msg == WM_MOUSEMOVE && s_barDrag == h) {
@@ -429,6 +552,7 @@ LRESULT CALLBACK TrackbarSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_P
             if (nextPos != s_barDownPos) s_barMoved = true;
             DragBarTo(h, pt, TB_THUMBTRACK);
         }
+        UpdateBarTip(h, pt, true);
         return 0;
     } else if (msg == WM_TIMER && h == g.seek && (FountainStep(wp) || WaveformStep(wp))) {
         InvalidateRect(h, nullptr, FALSE);  // the next live waveform or fountain frame
@@ -454,7 +578,21 @@ LRESULT CALLBACK TrackbarSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_P
         if (h == g.seek) liveBarSurface.Reset();
         RemoveWindowSubclass(h, TrackbarSubclass, 0);
     }
+    // The waveform has no hover thumb. Only the tracking tip follows the pointer.
+    if (msg == WM_MOUSEMOVE && h == g.seek && (WaveformShown() || FountainShown())) {
+        // Ignore brief crossings and move an open popup at most once per frame.
+        tipPoint = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (!tipPending) {
+            TRACKMOUSEEVENT leave{sizeof(leave), TME_LEAVE, h, 0};
+            TrackMouseEvent(&leave);
+            tipPending = SetTimer(h, kBarTipTimer, s_tipBar == h ? 16 : 50, nullptr) != 0;
+            if (!tipPending) UpdateBarTip(h, tipPoint, true);
+        }
+        return 0;
+    }
     LRESULT result = DefSubclassProc(h, msg, wp, lp);
+    if (msg == WM_MOUSEMOVE)
+        UpdateBarTip(h, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, true);
     // Native invalidation follows its old thumb rectangle; repaint the centred drawing as a whole.
     if ((FlatPlayerBar(h) || (h == g.volume && g.volumeWedge && !ApolloMode())) &&
         (msg == TBM_SETPOS || msg == WM_KEYDOWN || msg == WM_MOUSEWHEEL || msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE))

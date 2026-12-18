@@ -636,62 +636,105 @@ bool AiffHeader(const PcmFormat& f, const std::string& tags, std::string& head) 
     return true;
 }
 
-std::string FullBoxBe(std::string_view name, uint32_t versionFlags, std::string_view body) {
-    return Box(name, Integer(versionFlags, 4) + std::string(body));
-}
-
 std::string AlacMoov(const cordinal::encode::AlacEncoder& encoder, const PcmFormat& f,
                      const std::vector<uint32_t>& sizes, uint32_t lastFrames, uint32_t mdatData,
                      uint64_t totalBytes, const std::string& metadata) {
-    const std::string matrix = Integer(0x10000, 4) + std::string(12, '\0') + Integer(0x10000, 4) +
-                               std::string(12, '\0') + Integer(0x40000000, 4);
     const bool wide = f.frames > UINT32_MAX;
-    const std::string mvhd = wide
-        ? FullBoxBe("mvhd", 0x01000000, std::string(16, '\0') + Integer(f.rate, 4) + Integer(f.frames, 8) +
-                    Integer(0x10000, 4) + Integer(0x100, 2) + std::string(10, '\0') + matrix + std::string(24, '\0') + Integer(2, 4))
-        : FullBoxBe("mvhd", 0, std::string(8, '\0') + Integer(f.rate, 4) + Integer(f.frames, 4) +
-                    Integer(0x10000, 4) + Integer(0x100, 2) + std::string(10, '\0') + matrix + std::string(24, '\0') + Integer(2, 4));
-    const std::string tkhd = wide
-        ? FullBoxBe("tkhd", 0x01000007, std::string(16, '\0') + Integer(1, 4) + std::string(4, '\0') + Integer(f.frames, 8) +
-                    std::string(8, '\0') + std::string(4, '\0') + Integer(0x100, 2) + std::string(2, '\0') + matrix + std::string(8, '\0'))
-        : FullBoxBe("tkhd", 7, std::string(8, '\0') + Integer(1, 4) + std::string(4, '\0') + Integer(f.frames, 4) +
-                    std::string(8, '\0') + std::string(4, '\0') + Integer(0x100, 2) + std::string(2, '\0') + matrix + std::string(8, '\0'));
     const uint32_t avgBitrate = f.frames ? (uint32_t)std::min<uint64_t>(UINT32_MAX, totalBytes * 8 * f.rate / f.frames) : 0;
     const std::string cookie = encoder.SpecificConfig(encoder.MaxFrameBytes(), avgBitrate);
     const uint32_t stsdRate = (f.rate <= 65535 ? f.rate : 44100u) << 16;
-    const std::string alacEntry = Box("alac", std::string(6, '\0') + Integer(1, 2) + std::string(8, '\0') +
-                                      Integer(f.channels, 2) + Integer(16, 2) + std::string(4, '\0') +
-                                      Integer(stsdRate, 4) + FullBoxBe("alac", 0, cookie));
-    std::string sttsBody;
-    if (sizes.size() == 1) {
-        sttsBody = Integer(1, 4) + Integer(1, 4) + Integer(lastFrames, 4);
-    } else if (lastFrames == cordinal::encode::AlacEncoder::kFrameLength) {
-        sttsBody = Integer(1, 4) + Integer(sizes.size(), 4) + Integer(cordinal::encode::AlacEncoder::kFrameLength, 4);
-    } else {
-        sttsBody = Integer(2, 4) + Integer(sizes.size() - 1, 4) + Integer(cordinal::encode::AlacEncoder::kFrameLength, 4) +
-                   Integer(1, 4) + Integer(lastFrames, 4);
+    mp4box::Writer w;
+    w.out.reserve(768 + sizes.size() * 4 + metadata.size());
+    const size_t moov = w.Begin("moov");
+    {
+        const size_t mvhd = w.BeginFull("mvhd", wide ? 0x01000000u : 0u);
+        w.Zeros(wide ? 16 : 8); w.Be(f.rate, 4); w.Be(f.frames, wide ? 8 : 4);
+        w.Be(0x10000, 4); w.Be(0x100, 2); w.Zeros(10); w.Matrix(); w.Zeros(24); w.Be(2, 4);
+        w.End(mvhd);
     }
-    std::string stsz = Integer(0, 4) + Integer(sizes.size(), 4);
-    stsz.reserve(stsz.size() + sizes.size() * 4);
-    for (uint32_t s : sizes) stsz += Integer(s, 4);
-    const std::string stbl = Box("stbl", FullBoxBe("stsd", 0, Integer(1, 4) + alacEntry) +
-                                         FullBoxBe("stts", 0, sttsBody) +
-                                         FullBoxBe("stsc", 0, Integer(1, 4) + Integer(1, 4) + Integer(sizes.size(), 4) + Integer(1, 4)) +
-                                         FullBoxBe("stsz", 0, stsz) +
-                                         FullBoxBe("stco", 0, Integer(1, 4) + Integer(mdatData, 4)));
-    const std::string minf = Box("minf", FullBoxBe("smhd", 0, std::string(4, '\0')) +
-                                         Box("dinf", FullBoxBe("dref", 0, Integer(1, 4) + FullBoxBe("url ", 1, ""))) + stbl);
-    const std::string mdhd = wide
-        ? FullBoxBe("mdhd", 0x01000000, std::string(16, '\0') + Integer(f.rate, 4) + Integer(f.frames, 8) + Integer(0x55C4, 2) + std::string(2, '\0'))
-        : FullBoxBe("mdhd", 0, std::string(8, '\0') + Integer(f.rate, 4) + Integer(f.frames, 4) + Integer(0x55C4, 2) + std::string(2, '\0'));
-    const std::string mdia = Box("mdia", mdhd + FullBoxBe("hdlr", 0, std::string(4, '\0') + "soun" + std::string(12, '\0') + std::string("SoundHandler", 13)) + minf);
-    std::string udta;
+    {
+        const size_t trak = w.Begin("trak");
+        {
+            const size_t tkhd = w.BeginFull("tkhd", wide ? 0x01000007u : 7u);
+            w.Zeros(wide ? 16 : 8); w.Be(1, 4); w.Zeros(4); w.Be(f.frames, wide ? 8 : 4);
+            w.Zeros(12); w.Be(0x100, 2); w.Zeros(2); w.Matrix(); w.Zeros(8);
+            w.End(tkhd);
+        }
+        {
+            const size_t mdia = w.Begin("mdia");
+            {
+                const size_t mdhd = w.BeginFull("mdhd", wide ? 0x01000000u : 0u);
+                w.Zeros(wide ? 16 : 8); w.Be(f.rate, 4); w.Be(f.frames, wide ? 8 : 4);
+                w.Be(0x55C4, 2); w.Zeros(2);
+                w.End(mdhd);
+            }
+            {
+                const size_t hdlr = w.BeginFull("hdlr", 0);
+                w.Zeros(4); w.Str("soun"); w.Zeros(12); w.Bytes("SoundHandler", 13);
+                w.End(hdlr);
+            }
+            {
+                const size_t minf = w.Begin("minf");
+                { const size_t smhd = w.BeginFull("smhd", 0); w.Zeros(4); w.End(smhd); }
+                {
+                    const size_t dinf = w.Begin("dinf");
+                    const size_t dref = w.BeginFull("dref", 0);
+                    w.Be(1, 4);
+                    const size_t url = w.BeginFull("url ", 1);
+                    w.End(url);
+                    w.End(dref);
+                    w.End(dinf);
+                }
+                {
+                    const size_t stbl = w.Begin("stbl");
+                    {
+                        const size_t stsd = w.BeginFull("stsd", 0);
+                        w.Be(1, 4);
+                        const size_t alacEntry = w.Begin("alac");
+                        w.Zeros(6); w.Be(1, 2); w.Zeros(8); w.Be(f.channels, 2); w.Be(16, 2);
+                        w.Zeros(4); w.Be(stsdRate, 4);
+                        { const size_t inner = w.BeginFull("alac", 0); w.Str(cookie); w.End(inner); }
+                        w.End(alacEntry);
+                        w.End(stsd);
+                    }
+                    {
+                        const size_t stts = w.BeginFull("stts", 0);
+                        if (sizes.size() == 1) {
+                            w.Be(1, 4); w.Be(1, 4); w.Be(lastFrames, 4);
+                        } else if (lastFrames == cordinal::encode::AlacEncoder::kFrameLength) {
+                            w.Be(1, 4); w.Be(sizes.size(), 4); w.Be(cordinal::encode::AlacEncoder::kFrameLength, 4);
+                        } else {
+                            w.Be(2, 4); w.Be(sizes.size() - 1, 4); w.Be(cordinal::encode::AlacEncoder::kFrameLength, 4);
+                            w.Be(1, 4); w.Be(lastFrames, 4);
+                        }
+                        w.End(stts);
+                    }
+                    { const size_t stsc = w.BeginFull("stsc", 0); w.Be(1, 4); w.Be(1, 4); w.Be(sizes.size(), 4); w.Be(1, 4); w.End(stsc); }
+                    {
+                        const size_t stsz = w.BeginFull("stsz", 0);
+                        w.Zeros(4); w.Be(sizes.size(), 4);
+                        for (uint32_t s : sizes) w.Be(s, 4);
+                        w.End(stsz);
+                    }
+                    { const size_t stco = w.BeginFull("stco", 0); w.Be(1, 4); w.Be(mdatData, 4); w.End(stco); }
+                    w.End(stbl);
+                }
+                w.End(minf);
+            }
+            w.End(mdia);
+        }
+        w.End(trak);
+    }
     if (!metadata.empty()) {
-        const std::string ilst = Box("ilst", metadata);
-        const std::string meta = FullBoxBe("meta", 0, FullBoxBe("hdlr", 0, std::string(4, '\0') + "mdirappl" + std::string(9, '\0')) + ilst);
-        udta = Box("udta", meta);
+        const size_t udta = w.Begin("udta");
+        const size_t meta = w.BeginFull("meta", 0);
+        { const size_t hdlr = w.BeginFull("hdlr", 0); w.Zeros(4); w.Str("mdirappl"); w.Zeros(9); w.End(hdlr); }
+        { const size_t ilst = w.Begin("ilst"); w.Str(metadata); w.End(ilst); }
+        w.End(meta);
+        w.End(udta);
     }
-    return Box("moov", mvhd + Box("trak", tkhd + mdia) + udta);
+    w.End(moov);
+    return std::move(w.out);
 }
 
 // An MP3 Info frame (Xing's layout for constant bitrates) with a LAME tag, as LAME and FFmpeg write

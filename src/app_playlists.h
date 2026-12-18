@@ -41,6 +41,11 @@ int ColumnHeaderHot();
 int ColumnHeaderDropX();
 bool ColumnHeaderLive(int subitem);
 void ShowColumnMenu(POINT pt);
+bool OnLibraryRightEdge(POINT pt);                // list client coords: mouse near the right edge of the columns
+bool IsLibraryWidthDragging();
+void BeginLibraryWidthDrag(int x);
+void UpdateLibraryWidthDrag(int x);
+void EndLibraryWidthDrag(bool commit);
 void DrawStars(HDC dc, RECT r, uint8_t rating, bool selected, bool hover);
 // Where the playing row of a favorite draws its play (or pause) mark and the heart after it, within column 0's
 // `cell`. Each rect is as wide as DrawTextW draws its text.
@@ -78,7 +83,6 @@ void SetLibraryMode(LibraryMode mode);
 void ToggleBrowser();
 void DrawViewButton(const DRAWITEMSTRUCT* di);
 int ViewButtonWidth(int i);
-StringPool::Handle Split1(StringPool::Handle h);
 void CreateLibView(HWND parent);
 void LibViewRebuild();
 // Sets the covers' tile size (96-DPI pixels) for this session and relayouts the view.
@@ -99,7 +103,6 @@ void LibViewPlaySelection();
 std::vector<AlbumSelection> LibViewSelectedAlbums();
 bool LibViewFocusedEdition(uint32_t& group, uint32_t& edition);
 void LibViewChooseEdition(uint32_t group, uint32_t edition);
-void LibViewShowGroup(uint32_t group);
 bool LibViewShowTrack(TrackId id);
 void SortLibraryOrder(std::vector<TrackId>& items);
 void SortItems(std::vector<TrackId>& items, int column, bool ascending, std::vector<uint32_t>* mapping = nullptr);
@@ -179,6 +182,14 @@ void SetSortArrow(int column, bool ascending);
 void UpdateSearchCue();
 void SortByColumn(int column);
 void RefreshTabs();
+HWND FolderPane(bool create = false);
+int BuildFolderLines();
+bool DrawFolderLine(HDC dc, int row, RECT bounds);
+bool FolderMouse(UINT msg, WPARAM wp, LPARAM lp);
+bool FolderDragging();
+bool FolderDragOver(const POINT* screen);
+bool DropInFolder(POINT screen, const std::vector<TrackId>& ids);
+void AppendToList(int index, const std::vector<TrackId>& ids, uint64_t sourceIdentity = 0);
 void FitTabs();  // shares the strip among the tabs (app_tabstrip.cpp)
 // Tabs and playlists are not one to one: the auto-playlists can share a tab (TabSlots, g.tabSlots).
 int PlaylistOfTab(int tab);  // -1 for no tab
@@ -189,7 +200,7 @@ void ShowAutoTabMenu(int tab);
 void ActivatePlaylist(int index);
 std::wstring UniquePlaylistName(const std::wstring& base);
 void NewPlaylist(const std::wstring& name);
-void RemovePlaylist(int index);
+void RemovePlaylist(int index, bool closeTab = false);
 void EndRename(bool commit);
 LRESULT CALLBACK RenameSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR);
 void BeginRename(int index);
@@ -199,7 +210,8 @@ void MoveTrackBlock(const std::vector<int>& sources, int target);
 void RemoveDuplicates();
 void RemoveDeadItems();
 // Undo / redo of the active playlist's contents. `description` names the step ("Undo remove").
-bool CanStepPlaylistEdit(bool redo, std::wstring* description = nullptr);
+int UndoTargetPlaylist(bool redo);
+bool CanStepPlaylistEdit(bool redo, std::wstring* description = nullptr, uint64_t* when = nullptr);
 void StepPlaylistEdit(bool redo);
 // Ctrl+Z: undoes whichever came last, a change to the active playlist or a tag edit.
 void UndoLatest();

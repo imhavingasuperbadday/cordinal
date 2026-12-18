@@ -788,7 +788,6 @@ const PackGroups* PackGroupLook();  // the group headers of the last pack that i
 bool LyricsShown();
 bool LyricsExpanded();
 void ToggleLyricsExpanded();
-float LyricsWidth();
 void ToggleLyrics();
 void OnLyricsLoaded(LPARAM lp);
 void StopLyrics();

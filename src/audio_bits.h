@@ -8,17 +8,29 @@
 #endif
 
 namespace nativeaudio {
+// FLAC frame headers use CRC-8 with polynomial 0x07.
+uint8_t Crc8(const uint8_t* p, size_t n);
 // CRC-16 with polynomial 0x8005, MSB first and a zero start, as FLAC frames and AC-3
 // syncframes use it; slice-by-8, defined in audio_flac.cpp.
 uint16_t Crc16(const uint8_t* p, size_t n);
-// Index of the highest set bit of a nonzero value. MSVC's std::countl_zero tests the CPU for
-// LZCNT on every call; BSR needs no test.
+// Index of the highest/lowest set bit of a nonzero value. MSVC's std::countl_zero /
+// std::countr_zero test the CPU for LZCNT/TZCNT on every call; BSR/BSF need no test.
 __forceinline unsigned HighestBit(uint64_t x) {
 #ifdef _MSC_VER
     unsigned long index; _BitScanReverse64(&index, x); return index;
 #else
-    return 63 - __builtin_clzll(x);
+    return 63 - (unsigned)__builtin_clzll(x);
 #endif
+}
+__forceinline unsigned LowestBit(uint64_t x) {
+#ifdef _MSC_VER
+    unsigned long index; _BitScanForward64(&index, x); return index;
+#else
+    return (unsigned)__builtin_ctzll(x);
+#endif
+}
+__forceinline unsigned BitWidth32(uint32_t x) {
+    return x ? HighestBit(x) + 1u : 0u;
 }
 // Bits reads most-significant-bit first. Up to 57 bits at the cursor are held in a
 // register, so most reads, peeks and skips are shifts; the window is reloaded with one

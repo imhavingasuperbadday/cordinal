@@ -923,12 +923,6 @@ void OnlineSearchTrimMemory() {
 }
 
 bool OnlineSearchFocused() { return s.focused && OnlineSearchVisible() && !s.rows.empty(); }
-void OnlineSearchBlur() {
-    if (s.focused) {
-        s.focused = false;
-        g.redraw = true;
-    }
-}
 
 bool OnlineSearchActivateDefault() {
     if (s.browseOpen) {

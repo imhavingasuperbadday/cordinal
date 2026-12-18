@@ -83,7 +83,22 @@ void CollectMenu(HMENU menu, const std::wstring& path) {
         Entry e;
         SplitMenuText(text, e.label, e.shortcut);
         if (mi.hSubMenu) {
-            CollectMenu(mi.hSubMenu, path.empty() ? e.label : path + L" \x203A " + e.label);
+            // These groups shorten the menus. Keep saved shortcuts, pins and packs on their original paths.
+            bool group = (path == L"Edit" && (e.label == L"Clean up playlist" ||
+                                 e.label == L"Tag tools")) ||
+                         (path == L"Playback" && (e.label == L"History and resume" ||
+                                 e.label == L"Speed and pitch" ||
+                                 e.label == L"Sound effects")) ||
+                         (path == L"Playlist" && (e.label == L"Auto-playlists" ||
+                                 e.label == L"Playlist tabs" ||
+                                 e.label == L"Now playing")) ||
+                         (path == L"View" && (e.label == L"Extensions" ||
+                                 e.label == L"Online music")) ||
+                         (path == L"File" && e.label == L"Collection and backups") ||
+                         (path == L"Library" && (e.label == L"Online music" ||
+                                 e.label == L"File tools" ||
+                                 e.label == L"Copy and sync"));
+            CollectMenu(mi.hSubMenu, group ? path : path.empty() ? e.label : path + L" \x203A " + e.label);
             continue;
         }
         if (mi.wID == IDM_COMMAND_PALETTE) continue;
@@ -658,7 +673,9 @@ int MenuCommandByName(const std::wstring& name) {
     std::wstring want = CommandKey(name);
     // Packs can keep the previous name of the playback-order command after Internet Radio arrived.
     if (want == L"keep playing like this (radio)" || want == L"playback>keep playing like this (radio)")
-        want.erase(want.size() - wcslen(L" (radio)"));
+        want = L"playback>autoplay";
+    if (want == L"keep playing like this" || want == L"playback>keep playing like this")
+        want = L"playback>autoplay";
     // Keys and packs saved before Edit > Reload selected metadata took the tags' name.
     if (want == L"reload selected metadata" || want == L"edit>reload selected metadata")
         want = L"edit>reload tags from files";

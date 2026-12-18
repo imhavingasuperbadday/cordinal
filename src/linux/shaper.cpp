@@ -85,11 +85,6 @@ uint8_t Indic(uint32_t ch) { return ch >= kIndicFirst && ch <= kIndicLast ? kInd
 
 }  // namespace
 
-uint32_t ScriptOf(uint32_t ch) {
-    uint8_t id = ScriptId(ch);
-    const char* c = kScriptCodes[id];
-    return (uint32_t)(uint8_t)c[0] << 24 | (uint32_t)(uint8_t)c[1] << 16 | (uint32_t)(uint8_t)c[2] << 8 | (uint8_t)c[3];
-}
 bool IsDefaultIgnorable(uint32_t ch) { return Props(ch) & 32; }
 bool IsMark(uint32_t ch) { return MarkKind(ch) != 0; }
 bool IsEmojiPresentation(uint32_t ch) { return Props(ch) & 64; }
@@ -353,8 +348,8 @@ Bytes At(Bytes base, size_t offsetField) {
     return off ? base.Sub(off) : Bytes{};
 }
 
-enum : uint8_t { kUnclassified = 0, kBase = 1, kLigature = 2, kMark = 3, kComponent = 4 };
-enum : uint16_t { kRightToLeft = 1, kIgnoreBase = 2, kIgnoreLigatures = 4, kIgnoreMarks = 8, kUseMarkFilteringSet = 0x10 };
+enum : uint8_t { kUnclassified = 0, kBase = 1, kLigature = 2, kMark = 3 };
+enum : uint16_t { kIgnoreBase = 2, kIgnoreLigatures = 4, kIgnoreMarks = 8, kUseMarkFilteringSet = 0x10 };
 
 struct Gdef {
     Bytes classes, markAttach, markSets;

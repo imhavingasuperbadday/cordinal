@@ -26,7 +26,6 @@ private:
         int lastEnv = 0;        // the last computed envelope before clipping (bent-line gain uses it)
         Mode mode = Mode::Release;
         int konDelay = 0;
-        bool justKeyed = false;  // the sample in which key-on loads the start address
     };
 
     uint8_t& VoiceReg(int v, int r) { return regs_[v * 16 + r]; }

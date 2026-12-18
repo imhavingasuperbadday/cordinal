@@ -3,6 +3,7 @@
 // tab/playback behaviour checks in port_regressions.cpp. No player instance or user state is used.
 #include "selftest_common.h"
 #include "column_layout.h"
+#include "column_menu.h"
 #include "cover_fade.h"
 #include "libview_internal.h"
 #include "metadata_fetch.h"
@@ -354,7 +355,28 @@ void TestPlayerSliders() {
                             if (GetPixel(dc, x, y) != ControlBg(bar)) { first = std::min(first, x); last = x; }
                         bool fill = percent == 0 || GetPixel(dc, cx - w, cy) == Ref(P().accent);
                         bool rest = percent == 100 || GetPixel(dc, cx + w, cy) == Ref(P().border);
-                        positions.Add(first == cx - w / 2 && last == first + w - 1 && fill && rest &&
+                        bool marker = first == cx - w / 2 && last == first + w - 1;
+                        if (bar == g.volume) {
+                            std::wstring label = std::to_wstring(percent) + L"%";
+                            HGDIOBJ previous = SelectObject(dc, g.font);
+                            SIZE extent{};
+                            GetTextExtentPoint32W(dc, label.c_str(), (int)label.size(), &extent);
+                            SelectObject(dc, previous);
+                            int span = std::min<int>(client.right, extent.cx + S(6));
+                            int start = std::clamp(cx - span / 2, 0, (int)client.right - span);
+                            int end = start + span;
+                            fill = start <= left || GetPixel(dc, start - 1, cy) == Ref(P().accent);
+                            rest = end >= right || GetPixel(dc, end, cy) == Ref(P().border);
+                            int ink = 0;
+                            for (int x = start; x < end; ++x)
+                                for (int row = 0; row < client.bottom; ++row)
+                                    if (GetPixel(dc, x, row) != ControlBg(bar)) {
+                                        ++ink;
+                                        break;
+                                    }
+                            marker = ink > extent.cx / 3 && GetPixel(dc, start, cy) == ControlBg(bar) && GetPixel(dc, end - 1, cy) == ControlBg(bar);
+                        }
+                        positions.Add(marker && fill && rest &&
                                           std::fabs(BarFracAt(bar, {cx, cy}) - percent / 100.0) <= 1.0 / (right - left),
                                       name + L" at " + std::to_wstring(percent));
                     }
@@ -775,7 +797,7 @@ void TestFoobarControls() {
 
 // Real Win32 controls under a hidden test window: no player instance or user settings are touched.
 // The queue editor and Choose by taste's picks: yours stay ahead of the picks, edits keep that
-// order, picks top themselves up from the shuffle pass or Keep playing like this without repeats,
+// order, picks top themselves up from the shuffle pass or Autoplay without repeats,
 // and the Up next panel's keys and drags edit the queue.
 void TestQueueEditor(const std::wstring& scratch) {
     using namespace app;
@@ -794,6 +816,132 @@ void TestQueueEditor(const std::wstring& scratch) {
     NewPlaylist(L"Queue editor");
     Active().items = ids;
     RebuildView();
+    batch.Next(L"folders keep the selection, color and name when a tab closes, and deletion keeps the source");
+    const int source = g.active;
+    ListView_SetItemState(g.list, 0, LVIS_SELECTED, LVIS_SELECTED);
+    const auto picked = SelectedTracks();
+    OnCommand(IDM_FILL_FOLDER, 0, nullptr);
+    SetWindowTextW(g.rename, L"Night drive");
+    EndRename(true);
+    const int folder = (int)g.playlists.size() - 1;
+    ActivatePlaylist(source);
+    RECT folderRect{};
+    ListView_GetItemRect(g.list, 0, &folderRect, LVIR_BOUNDS);
+    POINT rowPoint{S(36), (folderRect.top + folderRect.bottom) / 2};
+    SendMessageW(g.list, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(rowPoint.x, rowPoint.y));
+    Check(TabOfPlaylistIndex(folder) < 0 && g.playlists[folder].rules == "folder:1-" && RowOfViewPos(0) == 1,
+          L"folder is a list row with a color icon and no tab");
+    auto arrow = MAKELPARAM(S(10), rowPoint.y);
+    for (int n = 0; n < 2; ++n) {
+        SendMessageW(g.list, WM_LBUTTONDOWN, MK_LBUTTON, arrow);
+        SendMessageW(g.list, WM_LBUTTONUP, 0, arrow);
+        Check(RowOfViewPos(0) == (n ? 1 : 2) && RowTrack(RowOfViewPos(0)) == ids[0],
+              L"expanding and collapsing the folder preserves track positions");
+    }
+    ActivatePlaylist(folder);
+    OnCommand(IDM_PIN_FOLDER, 0, nullptr);
+    ActivatePlaylist(source);
+    bool pinned = TabOfPlaylistIndex(folder) >= 0;
+    ListView_SetItemState(g.list, 1, LVIS_SELECTED, LVIS_SELECTED);
+    auto expected = picked;
+    NMLISTVIEW startDrag{};
+    startDrag.hdr.hwndFrom = g.list;
+    startDrag.hdr.code = LVN_BEGINDRAG;
+    startDrag.iItem = 1;
+    startDrag.ptAction = {S(56), S(49)};
+    OnListNotify(&startDrag.hdr);
+    auto dropPoint = MAKELPARAM(rowPoint.x, rowPoint.y);
+    SendMessageW(g.list, WM_MOUSEMOVE, MK_LBUTTON, dropPoint);
+    SendMessageW(g.list, WM_LBUTTONUP, 0, dropPoint);
+    Check(g.playlists[folder].items == expected, L"dragging an already-present track onto a folder does not duplicate it");
+    ListView_SetItemState(g.list, 1, 0, LVIS_SELECTED);
+    ListView_SetItemState(g.list, 2, LVIS_SELECTED, LVIS_SELECTED);
+    auto more = SelectedTracks();
+    expected.insert(expected.end(), more.begin(), more.end());
+    startDrag.iItem = 2;
+    OnListNotify(&startDrag.hdr);
+    SendMessageW(g.list, WM_MOUSEMOVE, MK_LBUTTON, dropPoint);
+    SendMessageW(g.list, WM_LBUTTONUP, 0, dropPoint);
+    Check(g.playlists[folder].items == expected, L"dragging new selected tracks onto the folder moves them in without dupes");
+    RemovePlaylist(folder, true);
+    Check(!picked.empty() && !more.empty() && pinned && TabOfPlaylistIndex(folder) < 0 &&
+          g.playlists[folder].rules == "folder:1-" && g.playlists[folder].name == L"Night drive" &&
+          g.playlists[folder].items == expected, L"close hides the folder outside Library and retains its contents");
+    const LibraryMode savedLibMode = g.libMode;
+    ActivatePlaylist(0);
+    SetLibraryMode(LibraryMode::Tracks);
+    const bool hiddenInLibrary = std::none_of(g.view.begin(), g.view.end(), [&](uint32_t pos) {
+        TrackId id = Active().items[pos];
+        return std::find(expected.begin(), expected.end(), id) != expected.end();
+    });
+    Check(hiddenInLibrary, L"tracks inside a folder are not duplicated in the regular library list");
+    RECT libFolderRect{};
+    ListView_GetItemRect(g.list, 0, &libFolderRect, LVIR_BOUNDS);
+    LPARAM libTogglePt = MAKELPARAM(S(10), (libFolderRect.top + libFolderRect.bottom) / 2);
+    SendMessageW(g.list, WM_LBUTTONDOWN, MK_LBUTTON, libTogglePt);
+    SendMessageW(g.list, WM_LBUTTONUP, 0, libTogglePt);
+    RECT c1{}, c2{};
+    ListView_GetItemRect(g.list, 1, &c1, LVIR_BOUNDS);
+    ListView_GetItemRect(g.list, 2, &c2, LVIR_BOUNDS);
+    LPARAM p1 = MAKELPARAM(S(60), (c1.top + c1.bottom) / 2);
+    LPARAM p2 = MAKELPARAM(S(60), (c2.top + c2.bottom) / 2);
+    SendMessageW(g.list, WM_LBUTTONDOWN, MK_LBUTTON, p1);
+    SendMessageW(g.list, WM_LBUTTONUP, 0, p1);
+    SendMessageW(g.list, WM_LBUTTONDOWN, MK_LBUTTON | MK_SHIFT, p2);
+    SendMessageW(g.list, WM_LBUTTONUP, 0, p2);
+    SendMessageW(g.list, WM_KEYDOWN, VK_DELETE, 0);
+    Check(g.playlists[folder].items.empty(), L"multi-select + Delete removes selected tracks from folder");
+    OnCommand(IDM_UNDO, 0, nullptr);
+    Check(g.playlists[folder].items == expected, L"Ctrl+Z in Library undoes the folder edit");
+    OnCommand(IDM_UNDO, 0, nullptr);
+    Check(g.playlists[folder].items == picked, L"Ctrl+Z puts moved tracks back outside the folder");
+    OnCommand(IDM_REDO, 0, nullptr);
+    RECT outRect{};
+    ListView_GetItemRect(g.list, 0, &outRect, LVIR_BOUNDS);
+    LPARAM dragOutPt = MAKELPARAM(S(60), outRect.top - S(30));
+    SendMessageW(g.list, WM_LBUTTONDOWN, MK_LBUTTON, p1);
+    SendMessageW(g.list, WM_MOUSEMOVE, MK_LBUTTON, dragOutPt);
+    SendMessageW(g.list, WM_LBUTTONUP, 0, dragOutPt);
+    Check(g.playlists[folder].items.size() == 1, L"dragging a track out of the folder moves it back to Library");
+    OnCommand(IDM_UNDO, 0, nullptr);
+    Check(g.playlists[folder].items == expected, L"Ctrl+Z restores the dragged-out track into the folder");
+    SendMessageW(g.list, WM_LBUTTONDOWN, MK_LBUTTON, libTogglePt);
+    SendMessageW(g.list, WM_LBUTTONUP, 0, libTogglePt);
+    SetLibraryMode(savedLibMode);
+    ActivatePlaylist(source);
+    Check(TabOfPlaylistIndex(folder) < 0 && FolderRows(g.playlists) == std::vector<int>{folder},
+          L"closed folder remains beside the tracks without a Library tab");
+    RECT fRect{};
+    ListView_GetItemRect(g.list, 0, &fRect, LVIR_BOUNDS);
+    LPARAM iconPt = MAKELPARAM(S(35), (fRect.top + fRect.bottom) / 2);
+    char colorBefore = g.playlists[folder].rules[7];
+    SendMessageW(g.list, WM_LBUTTONDOWN, MK_LBUTTON, iconPt);
+    SendMessageW(g.list, WM_LBUTTONUP, 0, iconPt);
+    SendMessageW(g.list, WM_LBUTTONDBLCLK, MK_LBUTTON, iconPt);
+    SendMessageW(g.list, WM_LBUTTONUP, 0, iconPt);
+    char expectedColor = char('0' + (colorBefore - '0' + 2) % 5);
+    Check(g.playlists[folder].rules[7] == expectedColor,
+          L"fast clicks on the folder icon cycle its color on every click");
+    OnCommand(IDM_NEW_FOLDER, 0, nullptr);
+    EndRename(true);
+    ActivatePlaylist(source);
+    RECT r0{}, r1{};
+    ListView_GetItemRect(g.list, 0, &r0, LVIR_BOUNDS);
+    ListView_GetItemRect(g.list, 1, &r1, LVIR_BOUNDS);
+    LPARAM dragStart = MAKELPARAM(S(80), (r0.top + r0.bottom) / 2);
+    LPARAM dragEnd = MAKELPARAM(S(80), r1.bottom + S(4));
+    uint64_t firstId = g.playlists[folder].identity;
+    SendMessageW(g.list, WM_LBUTTONDOWN, MK_LBUTTON, dragStart);
+    SendMessageW(g.list, WM_MOUSEMOVE, MK_LBUTTON, dragEnd);
+    SendMessageW(g.list, WM_LBUTTONUP, 0, dragEnd);
+    Check(FolderRows(g.playlists).size() == 2 && g.playlists[FolderRows(g.playlists)[1]].identity == firstId,
+          L"dragging a folder past another folder reorders it");
+    RemovePlaylist(FolderRows(g.playlists)[0]);
+    ActivatePlaylist(FolderRows(g.playlists)[0]);
+    OnCommand(IDM_DELETE_FOLDER, 0, nullptr);
+    ActivatePlaylist(source);
+    Check((int)g.playlists.size() == folder && Active().items == ids && g_lib.Contains(ids[0]),
+          L"deleting the folder leaves the original tracks in place");
     g.queue.clear();
     g.queuePicks = 0;
     g.repeat = Repeat::Off;
@@ -845,14 +993,17 @@ void TestQueueEditor(const std::wstring& scratch) {
     for (size_t i = yours().size(); i < g.queue.size(); ++i)
         clean &= std::find(ids.begin(), ids.end(), g.queue[i]) != ids.end();
     Check(g.picksMode == 2 && g.queuePicks >= 1 && clean && yours().size() == 3,
-          L"queue: Keep playing like this picks new tracks from the playlist, none twice (%zu picks)", g.queuePicks);
+          L"queue: Autoplay picks new tracks from the playlist, none twice (%zu picks)", g.queuePicks);
     g.repeat = Repeat::One;
     RefreshNext();
     Check(g.queuePicks == 0 && g.queue.size() == 3, L"queue: Repeat track drops the picks and keeps yours");
     g.repeat = Repeat::Off;
     g.taste = false;
     RefreshNext();
-    Check(g.queuePicks == 0, L"queue: no picks while taste is off");
+    Check(g.queuePicks > 0, L"queue: continuous play chooses by taste on its own");
+    g.radio = false;
+    RefreshNext();
+    Check(g.queuePicks == 0, L"queue: no picks after continuous play stops");
 
     batch.Next(L"queue: the Up next panel deletes and drags queued tracks and View > Up next shows it");
     g.radio = false;
@@ -1193,6 +1344,20 @@ void TestLayoutMenu() {
           L"layout menu: Layout sits between View and Help and holds the sizes, panels, parts and presets View had");
     DestroyMenu(bar);
 
+    {
+        struct Tile { wchar_t letter; };
+        std::vector<Tile> tiles(48);
+        for (int i = 0; i < 48; ++i) tiles[i].letter = i % 2 ? L'A' : L'B';
+        Check(!ui::AlbumSections(tiles, 8), L"Albums: repeated initials in mixed order keep a continuous grid");
+        for (int i = 0; i < 48; ++i) tiles[i].letter = (wchar_t)(L'A' + i / 4);
+        Check(ui::AlbumSections(tiles, 8) && !ui::AlbumSections(tiles, 10),
+              L"Albums: headings follow the available columns");
+        std::vector<int> albums;
+        Check(ui::ArtistCoverIndex(albums) == -1, L"Artists: guest credits use the artist's initial");
+        albums.push_back(7);
+        Check(ui::ArtistCoverIndex(albums) == 7, L"Artists: album artists keep their own cover");
+    }
+
     batch.Next(L"layout menu: presets and the blank canvas");
     g.size = ViewSize::Normal;
     OnCommand(IDM_LAYOUT_PRESET_BASE + 1, 0, nullptr);
@@ -1445,6 +1610,26 @@ void TestEssentialMenus() {
     g.essentialMenus = true;
     HMENU trimmed = BuildMenu(), forced = BuildMenu(true);
     testlog::Cases cases;
+#ifndef CORDINAL_LITE
+    cases.Add(CommandName(IDM_EDIT_ALBUM_TAGS) == L"Edit > Edit album tags..." &&
+              CommandName(IDM_NIGHT_MODE) == L"Playback > Night mode" &&
+              CommandName(IDM_MOVE_PL_LEFT) == L"Playlist > Move left" &&
+              CommandName(IDM_OPEN_RADIO) == L"View > Radio",
+              L"Grouped menu commands keep their saved shortcut and pin names");
+    HMENU library = GetSubMenu(full, 4);
+    cases.Add(GetMenuItemCount(library) <= 18 && GetMenuState(library, IDM_CONVERT, MF_BYCOMMAND) != (UINT)-1 &&
+              GetMenuState(library, IDM_SYNC, MF_BYCOMMAND) != (UINT)-1 &&
+              GetMenuState(library, IDM_WEBFETCH, MF_BYCOMMAND) != (UINT)-1,
+              L"Library keeps file, device and online commands in a compact menu");
+#endif
+    auto countCommands = [](auto& self, HMENU menu) -> size_t {
+        size_t count = 0;
+        for (int i = 0; i < GetMenuItemCount(menu); ++i) {
+            if (HMENU sub = GetSubMenu(menu, i)) count += self(self, sub);
+            else if (!(GetMenuState(menu, i, MF_BYPOSITION) & MF_SEPARATOR)) ++count;
+        }
+        return count;
+    };
     size_t fullCount = 0, keptCount = 0;
     std::set<std::wstring> seen;
     for (int m = 0; m < (int)std::size(ui::kMenuBar); ++m) {
@@ -1453,7 +1638,6 @@ void TestEssentialMenus() {
         std::vector<std::wstring> expected, got;
         for (const Item& it : before)
             if (!it.separator) {
-                ++fullCount;
                 seen.insert(it.label);
                 if (m == ui::kLayoutMenu || ui::EssentialMenuItem(it.label.c_str())) expected.push_back(it.label);
             }
@@ -1465,7 +1649,10 @@ void TestEssentialMenus() {
             cases.Add(m == ui::kLayoutMenu || (i > 0 && i + 1 < after.size() && !after[i - 1].separator),
                       plain(ui::kMenuBar[m]) + L": a separator leads, trails or doubles");
         }
-        keptCount += got.size();
+        if (m != ui::kLayoutMenu) {
+            fullCount += countCommands(countCommands, GetSubMenu(full, m));
+            keptCount += countCommands(countCommands, GetSubMenu(trimmed, m));
+        }
         cases.Add(got == expected, plain(ui::kMenuBar[m]) + L": keeps exactly its essential items");
     }
     // Linux-only items, and the submenus that only show once helpers or packs are on.
@@ -1543,7 +1730,7 @@ void TestMenuAccessKeys() {
                     if (c != L'&') name += c;
                 bool list = false;
                 for (const wchar_t* named : {L"Theme", L"Packs", L"Helpers", L"Run", L"Speed", L"Tempo", L"Rating",
-                                             L"Find missing information"})
+                                             L"+ Add to playlist or folder", L"Find missing information"})
                     list = list || name.rfind(named, 0) == 0;
                 walk(mi.hSubMenu, where, fixed && !list);
             }
@@ -1552,6 +1739,23 @@ void TestMenuAccessKeys() {
     walk(MainMenuBar(), L"Menu bar", true);
     if (!Active().items.empty()) ListView_SetItemState(g.list, 0, LVIS_SELECTED, LVIS_SELECTED);
     HMENU row = BuildListContextMenu(), tab = BuildTabContextMenu(g.active);
+#ifndef CORDINAL_LITE
+    auto nested = [](HMENU menu, UINT id) {
+        for (int i = 0; i < GetMenuItemCount(menu); ++i)
+            if (HMENU sub = GetSubMenu(menu, i); sub && GetMenuState(sub, id, MF_BYCOMMAND) != (UINT)-1) return true;
+        return false;
+    };
+    cases.Add(nested(row, IDM_CONVERT) && nested(row, IDM_TAG_ALBUM_MB) && !nested(row, IDM_PROPERTIES) &&
+              !nested(row, IDM_PLAY_SEL), L"Row menu keeps playback and tag editing above the tool groups");
+    cases.Add(nested(tab, IDM_NEW_AUTO) && nested(tab, IDM_MOVE_PL_LEFT) && nested(tab, IDM_COPY_PL) &&
+              !nested(tab, IDM_RENAME_PL), L"Tab menu groups creation, movement and export");
+    HMENU strip = BuildTabContextMenu(-1);
+    cases.Add(GetMenuState(strip, IDM_DUPLICATE_PL, MF_BYCOMMAND) == (UINT)-1 &&
+              GetMenuState(strip, IDM_EXPORT_M3U, MF_BYCOMMAND) == (UINT)-1 &&
+              GetMenuState(strip, IDM_NEW_PL, MF_BYCOMMAND) != (UINT)-1,
+              L"An empty spot on the tab strip cannot duplicate or save an unrelated playlist");
+    DestroyMenu(strip);
+#endif
     walk(row, L"Row menu", true);
     walk(tab, L"Tab menu", true);
     DestroyMenu(row);
@@ -1583,6 +1787,10 @@ void TestMenuAccessKeys() {
           L"menus: the discovered song is kept from Library on Ctrl+Alt+K, and only while one waits (command=%d "
           L"accel=%d waiting=%d)",
           discovered, accel, DiscoverCanKeep());
+    Check(ui::ColumnMenuGroup(ui::kColMood) == ui::CommonColumns && ui::ColumnMenuGroup(9) == ui::HistoryColumns &&
+              ui::ColumnMenuGroup(ui::kColBpm) == ui::TagColumns && ui::ColumnMenuGroup(20) == ui::FileColumns &&
+              ui::ColumnMenuGroup(ui::kColCover) == ui::ThemeColumns && ui::ColumnMenuGroup(ui::kColumnCount) == ui::PackColumns,
+          L"menus: header groups preserve the column types for themes and packs");
     Check(ColumnOffered(ui::kColFavorite), L"menus: the header menu offers the Favorite column");
 
     batch.Next(L"menus: the menu bar builds before the window's list view exists");
@@ -1632,6 +1840,18 @@ void TestMenuAccessKeys() {
                 for (size_t i = 0; i < sel.size(); ++i) g_lib.SetFavorite(sel[i], prevFav[i]);
             }
         }
+        const int savedActive = g.active;
+        g.active = 0;
+        g.playlists.push_back(Playlist{L"Folder", {}, PlaylistKind::Static, "folder:0+"});
+        g.playlists.back().history.undo.push_back({{}, L"folder move", UINT64_MAX});
+        UpdateMainMenu(menu);
+        wchar_t folderUndo[256]{};
+        GetMenuStringW(menu, IDM_UNDO, folderUndo, (int)std::size(folderUndo), MF_BYCOMMAND);
+        Check(wcsstr(folderUndo, L"folder move") && !(stateOf(IDM_UNDO) & MF_GRAYED),
+              L"Library menu offers the latest folder edit even with no Library undo history");
+        g.playlists.pop_back();
+        g.active = savedActive;
+        UpdateMainMenu(menu);
         // Custom shortcut suffix on Undo survives UpdateMainMenu.
         wchar_t origUndo[256]{}, afterUndo[256]{};
         GetMenuStringW(menu, IDM_UNDO, origUndo, (int)std::size(origUndo), MF_BYCOMMAND);
@@ -1730,6 +1950,17 @@ void TestUiControls(const std::wstring& scratch) {
     if (!Ready(g.hwnd != nullptr, L"the hidden test window is created")) return;
     CreateFonts();
     CreateControls(g.hwnd);
+    {
+        TTTOOLINFOW tool{sizeof(tool)};
+        tool.hwnd = g.hwnd;
+        tool.uId = (UINT_PTR)g.seek;
+        tool.uFlags = TTF_IDISHWND;
+        Check(SendMessageW(g.tips, TTM_GETTOOLINFOW, 0, (LPARAM)&tool) && (tool.uFlags & TTF_TRACK),
+              L"The seek timestamp follows the pointer");
+        tool.uId = (UINT_PTR)g.volume;
+        Check(!SendMessageW(g.tips, TTM_GETTOOLINFOW, 0, (LPARAM)&tool) && !(GetWindowLongW(g.volume, GWL_STYLE) & TBS_TOOLTIPS),
+              L"Volume has no hover or drag tooltip");
+    }
     g.pointsChip = CreateWindowW(WC_STATICW, L"", WS_CHILD, 0, 0, 0, 0, g.hwnd, nullptr, g.inst, nullptr);
     ApplyFonts();
     RefreshTabs();
@@ -1864,6 +2095,36 @@ void TestUiControls(const std::wstring& scratch) {
     TestCanvasCoverBudget();
     TestCellCache();
     TestCoverFade();
+    {
+        // Changing tracks keeps the outgoing cover on screen until the next track's art arrives, so
+        // the player never flashes its placeholder between songs. Stopping clears it at once.
+        const ArtImage savedArt = g.art, savedDisc = g.disc;
+        const std::string savedJpeg = g.artJpeg;
+        const TrackId savedFor = g.artFor;
+        const uint64_t savedGeneration = g.artGeneration;
+        const ArtRequest savedRequest = g.artRequest;
+        const bool savedReady = g.artReady, savedClosing = g.closing;
+        g.art = ArtImage{};
+        g.art.width = g.art.height = 2;
+        g.art.pixels.assign(4, 0x112233);
+        g.artFor = 0;
+        g.closing = true;  // no worker: check the state the next track starts with
+        LoadArtFor(1);
+        const bool held = g.art.width == 2 && g.art.pixels == std::vector<uint32_t>(4, 0x112233) &&
+                          g.artFor == 1 && g.artJpeg.empty();
+        LoadArtFor(kNone);
+        const bool cleared = g.art.Empty() && g.disc.Empty() && g.artFor == kNone;
+        g.closing = savedClosing;
+        g.art = savedArt;
+        g.disc = savedDisc;
+        g.artJpeg = savedJpeg;
+        g.artFor = savedFor;
+        g.artGeneration = savedGeneration;
+        g.artRequest = savedRequest;
+        g.artReady = savedReady;
+        batch.Next(L"UI: changing tracks keeps the cover up until the next cover arrives");
+        Check(held && cleared, L"UI: changing tracks keeps the cover up until the next cover arrives");
+    }
     {
         SetWindowTextW(g.search, L"Track 1");
         FlushSearch();
@@ -2112,6 +2373,38 @@ void TestUiControls(const std::wstring& scratch) {
     batch.Next(L"UI: tabs, search and views remain reachable at 640/1163 px and 96/144/192 DPI");
     Check(reachable.Passed(), L"UI: tabs, search and views remain reachable at 640/1163 px and 96/144/192 DPI%ls",
           reachable.failed.c_str());
+    batch.Next(L"UI: painting after resume replaces the old surface between view controls");
+    {
+        RECT button = rect(g.viewButtons[0]);
+        int x = button.right + 1, y = (button.top + button.bottom) / 2;
+        HDC screen = GetDC(g.hwnd);
+        HDC dc = CreateCompatibleDC(screen);
+        HBITMAP pixel = CreateCompatibleBitmap(screen, 1, 1);
+        HGDIOBJ old = SelectObject(dc, pixel);
+        SetViewportOrgEx(dc, -x, -y, nullptr);
+        SetPixel(dc, x, y, Ref(P().text));
+        WndProc(g.hwnd, WM_PAINT, (WPARAM)dc, 0);
+        Check(GetPixel(dc, x, y) == SurfaceColor(), L"UI: view strip repaints without a separate erase");
+        SelectObject(dc, old);
+        DeleteObject(pixel);
+        DeleteDC(dc);
+        ReleaseDC(g.hwnd, screen);
+    }
+    batch.Next(L"UI: the main window defers erasing to its buffered paint");
+    {
+        HDC screen = GetDC(g.hwnd);
+        HDC dc = CreateCompatibleDC(screen);
+        HBITMAP pixel = CreateCompatibleBitmap(screen, 1, 1);
+        HGDIOBJ old = SelectObject(dc, pixel);
+        SetPixel(dc, 0, 0, Ref(P().accent));
+        const LRESULT erased = WndProc(g.hwnd, WM_ERASEBKGND, (WPARAM)dc, 0);
+        const bool untouched = GetPixel(dc, 0, 0) == Ref(P().accent);
+        Check(erased == 1 && untouched, L"UI: the main window does not blank its cover in WM_ERASEBKGND");
+        SelectObject(dc, old);
+        DeleteObject(pixel);
+        DeleteDC(dc);
+        ReleaseDC(g.hwnd, screen);
+    }
     // Owner-drawn buttons erase with the parent's WM_CTLCOLORBTN brush before they draw; the system
     // button face there showed as white boxes in the view row while startup was busy.
     {
@@ -2419,6 +2712,20 @@ void TestUiControls(const std::wstring& scratch) {
     } else {
         Check(false, L"UI: Albums & Tracks rows sit beside the larger cover, under the album heading");
     }
+    batch.Next(L"UI: drag a whole album from the canvas into a folder row");
+    g.playlists.push_back({L"Album drop", {}, PlaylistKind::Static, "folder:0-"});
+    RefreshTabs();
+    Layout();
+    POINT albumTarget{S(38), S(10)};
+    MapWindowPoints(FolderPane(), g.libView, &albumTarget, 1);
+    SendMessageW(g.libView, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(S(55), S(62)));
+    auto albumDrop = MAKELPARAM(albumTarget.x, albumTarget.y);
+    SendMessageW(g.libView, WM_MOUSEMOVE, MK_LBUTTON, albumDrop);
+    SendMessageW(g.libView, WM_LBUTTONUP, 0, albumDrop);
+    Check(g.playlists.back().items.size() == 3 && g.playlists.back().items == SelectedTracks() &&
+              Active().kind == PlaylistKind::Library, L"album drop keeps Library open and adds the three tracks");
+    ErasePlaylist((int)g.playlists.size() - 1);
+    Layout();
     // At the compact window's width the full-size cover left the rows no room, so their titles were
     // drawn backwards over it: the cover shrinks instead and the rows start right of it.
     batch.Next(L"UI: a narrow Albums & Tracks view shrinks the cover to keep its rows");
@@ -2696,6 +3003,46 @@ void TestUiControls(const std::wstring& scratch) {
         batch.Next(L"UI: Radio opens from either alternate theme and restores its layout");
         Check(layouts.Passed(), L"UI: Radio opens from either alternate theme and restores its layout%ls",
               layouts.failed.c_str());
+
+#ifndef CORDINAL_NO_ONLINE
+        // Spotify selectable theme: Home shell, in-place Album/Artist navigation with Back/Forward,
+        // bounded cover cache unloading on leave/trim, and clean return to previous theme.
+        if (ThemeAvailable(ThemeMode::Spotify)) {
+            const bool savedStartup = g.startupTheme;
+            g.startupTheme = false;
+            OnCommand(IDM_THEME_BASE + (int)ThemeMode::Spotify, 0, nullptr);
+            const bool entered = SpotifyMode() && SpotifyActivePageKind() == 0 && !SpotifyCanGoBack() &&
+                                 !(GetWindowLongPtrW(g.tabs, GWL_STYLE) & WS_VISIBLE);
+            SpotifyTestOpenAlbum("Artist A", "Album 1");
+            const bool onAlbum = SpotifyActivePageKind() == 2 && SpotifyCanGoBack() && !SpotifyCanGoForward();
+            SpotifyTestOpenArtist("Artist A");
+            const bool onArtist = SpotifyActivePageKind() == 3 && SpotifyCanGoBack();
+            SpotifyTestGoBack();
+            const bool wentBack = SpotifyActivePageKind() == 2 && SpotifyCanGoForward();
+            SpotifyTestGoForward();
+            const bool wentFwd = SpotifyActivePageKind() == 3 && !SpotifyCanGoForward();
+            SpotifyTestSetCover("url:https://cdn.example/test.jpg");
+            const bool cached = SpotifyCoverCacheSize() == 1;
+            SpotifyTrimMemory();
+            const bool trimmed = SpotifyCoverCacheSize() == 0;
+            SpotifyTestSetCover("url:https://cdn.example/test2.jpg");
+            const bool savedCordUi = SpotifyShowCordinalUi();
+            SetSpotifyShowCordinalUi(false);
+            const bool pureStatusHidden = !(GetWindowLongPtrW(g.status, GWL_STYLE) & WS_VISIBLE);
+            SetSpotifyShowCordinalUi(true);
+            const bool cordUiStatusShown = !g.layout.status || (GetWindowLongPtrW(g.status, GWL_STYLE) & WS_VISIBLE);
+            SetSpotifyShowCordinalUi(savedCordUi);
+            OnCommand(IDM_THEME_BASE + (int)original, 0, nullptr);
+            g.startupTheme = savedStartup;
+            const bool exited = !SpotifyMode() && SpotifyCoverCacheSize() == 0 &&
+                                (GetWindowLongPtrW(g.tabs, GWL_STYLE) & WS_VISIBLE);
+            batch.Next(L"UI: Spotify theme opens Home, navigates Album/Artist history, toggles cordinal UI details, and unloads covers on leave");
+            Check(entered && onAlbum && onArtist && wentBack && wentFwd && cached && trimmed && pureStatusHidden &&
+                      cordUiStatusShown && exited,
+                  L"UI: Spotify theme (%d/%d/%d/%d/%d/%d/%d/%d/%d/%d)", entered, onAlbum, onArtist, wentBack, wentFwd,
+                  cached, trimmed, pureStatusHidden, cordUiStatusShown, exited);
+        }
+#endif
     }
     batch.End();
     TestFolderBrowser();
@@ -2897,6 +3244,15 @@ void TestUiControls(const std::wstring& scratch) {
         model.Add(ui::DividerAt(cols, fit, 28 + 44 + 3, 5) == 1 && ui::DividerAt(cols, fit, 28 + 2, 5) == -1,
                   L"divider hit testing");
         model.Add(ui::DropSlot(cols, fit, 0) == 1 && ui::DropSlot(cols, fit, 5000) == 5, L"nothing lands before the gutter");
+        const auto widened = ui::DragLibraryRightEdge(cols, fit, 120);
+        model.Add(widened == std::vector<int>{28, 44, 400, 190, 70},
+                  L"resizing the library from its right edge widens Title first");
+        const auto narrowed = ui::DragLibraryRightEdge(cols, fit, -100);
+        model.Add(narrowed == std::vector<int>{28, 44, 180, 190, 70},
+                  L"resizing the library narrower trims Title while keeping compact columns intact");
+        const auto minNarrow = ui::DragLibraryRightEdge(cols, fit, -1000);
+        model.Add(minNarrow == std::vector<int>{28, 32, 80, 40, 40},
+                  L"extreme narrowing clamps every column at its least width and preserves the fixed gutter");
         std::vector<int> types{0, 1, 2, 3, 6};
         model.Add(ui::MoveColumn(types, 4, 2) && types == std::vector<int>{0, 1, 6, 2, 3}, L"a column lands before its slot");
         model.Add(!ui::MoveColumn(types, 2, 3) && !ui::MoveColumn(types, 2, 2), L"dropping a column beside itself moves nothing");
@@ -3345,6 +3701,22 @@ void TestUiControls(const std::wstring& scratch) {
         Layout();
         const bool splitterExposed = !IsRectEmpty(&g.sideSplitRect) &&
                                      (g.sideSplitRect.right - g.sideSplitRect.left) >= S(5);
+        if (splitterExposed) {
+            const int savedWidth = g.defaultLayout.sideWidth;
+            const RECT before = g.sideSplitRect;
+            const int x = before.left + 1, y = (before.top + before.bottom) / 2;
+            WndProc(g.hwnd, WM_LBUTTONDOWN, 0, MAKELPARAM(x, y));
+            for (int dx : {8, 16, 24})
+                WndProc(g.hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x + S(dx), y));
+            const bool deferred = EqualRect(&before, &g.sideSplitRect);
+            WndProc(g.hwnd, WM_LBUTTONUP, 0, MAKELPARAM(x + S(24), y));
+            const int delta = MulDiv(S(24), 96, (int)g.dpi);
+            Check(deferred && !g.sideSplitting && g.layout.sideWidth == 340 + (g.layout.panelsLeft ? delta : -delta),
+                  L"side divider batches motion and commits the last width on release");
+            g.defaultLayout.sideWidth = savedWidth;
+            g.layout.sideWidth = 340;
+            Layout();
+        }
         int freeSlot = -1;
         for (int i = 0; i < ui::kSavedLayouts; ++i) {
             if (IniRead(L"Layout", (L"Saved" + std::to_wstring(i + 1)).c_str(), L"").empty()) {

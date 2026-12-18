@@ -673,6 +673,11 @@ ExportSource CaptureExport(const Library& library, const std::vector<Playlist>& 
 ExportResult Export(const ExportSource& source, const std::wstring& zip, const std::atomic<bool>& cancel,
                     const ProgressFn& progress) {
     ExportResult r;
+    const std::wstring zipPath = NormalizeMediaPath(zip);
+    if (zipPath.empty()) {
+        r.error = L"That archive path is invalid.";
+        return r;
+    }
     struct Item {
         std::wstring path, name;  // name: the place in the archive, '/'-separated
         uint64_t size = 0;
@@ -725,7 +730,7 @@ ExportResult Export(const ExportSource& source, const std::wstring& zip, const s
                                         : L"None of the library's music files could be found.";
         return r;
     }
-    if (const auto at = byPath.find(PathKey(zip)); at != byPath.end()) {
+    if (const auto at = byPath.find(PathKey(zipPath)); at != byPath.end()) {
         r.error = L"That file is part of the collection. Choose another name or folder for the export.";
         return r;
     }
@@ -764,7 +769,7 @@ ExportResult Export(const ExportSource& source, const std::wstring& zip, const s
     Progress p;
     for (const Item& item : items) p.totalBytes += item.size;
     p.totalFiles = items.size() + source.playlists.size() + 2;
-    const std::wstring folder = DirectoryOf(zip);
+    const std::wstring folder = DirectoryOf(zipPath);
     const uint64_t needed = p.totalBytes + 1024 * (uint64_t)p.totalFiles + (1u << 20), avail = FreeSpace(folder);
     if (avail != UINT64_MAX && needed > avail) {
         r.error = SpaceError(needed, avail, L"that drive");
@@ -776,7 +781,7 @@ ExportResult Export(const ExportSource& source, const std::wstring& zip, const s
         return r;
     }
 
-    const std::wstring part = UniquePartPath(zip);
+    const std::wstring part = UniquePartPath(zipPath);
     bool written = false;
     {
         ZipWriter w(part);
@@ -832,8 +837,8 @@ ExportResult Export(const ExportSource& source, const std::wstring& zip, const s
         }
     }
     if (cancel && !written) r.cancelled = true;
-    if (written && !MoveFileExW(part.c_str(), zip.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        r.error = L"Couldn't save the archive as " + zip + L": " + ErrorText(GetLastError());
+    if (written && !MoveFileExW(part.c_str(), zipPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        r.error = L"Couldn't save the archive as " + zipPath + L": " + ErrorText(GetLastError());
         written = false;
     }
     if (!written) {

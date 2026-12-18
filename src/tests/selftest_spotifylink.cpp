@@ -130,7 +130,9 @@ void TestSpotifyLink() {
               list[2].id == "1301WleyT98MSxVHPZCA6M" && list[0].title == "Opening" &&
               list[1].title == "Closing" && list[1].artist == "Test Artist" &&
               list[0].durationSec == 183 && list[1].durationSec == 201 && list[2].durationSec == 99 &&
-              list[0].trackNo == 1 && list[1].trackNo == 2 && list[2].trackNo == 3 &&
+              list[0].trackNo == 1 && list[1].trackNo == 1 && list[2].trackNo == 2 &&
+              list[0].discNo == 1 && list[1].discNo == 2 && list[2].discNo == 2 &&
+              list[0].discTotal == 2 && list[2].discTotal == 2 &&
               list[0].trackTotal == 3 && list[2].trackTotal == 3 && list[0].artworkUrl.ends_with("273set") &&
               list[1].artworkUrl.ends_with("273row") && list[2].artworkUrl.ends_with("273set") &&
               list[1].ext.empty(),
@@ -161,7 +163,9 @@ void TestSpotifyLink() {
               album[1].title == "Closing" && album[2].title == "Third" && album[0].artist == "Test Artist" &&
               album[1].artist == "Test Artist" && album[2].artist == "Test Artist" &&
               album[0].durationSec == 183 && album[1].durationSec == 201 && album[2].durationSec == 99 &&
-              album[0].trackNo == 1 && album[1].trackNo == 2 && album[2].trackNo == 3 &&
+              album[0].trackNo == 1 && album[1].trackNo == 1 && album[2].trackNo == 2 &&
+              album[0].discNo == 1 && album[1].discNo == 2 && album[2].discNo == 2 &&
+              album[0].discTotal == 2 && album[2].discTotal == 2 &&
               album[1].trackTotal == 3 && album[0].artworkUrl.ends_with("273large"),
           L"initialState yields the real ids, sorted tracks, album artist fallback and disc-aware numbering");
     std::vector<WebTrack> none;

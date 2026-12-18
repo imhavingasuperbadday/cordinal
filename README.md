@@ -9,7 +9,7 @@ No installer, no runtime, no codec packs, no telemetry. Just drop it anywhere an
 
 <div align="center">
 
-Current release: **0.1.22** · `cordinal.exe`, 2,423,296 bytes<br>
+Current release: **0.1.23** · `cordinal.exe`, 2,423,296 bytes<br>
 **[Download](https://github.com/imhavingasuperbadday/cordinal/releases/latest)** ·
 [Quick start](#quick-start) · [Guide](#guide) · [Linux](#linux-preview) · [Building](#building) ·
 [Issues](https://github.com/imhavingasuperbadday/cordinal/issues)
@@ -89,9 +89,19 @@ Runs on 64-bit Windows 10 and 11. On Linux, see [Linux (preview)](#linux-preview
 
 **Preferences** (`Ctrl+,`) is two trees: the pages on the left, plus **All settings** and **Changed
 settings**, and on the right every setting under its heading, on/off ones as check boxes and the rest as
-`Label : value`, with the chosen one's explanation and default underneath. Double-click a setting or press
-Enter to change it, and Delete to put back its default; the **Filter** box searches every page. Changes apply
-as you make them: **Cancel** (`Esc`) puts back what you changed, **Apply** and **OK** (`Ctrl+Enter`) keep it.
+`Label : value`, with the chosen one's explanation, range and default underneath. Double-click a setting or
+press Enter to change it, and Delete to put back its default; the **Filter** box searches every page's
+settings and the windows and actions they link to, and the second reset follows the view (**Reset page**,
+**Reset group** or **Reset shown**). Changes apply as you make them: **Cancel** (`Esc`) puts back what you
+changed, **Apply** and **OK** (`Ctrl+Enter`) keep it.
+
+### Cardinal Grove
+
+Choose **View > Games and stats > Cardinal Grove** to open the game. Keep the
+[tools/grove](tools/grove/README.md) folder beside the player or use a checkout build.
+The game uses Python 3 on PATH and a WebGL 2 browser. Open the clock and choose
+**Use local sky** for local daylight and weather. The game asks for location permission
+and sends rounded coordinates to Open-Meteo. Manual time and weather work offline.
 
 ## Keyboard shortcuts
 
@@ -171,7 +181,7 @@ on YouTube without breaking Spotify's encryption, with the source noted in the c
   last six months by the artists you play and heart most. **Save selected** / **Save all** pulls the
   album tracklist through the web-save queue as properly tagged albums. Nothing is fetched until you
   open it, and nothing downloads until you click Save.
-- **Discover outside my library** (**Preferences ▸ Online**) lets **Keep playing like this**
+- **Discover outside my library** (**Preferences ▸ Online**) lets **Autoplay**
   occasionally slip in an unowned track by a related artist (picked via MusicBrainz, audio matched on
   YouTube) as a temporary preview. It isn't counted as a play and gets deleted after playing or skipping
   unless you press `Ctrl+Alt+K` (**Library ▸ Keep the discovered song**).
@@ -202,10 +212,20 @@ Playlists always point at exact files, and `%edition%` works in title formats.
 
 - **Tabs &amp; undo:** Playlists open as tabs. `Ctrl+Z` undoes playlist edits (add, remove, move, sort,
   clear) or your last tag edit; `Ctrl+Y` redoes playlist edits.
+- **Folders** hold songs and albums without moving your files. Choose **Playlist ▸ New folder**
+  and type a name, or right-click a selection and choose **Add to playlist or folder** to start
+  one or add to it. The same menu works for playlists.
+  In **Tracks**, folders are rows at the top of the list. Drag songs or albums onto a folder,
+  click its arrow to show or hide its songs, and double-click a song to play it. Click the folder
+  icon to change color or drag its name up or down to reorder it.
+  Right-click a folder and choose **Open as Tab** to keep a tab across restarts. Closing the tab
+  leaves the folder in the list. **Delete folder** removes only the folder.
 - **Auto-playlists:** Rule-based playlists using tags, file info, ratings, favorites, play counts,
   dates, BPM, loudness, and nested ALL/ANY groups. They share one tab by default (turn off
   **Preferences ▸ View ▸ One tab for auto-playlists** to separate them).
-- **Favorites &amp; Mixes:** Hit `Ctrl+D` to heart tracks (or un-heart if all selected are hearted).
+- **Favorites &amp; Mixes:** Hit `Ctrl+D` to heart selected tracks or clear their hearts.
+  With nothing selected, it works on the song playing.
+  Open **Playlist ▸ Favorites** for all your hearts. Select any of them to add to your own lists.
   **Playlist ▸ Mixes** builds instant local playlists: **Favorites**, **On Repeat** (most played in the
   last 30 days), **Forgotten Favorites** (hearted or 4+ stars, unplayed for 90 days), **Recently Added**,
   and **Mix like this song** (matching genre or similar tempo).
@@ -218,12 +238,12 @@ Playlists always point at exact files, and `%edition%` works in title formats.
 - **Always play after:** Pair two songs so one always runs straight into the other, like an intro and
   its song, or two tracks you just like back to back. Right-click a track while another plays and pick
   **Always play after "…"**, or select two and pick **Always play the second after the first**. The
-  pair plays gaplessly before your queue and **Keep playing like this**, shows at the top of Up next,
+  pair plays gaplessly before your queue and **Autoplay**, shows at the top of Up next,
   and the playlist picks up where it left off. Turn it off in **Preferences ▸ Playback**.
-- **Choose by taste (`Playback ▸ Choose by taste`, off by default):** Biases shuffle and **Keep playing
-  like this** toward songs you finish, rate, heart, and replay — ignoring quick skips while flipping
-  through tracks, and keeping ~1 in 7 picks random so forgotten songs still surface. The next five picks
-  sit in **Picked by taste** where you can keep, skip, or reroll them.
+- **Playback ▸ Autoplay** keeps the queue going from your current playlist. It uses listening history,
+  hearts and track length, so a short song is less likely to lead into an hour-long mix. Your own
+  requests play first. See the next five picks in **Up next**, where you can skip or reroll them.
+  For a single pass through your tracks, turn on **Personalize track shuffle** in Preferences.
 - **Resume where you left off:** The toolbar clock remembers your spot in up to 12 tracks and suggests
   old favorites you haven't played lately. **Playback ▸ Play history** shows your recent full plays.
 - **Chapters:** Long mixes and audiobooks with chapters (MP3 `CHAP` frames, M4A/M4B chapter tracks,
@@ -373,7 +393,7 @@ Playlists always point at exact files, and `%edition%` works in title formats.
 
 - **Seek bar (`Preferences ▸ View`):** Progress bar, Waveform, Moodbar, or Mood waveform — showing the
   whole song or live audio (radio is always live). Optional beat glow, 60 fps motion, reflection,
-  pause-to-amber fade, smooth scrolling, and a **Mood** track-list column.
+  pause-to-amber fade, smooth scrolling, and a **Mood** track-list column. Hover over the ribbon to preview a time beside the pointer, then click to play from there.
 - **Album colours (`Preferences ▸ View`):** Tint the player background, the whole interface, or nothing
   from the playing cover, with Subtle-to-Bold strength and guaranteed text readability.
 - **Track feel (`Preferences ▸ View`):** Optional atmosphere (`Track feel`, off by default, with `Subtle` /

@@ -10,7 +10,7 @@
 #include <string>
 
 struct FFmpegTools {
-    std::wstring ffmpeg, ffprobe;
+    std::wstring ffmpeg;
 };
 
 // Looked up once: CORDINAL_FFMPEG, next to cordinal.exe, PATH, Program Files, WinGet (on Linux:

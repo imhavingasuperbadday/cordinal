@@ -34,7 +34,7 @@ enum Fx : uint8_t {
     VolSlide, VolSlideIT, FineVolUp, FineVolDown, Jump, Break, SetVol, Speed, Tempo, SpeedTempo, PatternLoop,
     PatternDelay, NoteCut, NoteDelay, Retrig, MultiRetrig, Tremor, GlobalVol, GlobalVolSlide, KeyOff, EnvPos,
     PanSlide, PanSlideIT, ChanVol, ChanVolSlide, Panbrello, VibWave, TremWave, PanbrelloWave, FinePatDelay,
-    PastNotes, SetNna, HighOffset, SetFinetune, FinePanLeft, FinePanRight,
+    PastNotes, SetNna, HighOffset, SetFinetune,
 };
 // The volume column, by meaning.
 enum Vc : uint8_t { VcNone, VcVol, VcUp, VcDown, VcFineUp, VcFineDown, VcVibSpeed, VcVibDepth, VcPan,
@@ -129,7 +129,12 @@ void LoadPcm(const Bytes& b, size_t at, Sample& s, int bits, bool isSigned, bool
 
 // IT 2.14/2.15 compressed samples: blocks of 0x8000 samples, each a bit stream whose code width
 // changes in-band; values are deltas (2.15: deltas of deltas).
-void LoadItCompressed(const Bytes& b, size_t at, Sample& s, bool sixteen, bool it215, bool stereo) {
+bool LoadItCompressed(const Bytes& b, size_t at, Sample& s, bool sixteen, bool it215, bool stereo) {
+    if (at + 2 > b.size()) {
+        s.length = 0;
+        s.data.assign(1, 0);
+        return false;
+    }
     const size_t n = std::min<size_t>(s.length, 1u << 25);
     s.length = (uint32_t)n;
     s.data.assign(n + 1, 0);
@@ -190,6 +195,7 @@ void LoadItCompressed(const Bytes& b, size_t at, Sample& s, bool sixteen, bool i
             at += blockBytes;
         }
     }
+    return true;
 }
 
 void FixLoops(Sample& s) {
@@ -568,6 +574,13 @@ bool LoadXm(const Bytes& b, Song& song) {
                 Sample& s = local[n];
                 const bool sixteen = (types[n] & 16) != 0;
                 if (!(types[n] & 0x100)) LoadPcm(b, h, s, sixteen ? 16 : 8, true, true, false);
+                else {
+                    // 0xAD marks a sample encoding this loader does not decode; don't let its raw
+                    // length drive a huge FixLoops allocation or advance past the file.
+                    s.length = 0;
+                    s.loopStart = s.loopEnd = s.susStart = s.susEnd = 0;
+                    s.data.assign(1, 0);
+                }
                 h += (size_t)s.length * (sixteen ? 2 : 1);
                 FixLoops(s);
                 s.vibType = ins.vibType;
@@ -606,6 +619,7 @@ bool LoadIt(const Bytes& b, Song& song) {
     song.name = b.text(4, 26);
     song.tracker = "Impulse Tracker module";
     const int orders = b.u16(0x20), instruments = b.u16(0x22), samples = b.u16(0x24), patterns = b.u16(0x26);
+    if (orders > 256 || instruments > 256 || samples > 256 || patterns > 256) return false;
     const int cmwt = b.u16(0x2A), flags = b.u16(0x2C);
     song.instrumentMode = (flags & 4) && cmwt >= 0x200;
     song.linear = (flags & 8) != 0;
@@ -620,9 +634,12 @@ bool LoadIt(const Bytes& b, Song& song) {
         song.chanVol[c] = std::min(64, (int)b.u8(0x80 + c));
     }
     size_t at = 0xC0;
+    const size_t tableBytes = (size_t)orders + 4 * ((size_t)instruments + (size_t)samples + (size_t)patterns);
+    if (at + tableBytes > b.size()) return false;
     for (int i = 0; i < orders; ++i) song.orders.push_back(b.u8(at + i));
     at += orders;
     const size_t insAt = at, smpAt = insAt + instruments * 4, patAt = smpAt + samples * 4;
+    size_t decodedBudget = std::min<size_t>(128u << 20, (4u << 20) + b.size() * 64ull);
     for (int i = 0; i < samples; ++i) {
         const size_t h = b.u32(smpAt + i * 4);
         Sample s;
@@ -645,8 +662,19 @@ bool LoadIt(const Bytes& b, Song& song) {
             s.vibType = b.u8(h + 0x4F);
             const size_t data = b.u32(h + 0x48);
             if (f & 1) {
-                if (f & 8) LoadItCompressed(b, data, s, (f & 2) != 0, (cvt & 4) != 0, (f & 4) != 0);
-                else LoadPcm(b, data, s, f & 2 ? 16 : 8, (cvt & 1) != 0, (cvt & 4) != 0, (f & 4) != 0);
+                if ((f & 8) && s.length) {
+                    if (data + 2 > b.size() || s.length > decodedBudget) {
+                        s.length = 0;
+                        s.data.assign(1, 0);
+                    } else {
+                        const size_t before = s.length;
+                        LoadItCompressed(b, data, s, (f & 2) != 0, (cvt & 4) != 0, (f & 4) != 0);
+                        decodedBudget -= std::min<size_t>(decodedBudget, before);
+                    }
+                } else {
+                    LoadPcm(b, data, s, f & 2 ? 16 : 8, (cvt & 1) != 0, (cvt & 4) != 0, (f & 4) != 0);
+                    decodedBudget -= std::min<size_t>(decodedBudget, s.length);
+                }
             } else {
                 s.length = 0;
             }
@@ -791,8 +819,8 @@ struct Channel {
     int delayTick = -1, cutTick = -1, keyOffTick = -1;
     // Effect memories.
     uint8_t memPorta = 0, memPortaUp = 0, memPortaDown = 0, memTone = 0, memVol = 0, memFineUp = 0, memFineDown = 0;
-    uint8_t memXUp = 0, memXDown = 0, memVib = 0, memTrem = 0, memOffset = 0, memRetrig = 0, memTremor = 0;
-    uint8_t memArp = 0, memGlobal = 0, memPan = 0, memChanVol = 0, memPanbrello = 0, memTempo = 0;
+    uint8_t memXUp = 0, memXDown = 0, memOffset = 0, memRetrig = 0, memTremor = 0;
+    uint8_t memArp = 0, memGlobal = 0, memPan = 0, memChanVol = 0, memTempo = 0;
     int vibPos = 0, vibSpeed = 0, vibDepth = 0, vibWave = 0;
     int tremPos = 0, tremSpeed = 0, tremDepth = 0, tremWave = 0;
     int panbPos = 0, panbSpeed = 0, panbDepth = 0, panbWave = 0;
@@ -828,6 +856,9 @@ public:
         visited_.assign(song_.orders.size(), std::vector<bool>(256, false));
         jumpOrder_ = breakRow_ = -1;
         loopJump_ = false;
+        inDelay_ = false;
+        loopTarget_ = 0;
+        loopsActive_ = 0;
         left_ = 0;
         if (!SkipOrders()) ended_ = true;
     }

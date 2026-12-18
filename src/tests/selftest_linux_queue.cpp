@@ -70,8 +70,12 @@ int CheckLinuxQueue() {
     check(g.queuePicks == 0 && g.queue.size() == 3, "queue: Repeat track drops the picks and keeps yours");
     g.settings.repeat = Repeat::Off;
     g.settings.taste = false;
+    g.settings.radio = true;
     RefreshNext();
-    check(g.queuePicks == 0, "queue: no picks while taste is off");
+    check(g.queuePicks > 0, "queue: continuous play chooses by taste on its own");
+    g.settings.radio = false;
+    RefreshNext();
+    check(g.queuePicks == 0, "queue: no picks after continuous play stops");
 
     // The panel: a click and Delete remove a track, a drag moves one.
     g.settings.shuffle = kShuffleOff;

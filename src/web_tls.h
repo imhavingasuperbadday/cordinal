@@ -61,9 +61,7 @@ public:
 #else
     void* Context() const { return context_; }  // the key and chain as BearSSL takes them
 #endif
-    uint64_t NotAfter() const { return notAfter_; }
     const std::vector<std::string>& Names() const { return names_; }
-    const std::vector<std::string>& Chain() const { return chain_; }
 private:
     TlsIdentity() = default;
 #ifdef _WIN32
@@ -74,7 +72,6 @@ private:
 #else
     void* context_ = nullptr;
 #endif
-    uint64_t notAfter_ = 0;
     std::vector<std::string> names_, chain_;
 };
 

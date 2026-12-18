@@ -428,6 +428,17 @@ void TestEqualizer() {
         signal[i * 2] = signal[i * 2 + 1] = (float)(0.8 * std::sin(2 * 3.14159265358979 * 1000 * i / 48000));
     Check(RenderPlayerPcm(signal.data(), signal.size() / 2, 48000, {}, false) == signal,
           L"production renderer retains exact PCM with EQ and ReplayGain off");
+    for (unsigned rate : {44100u, 48000u, 192000u}) {
+        RenderEffects fade;
+        fade.volume = 0.25f;
+        fade.volumeChangeFrame = 137;
+        fade.volumeAfter = 1;
+        const auto rendered = RenderPlayerPcm(signal.data(), signal.size() / 2, rate, {}, false, 1, 0, &fade);
+        Check(rendered.size() == signal.size() && rendered[2] == signal[2] * 0.25f &&
+                  rendered[274] != signal[274] &&
+                  std::equal(signal.end() - 4096, signal.end(), rendered.end() - 4096),
+              L"a volume rise glides and settles at bit-exact unity at %u Hz", rate);
+    }
     settings = {};
     settings.enabled = true;
     settings.preamp = -6;

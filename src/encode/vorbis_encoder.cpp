@@ -1,13 +1,14 @@
 // cordinal Ogg Vorbis I encoder (48 kHz stereo, gapless).
 #include "vorbis_encoder.h"
 #include "bitwriter.h"
+#include "../audio_bits.h"
 #include "../audio_mdct.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstring>
+#include <emmintrin.h>
 #include <numeric>
 #include <queue>
 #include <vector>
@@ -18,7 +19,7 @@ namespace {
 constexpr double kPi = 3.14159265358979323846;
 constexpr unsigned kHalf = VorbisEncoder::kLongBlock / 2;  // 1024 spectral bins
 
-unsigned Ilog(uint32_t x) { return (unsigned)std::bit_width(x); }
+unsigned Ilog(uint32_t x) { return nativeaudio::BitWidth32(x); }
 
 // Pack/unpack IEEE float into Vorbis 32-bit float (sign, 10-bit biased exp, 21-bit mantissa).
 uint32_t PackVorbisFloat(double x) {
@@ -75,7 +76,7 @@ struct Codebook {
     std::vector<uint32_t> revCodes;
     bool hasLookup = false;
     uint32_t minPacked = 0, deltaPacked = 0;
-    float minVal = 0.0f, deltaVal = 0.0f;
+    float minVal = 0.0f, deltaVal = 0.0f, invDeltaVal = 0.0f;
     unsigned multCount = 0;
 
     void BuildFromWeights(const std::vector<uint64_t>& weights) {
@@ -178,6 +179,7 @@ Codebook MakeTernaryBook(double step, double zeroBoost) {
     cb.multCount = 3;
     cb.deltaPacked = PackVorbisFloat(step);
     cb.deltaVal = UnpackVorbisFloat(cb.deltaPacked);
+    cb.invDeltaVal = 1.0f / cb.deltaVal;
     cb.minPacked = PackVorbisFloat(-(double)cb.deltaVal);
     cb.minVal = UnpackVorbisFloat(cb.minPacked);
     std::vector<uint64_t> weights(81);
@@ -194,17 +196,20 @@ Codebook MakeTernaryBook(double step, double zeroBoost) {
     return cb;
 }
 
-unsigned QuantizeTernary(const Codebook& cb, float* rem) {
-    const float invStep = 1.0f / cb.deltaVal;
-    unsigned idx = 0, stride = 1;
-    for (unsigned d = 0; d < 4; ++d) {
-        const float x = rem[d] * invStep;
-        int q = x > 0.5f ? 1 : (x < -0.5f ? -1 : 0);
-        idx += (unsigned)(q + 1) * stride;
-        stride *= 3;
-        rem[d] -= (float)q * cb.deltaVal;
-    }
-    return idx;
+inline unsigned QuantizeTernary(const Codebook& cb, float* rem) {
+    const float inv = cb.invDeltaVal;
+    const float step = cb.deltaVal;
+    auto q1 = [&](float& r) -> unsigned {
+        const float x = r * inv;
+        const int q = x > 0.5f ? 1 : (x < -0.5f ? -1 : 0);
+        r -= (float)q * step;
+        return (unsigned)(q + 1);
+    };
+    const unsigned q0 = q1(rem[0]);
+    const unsigned q1v = q1(rem[1]);
+    const unsigned q2 = q1(rem[2]);
+    const unsigned q3 = q1(rem[3]);
+    return q0 + q1v * 3u + q2 * 9u + q3 * 27u;
 }
 
 // Hierarchical Bark-spaced Floor 1 X-positions (32 points total: 0, 1024 + 30 interior points).
@@ -261,6 +266,7 @@ struct VorbisEncoder::Impl {
     unsigned floorLow[kFloorPoints]{};
     unsigned floorHigh[kFloorPoints]{};
     float bitsReservoir = 0.0f;
+    LsbBitWriter bw;
 
     void Init(unsigned kbps) {
         bitrate = kbps;
@@ -318,13 +324,26 @@ struct VorbisEncoder::Impl {
 
     void ForwardMdct(const float* in, float* spec) {
         constexpr unsigned q = kLongBlock / 4;
-        float t[kLongBlock], f[kHalf];
-        for (unsigned i = 0; i < kLongBlock; ++i) t[i] = in[i] * window[i];
-        for (unsigned p = 0; p < q; ++p) f[p] = -t[3 * q - 1 - p] - t[3 * q + p];
-        for (unsigned p = q; p < kHalf; ++p) f[p] = t[p - q] - t[3 * q - 1 - p];
+        alignas(16) float f[kHalf];
+        const __m128 negZero = _mm_set1_ps(-0.0f);
+        for (unsigned p = 0; p < q; p += 4) {
+            const unsigned rev = 3 * q - 4 - p;
+            const __m128 a = _mm_mul_ps(_mm_loadu_ps(in + rev), _mm_loadu_ps(window + rev));
+            const __m128 ar = _mm_shuffle_ps(a, a, _MM_SHUFFLE(0, 1, 2, 3));
+            const __m128 b = _mm_mul_ps(_mm_loadu_ps(in + 3 * q + p), _mm_loadu_ps(window + 3 * q + p));
+            _mm_store_ps(f + p, _mm_xor_ps(_mm_add_ps(ar, b), negZero));
+        }
+        for (unsigned p = 0; p < q; p += 4) {
+            const unsigned rev = 2 * q - 4 - p;
+            const __m128 a = _mm_mul_ps(_mm_loadu_ps(in + p), _mm_loadu_ps(window + p));
+            const __m128 b = _mm_mul_ps(_mm_loadu_ps(in + rev), _mm_loadu_ps(window + rev));
+            const __m128 br = _mm_shuffle_ps(b, b, _MM_SHUFFLE(0, 1, 2, 3));
+            _mm_store_ps(f + q + p, _mm_sub_ps(a, br));
+        }
         mdct.Dct(f, spec);
-        constexpr float kScale = 4.0f / (float)kLongBlock;
-        for (unsigned k = 0; k < kHalf; ++k) spec[k] *= kScale;
+        const __m128 vs = _mm_set1_ps(4.0f / (float)kLongBlock);
+        for (unsigned k = 0; k < kHalf; k += 4)
+            _mm_storeu_ps(spec + k, _mm_mul_ps(_mm_loadu_ps(spec + k), vs));
     }
 
     // Fits Floor 1 to the spectral envelope so |spec[b]| / curve[b] stays cleanly within [0, 4.5]
@@ -404,12 +423,12 @@ struct VorbisEncoder::Impl {
         if (raised) renderCurve();
     }
 
-    void EncodeFloor(LsbBitWriter& bw, const int yTarget[kFloorPoints], bool nonzero) const {
-        if (!nonzero) { bw.Put(0, 1); return; }
-        bw.Put(1, 1);
+    void EncodeFloor(LsbBitWriter& outBw, const int yTarget[kFloorPoints], bool nonzero) const {
+        if (!nonzero) { outBw.Put(0, 1); return; }
+        outBw.Put(1, 1);
         constexpr int kRange = 128;
-        bw.Put((uint32_t)yTarget[0], 7);
-        bw.Put((uint32_t)yTarget[1], 7);
+        outBw.Put((uint32_t)yTarget[0], 7);
+        outBw.Put((uint32_t)yTarget[1], 7);
         int y[kFloorPoints]{};
         y[0] = yTarget[0];
         y[1] = yTarget[1];
@@ -423,16 +442,14 @@ struct VorbisEncoder::Impl {
             int val = 0;
             if (diff > 0) val = diff * 2 < room ? diff * 2 : diff + lowroom;
             else if (diff < 0) val = (-diff) * 2 <= room ? (-diff) * 2 - 1 : -diff + highroom - 1;
-            books[kBookFloor].Encode(bw, (unsigned)std::clamp(val, 0, kRange - 1));
+            books[kBookFloor].Encode(outBw, (unsigned)std::clamp(val, 0, kRange - 1));
             y[i] = yTarget[i];
         }
     }
 
-    // Encode Residue 2 for a given perceptual noise threshold `qThresh` (in raw spectral amplitude
-    // units). Higher `qThresh` drops quiet partitions to Class 0 and relaxes fine passes cleanly!
-    void EmitResidue(const float inter[kLongBlock], const float partFloor[128], const float partPeakSpec[128],
-                     const float partPeakInter[128], unsigned partCount, float qThresh, LsbBitWriter& bw) const {
-        uint8_t cls[128]{};
+    static void ClassifyPartitions(const float partFloor[128], const float partPeakSpec[128],
+                                   const float partPeakInter[128], unsigned partCount, float qThresh,
+                                   uint8_t cls[128]) {
         for (unsigned p = 0; p < partCount; ++p) {
             // Mild high-frequency psychoacoustic weighting above 8 kHz (bin 341).
             const float binMid = (float)(p * (kPartSize / 2) + kPartSize / 4);
@@ -455,7 +472,64 @@ struct VorbisEncoder::Impl {
                 cls[p] = 7;
             }
         }
+    }
 
+#ifdef _MSC_VER
+    __declspec(noinline)
+#else
+    __attribute__((noinline))
+#endif
+    uint16_t CountPassBits(int bIdx, float rem[kPartSize]) const {
+        const Codebook& cb = books[(size_t)bIdx];
+        uint16_t bits = 0;
+        for (unsigned off = 0; off < kPartSize; off += 4)
+            bits = (uint16_t)(bits + cb.lengths[QuantizeTernary(cb, rem + off)]);
+        return bits;
+    }
+
+    // Precompute exact per-partition bit costs for all classes reachable under partPeakInter[p],
+    // so rate-control bisection evaluates bit counts in O(partCount) integer ops instead of re-quantizing.
+    void ComputePartitionBits(const float inter[kLongBlock], const float partPeakSpec[128],
+                              const float partPeakInter[128], unsigned partCount,
+                              uint16_t partBits[128][kNumClasses]) const {
+        for (unsigned p = 0; p < partCount; ++p) {
+            partBits[p][0] = 0;
+            if (partPeakSpec[p] < 1.5e-5f) continue;  // always class 0 across [-100, -10] dB
+            const float* src = inter + p * kPartSize;
+            const float pk = partPeakInter[p];
+            float r[kPartSize];
+            if (pk <= 0.48f) {
+                memcpy(r, src, sizeof(r));
+                partBits[p][1] = (uint16_t)(CountPassBits(kBookS1, r) + CountPassBits(kBookS1_3, r));
+                memcpy(r, src, sizeof(r));
+                partBits[p][2] = (uint16_t)(CountPassBits(kBookS1_3, r) + CountPassBits(kBookS1_9, r) +
+                                            CountPassBits(kBookS1_27, r));
+            } else if (pk <= 1.48f) {
+                memcpy(r, src, sizeof(r));
+                uint16_t b = (uint16_t)(CountPassBits(kBookS1, r) + CountPassBits(kBookS1_3, r));
+                partBits[p][1] = b;
+                b = (uint16_t)(b + CountPassBits(kBookS1_9, r) + CountPassBits(kBookS1_27, r));
+                partBits[p][3] = b;
+                partBits[p][4] = (uint16_t)(b + CountPassBits(kBookS1_81, r));
+            } else if (pk <= 4.48f) {
+                memcpy(r, src, sizeof(r));
+                uint16_t b = (uint16_t)(CountPassBits(kBookS3, r) + CountPassBits(kBookS1, r) +
+                                        CountPassBits(kBookS1_3, r) + CountPassBits(kBookS1_9, r) +
+                                        CountPassBits(kBookS1_27, r));
+                partBits[p][5] = b;
+                partBits[p][6] = (uint16_t)(b + CountPassBits(kBookS1_81, r));
+            } else {
+                memcpy(r, src, sizeof(r));
+                partBits[p][7] = (uint16_t)(CountPassBits(kBookS9, r) + CountPassBits(kBookS3, r) +
+                                            CountPassBits(kBookS1, r) + CountPassBits(kBookS1_3, r) +
+                                            CountPassBits(kBookS1_9, r) + CountPassBits(kBookS1_27, r));
+            }
+        }
+    }
+
+    // Encode Residue 2 for already-classified partitions.
+    void EmitResidue(const float inter[kLongBlock], const uint8_t cls[128], unsigned partCount,
+                     LsbBitWriter& outBw) const {
         constexpr unsigned kPasses = 6;
         float rem[kLongBlock];
         memcpy(rem, inter, resEnd * sizeof(float));
@@ -464,7 +538,7 @@ struct VorbisEncoder::Impl {
                 if (pass == 0) {
                     const unsigned c0 = cls[p];
                     const unsigned c1 = (p + 1 < partCount) ? cls[p + 1] : 0u;
-                    books[kBookClass].Encode(bw, c0 * kNumClasses + c1);
+                    books[kBookClass].Encode(outBw, c0 * kNumClasses + c1);
                 }
                 for (unsigned i = 0; i < kClassBookDim && p < partCount; ++i, ++p) {
                     const int bIdx = kResBooks[cls[p]][pass];
@@ -473,7 +547,7 @@ struct VorbisEncoder::Impl {
                     float* dst = rem + p * kPartSize;
                     for (unsigned off = 0; off < kPartSize; off += 4) {
                         const unsigned sym = QuantizeTernary(cb, dst + off);
-                        cb.Encode(bw, sym);
+                        cb.Encode(outBw, sym);
                     }
                 }
             }
@@ -607,10 +681,12 @@ bool VorbisEncoder::EncodeWindow(const float* left, const float* right, std::str
     impl_->ForwardMdct(right, spec[1]);
 
     // Fit and encode the header + Floor 1 once per frame.
-    LsbBitWriter prefix;
-    prefix.Put(0, 1);
-    prefix.Put(1, 1);
-    prefix.Put(1, 1);
+    LsbBitWriter& bw = impl_->bw;
+    bw.Clear();
+    bw.Reserve(1024);
+    bw.Put(0, 1);
+    bw.Put(1, 1);
+    bw.Put(1, 1);
 
     int y[2][kFloorPoints]{};
     float curve[2][kHalf]{};
@@ -620,10 +696,10 @@ bool VorbisEncoder::EncodeWindow(const float* left, const float* right, std::str
         for (unsigned i = 0; i < kHalf; ++i) maxAbs = std::max(maxAbs, std::fabs(spec[c][i]));
         nz[c] = maxAbs > 1e-7f;
         if (nz[c]) impl_->FitFloor(spec[c], y[c], curve[c]);
-        impl_->EncodeFloor(prefix, y[c], nz[c]);
+        impl_->EncodeFloor(bw, y[c], nz[c]);
     }
     if (!nz[0] && !nz[1]) {
-        const std::vector<uint8_t> bytes = prefix.Finish();
+        const std::vector<uint8_t>& bytes = bw.BytesVector();
         packet.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         return true;
     }
@@ -653,20 +729,32 @@ bool VorbisEncoder::EncodeWindow(const float* left, const float* right, std::str
         partPeakInter[p] = std::max({partPeakInter[p], std::fabs(m), std::fabs(a)});
     }
 
-    // Bisect log-space quantization threshold qThresh to hit target bitrate smoothly.
+    // Precompute exact per-partition bit costs once, then bisect qThresh in pure integer arithmetic.
+    uint16_t partBits[128][kNumClasses]{};
+    impl_->ComputePartitionBits(inter, partPeakSpec, partPeakInter, partCount, partBits);
+
     const float avgBits = (float)bitrate_ * 1000.0f * (float)kHopSamples / (float)kSampleRate;
     const float targetBits = std::clamp(avgBits + impl_->bitsReservoir * 0.25f, avgBits * 0.5f, avgBits * 1.6f);
+    const size_t prefixBits = bw.Bits();
+    const uint8_t* classLen = impl_->books[kBookClass].lengths.data();
 
     double loDb = -100.0, hiDb = -10.0;
-    LsbBitWriter bestBw;
+    uint8_t trialCls[128]{}, bestCls[128]{};
     bool haveBest = false;
     for (int iter = 0; iter < 8; ++iter) {
         const double midDb = 0.5 * (loDb + hiDb);
         const float qThresh = (float)std::pow(10.0, midDb / 20.0);
-        LsbBitWriter trial = prefix;
-        impl_->EmitResidue(inter, partFloor, partPeakSpec, partPeakInter, partCount, qThresh, trial);
-        if ((float)trial.Bits() <= targetBits) {
-            bestBw = std::move(trial);
+        Impl::ClassifyPartitions(partFloor, partPeakSpec, partPeakInter, partCount, qThresh, trialCls);
+        size_t totalBits = prefixBits;
+        for (unsigned p = 0; p < partCount; p += 2) {
+            const unsigned c0 = trialCls[p];
+            const unsigned c1 = (p + 1 < partCount) ? trialCls[p + 1] : 0u;
+            totalBits += classLen[c0 * kNumClasses + c1];
+            totalBits += partBits[p][c0];
+            if (p + 1 < partCount) totalBits += partBits[p + 1][c1];
+        }
+        if ((float)totalBits <= targetBits) {
+            memcpy(bestCls, trialCls, partCount);
             haveBest = true;
             hiDb = midDb;  // try finer quality
         } else {
@@ -674,13 +762,13 @@ bool VorbisEncoder::EncodeWindow(const float* left, const float* right, std::str
         }
     }
     if (!haveBest) {
-        bestBw = prefix;
-        impl_->EmitResidue(inter, partFloor, partPeakSpec, partPeakInter, partCount,
-                           (float)std::pow(10.0, hiDb / 20.0), bestBw);
+        Impl::ClassifyPartitions(partFloor, partPeakSpec, partPeakInter, partCount,
+                                 (float)std::pow(10.0, hiDb / 20.0), bestCls);
     }
+    impl_->EmitResidue(inter, bestCls, partCount, bw);
 
-    impl_->bitsReservoir = std::clamp(impl_->bitsReservoir + (avgBits - (float)bestBw.Bits()), -avgBits * 4.0f, avgBits * 4.0f);
-    const std::vector<uint8_t> bytes = bestBw.Finish();
+    impl_->bitsReservoir = std::clamp(impl_->bitsReservoir + (avgBits - (float)bw.Bits()), -avgBits * 4.0f, avgBits * 4.0f);
+    const std::vector<uint8_t>& bytes = bw.BytesVector();
     packet.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     return !packet.empty();
 }

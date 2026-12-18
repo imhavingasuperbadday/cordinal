@@ -164,6 +164,7 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
     // Tab handling keep working; only then are main-window keys and accelerators
     // translated. Order here is significant.
     MSG msg{};
+    ULONGLONG lastFrameCheck = 0;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (PaletteDialogMessage(&msg)) continue;
         if (KeyboardShortcutsDialogMessage(&msg)) continue;
@@ -198,6 +199,23 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
         if (TranslateMainKey(&msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+        // Windows normally delivers input and paint before synthesizing WM_TIMER.
+        // Give due player frames a turn even during a continuous drag or repaint.
+        if ((msg.message == WM_MOUSEMOVE || msg.message == WM_PAINT) && g.seek && g.hwnd) {
+            ULONGLONG now = GetTickCount64();
+            if (now - lastFrameCheck < 12) continue;
+            lastFrameCheck = now;
+            MSG timer{};
+            for (int i = 0; i < 4 && g.hwnd &&
+                 PeekMessageW(&timer, g.hwnd, WM_TIMER, WM_TIMER, PM_REMOVE); ++i) {
+                if (timer.message == WM_QUIT) {
+                    PostQuitMessage((int)timer.wParam);
+                    break;
+                }
+                DispatchMessageW(&timer);
+            }
+            if (g.seek && IsWindowVisible(g.seek)) UpdateWindow(g.seek);
+        }
     }
     // Release process-owned GDI objects after the loop exits (WM_QUIT).
     DestroyAcceleratorTable(g.accel);

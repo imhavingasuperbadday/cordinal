@@ -156,9 +156,15 @@ bool ParseIsoDate(std::string_view s, uint32_t& out) {
         return r.ec == std::errc() && r.ptr == s.data() + at + len;
     };
     unsigned yr = 0, mo = 0, dy = 0, hr = 0, mn = 0, sc = 0;
+    if (s.size() != 10 && s.size() != 19 && !(s.size() == 20 && (s[19] == 'Z' || s[19] == 'z')))
+        return false;
     if (!parseNum(0, 4, yr) || !parseNum(5, 2, mo) || !parseNum(8, 2, dy)) return false;
-    if (mo < 1 || mo > 12 || dy < 1 || dy > 31) return false;
-    if (s.size() >= 19 && (s[10] == 'T' || s[10] == ' ')) {
+    static constexpr unsigned kDaysInMonth[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (mo < 1 || mo > 12) return false;
+    const unsigned maxDay = kDaysInMonth[mo] + (mo == 2 && ((yr % 4 == 0 && yr % 100 != 0) || yr % 400 == 0));
+    if (dy < 1 || dy > maxDay) return false;
+    if (s.size() >= 19) {
+        if (s[10] != 'T' && s[10] != ' ') return false;
         if (s[13] != ':' || s[16] != ':') return false;
         if (!parseNum(11, 2, hr) || !parseNum(14, 2, mn) || !parseNum(17, 2, sc)) return false;
         if (hr > 23 || mn > 59 || sc > 59) return false;
@@ -919,7 +925,8 @@ bool ReadImportBytes(std::string_view bytes, const std::string& fallbackName, Im
         error = L"foobar2000 PlaybackStatistics XML should be opened with ReadFoobarStatistics.";
         return false;
     }
-    if (prefix.starts_with("path,play_count,skip_count,rating,added,first_played,last_played")) {
+    if (prefix.starts_with("path,title,artist,album,rating,play_count,skip_count,added,first_played,last_played") ||
+        prefix.starts_with("path,play_count,skip_count,rating,added,first_played,last_played")) {
         format = ImportFormat::CordinalCsv;
         return ReadStatisticsCsv(bytes, out.statistics, error);
     }

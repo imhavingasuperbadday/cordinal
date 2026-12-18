@@ -140,11 +140,6 @@ Value Reader::Next() {
     return v;
 }
 
-uint32_t Reader::PeekType() const {
-    if (!ok_ || end_ - p_ < 8) return 0;
-    return Load32(p_ + 4);
-}
-
 bool Reader::Scalar(uint32_t type, void* out, uint32_t size) {
     Value v = Next();
     if (!ok_ || v.type != type || v.size < size) {
@@ -177,18 +172,6 @@ bool Reader::BoolV() {
 int64_t Reader::LongV() {
     int64_t v;
     Scalar(Type::Long, &v, 8);
-    return v;
-}
-
-float Reader::FloatV() {
-    float v;
-    Scalar(Type::Float, &v, 4);
-    return v;
-}
-
-double Reader::DoubleV() {
-    double v;
-    Scalar(Type::Double, &v, 8);
     return v;
 }
 

@@ -42,7 +42,7 @@ std::string_view Page() {
 }
 std::string_view Style() {
     return R"css(@font-face{font-family:'DELTARUNE Pixel';src:url('/deltarune.ttf') format('truetype');font-display:swap}
-*{box-sizing:border-box}html{height:100%;visibility:hidden}body{margin:0;height:100dvh;background:var(--bg);color:var(--text);font:13px var(--face,system-ui,sans-serif)}
+:root{--bg:#f5f5f7;--surface:#fff;--surface2:#ececf0;--border:#d7d7dd;--text:#111;--sub:#555;--faint:#888;--accent:#0a7cff;--accent2:#0066d6;--hover:#eee;--select:#dfeaff;--selectText:#111;--playing:#0a7cff;--error:#b00020;--amber:#a15c00;--ok:#1b6e2e}@media(prefers-color-scheme:dark){:root{--bg:#111215;--surface:#1c1d22;--surface2:#272930;--border:#3a3c45;--text:#f2f3f5;--sub:#aaa;--faint:#888;--accent:#4da3ff;--accent2:#7ab8ff;--hover:#2d3038;--select:#223a55;--selectText:#f2f3f5;--playing:#4da3ff;--error:#ff6b7a;--amber:#ffc857;--ok:#64d87a}}*{box-sizing:border-box}html{height:100%}body{margin:0;height:100dvh;background:var(--bg);color:var(--text);font:13px var(--face,system-ui,sans-serif)}
 button,input,select{font:inherit;color:inherit}button{border:0;background:transparent;cursor:pointer}button:disabled,input:disabled{opacity:.45;cursor:default}
 button:hover{background:var(--hover)}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 button[aria-pressed=true],.active{color:var(--accent)}input,select{background:var(--bg);border:1px solid var(--border);border-radius:0;padding:4px;min-width:0}
@@ -401,7 +401,7 @@ if(state.wanted&&!state.blobAbort&&state.waitSince&&performance.now()-state.last
 std::string_view ServiceWorker() {
     return R"js('use strict';
 const SHELL='cordinal-shell',KEPT='cordinal-kept',ART='cordinal-art',PAGE=['/','/app.js','/style.css','/manifest.webmanifest','/icon.png','/deltarune.ttf','/api/v1/themes'];
-self.addEventListener('install',e=>{self.skipWaiting();e.waitUntil(caches.open(SHELL).then(c=>c.addAll(PAGE.slice(0,5))).catch(()=>{}));});
+self.addEventListener('install',e=>{self.skipWaiting();e.waitUntil(caches.open(SHELL).then(c=>c.addAll(PAGE)).catch(()=>{}));});
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>![SHELL,KEPT,ART].includes(k)).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
 async function ranged(request,response){const blob=await response.blob(),size=blob.size,type=response.headers.get('Content-Type')||'audio/aac';
 const m=/^bytes=(\d*)-(\d*)$/.exec(request.headers.get('Range')||'');if(!m||(m[1]===''&&m[2]===''))return new Response(blob,{headers:{'Content-Type':type,'Content-Length':String(size),'Accept-Ranges':'bytes'}});

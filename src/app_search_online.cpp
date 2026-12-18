@@ -2025,6 +2025,7 @@ void OnlineSearchTimer() {
 void OnlineSearchViewUpdated() { UpdateLayoutIfNeeded(); }
 
 void OnlineSearchSettingChanged() {
+    SpotifyOnlineChanged();
     if (!online::Config().searchMusic) {
         CancelSearchWorker();
         OnlineBrowseUnloadVisuals();
@@ -2045,8 +2046,6 @@ void OnlineSearchSettingChanged() {
         UpdateLayoutIfNeeded();
     }
 }
-
-void OnlineSearchThemeChanged() { InvalidateOnlineViews(); }
 
 void OnlineSearchTrimMemory() {
     OnlineBrowseUnloadVisuals();

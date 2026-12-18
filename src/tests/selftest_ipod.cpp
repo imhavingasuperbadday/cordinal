@@ -151,6 +151,17 @@ void TestIpod(const std::wstring& scratch) {
     Check(rbAgain.added == 0 && rbAgain.skippedExisting == 1 && rbAgain.playlistWritten,
           L"a repeated Rockbox sync skips the existing file and still updates the playlist");
 
+    const std::wstring rbCollisionFile = scratch + L"\\collision.flac";
+    Ready(WriteTestBytes(rbCollisionFile, "other bytes"), L"the Rockbox collision fixture is written");
+    ipod::SourceTrack rbCollisionTrack = Source(rbCollisionFile, "What: A/Track?...");
+    rbCollisionTrack.artist = rbTrack.artist;
+    rbCollisionTrack.album = rbTrack.album;
+    rbCollisionTrack.trackNo = rbTrack.trackNo;
+    const ipod::SyncResult rbCollision = ipod::Sync({rbCollisionTrack}, rbRoot, rbOpts, {});
+    Check(rbCollision.added == 1 && std::filesystem::exists(
+              rbRoot + L"\\Music\\Artist_ One\\Album_Name\\03 - What_ A_Track_ (2).flac"),
+          L"a different song with the same Rockbox path is suffixed instead of overwriting or aliasing");
+
     const auto scrobbles = ipod::ReadScrobblerLog(rbRoot);
     Check(scrobbles.size() == 2 && scrobbles[0].artist == "Boards of Canada" &&
               scrobbles[0].title == "Music Is Math" && !scrobbles[0].skipped &&

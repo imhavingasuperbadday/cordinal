@@ -84,7 +84,6 @@ void PushEvent(const SDL_Event& e, std::string text = {});
 void WakeEventLoop();
 // Runs `fn` on the main thread at its next event poll outside another such task (any thread).
 void RunOnMainThread(std::function<void()> fn);
-SDL_Window* WindowFromNative(NativeWindow* w);
 SDL_Window* WindowById(SDL_WindowID id);  // main thread
 
 // Window state the backend reports; each sends the matching events.
@@ -156,7 +155,8 @@ std::optional<std::vector<std::string>> OverlayFileChooser(SDL_Window* window, c
 
 // Writes an XRGB8888 / ARGB8888 picture (render.cpp).
 bool WritePng(const std::string& path, int w, int h, const uint32_t* px, int stride, bool alpha);
-bool WriteBmp(const std::string& path, int w, int h, const uint32_t* px, int stride);
+
+bool StartGrove(const std::string& script, const std::string& library);
 
 }  // namespace lx::platform
 

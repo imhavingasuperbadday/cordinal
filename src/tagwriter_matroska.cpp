@@ -35,12 +35,14 @@ bool ReadVint(sv b, size_t& p, uint64_t& val, bool isId, bool& unknown) {
 
 bool NextChild(sv b, size_t& p, uint32_t& id, sv& body, size_t& rawStart) {
     rawStart = p;
+    size_t q = p;
     uint64_t rawId = 0, sz = 0;
     bool u1 = false, unk = false;
-    if (!ReadVint(b, p, rawId, true, u1) || !ReadVint(b, p, sz, false, unk) || unk || sz > b.size() - p) return false;
+    if (!ReadVint(b, q, rawId, true, u1) || !ReadVint(b, q, sz, false, unk) || unk || sz > b.size() - q) return false;
     id = (uint32_t)rawId;
-    body = b.substr(p, (size_t)sz);
-    p += (size_t)sz;
+    body = b.substr(q, (size_t)sz);
+    q += (size_t)sz;
+    p = q;
     return true;
 }
 
@@ -82,42 +84,91 @@ bool ReadFileElemHeader(FileSource& src, uint64_t at, uint64_t end, uint32_t& id
     return true;
 }
 
-std::string UpdateInfoTitle(sv infoBody, const std::string& newTitle) {
-    std::string body, out;
+bool UpdateInfoTitle(sv infoBody, const std::string& newTitle, std::string& out) {
+    out.clear();
+    std::string body;
     size_t p = 0, start = 0;
     uint32_t id = 0;
     sv v;
     while (NextChild(infoBody, p, id, v, start))
         if (id != 0x7BA9) body.append(infoBody.data() + start, p - start);
+    if (p != infoBody.size()) return false;
     if (!newTitle.empty()) ebml::Elem(body, 0x7BA9, newTitle);
     ebml::Elem(out, 0x1549A966, body);
-    return out;
+    return true;
 }
 
-bool IsImageAttachment(sv fileBody) {
+bool IsImageAttachment(sv fileBody, bool& valid) {
     size_t p = 0, start = 0;
     uint32_t id = 0;
     sv v;
+    bool image = false;
     while (NextChild(fileBody, p, id, v, start)) {
-        if (id == 0x4660 && Upper(v).rfind("IMAGE/", 0) == 0) return true;
+        if (id == 0x4660 && Upper(v).rfind("IMAGE/", 0) == 0) image = true;
         if (id == 0x466E) {
             const std::string u = Upper(v);
-            if (u.find("COVER") != std::string::npos || u.find("FRONT") != std::string::npos) return true;
+            if (u.find("COVER") != std::string::npos || u.find("FRONT") != std::string::npos) image = true;
         }
     }
-    return false;
+    valid = p == fileBody.size();
+    return valid && image;
 }
 
-std::string UpdateAttachments(sv oldBody, const std::string& cover) {
-    std::string body, out;
+bool UpdateAttachments(sv oldBody, const std::string& cover, std::string& out) {
+    out.clear();
+    std::string body;
     size_t p = 0, start = 0;
     uint32_t id = 0;
     sv v;
-    while (NextChild(oldBody, p, id, v, start))
-        if (id != 0x61A7 || !IsImageAttachment(v)) body.append(oldBody.data() + start, p - start);
+    while (NextChild(oldBody, p, id, v, start)) {
+        bool valid = true;
+        const bool image = id == 0x61A7 && IsImageAttachment(v, valid);
+        if (!valid) return false;
+        if (id != 0x61A7 || !image) body.append(oldBody.data() + start, p - start);
+    }
+    if (p != oldBody.size()) return false;
     ebml::CoverAttachment(body, cover, 1);
     if (!body.empty()) ebml::Elem(out, 0x1941A469, body);
-    return out;
+    return true;
+}
+
+struct SimpleTagInfo {
+    std::string name, value;
+    bool nested = false;
+};
+
+bool ParseSimpleTag(sv body, SimpleTagInfo& info, int depth = 0) {
+    if (depth > 8) return false;
+    size_t p = 0, start = 0;
+    uint32_t id = 0;
+    sv v;
+    while (NextChild(body, p, id, v, start)) {
+        if (id == 0x45A3) info.name.assign(v);
+        else if (id == 0x4487) info.value.assign(v);
+        else if (id == 0x67C8) {
+            info.nested = true;
+            SimpleTagInfo nested;
+            if (!ParseSimpleTag(v, nested, depth + 1)) return false;
+        }
+    }
+    return p == body.size();
+}
+
+bool MatroskaTargetType(sv tagBody, uint64_t& target) {
+    target = 50;
+    size_t p = 0, start = 0;
+    uint32_t id = 0;
+    sv v;
+    while (NextChild(tagBody, p, id, v, start)) {
+        if (id != 0x63C0) continue;
+        size_t tp = 0, ts = 0;
+        uint32_t tid = 0;
+        sv tv;
+        while (NextChild(v, tp, tid, tv, ts))
+            if (tid == 0x68CA) target = ReadUInt(tv);
+        if (tp != v.size()) return false;
+    }
+    return p == tagBody.size();
 }
 
 bool ShiftCues(sv cuesBody, int64_t delta, std::string& out) {
@@ -296,52 +347,123 @@ bool WriteTagsMatroska(const std::wstring& path, const TagEdit& edit, std::wstri
         {"BPM", "BPM", &TagEdit::bpm},
     };
 
-    // Stream unedited SimpleTags straight into `simpleTags`, then append edited fields.
-    std::string simpleTags;
+    std::string editedFields;
+    for (const auto& f : kTextFields)
+        if (const auto& opt = edit.*f.field; opt && !opt->empty()) ebml::SimpleTag(editedFields, f.key, *opt);
+    for (const auto& f : kNumFields)
+        if (const auto& opt = edit.*f.field; opt && *opt) ebml::SimpleTag(editedFields, f.key, std::to_string(*opt));
+    if (edit.compilation && *edit.compilation) ebml::SimpleTag(editedFields, "COMPILATION", "1");
+
+    // Preserve every Tag element and its Targets/unknown children verbatim. Only the album-level
+    // (TargetTypeValue 50, the default) Tag's matching SimpleTags are replaced; other targeted Tags
+    // and nested SimpleTags stay untouched.
+    struct TagRange { size_t start, end; };
+    std::vector<TagRange> tagRanges;
     {
         size_t p = 0, s0 = 0;
         uint32_t id = 0;
         sv v;
-        while (NextChild(tagsBody, p, id, v, s0)) {
-            if (id != 0x7373) continue;
-            size_t tp = 0, s1 = 0;
-            uint32_t cid = 0;
-            sv cv;
-            while (NextChild(v, tp, cid, cv, s1)) {
-                if (cid != 0x67C8) continue;
-                sv name, val, sv2;
-                size_t sp = 0, s2 = 0;
-                uint32_t sid = 0;
-                while (NextChild(cv, sp, sid, sv2, s2)) {
-                    if (sid == 0x45A3) name = sv2;
-                    else if (sid == 0x4487) val = sv2;
+        while (p < tagsBody.size()) {
+            if (!NextChild(tagsBody, p, id, v, s0)) {
+                error = kDamaged;
+                return false;
+            }
+            tagRanges.push_back({s0, p});
+            if (id == 0x7373) {
+                uint64_t target = 50;
+                if (!MatroskaTargetType(v, target)) {
+                    error = kDamaged;
+                    return false;
                 }
-                if (name.empty() || val.empty()) continue;
-                const std::string uk = Upper(name);
-                bool drop = edit.compilation && KeyMatches(uk, "COMPILATION");
-                for (const auto& f : kTextFields)
-                    if (!drop && (edit.*f.field) && KeyMatches(uk, f.drop)) drop = true;
-                for (const auto& f : kNumFields)
-                    if (!drop && (edit.*f.field) && KeyMatches(uk, f.drop)) drop = true;
-                if (!drop) ebml::SimpleTag(simpleTags, name, val);
             }
         }
     }
-    for (const auto& f : kTextFields)
-        if (const auto& opt = edit.*f.field; opt && !opt->empty()) ebml::SimpleTag(simpleTags, f.key, *opt);
-    for (const auto& f : kNumFields)
-        if (const auto& opt = edit.*f.field; opt && *opt) ebml::SimpleTag(simpleTags, f.key, std::to_string(*opt));
-    if (edit.compilation && *edit.compilation) ebml::SimpleTag(simpleTags, "COMPILATION", "1");
-
-    if (edit.title) infoRaw = UpdateInfoTitle(infoBody, *edit.title);
-    std::string tagsRaw;
-    if (!simpleTags.empty()) {
-        std::string tagBody("\x63\xC0\x84\x68\xCA\x81\x32", 7), tagElem;
-        tagBody += simpleTags;
-        ebml::Elem(tagElem, 0x7373, tagBody);
-        ebml::Elem(tagsRaw, 0x1254C367, tagElem);
+    size_t chosen = SIZE_MAX;
+    for (size_t n = 0; n < tagRanges.size(); ++n) {
+        size_t p = tagRanges[n].start;
+        uint32_t id = 0;
+        sv body;
+        size_t raw = 0;
+        if (!NextChild(tagsBody, p, id, body, raw) || id != 0x7373) continue;
+        uint64_t target = 50;
+        if (!MatroskaTargetType(body, target)) {
+            error = kDamaged;
+            return false;
+        }
+        if (target == 50) {
+            chosen = n;
+            break;
+        }
     }
-    if (edit.cover) attachmentsRaw = UpdateAttachments(attachmentsBody, *edit.cover);
+    std::string tagPayload;
+    for (size_t n = 0; n < tagRanges.size(); ++n) {
+        const auto [start, end] = tagRanges[n];
+        if (n != chosen) {
+            tagPayload.append(tagsBody.data() + start, end - start);
+            continue;
+        }
+        size_t p = start;
+        uint32_t id = 0;
+        sv tagBody;
+        size_t raw = 0;
+        if (!NextChild(tagsBody, p, id, tagBody, raw) || id != 0x7373) {
+            error = kDamaged;
+            return false;
+        }
+        std::string kept;
+        size_t cp = 0, cs = 0;
+        uint32_t cid = 0;
+        sv cv;
+        while (cp < tagBody.size()) {
+            if (!NextChild(tagBody, cp, cid, cv, cs)) {
+                error = kDamaged;
+                return false;
+            }
+            if (cid == 0x67C8) {
+                SimpleTagInfo info;
+                if (!ParseSimpleTag(cv, info)) {
+                    error = kDamaged;
+                    return false;
+                }
+                bool drop = false;
+                if (!info.name.empty() && !info.value.empty()) {
+                    const std::string uk = Upper(info.name);
+                    drop = edit.compilation && KeyMatches(uk, "COMPILATION");
+                    for (const auto& f : kTextFields)
+                        if (!drop && (edit.*f.field) && KeyMatches(uk, f.drop)) drop = true;
+                    for (const auto& f : kNumFields)
+                        if (!drop && (edit.*f.field) && KeyMatches(uk, f.drop)) drop = true;
+                }
+                if (drop) {
+                    if (info.nested) {
+                        error = L"Nested Matroska tags can't be edited yet.";
+                        return false;
+                    }
+                    continue;
+                }
+            }
+            kept.append(tagBody.data() + cs, cp - cs);
+        }
+        kept += editedFields;
+        ebml::Elem(tagPayload, 0x7373, kept);
+    }
+    if (chosen == SIZE_MAX && !editedFields.empty()) {
+        std::string body("\x63\xC0\x84\x68\xCA\x81\x32", 7), tagElem;
+        body += editedFields;
+        ebml::Elem(tagElem, 0x7373, body);
+        tagPayload += tagElem;
+    }
+
+    if (edit.title && !UpdateInfoTitle(infoBody, *edit.title, infoRaw)) {
+        error = kDamaged;
+        return false;
+    }
+    std::string tagsRaw;
+    if (!tagPayload.empty()) ebml::Elem(tagsRaw, 0x1254C367, tagPayload);
+    if (edit.cover && !UpdateAttachments(attachmentsBody, *edit.cover, attachmentsRaw)) {
+        error = kDamaged;
+        return false;
+    }
 
     std::vector<std::pair<uint32_t, uint64_t>> seeks{{0x1549A966, 0}, {0x1654AE6B, 0}};
     if (!tagsRaw.empty()) seeks.push_back({0x1254C367, 0});

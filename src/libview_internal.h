@@ -174,7 +174,7 @@ Rgb PanelSurface(const Album& a, float width);
 void DropBitmaps();
 void Text(const std::wstring& s, IDWriteTextFormat* f, D2D1_RECT_F r, D2D1_COLOR_F c);
 void Fill(D2D1_RECT_F r, D2D1_COLOR_F c);
-void DrawCover(const Album& a, D2D1_RECT_F r, const std::wstring& title);
+void DrawCover(const Album* a, D2D1_RECT_F r, const std::wstring& title);
 void DrawStarsD2D(D2D1_RECT_F r, uint8_t rating, bool selected, bool hover);
 bool IsPlaying(TrackId id);
 void DrawSpinnerD2D(D2D1_POINT_2F c, Rgb color);

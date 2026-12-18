@@ -346,9 +346,10 @@ void DrawToolbarButton(const DRAWITEMSTRUCT* di) {
         return;
     }
     int height = r.bottom - r.top;  // the glyph grows with the button (compact, side column and big sizes)
-    const bool primaryPlay = g.primaryPlay && id == IDC_PLAY && height >= S(34) && !(di->itemState & ODS_DISABLED);
+    const bool spMode = SpotifyMode();
+    const bool primaryPlay = (spMode || g.primaryPlay) && id == IDC_PLAY && height >= S(30) && !(di->itemState & ODS_DISABLED);
     COLORREF bgRef = ControlBg(di->hwndItem);
-    FillSolid(di->hDC, r, primaryPlay ? bgRef : pressed ? Ref(P().select) : hot ? Ref(P().hover) : bgRef);
+    FillSolid(di->hDC, r, (primaryPlay || spMode) ? bgRef : pressed ? Ref(P().select) : hot ? Ref(P().hover) : bgRef);
     if (primaryPlay) {
         int pad = S(2);
         int side = std::max(S(24), std::min<int>(r.right - r.left, r.bottom - r.top) - 2 * pad);
@@ -360,7 +361,8 @@ void DrawToolbarButton(const DRAWITEMSTRUCT* di) {
             };
             return ch(16) | ch(8) | ch(0);
         };
-        Rgb fillRgb = pressed ? blend(P().accent, P().bg, 18) : hot ? blend(P().accent, P().text, 14) : P().accent;
+        Rgb baseFill = spMode ? P().text : P().accent;
+        Rgb fillRgb = pressed ? blend(baseFill, P().bg, 18) : hot ? blend(baseFill, P().text, 14) : baseFill;
         // Antialiased circle in a small 32-bit DIB so the primary Play button has smooth edges at every DPI.
         const int bgR = GetRValue(bgRef), bgG = GetGValue(bgRef), bgB = GetBValue(bgRef);
         const int fgR = (int)((fillRgb >> 16) & 0xFF), fgG = (int)((fillRgb >> 8) & 0xFF), fgB = (int)(fillRgb & 0xFF);
@@ -381,7 +383,7 @@ void DrawToolbarButton(const DRAWITEMSTRUCT* di) {
         BITMAPINFO bi{};
         bi.bmiHeader = {sizeof(BITMAPINFOHEADER), side, -side, 1, 32, BI_RGB};
         StretchDIBits(di->hDC, left, top, side, side, 0, 0, side, side, px.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
-    } else if (pressed || hot) {
+    } else if ((pressed || hot) && !spMode) {
         HGDIOBJ ob = SelectObject(di->hDC, GetStockObject(NULL_BRUSH));
         HGDIOBJ op = SelectObject(di->hDC, GetStockObject(DC_PEN));
         SetDCPenColor(di->hDC, Ref(P().border));
@@ -400,8 +402,10 @@ void DrawToolbarButton(const DRAWITEMSTRUCT* di) {
         case IDC_RESUME: glyph = L"\xE81C"; break;  // History
         case IDC_SAVE_SEARCH: glyph = L"\xE710"; break;  // Add (+)
     }
-    COLORREF color = primaryPlay ? Ref(TextOn(P().accent))
-                     : (di->itemState & ODS_DISABLED) ? Ref(P().faint) : active ? Ref(P().accent) : TextColor();
+    COLORREF color = primaryPlay ? Ref(spMode ? P().surface : TextOn(P().accent))
+                     : (di->itemState & ODS_DISABLED) ? Ref(P().faint)
+                     : active ? Ref(P().accent)
+                     : (spMode && !hot && !pressed) ? Ref(P().sub) : TextColor();
     SetBkMode(di->hDC, TRANSPARENT);
     SetTextColor(di->hDC, color);
     RECT gr = r;

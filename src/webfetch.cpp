@@ -253,13 +253,30 @@ std::wstring FirstFreePath(std::wstring path) {
     return path;
 }
 
+// A unique sibling temp name beside `target`. When `target` has an extension the suffix follows
+// it, so tag readers and writers still see the real audio format.
+std::wstring TempBeside(const std::wstring& target) {
+    size_t slash = target.find_last_of(L"\\/");
+    size_t dot = target.find_last_of(L'.');
+    bool hasExt = dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash) && target.size() - dot <= 12;
+    std::wstring stem = hasExt ? target.substr(0, dot) : target;
+    std::wstring ext = hasExt ? target.substr(dot) : L"";
+    static std::atomic<unsigned> serial{0};
+    for (unsigned attempt = 0; attempt < 100; ++attempt) {
+        std::wstring candidate = stem + L".cordinal-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                 std::to_wstring(++serial) + (hasExt ? L".part" + ext : L".part");
+        if (!Exists(candidate)) return candidate;
+    }
+    return {};
+}
+
 // ---------------------------------------------------------------------------
 // Production IO: one streamed download through the platform reader. Bytes land on
 // disk as they arrive, so a cancelled run never leaves a complete-looking file.
 
 bool DownloadToFile(const std::string& url, const std::wstring& file, const std::atomic<bool>& cancel,
                     const std::function<void(int)>& progress) {
-    HANDLE out = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE out = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (out == INVALID_HANDLE_VALUE) return false;
     // The file is fetched in ranged pieces, the way Puto fetches googlevideo: a single
     // un-ranged GET is throttled to a crawl, while range requests run at full speed. A
@@ -469,7 +486,7 @@ void NameList(std::vector<WebTrack>& tracks, const std::string& setTitle, bool a
     for (size_t i = 0; i < tracks.size(); ++i) {
         if (asAlbum && tracks[i].album.empty()) tracks[i].album = setTitle;
         if (numbered && tracks[i].trackNo == 0) tracks[i].trackNo = (unsigned)(i + 1);
-        if (numbered) tracks[i].trackTotal = (unsigned)tracks.size();
+        if (numbered && tracks[i].trackTotal == 0) tracks[i].trackTotal = (unsigned)tracks.size();
     }
 }
 
@@ -809,8 +826,14 @@ bool RunWebFetch(const WebFetchRun& run, std::vector<WebFetchItem>& items, std::
         // The stream lands next to its destination with its real extension, so the tag
         // writer can see what it is writing, and is renamed only once it is whole.
         std::wstring ext = ExtOfTrack(it.track);
-        std::wstring part = ext.empty() ? target + L".part"
-                                        : target.substr(0, target.size() - ext.size() - 1) + L".part." + ext;
+        std::wstring part = TempBeside(target);
+        if (part.empty()) {
+            it.state = WebState::Failed;
+            it.percent = -1;
+            it.why = "there is no free temporary name beside the destination";
+            upd();
+            continue;
+        }
         it.state = WebState::Downloading;
         it.percent = 0;
         upd();
@@ -850,8 +873,7 @@ bool RunWebFetch(const WebFetchRun& run, std::vector<WebFetchItem>& items, std::
                     target = TargetPath(it.track, run.libraryRoot, meta ? meta->albumArtist : std::string_view{});
                     EnsureFolder(FolderOf(target));
                     if (Exists(target)) target = FirstFreePath(target);
-                    part = ext.empty() ? target + L".part"
-                                       : target.substr(0, target.size() - ext.size() - 1) + L".part." + ext;
+                    part = TempBeside(target);
                 }
                 ok = save();
             }
@@ -944,9 +966,10 @@ bool RunWebFetch(const WebFetchRun& run, std::vector<WebFetchItem>& items, std::
                 }
             if (!hasCover) {
                 const std::wstring cover = Join(folder, L"cover.jpg");
-                const std::wstring tmp = cover + L".cordinal-tmp";
+                const std::wstring tmp = TempBeside(cover);
                 HANDLE h =
-                    CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    tmp.empty() ? INVALID_HANDLE_VALUE
+                                : CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
                 bool coverOk = h != INVALID_HANDLE_VALUE;
                 if (coverOk) {
                     DWORD wrote = 0;
@@ -1002,8 +1025,8 @@ bool WebFetchKeep(const WebTrack& track, const std::wstring& previewFile, const 
     EnsureFolder(FolderOf(target));
     if (Exists(target)) target = FirstFreePath(target);
     // A temporary beside the destination, so a failed copy leaves no half file in the library.
-    const std::wstring part = target + L".cordinal-tmp";
-    if (!CopyFileW(previewFile.c_str(), part.c_str(), FALSE) ||
+    const std::wstring part = TempBeside(target);
+    if (part.empty() || !CopyFileW(previewFile.c_str(), part.c_str(), TRUE) ||
         !MoveFileExW(part.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(part.c_str());
         error = "the file could not be copied into the library";

@@ -34,7 +34,6 @@ void OnlineSearchQueryChanged(const std::wstring& query);
 void OnlineSearchTimer();
 void OnlineSearchViewUpdated();
 void OnlineSearchSettingChanged();
-void OnlineSearchThemeChanged();
 void OnlineSearchTrimMemory();
 
 bool OnlineSearchFocus();

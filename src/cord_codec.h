@@ -214,7 +214,7 @@ private:
 // the same and earlier positions; then each channel runs up to three filters of its own, longest
 // first. Filters adapt every sample and start from zero with each block. A channel coded constant
 // or verbatim leaves its filters as they were and gives the cross filter zeros.
-constexpr unsigned kMaxStages = 3, kMaxTaps = 2048, kMaxCrossTaps = 48;
+constexpr unsigned kMaxStages = 3;
 
 // A block's cascade, the first fields of its raw stream:
 //

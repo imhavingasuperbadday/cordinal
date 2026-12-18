@@ -329,21 +329,24 @@ bool Spectral(MpegBits& b, const MpegHeader& h, Granule& gr) {
         if (!entry) return false;
         w.Drop(entry&15); pos += entry&15;
         if (pos > b.limit) break;
-        for (unsigned j = 0; j < 4; ++j) gr.quant[at+j] = (int16_t)(int32_t(entry<<(26-j*2))>>30);
+        // Move each signed two-bit value to the top of its own lane.
+        const __m128i shifts = _mm_setr_epi16(1024,256,64,16,0,0,0,0);
+        __m128i values = _mm_mullo_epi16(_mm_set1_epi16((short)entry),shifts);
+        _mm_storel_epi64((__m128i*)(gr.quant+at),_mm_srai_epi16(values,14));
     }
     gr.end = at;
     b.pos = b.limit;
     return true;
 }
 struct RequantTables {
-    std::array<float,8207> powers;
+    const float* powers;
     std::array<float,576> gains;
 };
 // Both tables are always used together; one initialization guard is sufficient.
 const RequantTables& Quantization() {
     static const auto* const values=[] {
         auto v=std::make_unique<RequantTables>();
-        for (unsigned i=0;i<v->powers.size();++i) v->powers[i]=(float)std::pow(i,4.0/3);
+        v->powers=InverseQuantPowers();
         for (int n=-512;n<64;++n) v->gains[n+512]=std::exp2(n*0.25f);
         return v.release();
     }();
@@ -363,7 +366,7 @@ void Requantize(const MpegHeader& h, Granule& g) {
     const unsigned* lb = h.rate == 8000 ? long8k : longBands[h.rateIndex];
     const unsigned* sb = h.rate == 8000 ? short8k : shortBands[h.rateIndex];
     const auto& tables=Quantization();
-    const auto& powers=tables.powers;
+    const float* powers=tables.powers;
     const auto& gains=tables.gains;
     // Scalefactors are read from the bitstream and are not otherwise range-checked. Clamp
     // the quarter-power index so a malformed value cannot read past the gains table.
@@ -402,8 +405,10 @@ void Stereo(const MpegHeader& h, Granule& left, Granule& right) {
     bool ms = (h.extension & 2) != 0;
     if (!(h.extension & 1)) {
         if (ms) {
+            const unsigned limit = (left.type == 2 || right.type == 2) ? 576u
+                : std::min(576u, (std::max(left.end, right.end) + 3u) & ~3u);
             const __m128 scale = _mm_set1_ps(0.7071067811865475f);
-            for (unsigned i = 0; i < 576; i += 4) {
+            for (unsigned i = 0; i < limit; i += 4) {
                 __m128 l = _mm_loadu_ps(left.spectral+i), r = _mm_loadu_ps(right.spectral+i);
                 _mm_storeu_ps(left.spectral+i,_mm_mul_ps(_mm_add_ps(l,r),scale));
                 _mm_storeu_ps(right.spectral+i,_mm_mul_ps(_mm_sub_ps(l,r),scale));
@@ -655,7 +660,7 @@ void Filterbank::Hybrid(Granule& g,unsigned channel,float* pcm) {
     active_[channel]=active;
     // Subbands below limit are all written below; the rest stay silent.
     float subbands[18][32];
-    if (limit < 32) for (auto& slot : subbands) memset(slot+limit,0,(32-limit)*sizeof(float));
+    if (limit < 32) memset(subbands,0,sizeof subbands);
     unsigned sb=0;
     if (g.type!=2) {
         if (fast_) for (;sb+8<=active;sb+=8)

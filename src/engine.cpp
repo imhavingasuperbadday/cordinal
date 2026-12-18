@@ -230,15 +230,49 @@ float VolumeCurveGain(float slider, int curve) {
     }
 }
 
-void ClipPcm(float* samples,size_t count) {
-    size_t i=0;
-    for (;i+4<=count;i+=4) {
+inline bool FiniteFloat(float v) { uint32_t b; memcpy(&b, &v, 4); return (b & 0x7F800000u) != 0x7F800000u; }
+
+void ClipPcm(float* samples, size_t count) {
+    const __m128 hi = _mm_set1_ps(1.0f), lo = _mm_set1_ps(-1.0f);
+    size_t i = 0;
+    for (; i + 4 <= count; i += 4) {
         // MINPS/MAXPS forward their second operand for NaNs. Keeping the input
         // there preserves its bits without a separate comparison and blend.
-        __m128 value=_mm_loadu_ps(samples+i);
-        _mm_storeu_ps(samples+i,_mm_min_ps(_mm_set1_ps(1),_mm_max_ps(_mm_set1_ps(-1),value)));
+        __m128 value = _mm_loadu_ps(samples + i);
+        _mm_storeu_ps(samples + i, _mm_min_ps(hi, _mm_max_ps(lo, value)));
     }
-    for (;i<count;++i) samples[i]=std::clamp(samples[i],-1.0f,1.0f);
+    for (; i < count; ++i) samples[i] = std::clamp(samples[i], -1.0f, 1.0f);
+}
+
+// Single-pass copy (with optional gain), non-finite zeroing and [-1, 1] clamp for the
+// steady DSP-bypass render path; matches separate copy -> finite -> ClipPcm bit-for-bit.
+void CopySanitizeClip(float* dst, const float* src, size_t count, float gain) {
+    const __m128 absMask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+    const __m128 inf = _mm_set1_ps(std::numeric_limits<float>::infinity());
+    const __m128 hi = _mm_set1_ps(1.0f), lo = _mm_set1_ps(-1.0f);
+    size_t i = 0;
+    if (gain == 1.0f) {
+        for (; i + 4 <= count; i += 4) {
+            __m128 v = _mm_loadu_ps(src + i);
+            v = _mm_and_ps(v, _mm_cmplt_ps(_mm_and_ps(v, absMask), inf));
+            _mm_storeu_ps(dst + i, _mm_min_ps(hi, _mm_max_ps(lo, v)));
+        }
+        for (; i < count; ++i) {
+            float v = src[i];
+            dst[i] = FiniteFloat(v) ? std::clamp(v, -1.0f, 1.0f) : 0.0f;
+        }
+    } else {
+        const __m128 scale = _mm_set1_ps(gain);
+        for (; i + 4 <= count; i += 4) {
+            __m128 v = _mm_mul_ps(_mm_loadu_ps(src + i), scale);
+            v = _mm_and_ps(v, _mm_cmplt_ps(_mm_and_ps(v, absMask), inf));
+            _mm_storeu_ps(dst + i, _mm_min_ps(hi, _mm_max_ps(lo, v)));
+        }
+        for (; i < count; ++i) {
+            float v = src[i] * gain;
+            dst[i] = FiniteFloat(v) ? std::clamp(v, -1.0f, 1.0f) : 0.0f;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -269,13 +303,18 @@ struct Engine::Impl {
     std::atomic<float> playingGain{1.0f};  // gain of the audible track (for the bit-perfect check)
 
     // Render thread
+    unsigned renderRate = 0;
+    float renderStep = 0, renderGlide = 1, renderFollow = 0;
     Equalizer eq;
     std::mutex eqMx;
     EqSettings eqPending;
     std::atomic<bool> eqDirty{false};
     std::atomic<bool> eqActive{false};  // mirrors eq.Active(), which the render thread updates
     std::atomic<float> volume{1.0f};
-    float smoothGain = 0, glideGain = 1;
+    // Float steps can round away before the fade reaches unity at high
+    // sample rates, leaving every later frame on the scalar mixing path.
+    double smoothGain = 0;
+    float glideGain = 1;
     // After the EQ, in this order: night mode, loudness compensation, bitcrush, reverb. The limiter
     // follows.
     NightCompressor night;
@@ -543,23 +582,42 @@ struct Engine::Impl {
     }
 
     size_t Render(float* dst, size_t frames, unsigned long long& sourcePos) {
+        const unsigned curRate = rate.load();
         if (eqDirty.exchange(false)) {
             std::lock_guard<std::mutex> lock(eqMx);
-            eq.Configure(eqPending, rate);
+            eq.Configure(eqPending, curRate);
             eqActive = eq.Active();
         }
-        const float step = (float)(1.0 / (kRampSeconds * rate.load()));
-        const float glide = (float)std::pow(10.0, kGlideDbPerSecond / 20.0 / rate.load());
-        // The same glide time at any output rate (0.002 per frame at 48 kHz): a fixed per-frame
-        // share shortened it to under 3 ms at 192 kHz, where a volume step could zipper.
-        const float follow = (float)(1.0 / (kGainSeconds * rate.load()));
+        if (curRate != renderRate) {
+            renderRate = curRate;
+            renderStep = (float)(1.0 / (kRampSeconds * curRate));
+            renderGlide = (float)std::pow(10.0, kGlideDbPerSecond / 20.0 / curRate);
+            // The same glide time at any output rate (0.002 per frame at 48 kHz): a fixed per-frame
+            // share shortened it to under 3 ms at 192 kHz, where a volume step could zipper.
+            renderFollow = (float)(1.0 / (kGainSeconds * curRate));
+        }
+        const float step = renderStep;
+        const float glide = renderGlide;
+        const float follow = renderFollow;
         const float vol = volume.load();
         const bool paused = pauseReq.load();
+        const bool nightWanted = nightOn.load();
+        const bool loudnessWanted = loudnessOn.load();
+        const bool replayGainWanted = limiterOn.load();
+        const bool dspBypass = !eq.Active() && fxRate == curRate &&
+                               !reverbDirty.load(std::memory_order_relaxed) &&
+                               !crushDirty.load(std::memory_order_relaxed) &&
+                               !reverbClear.load(std::memory_order_relaxed) &&
+                               !nightWanted && !loudnessWanted &&
+                               !night.Active() && !contour.Active() && !crusher.Active() && !reverb.Active() &&
+                               !replayGainWanted && !limiterActive;
+        bool allFused = dspBypass;
         size_t n = 0;
         bool bits = false;  // this block carried DSD payload: no processing may touch it
         bool quiet = false;
         if (scratchActive.load(std::memory_order_relaxed)) {
-            const unsigned outRate = std::max(1u, rate.load());
+            allFused = false;
+            const unsigned outRate = std::max(1u, curRate);
             const double invOutRate = 1.0 / (double)outRate;
             const double velSmooth = 1.0 - std::exp(-1.0 / (0.008 * (double)outRate));
             const float fadeStep = (float)(1.0 / (0.006 * (double)outRate));
@@ -699,7 +757,9 @@ struct Engine::Impl {
                     // span. Fades and marker transitions retain the scalar path.
                     size_t at=(size_t)(readPos%cap);
                     size_t count=(size_t)std::min<unsigned long long>({frames-i,writePos-readPos,segEnd-readPos,cap-at});
-                    if (goal==1.0f) memcpy(dst+i*2,ring.data()+at*2,count*2*sizeof(float));
+                    if (allFused) {
+                        CopySanitizeClip(dst + i * 2, ring.data() + at * 2, count * 2, goal);
+                    } else if (goal==1.0f) memcpy(dst+i*2,ring.data()+at*2,count*2*sizeof(float));
                     else {
                         __m128 scale=_mm_set1_ps(goal);size_t j=0;
                         for (;j+4<=count*2;j+=4) _mm_storeu_ps(dst+i*2+j,_mm_mul_ps(_mm_loadu_ps(ring.data()+at*2+j),scale));
@@ -707,10 +767,11 @@ struct Engine::Impl {
                     }
                     readPos+=count;n+=count;i+=count-1;continue;
                 }
-                smoothGain += (goal - smoothGain) * follow;  // ~10 ms glide, no zipper noise
-                if (std::fabs(goal - smoothGain) < 1e-6f) smoothGain = goal;  // exact unity gain stays bit-perfect
+                allFused = false;
+                smoothGain += (goal - smoothGain) * follow;
+                if (std::fabs(goal - smoothGain) < 1e-6) smoothGain = goal;
                 const size_t r = (size_t)(readPos % cap) * 2;
-                const float g = smoothGain * ramp;
+                const float g = (float)smoothGain * ramp;
                 dst[i * 2] = ring[r] * g;
                 dst[i * 2 + 1] = ring[r + 1] * g;
                 ++readPos;
@@ -720,70 +781,76 @@ struct Engine::Impl {
             quiet = ramp <= 0.0f;  // faded out (paused, seeking, idle) before this block
         }
         if (bits) return n;  // a DSD stream: no EQ, effects, limiter, clipping or scope may touch it
-        // Replace any non-finite sample from a damaged decoder with 0.0f before recursive DSP state
-        // sees it; every finite sample stays bit-identical.
-        {
-            const __m128 absMask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
-            const __m128 inf = _mm_set1_ps(std::numeric_limits<float>::infinity());
-            size_t i = 0;
-            const size_t total = frames * 2;
-            for (; i + 4 <= total; i += 4) {
-                __m128 v = _mm_loadu_ps(dst + i);
-                __m128 finite = _mm_cmplt_ps(_mm_and_ps(v, absMask), inf);
-                _mm_storeu_ps(dst + i, _mm_and_ps(v, finite));
+        if (dspBypass) {
+            if (!allFused) CopySanitizeClip(dst, dst, frames * 2, 1.0f);
+            eqActive = false;
+            effectsActive = false;
+            reverbRinging = false;
+        } else {
+            // Replace any non-finite sample from a damaged decoder with 0.0f before recursive DSP state
+            // sees it; every finite sample stays bit-identical.
+            {
+                const __m128 absMask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+                const __m128 inf = _mm_set1_ps(std::numeric_limits<float>::infinity());
+                size_t i = 0;
+                const size_t total = frames * 2;
+                for (; i + 4 <= total; i += 4) {
+                    __m128 v = _mm_loadu_ps(dst + i);
+                    __m128 finite = _mm_cmplt_ps(_mm_and_ps(v, absMask), inf);
+                    _mm_storeu_ps(dst + i, _mm_and_ps(v, finite));
+                }
+                for (; i < total; ++i)
+                    if (!FiniteFloat(dst[i])) dst[i] = 0.0f;
             }
-            for (; i < total; ++i)
-                if (!std::isfinite(dst[i])) dst[i] = 0.0f;
+            eq.Process(dst, frames);
+            eqActive = eq.Active();
+            if (fxRate != curRate) {
+                fxRate = curRate;
+                night.Configure(fxRate);
+                contour.Configure(fxRate);
+                reverbDirty = true;
+                crushDirty = true;
+            }
+            if (reverbDirty.exchange(false)) {
+                std::lock_guard<std::mutex> lock(fxMx);
+                reverb.Configure(reverbPending, fxRate);
+            }
+            if (crushDirty.exchange(false)) {
+                std::lock_guard<std::mutex> lock(fxMx);
+                crusher.Configure(crushPending, fxRate);
+            }
+            if (reverbClear.exchange(false)) {
+                reverb.Clear();
+                crusher.Clear();
+            }
+            night.Process(dst, frames, vol, nightWanted);
+            contour.Process(dst, frames, vol, loudnessWanted);
+            crusher.Process(dst, frames);
+            reverb.Process(dst, frames);
+            effectsActive = night.Active() || contour.Active() || crusher.Active() || reverb.Active();
+            reverbRinging = reverb.Active();
+            // The contour fades out after a volume increase, so its old boost can briefly exceed
+            // the new attenuation even though its steady-state target never does.
+            const bool want =
+                replayGainWanted || eq.Active() || night.Active() || contour.Active() || crusher.Active() || reverb.Active();
+            const float headroom = replayGainWanted ? limiterHeadroom.load() : 0;
+            // Engaging adds the look-ahead delay and leaving drops it, so mid-song the limiter is held
+            // with the last frame out when it comes in (no gap) and only leaves once the output is
+            // faded out (no jump). Lingering is harmless: below its ceiling it only delays.
+            if (want && (!limiterActive || limiterRate != curRate)) {
+                limiter.Configure(curRate, headroom);
+                if (!quiet) limiter.Prime(lastOut[0], lastOut[1]);
+                limiterActive = true;
+                limiterRate = curRate;
+                limiterAppliedHeadroom = headroom;
+            } else if (!want && limiterActive && quiet) limiterActive = false;
+            if (limiterActive && headroom != limiterAppliedHeadroom) {
+                limiter.SetHeadroom(headroom);
+                limiterAppliedHeadroom = headroom;
+            }
+            if (limiterActive) limiter.Process(dst, frames);
+            ClipPcm(dst, frames * 2);
         }
-        eq.Process(dst, frames);
-        eqActive = eq.Active();
-        if (fxRate != rate.load()) {
-            fxRate = rate.load();
-            night.Configure(fxRate);
-            contour.Configure(fxRate);
-            reverbDirty = true;
-            crushDirty = true;
-        }
-        if (reverbDirty.exchange(false)) {
-            std::lock_guard<std::mutex> lock(fxMx);
-            reverb.Configure(reverbPending, fxRate);
-        }
-        if (crushDirty.exchange(false)) {
-            std::lock_guard<std::mutex> lock(fxMx);
-            crusher.Configure(crushPending, fxRate);
-        }
-        if (reverbClear.exchange(false)) {
-            reverb.Clear();
-            crusher.Clear();
-        }
-        night.Process(dst, frames, vol, nightOn.load());
-        contour.Process(dst, frames, vol, loudnessOn.load());
-        crusher.Process(dst, frames);
-        reverb.Process(dst, frames);
-        effectsActive = night.Active() || contour.Active() || crusher.Active() || reverb.Active();
-        reverbRinging = reverb.Active();
-        const bool replayGain = limiterOn.load();
-        // The contour fades out after a volume increase, so its old boost can briefly exceed
-        // the new attenuation even though its steady-state target never does.
-        const bool want =
-            replayGain || eq.Active() || night.Active() || contour.Active() || crusher.Active() || reverb.Active();
-        const float headroom = replayGain ? limiterHeadroom.load() : 0;
-        // Engaging adds the look-ahead delay and leaving drops it, so mid-song the limiter is held
-        // with the last frame out when it comes in (no gap) and only leaves once the output is
-        // faded out (no jump). Lingering is harmless: below its ceiling it only delays.
-        if (want && (!limiterActive || limiterRate != rate.load())) {
-            limiter.Configure(rate.load(), headroom);
-            if (!quiet) limiter.Prime(lastOut[0], lastOut[1]);
-            limiterActive = true;
-            limiterRate = rate.load();
-            limiterAppliedHeadroom = headroom;
-        } else if (!want && limiterActive && quiet) limiterActive = false;
-        if (limiterActive && headroom != limiterAppliedHeadroom) {
-            limiter.SetHeadroom(headroom);
-            limiterAppliedHeadroom = headroom;
-        }
-        if (limiterActive) limiter.Process(dst, frames);
-        ClipPcm(dst,frames*2);
         if (frames) {
             lastOut[0] = dst[frames * 2 - 2];
             lastOut[1] = dst[frames * 2 - 1];
@@ -1730,7 +1797,7 @@ bool BenchmarkPlayerPipeline(const std::wstring& path,unsigned outputRate,unsign
     float input[4096];std::vector<float> rendered,gold;
     auto drain=[&](uint64_t& native,uint64_t& output) {
         native=output=0;pipeline.readPos=pipeline.writePos=0;
-        pipeline.ramp=pipeline.smoothGain=1;
+        pipeline.ramp=1;pipeline.smoothGain=1;
         pipeline.rs.Reset();
         auto render=[&](size_t frames) {
             if (frames>pipeline.cap) return false;
@@ -1965,10 +2032,6 @@ void Engine::EndScratch(bool resumePlay) {
     d.CancelScratch();
     Seek(finalPos);
     SetPaused(!resumePlay);
-}
-
-bool Engine::Scratching() const {
-    return impl_->scratchActive.load(std::memory_order_relaxed);
 }
 
 void Engine::SetVolume(float linear) { impl_->volume = std::clamp(linear, 0.0f, 1.0f); }

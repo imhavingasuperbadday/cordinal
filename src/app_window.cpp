@@ -147,9 +147,39 @@ bool MainContextMenu(WPARAM wp, LPARAM lp) {
     return true;
 }
 
+// The parent window's own surface around and under the child controls: background, cover art,
+// theme chrome and layout strips. Callers buffer it when painting on screen.
+void PaintMain(HDC dc) {
+    // Resume can change the album palette between erase and paint. Refresh the exposed
+    // strips around the controls with the same palette as the controls themselves.
+    RECT client;
+    GetClientRect(g.hwnd, &client);
+    FillSolid(dc, client, SurfaceColor());
+    FillRect(dc, &g.playerRect, PlayerBrush());
+    if (g.size == ViewSize::Big) PaintBig(dc);
+    else if (!IsRectEmpty(&g.artRect) && RectVisible(dc, &g.artRect)) PaintArt(dc);
+    if (FoobarMode()) PaintFoobarChrome(dc);  // the toolbar's visualization boxes
+    else if (ApolloMode()) PaintApolloChrome(dc);  // the rebar
+    else if (SpotifyMode()) PaintSpotifyChrome(dc);  // left rail, top bar, bottom bar chrome
+    if (g.size == ViewSize::Normal) PaintLayoutChrome(dc);  // top bars, dividers and the player's handle
+}
+
 // The main window procedure. Cross-cutting hooks (dark menu bar, taskbar/tray/platform,
 // big-mode mouse) run before the switch; unmapped messages reach DefWindowProcW.
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    constexpr UINT_PTR splitTimer = 0xF0A4;
+    static bool splitPending = false;
+    auto queueSplit = [&] {
+        if (splitPending) return;
+        splitPending = SetTimer(hwnd, splitTimer, 16, nullptr) != 0;
+        if (!splitPending) Layout(true);
+    };
+    auto flushSplit = [&] {
+        if (!splitPending) return;
+        KillTimer(hwnd, splitTimer);
+        splitPending = false;
+        Layout(true);
+    };
     LRESULT menuResult = 0;
     if (HandleDarkMenuBar(hwnd, msg, wp, lp, menuResult)) return menuResult;
     if (OnTaskbarMessage(msg) || OnTrayMessage(msg, wp, lp) || OnPlatformMessage(msg, wp, lp)) return 0;
@@ -174,6 +204,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ReleaseGroupArt();
                 OnlineBrowseUnloadVisuals();
                 ShelfUnloadVisuals();
+                SpotifyUnloadVisuals();
             } else {
                 // Showing again after the tick stopped rebuilding a hidden window: catch up first,
                 // so the first frame the user sees is already the new view.
@@ -207,40 +238,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 TrayThemeChanged();  // the taskbar may have switched light or dark
             }
             break;
-        case WM_ERASEBKGND: {
-            RECT rc;
-            GetClientRect(hwnd, &rc);
-            FillRect((HDC)wp, &rc, g.surfaceBrush);
-            FillRect((HDC)wp, &g.playerRect, PlayerBrush());
-            return 1;
-        }
-        case WM_PAINT: {
-            PAINTSTRUCT ps;
-            // PrintWindow can supply a DC here without creating a normal update region.
-            HDC dc = wp ? (HDC)wp : BeginPaint(hwnd, &ps);
-            if (g.size == ViewSize::Big) PaintBig(dc);
-            else if (!IsRectEmpty(&g.artRect)) PaintArt(dc);
-            if (FoobarMode()) PaintFoobarChrome(dc);  // the toolbar's visualization boxes
-            else if (ApolloMode()) PaintApolloChrome(dc);  // the rebar
-            if (g.size == ViewSize::Normal) PaintLayoutChrome(dc);  // top bars, dividers and the player's handle
-            GdiFlush();
-            if (!wp) EndPaint(hwnd, &ps);
-            return 0;
-        }
-        case WM_PRINTCLIENT: {
-            HDC dc = (HDC)wp;
-            RECT client;
-            GetClientRect(hwnd, &client);
-            FillRect(dc, &client, g.surfaceBrush);
-            FillRect(dc, &g.playerRect, PlayerBrush());
-            if (g.size == ViewSize::Big) PaintBig(dc);
-            else if (!IsRectEmpty(&g.artRect)) PaintArt(dc);
-            if (FoobarMode()) PaintFoobarChrome(dc);
-            else if (ApolloMode()) PaintApolloChrome(dc);
-            if (g.size == ViewSize::Normal) PaintLayoutChrome(dc);
+        case WM_ERASEBKGND:
+            return 1;  // WM_PAINT draws the invalid area in one buffered blit
+        case WM_PRINTCLIENT:
+            // PrintWindow can supply a DC without creating a normal update region.
+            PaintMain((HDC)wp);
             GdiFlush();
             return 0;
-        }
+        case WM_PAINT:
+            if (wp) {
+                PaintMain((HDC)wp);
+                GdiFlush();
+                return 0;
+            }
+            DoubleBufferedPaint(hwnd, [](HDC dc, RECT) { PaintMain(dc); });
+            return 0;
         // An owner-drawn button erases with WM_CTLCOLORBTN's brush before its WM_DRAWITEM. Left to
         // DefWindowProc that is the system button face, which showed as white boxes in the view row
         // while startup kept the UI thread busy.
@@ -291,10 +303,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_HSCROLL: MainScroll(wp, lp); return 0;
         case WM_TIMER:
+            if (wp == splitTimer) { flushSplit(); return 0; }
             if (wp == kWebTimer) { WebTick(); return 0; }
             if (HelperTimer(wp) || ArtFadeTimer(wp) || FeelTimer(wp) || CoverDiscTimer(wp)) return 0;
             if (wp == kSearchTimer) { FlushSearch(); return 0; }
             if (wp == kOnlineSearchTimer) { OnlineSearchTimer(); return 0; }
+            if (wp == kSpotifySearchTimer) { SpotifySearchTimer(); return 0; }
             if (wp == kUiTimer) MainTick();
             else if (wp == kBusyTimer) BusyTick();
             else if (wp == kStripTimer) StripHoverTick();
@@ -362,6 +376,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_SHELF_ART:
             OnShelfArtMessage();
             return 0;
+        case WM_APP_SPOTIFY:
+            OnSpotifyMessage(wp, lp);
+            return 0;
         case WM_APP_IPOD:
             OnIpodMessage(wp, lp);
             return 0;
@@ -395,6 +412,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return TRUE;
                 }
                 if (CoverDiscSetCursor(pt)) return TRUE;
+                if (SpotifyChromeSetCursor(pt)) return TRUE;
                 if (LayoutSetCursor(pt)) return TRUE;
             }
             break;
@@ -402,6 +420,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (LayoutMouse(msg, lp)) return 0;  // the player's handle and top bars (app_custom.cpp)
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             if (CoverDiscMouse(msg, pt)) return 0;
+            if (SpotifyChromeMouse(msg, pt)) return 0;
             if (PtInRect(&g.artRect, pt)) {
                 if (!Resume()) RevealPlayingTrack();
                 return 0;
@@ -425,9 +444,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_RBUTTONDOWN:
             if (LayoutMouse(msg, lp)) return 0;
             break;
+        case WM_XBUTTONDOWN:
+            if (SpotifyMode()) {
+                if (HIWORD(wp) == XBUTTON1 && SpotifyHandleKey(VK_LEFT, true)) return TRUE;
+                if (HIWORD(wp) == XBUTTON2 && SpotifyHandleKey(VK_RIGHT, true)) return TRUE;
+            }
+            break;
         case WM_MOUSEMOVE:
             if (LayoutMouse(msg, lp)) return 0;
             if (CoverDiscMouse(msg, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) return 0;
+            SpotifyChromeMouse(msg, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
             if (g.sideSplitting) {
                 const int startX = (int)(INT_PTR)GetPropW(hwnd, L"CordinalSideSplitX");
                 const int startW = (int)(INT_PTR)GetPropW(hwnd, L"CordinalSideSplitW");
@@ -436,15 +462,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int nextW = std::clamp(startW + MulDiv(dx, 96, (int)g.dpi), 180, 480);
                 if (nextW != g.layout.sideWidth) {
                     g.layout.sideWidth = nextW;
-                    Layout();
-                    InvalidateRect(hwnd, nullptr, FALSE);
+                    queueSplit();
                 }
             } else if (g.splitting) {
                 RECT pane;
                 GetWindowRect(g.panes[0].list, &pane);
                 MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&pane), 2);
-                g.browserHeight = std::max(60, MulDiv(GET_Y_LPARAM(lp) - pane.top, 96, (int)g.dpi));
-                Layout();
+                int height = std::max(60, MulDiv(GET_Y_LPARAM(lp) - pane.top, 96, (int)g.dpi));
+                if (height != g.browserHeight) {
+                    g.browserHeight = height;
+                    queueSplit();
+                }
             }
             return 0;
         case WM_LBUTTONUP:
@@ -452,6 +480,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (LayoutMouse(msg, lp)) return 0;
             if (CoverDiscMouse(msg, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) return 0;
             if (g.sideSplitting) {
+                flushSplit();
                 g.sideSplitting = false;
                 RemovePropW(hwnd, L"CordinalSideSplitX");
                 RemovePropW(hwnd, L"CordinalSideSplitW");
@@ -460,6 +489,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (msg == WM_LBUTTONUP) ReleaseCapture();
             }
             if (g.splitting) {
+                flushSplit();
                 g.splitting = false;
                 g.defaultBrowserHeight = g.browserHeight;
                 SaveBrowserSettings();

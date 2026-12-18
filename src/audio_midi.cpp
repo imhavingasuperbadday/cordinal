@@ -223,7 +223,7 @@ bool LoadSf2(Bank& bank) {
                 r.root = g[RootKey] >= 0 ? g[RootKey] : (int)shdr.u8(s + 40);
                 if (r.root > 127) r.root = 60;
                 r.tune = g[CoarseTune] * 100.0 + g[FineTune] + (int8_t)shdr.u8(s + 41);
-                r.scale = g[ScaleTuning];
+                r.scale = std::clamp(g[ScaleTuning], 0, 1200);
                 r.exclusive = g[Exclusive];
                 // EMU hardware applied 40% of the attenuation; banks are voiced for that.
                 r.attenuation = std::max(0, g[Attenuation]) * 0.04;
@@ -740,7 +740,7 @@ private:
             v.key = key;
             v.age = ++age_;
             v.pos = (uint64_t)r.start << 32;
-            v.baseCents = (key - r.root) * r.scale + r.tune + 1200 * std::log2(r.rate / kRate);
+            v.baseCents = std::clamp((key - r.root) * r.scale + r.tune + 1200 * std::log2(r.rate / kRate), -12000.0, 12000.0);
             // The SoundFont default: velocity attenuates on a concave curve, 96 dB at its floor.
             v.velocityDb = -40 * std::log10(std::max(velocity, 1) / 127.0);
             v.hold = r.hold * std::pow(2.0, r.holdKey * (60 - key) / 1200);
@@ -846,8 +846,11 @@ private:
             const double phase = std::fmod((v.vibTime - r.vibDelay) * r.vibHz, 1.0);
             vib = (phase < 0.5 ? 4 * phase - 1 : 3 - 4 * phase) * (r.vibCents + ch.mod * 50);
         }
-        const double cents = v.baseCents + ch.bend * ch.bendRange * 100 + vib;
-        v.step = (uint64_t)(std::pow(2.0, cents / 1200) * 4294967296.0);
+        double cents = v.baseCents + ch.bend * ch.bendRange * 100 + vib;
+        if (!std::isfinite(cents)) cents = 0;
+        cents = std::clamp(cents, -12000.0, 12000.0);
+        const double step = std::pow(2.0, cents / 1200) * 4294967296.0;
+        v.step = step >= (double)UINT64_MAX ? UINT64_MAX : std::max<uint64_t>(1, (uint64_t)step);
         const double env = Envelope(v, dt);
         const double db = r.attenuation + v.velocityDb;
         const float target = (float)(env * std::pow(10.0, -db / 20) * ch.volume * ch.volume * ch.expression * ch.expression * 0.3);
@@ -865,8 +868,8 @@ private:
             return;
         }
         for (size_t i = 0; i < n; ++i) {
-            if (looping)
-                while (v.pos >= loopEnd) v.pos -= span;
+            if (looping && v.pos >= loopEnd && span)
+                v.pos = loopEnd - span + (v.pos - loopEnd) % span;
             const uint32_t idx = (uint32_t)(v.pos >> 32);
             if (!looping && idx + 1 >= r.end) {
                 v.active = false;

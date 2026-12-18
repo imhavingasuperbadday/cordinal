@@ -1,14 +1,17 @@
 // Native Musepack SV8 (MPCK) encoder at 48 kHz stereo.
 #include "mpc_encoder.h"
 #include "bitwriter.h"
+#include "../audio_bits.h"
+#include "../audio_kernels.h"
 #include "../audio_mpc_tables.h"
 #include "../audio_mpeg_tables.h"
+#include "../cord_codec.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstring>
+#include <emmintrin.h>
 #include <span>
 
 namespace cordinal::encode {
@@ -38,16 +41,6 @@ void BuildBook(std::span<const uint16_t> leaves, std::array<HuffCode, N>& out) {
         pos += n ? (1u << (32 - n)) : 0;
         if (sym < N && n) out[sym] = {code, (uint8_t)n};
     }
-}
-
-uint32_t Crc32Ieee(const uint8_t* data, size_t len) {
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; ++b)
-            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
-    }
-    return ~crc;
 }
 
 void AppendVarint(std::string& dst, uint64_t v) {
@@ -100,9 +93,11 @@ struct MpcEncTables {
 
     uint32_t choose[33][17]{};
     double c_win[512]{};
-    double matrix[kSubbands][64]{};
+    nativeaudio::mpeg::AnalysisDct3 dct3;
     double scale[256]{};
+    double inv_scale[256]{};
     double step[19]{};
+    double inv_step[19]{};
     int offset[19]{};
     double inv_log_scf = 0.0;
 
@@ -135,16 +130,17 @@ struct MpcEncTables {
 
         // MPEG-1 polyphase analysis prototype C[i] = D[i] / 32 (matches audio_mpeg.cpp:Synthesis).
         for (int i = 0; i < 512; ++i) c_win[i] = (double)synthesisWindow[i] / 32.0;
-        for (int sb = 0; sb < kSubbands; ++sb)
-            for (int k = 0; k < 64; ++k)
-                matrix[sb][k] = std::cos((2.0 * sb + 1.0) * (k - 16.0) * kPi / 64.0);
+        dct3.Init();
 
         for (int r = 1; r <= 17; ++r) {
             offset[r + 1] = r <= 4 ? r : (1 << (r - 2)) - 1;
             step[r + 1] = 65536.0 / (2 * offset[r + 1] + 1);
+            inv_step[r + 1] = 1.0 / step[r + 1];
         }
-        for (int i = 0; i < 256; ++i)
+        for (int i = 0; i < 256; ++i) {
             scale[i] = std::pow(kScfBase, (int8_t)(uint8_t)(i - 1)) / 32768.0;
+            inv_scale[i] = 1.0 / scale[i];
+        }
         inv_log_scf = 1.0 / std::log(kScfBase);
     }
 };
@@ -156,14 +152,14 @@ const MpcEncTables& Tables() {
 
 void WriteBounded(BitWriter& bw, uint32_t val, unsigned count) {
     if (count <= 1) return;
-    const unsigned bits = std::bit_width(count - 1);
+    const unsigned bits = nativeaudio::BitWidth32(count - 1u);
     const unsigned lost = (1u << bits) - count;
     if (val < lost) {
-        if (bits > 1) bw.Put(val, bits - 1);
+        if (bits > 1) bw.PutMasked(val, bits - 1);
     } else {
         const uint32_t v = val + lost;
-        if (bits > 1) bw.Put(v >> 1, bits - 1);
-        bw.Put(v & 1u, 1);
+        if (bits > 1) bw.PutMasked(v >> 1, bits - 1);
+        bw.PutMasked(v & 1u, 1);
     }
 }
 
@@ -182,7 +178,7 @@ void WriteChoose(BitWriter& bw, uint32_t mask, unsigned k, unsigned n) {
 
 unsigned BoundedBits(uint32_t val, unsigned count) {
     if (count <= 1) return 0;
-    const unsigned bits = std::bit_width(count - 1);
+    const unsigned bits = nativeaudio::BitWidth32(count - 1u);
     const unsigned lost = (1u << bits) - count;
     return val < lost ? (bits - 1) : bits;
 }
@@ -191,7 +187,7 @@ unsigned BoundedBits(uint32_t val, unsigned count) {
 
 struct MpcEncoder::Impl {
     int bitrate = 160;
-    double history[2][512]{};
+    double history[2][1024]{};
     int hist_off[2]{};
 
     // SV8 carry state within an AP packet (reset on each keyframe).
@@ -204,23 +200,32 @@ struct MpcEncoder::Impl {
 
     void Analyze(const float* pcm, int ch, double out[kSubbands][kSlots]) {
         const auto& tbl = Tables();
+        double* hist = history[ch];
+        int off = hist_off[ch];
         for (int ts = 0; ts < kSlots; ++ts) {
-            hist_off[ch] = (hist_off[ch] - 32) & 511;
-            for (int i = 0; i < 32; ++i)
-                history[ch][(hist_off[ch] + 31 - i) & 511] = (double)pcm[ts * 32 + i];
-            double z[64];
-            for (int j = 0; j < 64; ++j) {
-                double sum = 0.0;
-                for (int p = 0; p < 8; ++p)
-                    sum += history[ch][(hist_off[ch] + j + 64 * p) & 511] * tbl.c_win[j + 64 * p];
-                z[j] = sum;
+            off = (off - 32) & 511;
+            for (int i = 0; i < 32; ++i) {
+                const double v = (double)pcm[ts * 32 + i];
+                const int idx = off + 31 - i;
+                hist[idx] = hist[idx + 512] = v;
             }
-            for (int sb = 0; sb < kSubbands; ++sb) {
-                double sum = 0.0;
-                for (int k = 0; k < 64; ++k) sum += z[k] * tbl.matrix[sb][k];
-                out[sb][ts] = sum;
+            const double* h = hist + off;
+            double z[64], bands[kSubbands];
+            for (int j = 0; j < 64; j += 2) {
+                __m128d s0 = _mm_mul_pd(_mm_loadu_pd(h + j), _mm_loadu_pd(tbl.c_win + j));
+                __m128d s1 = _mm_mul_pd(_mm_loadu_pd(h + j + 64), _mm_loadu_pd(tbl.c_win + j + 64));
+                s0 = _mm_add_pd(s0, _mm_mul_pd(_mm_loadu_pd(h + j + 128), _mm_loadu_pd(tbl.c_win + j + 128)));
+                s1 = _mm_add_pd(s1, _mm_mul_pd(_mm_loadu_pd(h + j + 192), _mm_loadu_pd(tbl.c_win + j + 192)));
+                s0 = _mm_add_pd(s0, _mm_mul_pd(_mm_loadu_pd(h + j + 256), _mm_loadu_pd(tbl.c_win + j + 256)));
+                s1 = _mm_add_pd(s1, _mm_mul_pd(_mm_loadu_pd(h + j + 320), _mm_loadu_pd(tbl.c_win + j + 320)));
+                s0 = _mm_add_pd(s0, _mm_mul_pd(_mm_loadu_pd(h + j + 384), _mm_loadu_pd(tbl.c_win + j + 384)));
+                s1 = _mm_add_pd(s1, _mm_mul_pd(_mm_loadu_pd(h + j + 448), _mm_loadu_pd(tbl.c_win + j + 448)));
+                _mm_storeu_pd(z + j, _mm_add_pd(s0, s1));
             }
+            tbl.dct3.Transform(z, bands);
+            for (int sb = 0; sb < kSubbands; ++sb) out[sb][ts] = bands[sb];
         }
+        hist_off[ch] = off;
     }
 
     static int PickScaleFactor(double peak) {
@@ -235,12 +240,12 @@ struct MpcEncoder::Impl {
     static void QuantizeSubband(const double samples[kSlots], int res, const int scf[3], int16_t q[kSlots]) {
         const auto& tbl = Tables();
         const int off = tbl.offset[res + 1];
-        const double st = tbl.step[res + 1];
+        const double inv_st = tbl.inv_step[res + 1];
         for (int part = 0; part < 3; ++part) {
-            const double f = st * tbl.scale[scf[part] & 255];
-            const double inv_f = f > 0.0 ? (1.0 / f) : 0.0;
+            const double inv_f = inv_st * tbl.inv_scale[scf[part] & 255];
             for (int s = part * 12; s < part * 12 + 12; ++s) {
-                const int v = (int)std::llround(samples[s] * inv_f);
+                const double x = samples[s] * inv_f;
+                const int v = (int)(x >= 0.0 ? (x + 0.5) : (x - 0.5));
                 q[s] = (int16_t)std::clamp(v, -off, off);
             }
         }
@@ -373,8 +378,8 @@ struct MpcEncoder::Impl {
         float pcm[2][kFrameSamples];
         for (int i = 0; i < kFrameSamples; ++i) {
             const float l = interleaved_1152[i * 2], r = interleaved_1152[i * 2 + 1];
-            pcm[0][i] = std::isfinite(l) ? std::clamp(l, -1.0f, 1.0f) : 0.0f;
-            pcm[1][i] = std::isfinite(r) ? std::clamp(r, -1.0f, 1.0f) : 0.0f;
+            pcm[0][i] = nativeaudio::Finite(l) ? std::clamp(l, -1.0f, 1.0f) : 0.0f;
+            pcm[1][i] = nativeaudio::Finite(r) ? std::clamp(r, -1.0f, 1.0f) : 0.0f;
         }
         double sub_lr[2][kSubbands][kSlots];
         Analyze(pcm[0], 0, sub_lr[0]);
@@ -434,6 +439,15 @@ struct MpcEncoder::Impl {
         const unsigned target_bits = (unsigned)std::lround((double)bitrate * 1000.0 * kFrameSamples / kSampleRate);
         int res[2][kSubbands]{};
         int16_t q_buf[2][kSubbands][kSlots]{};
+        double max_sc[2][kMaxCodedBands]{};
+        for (int n = 0; n < kMaxCodedBands; ++n)
+            for (int ch = 0; ch < 2; ++ch)
+                max_sc[ch][n] = std::max({tbl.scale[scf[ch][n][0] & 255],
+                                          tbl.scale[scf[ch][n][1] & 255],
+                                          tbl.scale[scf[ch][n][2] & 255]});
+        // Cache exact SampleBits per (ch, band, res) across the 14-step threshold bisection.
+        uint16_t bits_cache[2][kMaxCodedBands][16];
+        std::memset(bits_cache, 0xFF, sizeof(bits_cache));
 
         auto evalThresh = [&](double thresh) -> unsigned {
             unsigned bits = 48;  // side-info estimate
@@ -448,17 +462,20 @@ struct MpcEncoder::Impl {
                         continue;
                     }
                     // Pick smallest resolution r in 1..15 whose quantization step <= band_t.
-                    const double max_sc = std::max({tbl.scale[scf[ch][n][0] & 255],
-                                                    tbl.scale[scf[ch][n][1] & 255],
-                                                    tbl.scale[scf[ch][n][2] & 255]});
+                    const double msc = max_sc[ch][n];
                     int chosen = 15;
                     for (int r = 1; r <= 15; ++r) {
-                        const double step_val = tbl.step[r + 1] * max_sc;
-                        if (step_val <= band_t) { chosen = r; break; }
+                        if (tbl.step[r + 1] * msc <= band_t) { chosen = r; break; }
                     }
                     res[ch][n] = chosen;
-                    QuantizeSubband(sub[ch][n], chosen, scf[ch][n], q_buf[ch][n]);
-                    bits += 16 + SampleBits(chosen, q_buf[ch][n]);
+                    uint16_t sb = bits_cache[ch][n][chosen];
+                    if (sb == 0xFFFFu) {
+                        int16_t qtmp[kSlots];
+                        QuantizeSubband(sub[ch][n], chosen, scf[ch][n], qtmp);
+                        sb = (uint16_t)SampleBits(chosen, qtmp);
+                        bits_cache[ch][n][chosen] = sb;
+                    }
+                    bits += 16u + sb;
                 }
             }
             return bits;
@@ -481,6 +498,9 @@ struct MpcEncoder::Impl {
                 }
                 (void)evalThresh(best_t);
             }
+            for (int n = 0; n < kMaxCodedBands; ++n)
+                for (int ch = 0; ch < 2; ++ch)
+                    if (res[ch][n]) QuantizeSubband(sub[ch][n], res[ch][n], scf[ch][n], q_buf[ch][n]);
         }
 
         // 4. Write SV8 frame into the current AP packet BitWriter.
@@ -642,7 +662,7 @@ std::string MpcEncoder::StreamHeaderPacket(uint64_t total_samples) const {
     // Channels - 1 = 1 in bits 7..4, MS = 1 in bit 3, perPacketLog4 = 2 (16 frames) in bits 2..0 -> 0x1A.
     body.push_back((char)((1u << 4) | (1u << 3) | 2u));
 
-    const uint32_t crc = Crc32Ieee(reinterpret_cast<const uint8_t*>(body.data()), body.size());
+    const uint32_t crc = cord::Crc32(reinterpret_cast<const uint8_t*>(body.data()), body.size());
     std::string payload;
     payload.reserve(4 + body.size());
     payload.push_back((char)((crc >> 24) & 0xFF));

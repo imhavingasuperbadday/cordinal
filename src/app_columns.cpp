@@ -7,6 +7,7 @@
 #include "app.h"
 #include "sort.h"
 #include "column_layout.h"
+#include "column_menu.h"
 
 namespace app {
 
@@ -115,6 +116,14 @@ struct HeaderPress {
 HeaderPress g_press;
 int g_hot = -1;  // the column under the mouse
 
+struct LibraryWidthDrag {
+    bool active = false;
+    int x = 0;
+    int lastX = 0;
+    std::vector<int> start;
+};
+LibraryWidthDrag g_libDrag;
+
 // The header's x origin: the list scrolls its header sideways with its rows.
 int HeaderOrigin(HWND h) {
     RECT r{};
@@ -143,6 +152,52 @@ void SetHot(HWND h, int column) {
 
 bool ColumnsFollowListWidth() { return Stretch() >= 0; }
 
+bool OnLibraryRightEdge(POINT pt) {
+    if (!g.list || !g.header || ColumnsFollowListWidth() || g.columns.empty()) return false;
+    RECT rc{};
+    GetClientRect(g.list, &rc);
+    if (pt.y < rc.top || pt.y >= rc.bottom) return false;
+    RECT hr{};
+    if (GetWindowRect(g.header, &hr) && pt.y < hr.bottom - hr.top) return false;
+    LONG right = ListColumnsRight();
+    if (pt.x < right - S(3) || pt.x > right + S(6)) return false;
+    for (int t : g.columns)
+        if (!Fixed(t)) return true;
+    return false;
+}
+
+bool IsLibraryWidthDragging() { return g_libDrag.active; }
+
+void BeginLibraryWidthDrag(int x) {
+    g_libDrag = {true, x, x, ShownWidths()};
+}
+
+void UpdateLibraryWidthDrag(int x) {
+    if (!g_libDrag.active || x == g_libDrag.lastX) return;
+    g_libDrag.lastX = x;
+    auto specs = Specs();
+    auto widths = ui::DragLibraryRightEdge(specs, g_libDrag.start, x - g_libDrag.x);
+    for (int i = 0; i < (int)widths.size() && i < (int)g.columns.size(); ++i) {
+        if (!Fixed(g.columns[i])) g_widths[g.columns[i]] = MulDiv(widths[i], 96, (int)g.dpi);
+    }
+    FitListColumns();
+}
+
+void EndLibraryWidthDrag(bool commit) {
+    if (!g_libDrag.active) return;
+    LibraryWidthDrag drag = std::move(g_libDrag);
+    g_libDrag = {};
+    if (!commit) {
+        for (int i = 0; i < (int)drag.start.size() && i < (int)g.columns.size(); ++i) {
+            if (!Fixed(g.columns[i])) g_widths[g.columns[i]] = MulDiv(drag.start[i], 96, (int)g.dpi);
+        }
+        FitListColumns();
+        return;
+    }
+    SaveColumns();
+    if (FoobarMode()) RefreshViewKeepingSelection();
+}
+
 // Gives each shown column its width: after a divider drag, a DPI change, or (Apollo) a new list width.
 void FitListColumns() {
     if (!g.list || !g.header || g.columns.empty() || Header_GetItemCount(g.header) != (int)g.columns.size()) return;
@@ -153,13 +208,16 @@ void FitListColumns() {
     bool changed = false;
     for (int i = 0; i < (int)widths.size(); ++i)
         if (ListView_GetColumnWidth(g.list, i) != widths[i]) {
+            if (!changed) SendMessageW(g.list, WM_SETREDRAW, FALSE, 0);
             ListView_SetColumnWidth(g.list, i, widths[i]);
             changed = true;
         }
     // A width change moves whatever spans the row (the playing underline, a title running over blank
     // cells, the MIX badge at the right edge), but the list repaints only the strip it uncovered: the
-    // stale pieces were the stray red dots under a row.
+    // stale pieces were the stray red dots under a row. Batching under WM_SETREDRAW avoids
+    // intermediate ScrollWindowEx flashes while dragging.
     if (changed) {
+        SendMessageW(g.list, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(g.list, nullptr, FALSE);
         InvalidateRect(g.header, nullptr, FALSE);
     }
@@ -453,11 +511,19 @@ bool ColumnOffered(int type) {
 
 void ShowColumnMenu(POINT pt) {
     HMENU m = CreatePopupMenu();
+    HMENU groups[std::size(ui::kColumnGroups)]{m};
     for (int t = 1; t < ColumnTotal(); ++t) {
-        if (t == kColumnCount) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);  // the packs' columns follow
         if (!ColumnOffered(t)) continue;
-        AppendMenuW(m, MF_STRING | (SubitemOf(t) >= 0 ? MF_CHECKED : 0), IDM_COLUMN_BASE + t, ColumnAt(t).name);
+        HMENU target = m;
+#ifndef CORDINAL_LITE
+        HMENU& group = groups[ui::ColumnMenuGroup(t)];
+        if (!group) group = CreatePopupMenu();
+        target = group;
+#endif
+        AppendMenuW(target, MF_STRING | (SubitemOf(t) >= 0 ? MF_CHECKED : 0), IDM_COLUMN_BASE + t, ColumnAt(t).name);
     }
+    for (size_t i = 1; i < std::size(groups); ++i)
+        if (groups[i]) AppendMenuW(m, MF_POPUP, (UINT_PTR)groups[i], ui::kColumnGroups[i]);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendPackColumnSets(m);
     if (!FoobarMode() && !ApolloMode())
@@ -557,13 +623,21 @@ void SetRating(const std::vector<TrackId>& ids, uint8_t rating) {
 void ToggleFavorites(const std::vector<TrackId>& ids) {
     if (ids.empty()) return;
     const bool all = std::all_of(ids.begin(), ids.end(), [](TrackId id) { return g_lib.Favorite(id); });
-    for (TrackId id : ids) g_lib.SetFavorite(id, !all);
+    for (TrackId id : ids) {
+        // Heart = Own it forever: hearting a streaming preview saves it into the local library
+        // without interrupting playback, flipping its badge from preview to owned.
+        if (!all && DiscoverIsPreview(id)) {
+            if (DiscoverKeepTrack(id)) SpotifyNotifyTrackSaved(id);
+        }
+        g_lib.SetFavorite(id, !all);
+    }
     PlaySfx(all ? Sfx::Unrate : Sfx::Sparkle, 0);
     g_lib.Touch();
     g.dirty = true;
     InvalidateRect(g.list, nullptr, FALSE);
     LibViewInvalidate();
     if (g.playing != kNone) UpdateNowPlaying();
+    SpotifyNotifyTrackSaved(kNone);
 }
 
 HMENU RatingMenu() {

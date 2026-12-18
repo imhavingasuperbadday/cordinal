@@ -365,6 +365,14 @@ void TestAlbumEditions(const std::wstring& scratch) {
     Check(confirmed && manualMatch && manualMatch->status == MatchStatus::Confirmed && versions && preferredTrack && cleared &&
               rejected && rejectedGone,
           L"EDITIONS manual confirm/reject and preferred track versions are explicit and take effect");
+    bool reconfirmed = compareOk && SetTrackMatch(compareGroup->id, core[0], expanded[0], MatchStatus::Confirmed,
+                                                   TrackRelation::SameRecording);
+    auto reconfirmedRows = compareOk ? CompareEditions(compareGroup->id, coreId, expandedId)
+                                     : std::vector<EditionComparisonRow>{};
+    const EditionComparisonRow* replacedMatch = findRow(reconfirmedRows, core[0], expanded[0]);
+    Check(reconfirmed && replacedMatch && replacedMatch->status == MatchStatus::Confirmed &&
+              !findRow(reconfirmedRows, core[0], expanded[1]),
+          L"EDITIONS confirming another match between the same editions replaces the earlier pairing");
 
     batch.Next(L"EDITIONS search finds an edition label and the canonical album title");
     // --- Search -----------------------------------------------------------------------------

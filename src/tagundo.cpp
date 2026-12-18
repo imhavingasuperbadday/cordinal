@@ -264,18 +264,12 @@ bool FindNewestTagJournal(const std::wstring& dir, std::wstring& file, uint32_t&
     fileCount = 0;
     auto journals = ListJournals(dir);
     for (auto it = journals.rbegin(); it != journals.rend(); ++it) {
-        HANDLE h = CreateFileW(it->second.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h == INVALID_HANDLE_VALUE) continue;
-        unsigned char head[kHeaderBytes];
-        DWORD got = 0;
-        bool ok = ReadFile(h, head, sizeof(head), &got, nullptr) && got == sizeof(head);
-        CloseHandle(h);
-        if (!ok || std::memcmp(head, kMagic, 4) != 0) continue;
-        uint32_t count = (uint32_t)head[12] | (uint32_t)head[13] << 8 | (uint32_t)head[14] << 16 | (uint32_t)head[15] << 24;
-        if (count == 0) continue;
+        std::string data;
+        TagJournal journal;
+        if (!ReadFileBytes(it->second, data) || !Decode(data, journal)) continue;
         file = it->second;
         if (time) *time = it->first;
-        fileCount = count;
+        fileCount = (uint32_t)journal.files.size();
         return true;
     }
     return false;

@@ -198,6 +198,31 @@ inline Results All(const std::wstring& scratch) {
     check(c.lib[c1].playCount == 9 && restarted.lib[r1].playCount == 9 && b.lib[b1].playCount == 9,
           "a copied profile starts its own log without counting twice");
 
+    // Renaming a file must carry its sync shadow along, not publish its whole count again.
+    const std::wstring renamed = restarted.PathOf(L"01 One renamed.flac");
+    const bool didRename = restarted.lib.Rename(r1, renamed);
+    restarted.Pass();
+    b.Pass();
+    check(didRename && restarted.lib[restarted.Find(L"01 One renamed.flac")].playCount == 9 &&
+              b.lib[b1].playCount == 9,
+          "renaming a synced track keeps its shadow and doesn't count its plays twice");
+
+    // A playlist closed and then recreated before the other PC reads the log stays open here.
+    a.playlists.push_back(Playlist{L"Reborn", {a1}, PlaylistKind::Static});
+    a.Pass();
+    b.Pass();
+    const bool hadReborn = std::any_of(b.playlists.begin(), b.playlists.end(),
+                                       [](const Playlist& pl) { return pl.name == L"Reborn"; });
+    std::erase_if(a.playlists, [](const Playlist& pl) { return pl.name == L"Reborn"; });
+    a.Pass();
+    a.playlists.push_back(Playlist{L"Reborn", {a1}, PlaylistKind::Static});
+    a.Pass();
+    const syncfolder::Changes reborn = b.Pass();
+    const bool stillReborn = std::any_of(b.playlists.begin(), b.playlists.end(),
+                                         [](const Playlist& pl) { return pl.name == L"Reborn"; });
+    check(hadReborn && stillReborn && reborn.playlistsRemoved.empty(),
+          "a newer playlist creation cancels an earlier close in the same pass");
+
     fs::remove_all(fs::path(scratch), ec);
     return out;
 }

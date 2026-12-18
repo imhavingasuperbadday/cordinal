@@ -209,14 +209,17 @@ bool SameFoobarGroup(const Track& a, const Track& b) {
 // Default look: albums of two or more tracks. foobar2000: every run, singles and untagged tracks
 // too, each padded with empty rows so its tracks are at least as tall as its cover. A pack's `by`
 // format groups runs of two or more tracks whose formatted text matches instead.
+static int folderLines;
+
 void BuildRows() {
+    folderLines = BuildFolderLines();
     g.groups.clear();
     g_hoverGroup = -1;
     g_hoverGroupBtn = false;
     if (!GroupingActive() || g.playlists.empty()) return;
     const auto& items = Active().items;
     bool foobar = FoobarMode();
-    uint32_t n = (uint32_t)g.view.size(), nextRow = 0, prevViewEnd = 0, coverRows = foobar ? FoobarCoverRows() : 0;
+    uint32_t n = (uint32_t)g.view.size(), nextRow = folderLines, prevViewEnd = 0, coverRows = foobar ? FoobarCoverRows() : 0;
     const PackGroups* look = foobar ? nullptr : PackGroupLook();
     std::vector<std::wstring> keys;
     if (look && !look->by.empty())
@@ -267,7 +270,7 @@ void BuildRows() {
 }
 
 int RowCount() {
-    if (g.groups.empty()) return (int)g.view.size();
+    if (g.groups.empty()) return folderLines + (int)g.view.size();
     const TrackGroup& last = g.groups.back();
     return (int)(last.firstRow + GroupSpan(last) + (g.view.size() - last.firstView - last.count));
 }
@@ -275,9 +278,9 @@ int RowCount() {
 // The view position of a list row; header and pad rows give -1, or with `closest` the group's first
 // (header) or last (pad) track.
 static int ViewPosAt(int row, bool closest) {
-    if (row < 0 || row >= RowCount()) return -1;
+    if (row < folderLines || row >= RowCount()) return -1;
     int k = GroupAtRow(row);
-    if (k < 0) return row;
+    if (k < 0) return row - folderLines;
     const TrackGroup& gr = g.groups[k];
     int local = row - (int)gr.firstRow, h = HeaderRows();
     if (local < h) return closest ? (int)gr.firstView : -1;
@@ -297,7 +300,7 @@ int RowOfViewPos(int pos) {
     if (pos < 0 || pos >= (int)g.view.size()) return -1;
     auto it = std::upper_bound(g.groups.begin(), g.groups.end(), (uint32_t)pos,
                                [](uint32_t p, const TrackGroup& gr) { return p < gr.firstView; });
-    if (it == g.groups.begin()) return pos;
+    if (it == g.groups.begin()) return pos + folderLines;
     const TrackGroup& gr = *(it - 1);
     int h = HeaderRows(), into = pos - (int)gr.firstView;
     if (into < (int)gr.count) return gr.collapsed ? (int)gr.firstRow : (int)gr.firstRow + h + into;

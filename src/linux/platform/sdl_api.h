@@ -50,7 +50,6 @@ struct SDL_Vertex {
 bool SDL_GetRectIntersection(const SDL_Rect* a, const SDL_Rect* b, SDL_Rect* result);
 
 enum SDL_PixelFormat : Uint32 {
-    SDL_PIXELFORMAT_UNKNOWN = 0,
     SDL_PIXELFORMAT_XRGB8888 = 0x16161804u,
     SDL_PIXELFORMAT_ARGB8888 = 0x16362004u,
     SDL_PIXELFORMAT_ABGR8888 = 0x16762004u,
@@ -64,7 +63,6 @@ struct SDL_Surface {
     int w, h;
     int pitch;
     void* pixels;
-    int refcount;
     void* reserved;
 };
 SDL_Surface* SDL_CreateSurface(int width, int height, SDL_PixelFormat format);
@@ -72,7 +70,6 @@ SDL_Surface* SDL_CreateSurfaceFrom(int width, int height, SDL_PixelFormat format
 void SDL_DestroySurface(SDL_Surface* surface);
 bool SDL_ClearSurface(SDL_Surface* surface, float r, float g, float b, float a);
 bool SDL_WriteSurfacePixel(SDL_Surface* surface, int x, int y, Uint8 r, Uint8 g, Uint8 b, Uint8 a);
-bool SDL_SaveBMP(SDL_Surface* surface, const char* file);
 bool SDL_SavePNG(SDL_Surface* surface, const char* file);
 
 // --- windows --------------------------------------------------------------------------------------------------------
@@ -81,11 +78,10 @@ struct SDL_Window;
 using SDL_WindowID = Uint32;
 using SDL_DisplayID = Uint32;
 using SDL_WindowFlags = Uint64;
-constexpr SDL_WindowFlags SDL_WINDOW_FULLSCREEN = 0x1, SDL_WINDOW_OCCLUDED = 0x4, SDL_WINDOW_HIDDEN = 0x8, SDL_WINDOW_BORDERLESS = 0x10,
+constexpr SDL_WindowFlags SDL_WINDOW_OCCLUDED = 0x4, SDL_WINDOW_HIDDEN = 0x8, SDL_WINDOW_BORDERLESS = 0x10,
                           SDL_WINDOW_RESIZABLE = 0x20, SDL_WINDOW_MINIMIZED = 0x40, SDL_WINDOW_MAXIMIZED = 0x80,
                           SDL_WINDOW_INPUT_FOCUS = 0x200, SDL_WINDOW_MOUSE_FOCUS = 0x400,
-                          SDL_WINDOW_HIGH_PIXEL_DENSITY = 0x2000, SDL_WINDOW_ALWAYS_ON_TOP = 0x10000,
-                          SDL_WINDOW_TRANSPARENT = 0x40000000;
+                          SDL_WINDOW_HIGH_PIXEL_DENSITY = 0x2000, SDL_WINDOW_ALWAYS_ON_TOP = 0x10000;
 constexpr int SDL_WINDOWPOS_UNDEFINED = 0x1FFF0000;
 #define SDL_WINDOWPOS_ISUNDEFINED(X) (((X) & 0xFFFF0000) == 0x1FFF0000)
 
@@ -183,11 +179,10 @@ using SDL_Keymod = Uint16;
 enum SDL_Scancode : int {
     SDL_SCANCODE_UNKNOWN = 0,
     SDL_SCANCODE_F1 = 58, SDL_SCANCODE_F12 = 69, SDL_SCANCODE_PAUSE = 72, SDL_SCANCODE_F13 = 104, SDL_SCANCODE_F24 = 115,
-    SDL_SCANCODE_KP_DIVIDE = 84, SDL_SCANCODE_KP_MULTIPLY, SDL_SCANCODE_KP_MINUS, SDL_SCANCODE_KP_PLUS, SDL_SCANCODE_KP_ENTER,
+    SDL_SCANCODE_KP_DIVIDE = 84, SDL_SCANCODE_KP_ENTER = 88,
     // The numpad's keys, the same whatever Num Lock says (SDL_KMOD_NUM tells): Lightweight mode's remote.
-    SDL_SCANCODE_KP_1 = 89, SDL_SCANCODE_KP_2, SDL_SCANCODE_KP_3, SDL_SCANCODE_KP_4, SDL_SCANCODE_KP_5,
-    SDL_SCANCODE_KP_6, SDL_SCANCODE_KP_7, SDL_SCANCODE_KP_8, SDL_SCANCODE_KP_9, SDL_SCANCODE_KP_0,
-    SDL_SCANCODE_KP_PERIOD,
+    SDL_SCANCODE_KP_1 = 89, SDL_SCANCODE_KP_9 = 97, SDL_SCANCODE_KP_0 = 98,
+    SDL_SCANCODE_KP_PERIOD = 99,
     SDL_SCANCODE_MEDIA_NEXT_TRACK = 267,
     SDL_SCANCODE_MEDIA_PREVIOUS_TRACK = 268,
     SDL_SCANCODE_MEDIA_STOP = 269,
@@ -207,10 +202,10 @@ constexpr SDL_Keycode SDLK_UNKNOWN = 0, SDLK_RETURN = 0x0d, SDLK_ESCAPE = 0x1b, 
                       SDLK_Q = 0x71, SDLK_R = 0x72, SDLK_S = 0x73, SDLK_T = 0x74, SDLK_V = 0x76, SDLK_W = 0x77,
                       SDLK_X = 0x78, SDLK_Y = 0x79, SDLK_Z = 0x7a, SDLK_DELETE = 0x7f,
                       SDLK_F1 = 0x4000003a, SDLK_F2 = 0x4000003b, SDLK_F5 = 0x4000003e, SDLK_F6 = 0x4000003f,
-                      SDLK_F10 = 0x40000043, SDLK_F11 = 0x40000044, SDLK_F12 = 0x40000045, SDLK_INSERT = 0x40000049, SDLK_HOME = 0x4000004a,
+                      SDLK_F10 = 0x40000043, SDLK_F11 = 0x40000044, SDLK_INSERT = 0x40000049, SDLK_HOME = 0x4000004a,
                       SDLK_PAGEUP = 0x4000004b, SDLK_END = 0x4000004d, SDLK_PAGEDOWN = 0x4000004e,
                       SDLK_RIGHT = 0x4000004f, SDLK_LEFT = 0x40000050, SDLK_DOWN = 0x40000051, SDLK_UP = 0x40000052,
-                      SDLK_KP_ENTER = 0x40000058, SDLK_KP_9 = 0x40000061, SDLK_KP_0 = 0x40000062,
+                      SDLK_KP_ENTER = 0x40000058, SDLK_KP_0 = 0x40000062,
                       SDLK_MUTE = 0x4000007f, SDLK_VOLUMEUP = 0x40000080, SDLK_VOLUMEDOWN = 0x40000081,
                       SDLK_LALT = 0x400000e2, SDLK_RALT = 0x400000e6, SDLK_MEDIA_NEXT_TRACK = 0x4000010b,
                       SDLK_MEDIA_PREVIOUS_TRACK = 0x4000010c, SDLK_MEDIA_STOP = 0x4000010d,
@@ -225,7 +220,7 @@ bool SDL_StopTextInput(SDL_Window* window);
 bool SDL_SetTextInputArea(SDL_Window* window, const SDL_Rect* area);
 
 using SDL_MouseButtonFlags = Uint32;
-constexpr Uint8 SDL_BUTTON_LEFT = 1, SDL_BUTTON_MIDDLE = 2, SDL_BUTTON_RIGHT = 3, SDL_BUTTON_X1 = 4, SDL_BUTTON_X2 = 5;
+constexpr Uint8 SDL_BUTTON_LEFT = 1, SDL_BUTTON_MIDDLE = 2, SDL_BUTTON_RIGHT = 3;
 constexpr SDL_MouseButtonFlags SDL_BUTTON_LMASK = 1u << 0;
 SDL_MouseButtonFlags SDL_GetMouseState(float* x, float* y);
 SDL_MouseButtonFlags SDL_GetGlobalMouseState(float* x, float* y);
@@ -245,7 +240,6 @@ bool SDL_SetCursor(SDL_Cursor* cursor);
 // --- events ---------------------------------------------------------------------------------------------------------
 
 enum SDL_EventType : Uint32 {
-    SDL_EVENT_FIRST = 0,
     SDL_EVENT_QUIT = 0x100,
     SDL_EVENT_SYSTEM_THEME_CHANGED = 0x154,
     SDL_EVENT_WINDOW_EXPOSED = 0x204,
@@ -305,7 +299,7 @@ struct SDL_MouseButtonEvent {
     Uint8 clicks, padding;
     float x, y;
 };
-enum SDL_MouseWheelDirection { SDL_MOUSEWHEEL_NORMAL, SDL_MOUSEWHEEL_FLIPPED };
+enum SDL_MouseWheelDirection { SDL_MOUSEWHEEL_NORMAL };
 struct SDL_MouseWheelEvent {
     Uint32 type, reserved;
     Uint64 timestamp;
@@ -395,8 +389,8 @@ void SDL_ShowOpenFolderDialog(SDL_DialogFileCallback callback, void* userdata, S
 
 bool SDL_OpenURL(const char* url);
 enum SDL_Folder { SDL_FOLDER_HOME, SDL_FOLDER_DESKTOP, SDL_FOLDER_DOCUMENTS, SDL_FOLDER_DOWNLOADS, SDL_FOLDER_MUSIC,
-                  SDL_FOLDER_PICTURES, SDL_FOLDER_PUBLICSHARE, SDL_FOLDER_SAVEDGAMES, SDL_FOLDER_SCREENSHOTS,
-                  SDL_FOLDER_TEMPLATES, SDL_FOLDER_VIDEOS };
+                  SDL_FOLDER_PICTURES, SDL_FOLDER_PUBLICSHARE,
+                  SDL_FOLDER_TEMPLATES = 9, SDL_FOLDER_VIDEOS };
 const char* SDL_GetUserFolder(SDL_Folder folder);  // with a trailing slash, as SDL's
 enum SDL_SystemTheme { SDL_SYSTEM_THEME_UNKNOWN, SDL_SYSTEM_THEME_LIGHT, SDL_SYSTEM_THEME_DARK };
 SDL_SystemTheme SDL_GetSystemTheme();

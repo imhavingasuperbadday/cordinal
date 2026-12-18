@@ -265,6 +265,9 @@ public:
     bool Contains(TrackId id) const { return id < tracks_.size(); }
     // Copies a track from another library, re-interning its strings here; returns the local id.
     TrackId ImportTrack(const Library& source, TrackId id);
+    // Copies favorites, works, credits, lyrics and follow-ups for matching ids into a replacement
+    // library that holds the same tracks.
+    void CopyExtrasFrom(const Library& source);
     // Keeps only the `live` ids, renumbering them densely; returns old id -> new id.
     std::vector<TrackId> Compact(const std::vector<TrackId>& live);
     size_t StringCount() const { return strings_.Count(); }
@@ -307,7 +310,6 @@ public:
     void SetCredits(TrackId id, const std::vector<TagCredit>& credits);
     const TrackIdMap<WorkInfo>& Works() const { return works_; }
     const TrackIdMap<std::pair<uint32_t, uint32_t>>& CreditSpans() const { return creditSpans_; }
-    const std::vector<CreditHandle>& CreditEntries() const { return creditEntries_; }
     StringPool::Handle Lyrics(TrackId id) const { const auto* h = lyrics_.find(id); return h ? *h : 0; }
     void SetLyrics(TrackId id, std::string_view text);
     const TrackIdMap<StringPool::Handle>& LyricsMap() const { return lyrics_; }
@@ -448,6 +450,14 @@ struct Playlist {
     PlaylistPosition position;
     uint64_t identity = 0;
     PlaylistHistory history;  // not saved
+    // Static lists have no auto rules. Store the folder marker, palette slot and pin in that
+    // existing saved string so older readers can still open the tracks as an ordinary playlist.
+    bool Folder() const {
+        return kind == PlaylistKind::Static && rules.size() == 9 && rules.starts_with("folder:") &&
+               rules[7] >= '0' && rules[7] <= '4' && (rules[8] == '+' || rules[8] == '-');
+    }
+    bool FolderShortcut() const { return Folder() && rules[8] == '-'; }
+    void CycleColor() { if (Folder()) rules[7] = char('0' + (rules[7] - '0' + 1) % 5); }
     bool Editable() const { return kind == PlaylistKind::Static || kind == PlaylistKind::NowPlaying; }
     bool IsView() const { return kind == PlaylistKind::Library || kind == PlaylistKind::Inbox || kind == PlaylistKind::Auto; }
 };
@@ -498,7 +508,10 @@ std::wstring CleanPlaylistName(std::wstring_view name);
 std::wstring UniquePlaylistName(const std::vector<Playlist>& playlists, std::wstring_view base);
 int RemapPlaylistIndex(int index, int from, int to);
 bool MovePlaylist(std::vector<Playlist>& playlists, int from, int to);
-// The tab strip's tabs, as the playlist each one shows. Every playlist has its own tab, except that
+// Folder rows point to the same playlists as pinned tabs. Rebuild after a playlist change.
+std::vector<int> FolderRows(const std::vector<Playlist>& playlists);
+constexpr int kFolderRowHeight = 27;
+// The tab strip omits unpinned folders. Other playlists have their own tab, except that
 // with `groupAuto` and two or more auto-playlists they share one, at the first one's place: it
 // shows `shownAuto` when that is an auto-playlist, else the first. The other auto-playlists are
 // reached from that tab's menu.

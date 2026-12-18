@@ -26,8 +26,6 @@ public:
     // `parametric_stereo == false` -> HE-AAC v1 (24 kHz stereo core + SBR).
     // `parametric_stereo == true`  -> HE-AAC v2 (24 kHz mono core + SBR + PS).
     bool Open(int bitrate_kbps, bool parametric_stereo);
-    bool Ready() const { return ready_; }
-    bool ParametricStereo() const { return ps_; }
     uint32_t DelaySamples() const;
 
     // Explicit hierarchical MPEG-4 AudioSpecificConfig for the M4A esds box.

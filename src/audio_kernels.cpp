@@ -2,9 +2,19 @@
 // gate every caller consults: false selects the SSE2 baseline, true the AVX2/FMA
 // implementations compiled in the AVX2 translation unit.
 #include "audio_kernels.h"
+#include <cmath>
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
+
+const float* nativeaudio::InverseQuantPowers() {
+    static const auto* const table = [] {
+        auto* values = new float[8207];
+        for (unsigned i = 0; i <= 8206; ++i) values[i] = (float)std::pow((double)i, 4.0 / 3);
+        return values;
+    }();
+    return table;
+}
 
 #ifndef CORDINAL_AUDIO_NO_AVX2
 bool nativeaudio::FastAudioKernels() {

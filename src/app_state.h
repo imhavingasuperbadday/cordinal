@@ -103,8 +103,10 @@ constexpr UINT WM_APP_UNINSTALLED_GAMES = WM_APP + 79;  // ask about uninstalled
 constexpr UINT WM_APP_CHAPTERS_ONLINE = WM_APP + 80;    // lParam owns a YouTube chapter lookup's result (app_chapters_online.cpp)
 constexpr UINT WM_APP_SEND = WM_APP + 81;               // Send to phone updates & completion (app_send.cpp)
 constexpr UINT WM_APP_SHELF_ART = WM_APP + 82;          // Shelf studio cover thumbnails ready (app_shelf.cpp)
+constexpr UINT WM_APP_SPOTIFY = WM_APP + 83;            // Spotify theme worker updates (app_spotify.cpp)
 constexpr UINT_PTR kSearchTimer = 3;
 constexpr UINT_PTR kOnlineSearchTimer = 7;
+constexpr UINT_PTR kSpotifySearchTimer = 8;
 constexpr UINT_PTR kUiTimer = 1;
 constexpr UINT_PTR kBusyTimer = 5;  // animates the busy spinners (app_badges.cpp)
 constexpr UINT_PTR kStripTimer = 2;  // the strip's controls show while the mouse is over it
@@ -282,6 +284,11 @@ enum : int {
     IDM_SHELF_ASSIGN_BASE = 4560,  // + custom shelf index (up to 64 custom shelves in context menu)
     IDM_TUNING_BASE = 4630,        // + kTunings index
     IDM_TUNING_CUSTOM = 4645,
+    IDM_NEW_FOLDER, IDM_PIN_FOLDER, IDM_DELETE_FOLDER, IDM_COLOR_FOLDER, IDM_FILL_FOLDER, IDM_FILL_PL,
+    IDM_SHOW_FAVORITES,
+    IDM_GAME_GROVE,
+    IDM_DEST_BASE = 10000,  // + static playlist index, row popup only
+    IDM_DEST_END = 60000,
 };
 constexpr int kMaxPacks = 64, kMaxPackThemes = 64, kMaxPackAutoPlaylists = 64, kMaxPackColumnSets = 30;
 constexpr int kMaxHelpers = 32, kMaxHelperVisualizers = 16, kMaxHelperTools = 40;

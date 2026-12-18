@@ -381,6 +381,42 @@ void DrawFoobarCover(HDC, int, RECT) {}
 RECT FoobarSliderTrack(HWND) { return {}; }
 unsigned FoobarCoverRows() { return 0; }
 
+bool SpotifyMode() { return false; }
+void SpotifySync() {}
+void LayoutSpotify(HDWP&, RECT) {}
+void PaintSpotifyChrome(HDC) {}
+bool SpotifyChromeMouse(UINT, POINT) { return false; }
+bool SpotifyChromeSetCursor(POINT) { return false; }
+void SpotifyTheme() {}
+void SpotifyFonts() {}
+void SpotifyTrimMemory() {}
+void SpotifyUnloadVisuals() {}
+void SpotifySearchChanged() {}
+void SpotifySearchTimer() {}
+bool SpotifyHandleKey(UINT, bool) { return false; }
+void SpotifyOpenPlayingAlbum() {}
+void SpotifyOpenPlayingArtist() {}
+void SpotifyTogglePlayingHeart() {}
+bool SpotifyShowCordinalUi() { return false; }
+void SetSpotifyShowCordinalUi(bool) {}
+void SpotifyTrackStarted() {}
+void SpotifyNotifyTrackSaved(TrackId) {}
+void SpotifyOnlineChanged() {}
+void OnSpotifyMessage(WPARAM, LPARAM) {}
+void StopSpotify() {}
+void SpotifyQueueDownload(const online::SearchTrack&, bool) {}
+void SpotifyQueueDownloadAlbum(const WebFetchTrackList&) {}
+void SpotifyQueueDownloadPlaylist(const std::string&, const std::vector<online::SearchTrack>&) {}
+size_t SpotifyCoverCacheSize() { return 0; }
+int SpotifyActivePageKind() { return -1; }
+bool SpotifyCanGoBack() { return false; }
+bool SpotifyCanGoForward() { return false; }
+void SpotifyTestGoBack() {}
+void SpotifyTestGoForward() {}
+void SpotifyTestOpenAlbum(const std::string&, const std::string&) {}
+void SpotifyTestOpenArtist(const std::string&) {}
+void SpotifyTestSetCover(const std::string&) {}
+
 // Big mode & floating panels
 void LayoutBig(HDWP&, RECT) {}
 void PaintBig(HDC) {}
@@ -506,6 +542,7 @@ void OnlineBrowseUnloadVisuals() {}
 
 bool DiscoverCanKeep() { return false; }
 bool DiscoverIsPreview(TrackId) { return false; }
+bool DiscoverKeepTrack(TrackId, std::wstring*) { return false; }
 void DiscoverKeep() {}
 void DiscoverMaybe() {}
 void DiscoverRemap(const std::vector<TrackId>&) {}

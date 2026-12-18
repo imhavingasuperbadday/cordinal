@@ -87,7 +87,10 @@ bool Decode(std::string_view text, std::string& out) {
 bool ParseRange(std::string_view header, uint64_t size, ByteRange& range) {
     range = {0, size, false};
     if (header.empty()) return true;
-    if (!size || !header.starts_with("bytes=") || header.find(',') != header.npos) return false;
+    if (!size || !header.starts_with("bytes=")) return false;
+    // Multiple ranges are valid but optional to support: ignore the header and send the whole
+    // representation, rather than treating it as malformed and answering 416.
+    if (header.find(',') != header.npos) return true;
     header.remove_prefix(6);
     size_t dash = header.find('-');
     if (dash == header.npos) return false;

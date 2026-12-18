@@ -3,15 +3,17 @@
 // pre-emphasis, 960-point MDCT (via the shared DCT-IV), coarse/fine log-energy coding,
 // stereo mid/side rotation, recursive band splitting and PVQ pulse search.
 #include "opus_encoder.h"
+#include "../audio_bits.h"
+#include "../audio_kernels.h"
 #include "../audio_mdct.h"
 #include "../audio_opus_celt.h"
 #include "../audio_opus_tables.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstring>
+#include <emmintrin.h>
 #include <numeric>
 #include <span>
 
@@ -88,20 +90,19 @@ public:
     }
 
     OPUS_NOINLINE void EncodeRaw(uint32_t v, unsigned count) {
-        for (unsigned i = 0; i < count; ++i) {
-            endWindow_ |= ((v >> i) & 1u) << endBits_;
-            if (++endBits_ == 8) {
-                if (backN_ < sizeof(back_)) back_[backN_++] = (uint8_t)endWindow_;
-                endWindow_ = 0;
-                endBits_ = 0;
-            }
+        endWindow_ |= (uint64_t)(v & ((1ull << count) - 1u)) << endBits_;
+        endBits_ += count;
+        while (endBits_ >= 8) {
+            if (backN_ < sizeof(back_)) back_[backN_++] = (uint8_t)endWindow_;
+            endWindow_ >>= 8;
+            endBits_ -= 8;
         }
         total_ += (int)count;
     }
 
     OPUS_NOINLINE void EncodeUniform(uint32_t value, uint32_t count) {
         if (count < 2) return;
-        const unsigned width = 32 - (unsigned)std::countl_zero(count - 1);
+        const unsigned width = nativeaudio::HighestBit(count - 1u) + 1u;
         const unsigned extra = width > 8 ? width - 8 : 0;
         const uint32_t high = extra ? ((count - 1) >> extra) + 1 : count;
         const uint32_t prefix = value >> extra;
@@ -109,10 +110,10 @@ public:
         if (extra) EncodeRaw(value & ((1u << extra) - 1u), extra);
     }
 
-    int Tell() const { return total_ - (32 - (int)std::countl_zero(rng_)); }
+    int Tell() const { return total_ - ((int)nativeaudio::HighestBit(rng_) + 1); }
 
     OPUS_NOINLINE int TellFraction() const {
-        const unsigned l = 32 - (unsigned)std::countl_zero(rng_);
+        const unsigned l = nativeaudio::HighestBit(rng_) + 1u;
         const unsigned r = rng_ >> (l - 16);
         const unsigned fraction = r >= 46341 ? (r >= 55110 ? (r >= 60098 ? 7 : 6) : (r >= 50536 ? 5 : 4))
                                              : (r >= 38968 ? (r >= 42496 ? 3 : 2) : (r >= 35734 ? 1 : 0));
@@ -121,7 +122,7 @@ public:
 
     // Finalize the range stream and merge with the raw-bit tail into `targetBytes` appended to `out`.
     OPUS_NOINLINE bool Finish(size_t targetBytes, std::vector<uint8_t>& out) {
-        unsigned l = (unsigned)std::countl_zero(rng_);
+        unsigned l = 31u - nativeaudio::HighestBit(rng_);
         uint64_t msk = (uint64_t(1) << (31 - l)) - 1u;
         uint64_t end = (uint64_t(val_) + msk) & ~msk;
         if ((end | msk) >= uint64_t(val_) + rng_) {
@@ -178,7 +179,7 @@ private:
     size_t frontN_ = 0, backN_ = 0;
     uint32_t val_ = 0, rng_ = 0x80000000u;
     int rem_ = -1, ext_ = 0, total_ = 33;
-    uint32_t endWindow_ = 0;
+    uint64_t endWindow_ = 0;
     unsigned endBits_ = 0;
 };
 
@@ -238,7 +239,8 @@ OPUS_NOINLINE uint32_t EncodePulseVector(const PulseTable& table, int n, int k, 
 // Fast PVQ search: project unit-norm vector x[0..n-1] onto the L1 sphere of radius k,
 // maximizing the normalized correlation (x . y)^2 / (y . y).
 OPUS_NOINLINE void SearchPvq(const float* x, int n, int k, int* y) {
-    float absX[176];
+    alignas(16) float absX[176];
+    alignas(16) float y2p1[176];
     float sumAbs = 0.0f;
     for (int i = 0; i < n; ++i) {
         absX[i] = std::fabs(x[i]);
@@ -256,23 +258,50 @@ OPUS_NOINLINE void SearchPvq(const float* x, int n, int k, int* y) {
     if (k > 1) {
         const float scale = (float)k / (sumAbs * (1.0f + 1e-6f));
         for (int i = 0; i < n; ++i) {
-            const int q = (int)std::floor(absX[i] * scale);
+            const int q = (int)(absX[i] * scale);  // absX[i] >= 0, scale >= 0 -> trunc == floor
             y[i] = q;
+            y2p1[i] = (float)(2 * q + 1);
             pulses += q;
             xy += absX[i] * (float)q;
             yy += (float)(q * q);
         }
     } else {
         std::fill_n(y, n, 0);
+        std::fill_n(y2p1, n, 1.0f);
     }
-    // Greedy pulse addition maximizing (x . y)^2 / (y . y).
+    // Greedy pulse addition maximizing (x . y)^2 / (y . y), 4-wide SSE2 filtered scan.
     while (pulses < k) {
         int best = 0;
         float bestNum = -1.0f, bestDen = 1.0f;
-        for (int i = 0; i < n; ++i) {
+        const __m128 vXy = _mm_set1_ps(xy);
+        const __m128 vYy = _mm_set1_ps(yy);
+        __m128 vBestNum = _mm_set1_ps(bestNum);
+        __m128 vBestDen = _mm_set1_ps(bestDen);
+        int i = 0;
+        for (; i + 4 <= n; i += 4) {
+            const __m128 nxy = _mm_add_ps(vXy, _mm_load_ps(absX + i));
+            const __m128 num = _mm_mul_ps(nxy, nxy);
+            const __m128 den = _mm_add_ps(vYy, _mm_load_ps(y2p1 + i));
+            const int mask = _mm_movemask_ps(_mm_cmpgt_ps(_mm_mul_ps(num, vBestDen), _mm_mul_ps(vBestNum, den)));
+            if (mask) {
+                alignas(16) float nums[4], dens[4];
+                _mm_store_ps(nums, num);
+                _mm_store_ps(dens, den);
+                for (int lane = 0; lane < 4; ++lane) {
+                    if ((mask & (1 << lane)) && nums[lane] * bestDen > bestNum * dens[lane]) {
+                        bestNum = nums[lane];
+                        bestDen = dens[lane];
+                        best = i + lane;
+                    }
+                }
+                vBestNum = _mm_set1_ps(bestNum);
+                vBestDen = _mm_set1_ps(bestDen);
+            }
+        }
+        for (; i < n; ++i) {
             const float nxy = xy + absX[i];
             const float num = nxy * nxy;
-            const float den = yy + 2.0f * (float)y[i] + 1.0f;
+            const float den = yy + y2p1[i];
             if (num * bestDen > bestNum * den) {
                 bestNum = num;
                 bestDen = den;
@@ -280,8 +309,9 @@ OPUS_NOINLINE void SearchPvq(const float* x, int n, int k, int* y) {
             }
         }
         xy += absX[best];
-        yy += 2.0f * (float)y[best] + 1.0f;
+        yy += y2p1[best];
         ++y[best];
+        y2p1[best] += 2.0f;
         ++pulses;
     }
     for (int i = 0; i < n; ++i)
@@ -298,17 +328,33 @@ OPUS_NOINLINE int PulseIndex(const uint8_t* cache, int budget) {
     return budget - PulseCost(cache, cheaper) <= PulseCost(cache, cheaper + 1) - budget ? cheaper : cheaper + 1;
 }
 
+inline double SumSquares(const float* v, int n) {
+    __m128d s0 = _mm_setzero_pd(), s1 = _mm_setzero_pd();
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const __m128 f = _mm_loadu_ps(v + i);
+        const __m128d d0 = _mm_cvtps_pd(f);
+        const __m128d d1 = _mm_cvtps_pd(_mm_movehl_ps(f, f));
+        s0 = _mm_add_pd(s0, _mm_mul_pd(d0, d0));
+        s1 = _mm_add_pd(s1, _mm_mul_pd(d1, d1));
+    }
+    const __m128d sum = _mm_add_pd(s0, s1);
+    double s = _mm_cvtsd_f64(_mm_add_sd(sum, _mm_unpackhi_pd(sum, sum)));
+    for (; i < n; ++i) s += (double)v[i] * v[i];
+    return s;
+}
+
 OPUS_NOINLINE float Norm(const float* v, int n) {
-    double s = 0.0;
-    for (int i = 0; i < n; ++i) s += (double)v[i] * v[i];
-    return (float)std::sqrt(s);
+    return (float)std::sqrt(SumSquares(v, n));
 }
 
 OPUS_NOINLINE void Normalize(float* v, int n, float gain = 1.0f) {
-    double s = 0.0;
-    for (int i = 0; i < n; ++i) s += (double)v[i] * v[i];
-    const float scale = gain / (float)std::sqrt(s + 1e-20);
-    for (int i = 0; i < n; ++i) v[i] *= scale;
+    const float scale = gain / (float)std::sqrt(SumSquares(v, n) + 1e-20);
+    const __m128 vs = _mm_set1_ps(scale);
+    int i = 0;
+    for (; i + 4 <= n; i += 4)
+        _mm_storeu_ps(v + i, _mm_mul_ps(_mm_loadu_ps(v + i), vs));
+    for (; i < n; ++i) v[i] *= scale;
 }
 
 }  // namespace
@@ -357,8 +403,9 @@ struct OpusEncoder::Impl {
         for (int j = 0; j < 60; ++j)
             fold[j] = -t[kFrameLen + 59 - j] * window[60 + j] - t[kFrameLen + 60 + j] * window[59 - j];
         mdct.Dct(fold, out);
-        constexpr float scale = 2.0f / (float)kFrameLen;
-        for (int i = 0; i < kFrameLen; ++i) out[i] *= scale;
+        const __m128 vs = _mm_set1_ps(2.0f / (float)kFrameLen);
+        for (int i = 0; i < kFrameLen; i += 4)
+            _mm_storeu_ps(out + i, _mm_mul_ps(_mm_loadu_ps(out + i), vs));
     }
 
     struct BandCtx {
@@ -541,7 +588,7 @@ struct OpusEncoder::Impl {
             float prev = preEmph[ch];
             const float* src = in[ch];
             for (int i = 0; i < kFrameLen; ++i) {
-                const float v = std::isfinite(src[i]) ? std::clamp(src[i], -1.0f, 1.0f) * 32768.0f : 0.0f;
+                const float v = nativeaudio::Finite(src[i]) ? std::clamp(src[i], -1.0f, 1.0f) * 32768.0f : 0.0f;
                 const float e = v - kPreEmph * prev;
                 prev = v;
                 timeBuf[kOverlap + i] = e;
@@ -559,16 +606,14 @@ struct OpusEncoder::Impl {
             for (int i = 0; i < kBands; ++i) {
                 const int begin = d::bands[i] * multiple;
                 const int width = Width(i) * multiple;
-                double sumSq = 0.0;
-                for (int j = 0; j < width; ++j) {
-                    const double s = spectrum[ch][begin + j];
-                    sumSq += s * s;
-                }
+                const double sumSq = SumSquares(spectrum[ch] + begin, width);
                 const double logE = sumSq > 1e-20 ? 0.5 * std::log2(sumSq) - d::means[i] / 16.0 : -28.0;
                 trueEnergy[ch][i] = (float)std::clamp(logE, -28.0, 31.5);
                 if (sumSq > 1e-20) {
-                    const float inv = (float)(1.0 / std::sqrt(sumSq));
-                    for (int j = 0; j < width; ++j) spectrum[ch][begin + j] *= inv;
+                    const __m128 vInv = _mm_set1_ps((float)(1.0 / std::sqrt(sumSq)));
+                    float* dst = spectrum[ch] + begin;
+                    for (int j = 0; j < width; j += 4)
+                        _mm_storeu_ps(dst + j, _mm_mul_ps(_mm_loadu_ps(dst + j), vInv));
                 } else {
                     memset(spectrum[ch] + begin, 0, (size_t)width * sizeof(float));
                 }
@@ -747,10 +792,7 @@ OpusEncoder::~OpusEncoder() { delete impl_; }
 
 bool OpusEncoder::Open(int channels, int bitrateKbps) {
     ready_ = impl_->Init(channels, bitrateKbps);
-    if (ready_) {
-        channels_ = channels;
-        bitrate_ = bitrateKbps;
-    }
+    if (ready_) channels_ = channels;
     return ready_;
 }
 

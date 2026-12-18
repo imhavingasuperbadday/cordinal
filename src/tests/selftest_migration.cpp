@@ -42,6 +42,11 @@ void TestMigration(const std::wstring& scratch) {
     t.rgAlbumGain = -500;
     t.rgAlbumPeak = 25000;
     t.rgHigh = 20;
+    source.library.SetFavorite(a, true);
+    source.library.SetWork(a, {source.library.Intern("Work"), source.library.Intern("Movement"), 2, 4});
+    source.library.SetCredits(a, {{"Producer", "Mira"}});
+    source.library.SetLyrics(a, "la la");
+    source.library.SetFollowUp(a, b);
     source.library[b].flags = Track::kInLibrary | Track::kLoaded;
     source.library[b].title = source.library.Intern("=2+2");
     source.library[c].flags = Track::kMissing | Track::kExcluded;
@@ -234,7 +239,8 @@ void TestMigration(const std::wstring& scratch) {
             fs::exists(folder + L"\\profile\\packs\\mine\\pack.ini") &&
             ReadTestBytes(folder + L"\\profile\\output-profiles.ini") == "sound profiles" &&
             !fs::exists(folder + L"\\profile\\listenbrainz.token") &&
-            backup::Stage(folder, profile, remappedIni, restored, cancel, stage, error) &&
+            migration::RemapLibrary(reopened, maps, error) &&
+            backup::Stage(folder, profile, remappedIni, reopened, cancel, stage, error) &&
             ReadTestBytes(profile + L"\\settings.ini") == settings &&
             backup::Commit(profile, stage, previous, error) &&
             ReadTestBytes(profile + L"\\settings.ini") ==
@@ -242,7 +248,10 @@ void TestMigration(const std::wstring& scratch) {
                          L"flac|2\r\nVolume=73\r\n") &&
             ReadLibraryArchive(profile + L"\\library.cdb", reopened) &&
             ReadTestBytes(profile + L"\\output-profiles.ini") == "sound profiles" &&
-            reopened.library[a].firstPlayed == t.firstPlayed &&
+            reopened.library[a].firstPlayed == t.firstPlayed && reopened.library.Favorite(a) &&
+            reopened.library.FollowUp(a) == b && reopened.library.View(reopened.library.Lyrics(a)) == "la la" &&
+            reopened.library.Work(a) && reopened.library.View(reopened.library.Work(a)->work) == "Work" &&
+            reopened.library.CreditsCount(a) == 1 &&
             ReadTestBytes(previous + L"\\settings.ini") == settings &&
             ReadTestBytes(previous + L"\\listenbrainz.token") == "secret",
         L"staged restore switches the whole profile and retains every byte of the previous profile for undo");
@@ -250,12 +259,14 @@ void TestMigration(const std::wstring& scratch) {
     const auto interrupted = scratch + L"\\interrupted", prior = interrupted + L".before-restore-test",
                staged = interrupted + L".restoring-test";
     fs::create_directories(prior);
+    fs::create_directories(staged);
     Ready(WriteTestBytes(prior + L"\\keep", "original") &&
+              WriteTestBytes(staged + L"\\new", "staged") &&
               WriteTestBytes(interrupted + L".restore-journal", ToUtf8(staged) + "\n" + ToUtf8(prior)),
           L"interrupted restore fixture prepared");
     Check(backup::Recover(interrupted, error) && ReadTestBytes(interrupted + L"\\keep") == "original" &&
-              !fs::exists(interrupted + L".restore-journal"),
-          L"startup recovers the original profile after an interrupted restore swap");
+              !fs::exists(interrupted + L".restore-journal") && !fs::exists(staged),
+          L"startup recovers the original profile after an interrupted restore swap and clears the partial profile");
     const auto original = ReadTestBytes(folder + L"\\statistics.csv");
     Ready(WriteTestBytes(folder + L"\\statistics.csv", original + "damaged"),
           L"corrupted backup fixture prepared");

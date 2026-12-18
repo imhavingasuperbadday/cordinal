@@ -3,6 +3,7 @@
 // Each huffN is a binary decode tree: a positive child indexes another node, a negative
 // value is a leaf symbol; huffman[] selects the tree and linbits[] the escape width.
 #pragma once
+#include <cmath>
 #include <cstdint>
 namespace nativeaudio::mpeg {
 struct HuffNode { int16_t child[2]; };
@@ -321,5 +322,64 @@ alignas(64) inline constexpr float synthesisWindow[512] = {
     13.0f/65536,11.0f/65536,10.0f/65536,9.0f/65536,8.0f/65536,7.0f/65536,7.0f/65536,6.0f/65536,
     5.0f/65536,5.0f/65536,4.0f/65536,4.0f/65536,3.0f/65536,3.0f/65536,2.0f/65536,2.0f/65536,
     2.0f/65536,2.0f/65536,1.0f/65536,1.0f/65536,1.0f/65536,1.0f/65536,1.0f/65536,1.0f/65536,
+};
+// Shared fast 32-band MPEG-1 polyphase analysis DCT-III: folds 64 windowed samples
+// by cosine symmetry into 32 inputs and applies Lee's exact 5-stage DCT-III.
+// Used by both Mp3Encoder and MpcEncoder (identical to sum_k z[k]*cos((2*sb+1)*(k-16)*pi/64)).
+struct AnalysisDct3 {
+    double sec32[16]{}, sec16[8]{}, sec8[4]{}, sec4[2]{};
+    double sec2 = 0.0;
+    void Init() {
+        constexpr double pi = 3.14159265358979323846;
+        for (int k = 0; k < 16; ++k) sec32[k] = 0.5 / std::cos((2 * k + 1) * pi / 64.0);
+        for (int k = 0; k < 8; ++k) sec16[k] = 0.5 / std::cos((2 * k + 1) * pi / 32.0);
+        for (int k = 0; k < 4; ++k) sec8[k] = 0.5 / std::cos((2 * k + 1) * pi / 16.0);
+        for (int k = 0; k < 2; ++k) sec4[k] = 0.5 / std::cos((2 * k + 1) * pi / 8.0);
+        sec2 = 0.5 / std::cos(pi / 4.0);
+    }
+    inline void Dct4(const double* y, double* out) const {
+        const double e0 = y[0] + y[2] * sec2, e1 = y[0] - y[2] * sec2;
+        const double o1 = y[1] + y[3];
+        const double t0 = (y[1] + o1 * sec2) * sec4[0];
+        const double t1 = (y[1] - o1 * sec2) * sec4[1];
+        out[0] = e0 + t0; out[3] = e0 - t0;
+        out[1] = e1 + t1; out[2] = e1 - t1;
+    }
+    inline void Dct8(const double* y, double* out) const {
+        const double ei[4] = {y[0], y[2], y[4], y[6]};
+        const double oi[4] = {y[1], y[1] + y[3], y[3] + y[5], y[5] + y[7]};
+        double e[4], o[4];
+        Dct4(ei, e); Dct4(oi, o);
+        for (int k = 0; k < 4; ++k) {
+            const double t = o[k] * sec8[k];
+            out[k] = e[k] + t; out[7 - k] = e[k] - t;
+        }
+    }
+    inline void Dct16(const double* y, double* out) const {
+        double ei[8], oi[8], e[8], o[8];
+        for (int j = 0; j < 8; ++j) ei[j] = y[2 * j];
+        oi[0] = y[1];
+        for (int j = 1; j < 8; ++j) oi[j] = y[2 * j - 1] + y[2 * j + 1];
+        Dct8(ei, e); Dct8(oi, o);
+        for (int k = 0; k < 8; ++k) {
+            const double t = o[k] * sec16[k];
+            out[k] = e[k] + t; out[15 - k] = e[k] - t;
+        }
+    }
+    inline void Transform(const double z[64], double out[32]) const {
+        double y[32];
+        y[0] = z[16];
+        for (int m = 1; m <= 16; ++m) y[m] = z[16 + m] + z[16 - m];
+        for (int m = 17; m < 32; ++m) y[m] = z[16 + m] - z[80 - m];
+        double ei[16], oi[16], e[16], o[16];
+        for (int j = 0; j < 16; ++j) ei[j] = y[2 * j];
+        oi[0] = y[1];
+        for (int j = 1; j < 16; ++j) oi[j] = y[2 * j - 1] + y[2 * j + 1];
+        Dct16(ei, e); Dct16(oi, o);
+        for (int k = 0; k < 16; ++k) {
+            const double t = o[k] * sec32[k];
+            out[k] = e[k] + t; out[31 - k] = e[k] - t;
+        }
+    }
 };
 } // namespace nativeaudio::mpeg

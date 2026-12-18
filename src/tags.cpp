@@ -46,12 +46,26 @@ bool ReadAny(const std::wstring& path, TagData& t, ArtSink& art) {
     else if (m.substr(0, 4) == "FRM8") ok = ReadDff(f, t, art);
     else if (IsAsf(m)) ok = ReadAsf(f, t, art);
     else if (m.substr(0, 4) == "\x1A\x45\xDF\xA3") ok = ReadMatroska(f, t, art);
-    else if (m.size() >= 10 && m.substr(0, 3) == "ID3" &&
-             f.Read(10 + Syncsafe(m, 6) + ((U8(m, 5) & 0x10) ? 10 : 0), 4) == "fLaC") {
-        // FLAC with a (non-standard) leading ID3 tag
-        uint64_t skip = 10 + Syncsafe(m, 6) + ((U8(m, 5) & 0x10) ? 10 : 0);
-        ParseId3v2File(f, 0, t, art);
-        ok = ReadFlac(f, skip + 4, t, art);
+    else if (m.size() >= 10 && m.substr(0, 3) == "ID3") {
+        // FLAC with one or more (non-standard) leading ID3v2 tags.
+        uint64_t at = 0;
+        bool valid = true;
+        std::vector<uint64_t> offsets;
+        while (true) {
+            std::string hdr = f.Read(at, 10);
+            if (hdr.size() < 10 || hdr.compare(0, 3, "ID3") != 0) break;
+            if ((U8(hdr, 6) | U8(hdr, 7) | U8(hdr, 8) | U8(hdr, 9)) & 0x80) { valid = false; break; }
+            const uint64_t size = 10 + Syncsafe(hdr, 6) + ((U8(hdr, 5) & 0x10) ? 10 : 0);
+            if (size > f.Size() - at) { valid = false; break; }
+            offsets.push_back(at);
+            at += size;
+        }
+        if (valid && !offsets.empty() && f.Read(at, 4) == "fLaC") {
+            for (uint64_t offset : offsets) ParseId3v2File(f, offset, t, art);
+            ok = ReadFlac(f, at + 4, t, art);
+        } else {
+            ok = ReadMpeg(f, t, art);
+        }
     } else if (m.substr(0, 4) == "MPCK" || (m.substr(0, 3) == "MP+" && (U8(m, 3) & 15) == 7)) {
         ok = ReadMusepack(f, t, art);
     } else ok = ReadMpeg(f, t, art);

@@ -190,6 +190,43 @@ bool PlainLangFrame(const Id3Frame& f) {
     return !rest.empty() && rest[0] == 0;
 }
 
+// TXXX description and value as text. Only ASCII compatibility matters here: the writer uses it
+// to match field aliases and carry number/total pairs.
+bool ParseTxxx(const Id3Frame& f, std::string& desc, std::string& value) {
+    if (f.id != "TXXX" || f.data.empty()) return false;
+    const int enc = U8(f.data, 0);
+    const bool utf16 = enc == 1 || enc == 2;
+    bool be = enc == 2;
+    size_t i = 1;
+    if (enc == 1 && i + 1 < f.data.size()) {
+        uint8_t b0 = (uint8_t)f.data[i], b1 = (uint8_t)f.data[i + 1];
+        if (b0 == 0xFE && b1 == 0xFF) { be = true; i += 2; }
+        else if (b0 == 0xFF && b1 == 0xFE) { be = false; i += 2; }
+    }
+    auto decode = [&](std::string& out) {
+        out.clear();
+        if (utf16) {
+            while (i + 1 < f.data.size()) {
+                uint16_t u = be ? (uint16_t)((uint8_t)f.data[i] << 8 | (uint8_t)f.data[i + 1])
+                                : (uint16_t)((uint8_t)f.data[i] | (uint8_t)f.data[i + 1] << 8);
+                i += 2;
+                if (!u) return true;
+                out += u < 128 ? (char)u : '?';
+            }
+            return false;
+        }
+        while (i < f.data.size() && f.data[i] != 0) {
+            unsigned char c = (unsigned char)f.data[i++];
+            out += c < 128 ? (char)c : '?';
+        }
+        return i < f.data.size();
+    };
+    if (!decode(desc)) return false;
+    if (!utf16) ++i;  // skip the one-byte terminator (UTF-16 decoding already consumed it)
+    decode(value);
+    return true;
+}
+
 // Digits of a TRCK / TPOS frame as text, whatever its encoding ("3/12").
 std::string FrameDigits(const Id3Frame& f) {
     std::string s;
@@ -232,47 +269,44 @@ bool WriteMp3(const std::wstring& path, const TagEdit& e, std::wstring& error) {
         });
     };
     // Taggers also store fields as user text frames (TXXX "BPM", "LABEL", ...), which the reader
-    // honours too, so an edited field drops those copies.
+    // honours too, so an edited field drops every alias it recognises.
+    auto txxxKey = [](const char* k) {
+        std::string s(k);
+        for (auto& c : s) c = (char)toupper((unsigned char)c);
+        return s;
+    };
     auto dropTxxx = [&](std::initializer_list<const char*> keys) {
         std::erase_if(frames, [&](const Id3Frame& f) {
-            if (f.id != "TXXX" || f.data.empty()) return false;
-            std::string desc;
-            int enc = U8(f.data, 0);
-            if (enc == 1 || enc == 2) {
-                size_t i = 1;
-                bool be = enc == 2;
-                if (enc == 1 && i + 1 < f.data.size()) {
-                    uint8_t b0 = (uint8_t)f.data[i], b1 = (uint8_t)f.data[i + 1];
-                    if (b0 == 0xFE && b1 == 0xFF) { be = true; i += 2; }
-                    else if (b0 == 0xFF && b1 == 0xFE) { be = false; i += 2; }
-                }
-                for (; i + 1 < f.data.size(); i += 2) {
-                    uint16_t u = be ? (uint16_t)((uint8_t)f.data[i] << 8 | (uint8_t)f.data[i + 1])
-                                    : (uint16_t)((uint8_t)f.data[i] | (uint8_t)f.data[i + 1] << 8);
-                    if (u == 0) break;
-                    if (u < 128) desc += (char)toupper((unsigned char)u);
-                    else desc += '?';
-                }
-            } else {
-                for (size_t i = 1; i < f.data.size() && f.data[i] != 0; ++i)
-                    desc += (char)toupper((unsigned char)f.data[i]);
-            }
-            return std::any_of(keys.begin(), keys.end(), [&](const char* k) { return desc == k; });
+            std::string desc, value;
+            if (!ParseTxxx(f, desc, value)) return false;
+            for (auto& c : desc) c = (char)toupper((unsigned char)c);
+            return std::any_of(keys.begin(), keys.end(), [&](const char* k) { return desc == txxxKey(k); });
         });
     };
-    if (e.albumArtist) dropTxxx({"ALBUMARTIST", "ALBUM ARTIST"});
-    if (e.composer) dropTxxx({"COMPOSER"});
-    if (e.comment) dropTxxx({"COMMENT", "DESCRIPTION"});
-    if (e.grouping) dropTxxx({"GROUPING", "CONTENTGROUP"});
-    if (e.label) dropTxxx({"LABEL", "PUBLISHER", "ORGANIZATION"});
-    if (e.lyrics) dropTxxx({"LYRICS", "UNSYNCEDLYRICS"});
-    // A total or number kept in TXXX stays unless that very field is edited: pair() below only carries
-    // over what TRCK and TPOS hold, so a track-number edit would otherwise lose a TXXX track total.
-    if (e.trackTotal) dropTxxx({"TRACKTOTAL", "TOTALTRACKS"});
-    if (e.disc) dropTxxx({"DISCNUMBER"});
-    if (e.discTotal) dropTxxx({"DISCTOTAL", "TOTALDISCS"});
-    if (e.bpm) dropTxxx({"BPM"});
-    if (e.compilation) dropTxxx({"COMPILATION"});
+    auto txxxValue = [&](std::initializer_list<const char*> keys) -> std::string {
+        for (const Id3Frame& f : frames) {
+            std::string desc, value;
+            if (!ParseTxxx(f, desc, value)) continue;
+            for (auto& c : desc) c = (char)toupper((unsigned char)c);
+            if (std::any_of(keys.begin(), keys.end(), [&](const char* k) { return desc == txxxKey(k); })) return value;
+        }
+        return {};
+    };
+    if (e.title) dropTxxx({"TITLE"});
+    if (e.artist) dropTxxx({"ARTIST", "AUTHOR"});
+    if (e.album) dropTxxx({"ALBUM", "WM/ALBUMTITLE"});
+    if (e.albumArtist) dropTxxx({"ALBUMARTIST", "ALBUM ARTIST", "WM/ALBUMARTIST"});
+    if (e.genre) dropTxxx({"GENRE", "WM/GENRE"});
+    if (e.composer) dropTxxx({"COMPOSER", "WM/COMPOSER"});
+    if (e.comment) dropTxxx({"COMMENT", "DESCRIPTION", "WM/COMMENTS"});
+    if (e.grouping) dropTxxx({"GROUPING", "CONTENTGROUP", "WM/CONTENTGROUPDESCRIPTION"});
+    if (e.label) dropTxxx({"LABEL", "PUBLISHER", "ORGANIZATION", "WM/PUBLISHER"});
+    if (e.lyrics)
+        dropTxxx({"LYRICS", "UNSYNCEDLYRICS", "SYNCEDLYRICS", "SYNCHRONIZEDLYRICS", "WM/LYRICS",
+                  "WM/LYRICS_SYNCHRONISED"});
+    if (e.date) dropTxxx({"DATE", "YEAR", "WM/YEAR"});
+    if (e.bpm) dropTxxx({"BPM", "WM/BEATSPERMINUTE"});
+    if (e.compilation) dropTxxx({"COMPILATION", "WM/ISCOMPILATION"});
     auto text = [&](const char* id, const std::optional<std::string>& v) {
         if (!v) return;
         drop({id});
@@ -283,12 +317,28 @@ bool WriteMp3(const std::wstring& path, const TagEdit& e, std::wstring& error) {
         std::erase_if(frames, [&](const Id3Frame& f) { return f.id == id && PlainLangFrame(f); });
         if (!v->empty()) frames.push_back({id, Id3LangFrame(ver, *v), 0});
     };
-    auto pair = [&](const char* id, const std::optional<uint32_t>& a, const std::optional<uint32_t>& b) {
+    auto pair = [&](const char* id, const std::optional<uint32_t>& a, const std::optional<uint32_t>& b,
+                    std::initializer_list<const char*> numAliases, std::initializer_list<const char*> totalAliases) {
         if (!a && !b) return;
         uint32_t oldA = 0, oldB = 0;
         if (auto it = find(id); it != frames.end()) ParsePair(FrameDigits(*it), oldA, oldB);
+        for (const char* alias : numAliases) {
+            std::string v = txxxValue({alias});
+            if (!v.empty()) {
+                uint32_t ta = 0, tb = 0;
+                ParsePair(v, ta, tb);
+                if (!oldA) oldA = ta;
+                if (!oldB) oldB = tb;
+            }
+        }
+        for (const char* alias : totalAliases) {
+            std::string v = txxxValue({alias});
+            if (!v.empty() && !oldB) oldB = (uint32_t)atoi(v.c_str());
+        }
         uint32_t na = a ? *a : oldA, nb = b ? *b : oldB;
         drop({id});
+        dropTxxx(numAliases);
+        dropTxxx(totalAliases);
         if (na || nb) frames.push_back({id, Id3TextFrame(ver, std::to_string(na) + (nb ? "/" + std::to_string(nb) : "")), 0});
     };
     auto txxx = [&](const char* desc, const std::optional<std::string>& v) {
@@ -311,12 +361,11 @@ bool WriteMp3(const std::wstring& path, const TagEdit& e, std::wstring& error) {
     }
     text("TCOM", e.composer);
     lang("COMM", e.comment);
-    if (e.grouping) drop({"GRP1"});
     text("TIT1", e.grouping);
     text("TPUB", e.label);
     lang("USLT", e.lyrics);
-    pair("TRCK", e.track, e.trackTotal);
-    pair("TPOS", e.disc, e.discTotal);
+    pair("TRCK", e.track, e.trackTotal, {"TRACKNUMBER", "TRACK", "WM/TRACKNUMBER"}, {"TRACKTOTAL", "TOTALTRACKS"});
+    pair("TPOS", e.disc, e.discTotal, {"DISCNUMBER", "DISC", "WM/PARTOFSET"}, {"DISCTOTAL", "TOTALDISCS"});
     if (e.bpm) text("TBPM", *e.bpm ? std::optional<std::string>(std::to_string(*e.bpm)) : std::optional<std::string>(""));
     if (e.compilation) text("TCMP", *e.compilation ? std::optional<std::string>("1") : std::optional<std::string>(""));
     txxx("REPLAYGAIN_TRACK_GAIN", e.rgTrackGain);
@@ -329,7 +378,8 @@ bool WriteMp3(const std::wstring& path, const TagEdit& e, std::wstring& error) {
         dropTxxx(keys);
         if (!v->empty()) frames.push_back({"TXXX", Id3TxxxFrame(ver, desc, *v), 0});
     };
-    mbid("MusicBrainz Album Id", {"MUSICBRAINZ ALBUM ID", "MUSICBRAINZ_ALBUMID", "MUSICBRAINZ RELEASE ID"}, e.musicBrainzRelease);
+    mbid("MusicBrainz Album Id", {"MUSICBRAINZ ALBUM ID", "MUSICBRAINZ_ALBUMID", "MUSICBRAINZ RELEASE ID", "MUSICBRAINZ_RELEASEID"},
+         e.musicBrainzRelease);
     mbid("MusicBrainz Release Group Id", {"MUSICBRAINZ RELEASE GROUP ID", "MUSICBRAINZ_RELEASEGROUPID"},
          e.musicBrainzReleaseGroup);
     // FMPS names are mixed case by its spec; dropTxxx compares upper case.
@@ -511,7 +561,32 @@ std::string BuildIlst(sv oldIlst, const TagEdit& e) {
         drop(type);
         if (!v->empty()) items.push_back(MakeAtom(type, DataAtom(1, *v)));
     };
-    auto pair = [&](const char* type, const std::optional<uint32_t>& a, const std::optional<uint32_t>& b, size_t len) {
+    auto dropFreeform = [&](std::initializer_list<const char*> aliases) {
+        std::erase_if(items, [&](const std::string& i) {
+            if (typeOf(i) != "----") return false;
+            const std::string n = FreeformName(i);
+            for (const char* alias : aliases) {
+                std::string upper = alias;
+                for (auto& c : upper) c = (char)toupper((unsigned char)c);
+                if (n == upper) return true;
+            }
+            return false;
+        });
+    };
+    auto freeformValue = [&](std::initializer_list<const char*> aliases) {
+        for (const std::string& i : items) {
+            if (typeOf(i) != "----") continue;
+            const std::string n = FreeformName(i);
+            for (const char* alias : aliases) {
+                std::string upper = alias;
+                for (auto& c : upper) c = (char)toupper((unsigned char)c);
+                if (n == upper) return ItemPayload(i);
+            }
+        }
+        return std::string();
+    };
+    auto pair = [&](const char* type, const std::optional<uint32_t>& a, const std::optional<uint32_t>& b, size_t len,
+                    std::initializer_list<const char*> numAliases, std::initializer_list<const char*> totalAliases) {
         if (!a && !b) return;
         uint32_t oldA = 0, oldB = 0;
         if (auto it = findItem(type); it != items.end()) {
@@ -519,63 +594,81 @@ std::string BuildIlst(sv oldIlst, const TagEdit& e) {
             oldA = BE16(p, 2);
             oldB = BE16(p, 4);
         }
+        for (const char* alias : numAliases) {
+            const std::string v = freeformValue({alias});
+            if (v.empty()) continue;
+            if (!oldA) oldA = (uint32_t)atoi(v.c_str());
+            if (!oldB && v.find('/') != std::string::npos) oldB = (uint32_t)atoi(v.c_str() + v.find('/') + 1);
+        }
+        for (const char* alias : totalAliases) {
+            const std::string v = freeformValue({alias});
+            if (!v.empty() && !oldB) oldB = (uint32_t)atoi(v.c_str());
+        }
         uint32_t na = a ? *a : oldA, nb = b ? *b : oldB;
         drop(type);
+        dropFreeform(numAliases);
+        dropFreeform(totalAliases);
         if (!na && !nb) return;
         std::string payload = PutBE16(0) + PutBE16(na) + PutBE16(nb);
         payload.resize(len, '\0');
         items.push_back(MakeAtom(type, DataAtom(0, payload)));
     };
-    auto freeform = [&](const char* name, const std::optional<std::string>& v) {
+    auto freeform = [&](const char* name, std::initializer_list<const char*> aliases, const std::optional<std::string>& v) {
         if (!v) return;
-        std::string upper = name;
-        for (auto& c : upper) c = (char)toupper((unsigned char)c);
-        std::erase_if(items, [&](const std::string& i) {
-            return typeOf(i) == "----" && FreeformName(i) == upper;
-        });
+        dropFreeform(aliases);
         if (!v->empty())
             items.push_back(MakeAtom("----", MakeAtom("mean", PutBE32(0) + "com.apple.iTunes") +
                                                  MakeAtom("name", PutBE32(0) + name) + DataAtom(1, *v)));
     };
     text("\xA9nam", e.title);
+    if (e.title) dropFreeform({"TITLE"});
     text("\xA9" "ART", e.artist);
+    if (e.artist) dropFreeform({"ARTIST", "AUTHOR"});
     text("\xA9" "alb", e.album);
+    if (e.album) dropFreeform({"ALBUM", "WM/ALBUMTITLE"});
     text("aART", e.albumArtist);
+    if (e.albumArtist) dropFreeform({"ALBUMARTIST", "ALBUM ARTIST", "WM/ALBUMARTIST"});
     if (e.genre) drop("gnre");
     text("\xA9gen", e.genre);
+    if (e.genre) dropFreeform({"GENRE", "WM/GENRE"});
     text("\xA9" "day", e.date);
+    if (e.date) dropFreeform({"DATE", "YEAR", "WM/YEAR"});
     text("\xA9wrt", e.composer);
+    if (e.composer) dropFreeform({"COMPOSER", "WM/COMPOSER"});
     text("\xA9" "cmt", e.comment);
+    if (e.comment) dropFreeform({"COMMENT", "DESCRIPTION", "WM/COMMENTS"});
     text("\xA9grp", e.grouping);
+    if (e.grouping) dropFreeform({"GROUPING", "CONTENTGROUP", "WM/CONTENTGROUPDESCRIPTION"});
     text("\xA9lyr", e.lyrics);
-    pair("trkn", e.track, e.trackTotal, 8);
-    pair("disk", e.disc, e.discTotal, 6);
+    if (e.lyrics)
+        dropFreeform({"LYRICS", "UNSYNCEDLYRICS", "SYNCEDLYRICS", "SYNCHRONIZEDLYRICS", "WM/LYRICS",
+                      "WM/LYRICS_SYNCHRONISED"});
+    pair("trkn", e.track, e.trackTotal, 8, {"TRACKNUMBER", "TRACK", "WM/TRACKNUMBER"},
+         {"TRACKTOTAL", "TOTALTRACKS"});
+    pair("disk", e.disc, e.discTotal, 6, {"DISCNUMBER", "DISC", "WM/PARTOFSET"},
+         {"DISCTOTAL", "TOTALDISCS"});
     if (e.bpm) {
         drop("tmpo");
+        dropFreeform({"BPM", "WM/BEATSPERMINUTE"});
         if (*e.bpm) items.push_back(MakeAtom("tmpo", DataAtom(21, PutBE16(std::min<uint32_t>(*e.bpm, 65535)))));
     }
     if (e.compilation) {
         drop("cpil");
+        dropFreeform({"COMPILATION", "WM/ISCOMPILATION"});
         if (*e.compilation) items.push_back(MakeAtom("cpil", DataAtom(21, std::string(1, '\x01'))));
     }
-    if (e.label) {
-        std::erase_if(items, [&](const std::string& i) {
-            if (typeOf(i) != "----") return false;
-            std::string n = FreeformName(i);
-            return n == "LABEL" || n == "PUBLISHER";
-        });
-        if (!e.label->empty())
-            items.push_back(MakeAtom("----", MakeAtom("mean", PutBE32(0) + "com.apple.iTunes") +
-                                                 MakeAtom("name", PutBE32(0) + "LABEL") + DataAtom(1, *e.label)));
-    }
-    freeform("REPLAYGAIN_TRACK_GAIN", e.rgTrackGain);
-    freeform("REPLAYGAIN_TRACK_PEAK", e.rgTrackPeak);
-    freeform("REPLAYGAIN_ALBUM_GAIN", e.rgAlbumGain);
-    freeform("REPLAYGAIN_ALBUM_PEAK", e.rgAlbumPeak);
-    freeform("FMPS_Rating", e.rating);
-    freeform("FMPS_Playcount", e.playCount);
-    freeform("MusicBrainz Album Id", e.musicBrainzRelease);
-    freeform("MusicBrainz Release Group Id", e.musicBrainzReleaseGroup);
+    freeform("LABEL", {"LABEL", "PUBLISHER", "ORGANIZATION", "WM/PUBLISHER"}, e.label);
+    freeform("REPLAYGAIN_TRACK_GAIN", {"REPLAYGAIN_TRACK_GAIN"}, e.rgTrackGain);
+    freeform("REPLAYGAIN_TRACK_PEAK", {"REPLAYGAIN_TRACK_PEAK"}, e.rgTrackPeak);
+    freeform("REPLAYGAIN_ALBUM_GAIN", {"REPLAYGAIN_ALBUM_GAIN"}, e.rgAlbumGain);
+    freeform("REPLAYGAIN_ALBUM_PEAK", {"REPLAYGAIN_ALBUM_PEAK"}, e.rgAlbumPeak);
+    freeform("FMPS_Rating", {"FMPS_RATING"}, e.rating);
+    freeform("FMPS_Playcount", {"FMPS_PLAYCOUNT"}, e.playCount);
+    freeform("MusicBrainz Album Id",
+             {"MUSICBRAINZ ALBUM ID", "MUSICBRAINZ_ALBUMID", "MUSICBRAINZ RELEASE ID", "MUSICBRAINZ_RELEASEID"},
+             e.musicBrainzRelease);
+    freeform("MusicBrainz Release Group Id", {"MUSICBRAINZ RELEASE GROUP ID", "MUSICBRAINZ_RELEASEGROUPID"},
+             e.musicBrainzReleaseGroup);
     if (e.cover) {
         drop("covr");
         if (!e.cover->empty())

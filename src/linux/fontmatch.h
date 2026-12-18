@@ -63,7 +63,6 @@ struct IndexInfo {
     bool config = false;                       // a fontconfig configuration file was read
 };
 IndexInfo Info();
-std::vector<std::string> Families(const std::string& pattern);  // the pattern's families and languages after the rules
 void Reload();  // forget the in-memory index and configuration; the next lookup rescans
 
 }  // namespace lx::fonts

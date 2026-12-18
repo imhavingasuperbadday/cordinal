@@ -281,12 +281,6 @@ struct JsonReader {
         auto res = std::from_chars(s.data() + start, s.data() + pos, out);
         return res.ec == std::errc{} && res.ptr == s.data() + pos;
     }
-    bool ReadBool(bool& out) {
-        SkipWs();
-        if (s.substr(pos).starts_with("true")) { pos += 4; out = true; return true; }
-        if (s.substr(pos).starts_with("false")) { pos += 5; out = false; return true; }
-        return false;
-    }
     bool SkipValue(int depth = 0) {
         if (depth > 16) return false;
         SkipWs();
@@ -681,7 +675,7 @@ struct QuickDropServer::Impl {
             if (it.size >= 1000000ull) snprintf(sz, sizeof(sz), "%.1f MB", it.size / 1e6);
             else snprintf(sz, sizeof(sz), "%.0f KB", std::max(1.0, it.size / 1e3));
             std::string label = it.title.empty() ? it.fileName : it.title;
-            std::string sub = (!it.artist.empty() ? it.artist + " &middot; " : std::string()) + sz;
+            std::string sub = (!it.artist.empty() ? HtmlEscape(it.artist) + " &middot; " : std::string()) + sz;
             if (!it.iosFriendly) sub += " &middot; needs VLC / foobar2000 on iOS";
             html += "<div class=\"row\"><div class=\"meta\"><div class=\"name\">" + HtmlEscape(label) +
                     "</div><div class=\"info\">" + sub + "</div></div>"
@@ -1023,6 +1017,7 @@ struct QuickDropServer::Impl {
     void AcceptLoop() {
         while (!stop) {
             ReapFinished();
+            bool idleExpired = false;
             {
                 std::lock_guard lock(mutex);
                 if (config.idleTimeoutMs && activeTransfers == 0 &&
@@ -1030,8 +1025,15 @@ struct QuickDropServer::Impl {
                     expired = true;
                     running = false;
                     stop = true;
-                    break;
+                    idleExpired = true;
                 }
+            }
+            if (idleExpired) {
+                if (listener != kBadSocket) {
+                    CloseSocket(listener);
+                    listener = kBadSocket;
+                }
+                break;
             }
             if (!WaitSocket(listener, false, 200)) continue;
             sockaddr_storage peer{};
@@ -1066,10 +1068,17 @@ struct QuickDropServer::Impl {
                     setpriority(PRIO_PROCESS, 0, 10);
 #endif
                     if (!raw->cancel) HandleConn(*raw);
-                    ShutdownSocket(raw->socket);
-                    CloseSocket(raw->socket);
-                    raw->socket = kBadSocket;
-                    raw->finished = true;
+                    Socket socket = kBadSocket;
+                    {
+                        std::lock_guard lock(mutex);
+                        socket = raw->socket;
+                        raw->socket = kBadSocket;
+                        raw->finished = true;
+                    }
+                    if (socket != kBadSocket) {
+                        ShutdownSocket(socket);
+                        CloseSocket(socket);
+                    }
                 });
                 active.push_back(std::move(c));
             }
@@ -1184,7 +1193,7 @@ void QuickDropServer::Stop() {
         p_->running = false;
         for (auto& c : p_->active) {
             c->cancel = true;
-            ShutdownSocket(c->socket);
+            if (c->socket != kBadSocket) ShutdownSocket(c->socket);
         }
     }
     if (p_->acceptThread.joinable()) p_->acceptThread.join();
@@ -1192,8 +1201,10 @@ void QuickDropServer::Stop() {
     {
         std::lock_guard lock(p_->mutex);
         leftovers.swap(p_->active);
-        CloseSocket(p_->listener);
-        p_->listener = kBadSocket;
+        if (p_->listener != kBadSocket) {
+            CloseSocket(p_->listener);
+            p_->listener = kBadSocket;
+        }
     }
     for (auto& c : leftovers) if (c->worker.joinable()) c->worker.join();
 }
@@ -1543,10 +1554,11 @@ HttpResponse LocalSendHttp(const std::string& ip, uint16_t port, bool useHttps,
             size_t endHex = (semi != src.npos && semi < crlf) ? semi : crlf;
             size_t sz = 0;
             auto parsed = std::from_chars(src.data() + p, src.data() + endHex, sz, 16);
-            if (parsed.ec != std::errc{}) return false;
+            if (parsed.ec != std::errc{} || parsed.ptr != src.data() + endHex) return false;
             p = crlf + 2;
-            if (sz == 0) return true;
-            if (p + sz + 2 > src.size() || out.size() + sz > kMaxHttpResponse) return false;
+            if (sz == 0) return p <= src.size();
+            if (sz > kMaxHttpResponse || out.size() + sz > kMaxHttpResponse ||
+                sz > src.size() - p || src.size() - p - sz < 2) return false;
             out.append(src.data() + p, sz);
             p += sz + 2;
         }
@@ -1718,6 +1730,9 @@ struct LocalSendClient::Impl {
         bool changed = false;
         {
             std::lock_guard lock(mutex);
+            std::erase_if(peers, [&](const Peer& existing) {
+                return !existing.manual && p.lastSeenMs - existing.lastSeenMs > 60000;
+            });
             for (auto& existing : peers) {
                 if (existing.fingerprint == p.fingerprint || (existing.ip == p.ip && existing.port == p.port)) {
                     // Preserve pinnedVerified only if the fingerprint stayed identical.
@@ -1730,6 +1745,13 @@ struct LocalSendClient::Impl {
                     existing = std::move(p);
                     goto done;
                 }
+            }
+            if (!p.manual && peers.size() >= 64) {
+                auto oldest = std::min_element(peers.begin(), peers.end(), [](const Peer& a, const Peer& b) {
+                    return !a.manual && (b.manual || a.lastSeenMs < b.lastSeenMs);
+                });
+                if (oldest == peers.end() || oldest->manual) return;
+                peers.erase(oldest);
             }
             peers.push_back(std::move(p));
             changed = true;
@@ -1842,17 +1864,10 @@ void LocalSendClient::StopDiscovery() {
 std::vector<Peer> LocalSendClient::GetPeers() const {
     std::lock_guard lock(p_->mutex);
     uint64_t now = web::ClockMs();
+    std::erase_if(p_->peers, [&](const Peer& peer) { return !peer.manual && now - peer.lastSeenMs > 60000; });
     std::vector<Peer> out;
-    for (const auto& peer : p_->peers) {
-        if (peer.manual || now - peer.lastSeenMs <= 60000) out.push_back(peer);
-    }
+    for (const auto& peer : p_->peers) out.push_back(peer);
     return out;
-}
-
-void LocalSendClient::AddManualPeer(const Peer& peer) {
-    Peer copy = peer;
-    copy.manual = true;
-    p_->UpsertPeer(std::move(copy));
 }
 
 bool LocalSendClient::ProbePeer(const std::string& ip, uint16_t port, bool useHttps, Peer& outPeer,
@@ -2167,8 +2182,5 @@ SendResult LocalSendClient::SendToPeer(const Peer& peer, const std::vector<Item>
     }
     return result;
 }
-
-const std::string& LocalSendClient::LocalAlias() const { p_->EnsureIdentity(); return p_->alias; }
-const std::string& LocalSendClient::LocalFingerprint() const { p_->EnsureIdentity(); return p_->fingerprint; }
 
 }  // namespace sendphone

@@ -360,11 +360,45 @@ std::wstring Sha256(const std::wstring& path) {
 }
 #endif
 
-// name*size*time*sha256, '|' between files: neither '*' nor '|' can be in a file name.
+// name*size*time*sha256, '|' between files. Windows forbids '*' and '|' in names; on Linux a name
+// containing a separator, control character or leading '!' is stored as '!' followed by UTF-16 hex so
+// one name can never inject another record or a settings.ini line.
+std::wstring TrustName(const std::wstring& name) {
+    bool encode = name.empty() || name.front() == L'!';
+    for (wchar_t c : name)
+        if (c == L'*' || c == L'|' || c < L' ' || c == L'\x7f') encode = true;
+    if (!encode) return name;
+    static const wchar_t* kHex = L"0123456789abcdef";
+    std::wstring out = L"!";
+    for (wchar_t c : name) {
+        out += kHex[(c >> 12) & 15], out += kHex[(c >> 8) & 15];
+        out += kHex[(c >> 4) & 15], out += kHex[c & 15];
+    }
+    return out;
+}
+
+std::wstring TrustNameDecode(const std::wstring& encoded) {
+    if (encoded.empty() || encoded.front() != L'!' || (encoded.size() - 1) % 4) return encoded;
+    std::wstring out;
+    auto digit = [](wchar_t c) -> int {
+        if (c >= L'0' && c <= L'9') return c - L'0';
+        if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+        if (c >= L'A' && c <= L'F') return c - L'A' + 10;
+        return -1;
+    };
+    for (size_t i = 1; i < encoded.size(); i += 4) {
+        int a = digit(encoded[i]), b = digit(encoded[i + 1]), c = digit(encoded[i + 2]), d = digit(encoded[i + 3]);
+        if (a < 0 || b < 0 || c < 0 || d < 0) return encoded;
+        out += (wchar_t)(a << 12 | b << 8 | c << 4 | d);
+    }
+    return out;
+}
+
 std::wstring TrustRecord(const std::vector<TrustFile>& files) {
     std::wstring out;
     for (const auto& f : files)
-        out += (out.empty() ? L"" : L"|") + f.name + L"*" + std::to_wstring(f.size) + L"*" + std::to_wstring(f.time) + L"*" + f.hash;
+        out += (out.empty() ? L"" : L"|") + TrustName(f.name) + L"*" + std::to_wstring(f.size) + L"*" +
+               std::to_wstring(f.time) + L"*" + f.hash;
     return out;
 }
 
@@ -375,8 +409,8 @@ std::vector<TrustFile> ParseTrust(const std::wstring& record) {
         std::wstring item = record.substr(at, bar - at);
         size_t a = item.find(L'*'), b = item.find(L'*', a + 1), c = item.find(L'*', b + 1);
         if (a == std::wstring::npos || b == std::wstring::npos || c == std::wstring::npos) return {};
-        files.push_back({item.substr(0, a), wcstoull(item.c_str() + a + 1, nullptr, 10), wcstoull(item.c_str() + b + 1, nullptr, 10),
-                         item.substr(c + 1)});
+        files.push_back({TrustNameDecode(item.substr(0, a)), wcstoull(item.c_str() + a + 1, nullptr, 10),
+                         wcstoull(item.c_str() + b + 1, nullptr, 10), item.substr(c + 1)});
         at = bar + 1;
     }
     return files;
@@ -788,15 +822,17 @@ std::vector<Helper> ReadHelpers(const std::wstring& root) {
     for (const auto& id : ids) {
         const std::wstring dir = root + kSlash + id;
         std::string ini;
-        if (id.find_first_of(L"=[];|*") == std::wstring::npos && ReadSmallFile(dir + kSlash + L"helper.ini", kMaxManifest, ini)) {
+        const bool badId = id.find_first_of(L"=[];|*\r\n") != std::wstring::npos ||
+                           std::any_of(id.begin(), id.end(), [](wchar_t c) { return c < L' '; });
+        if (!badId && ReadSmallFile(dir + kSlash + L"helper.ini", kMaxManifest, ini)) {
             helpers.push_back(ParseHelper(id, dir, ini));
             continue;
         }
         Helper h;
         h.id = h.name = id;
         h.dir = dir;
-        h.error = id.find_first_of(L"=[];|*") != std::wstring::npos ? L"its folder name has one of = [ ] ; | *, which settings.ini can't keep"
-                                                                    : L"its folder has no helper.ini of at most 64 KB";
+        h.error = badId ? L"its folder name has characters settings.ini can't keep"
+                        : L"its folder has no helper.ini of at most 64 KB";
         helpers.push_back(std::move(h));
     }
     return helpers;
@@ -1083,9 +1119,10 @@ constexpr DWORD kCancelled = 1223, kTimeout = 1460, kGeneral = 31;
 HelperProcess::~HelperProcess() {
     if (Running()) Stop();
     if (pid_ > 0) {
+        // Reap and remove the pid under the same lock StopHelperPrograms uses for its kill.
+        std::lock_guard<std::mutex> lock(g_pidMx);
         int status = 0;
         pid_t waited = waitpid(pid_, &status, WNOHANG);
-        std::lock_guard<std::mutex> lock(g_pidMx);
         if (waited == 0 || (waited < 0 && errno == EINTR)) g_pendingReaps.push_back(pid_);
         else std::erase(g_pids, pid_);
     }
@@ -1160,8 +1197,15 @@ bool HelperProcess::Exited() const {
     if (exited_) return true;
     if (pid_ <= 0) return true;
     int status = 0;
-    pid_t done = waitpid(pid_, &status, WNOHANG);
-    if (done == 0) return false;
+    pid_t done = 0;
+    {
+        // Keep the pid on g_pids only while it is still our unreaped child, so closing another
+        // helper can never signal a pid the OS has already recycled.
+        std::lock_guard<std::mutex> lock(g_pidMx);
+        done = waitpid(pid_, &status, WNOHANG);
+        if (done > 0 || (done < 0 && errno != EINTR)) std::erase(g_pids, pid_);
+    }
+    if (done == 0 || (done < 0 && errno == EINTR)) return false;
     exited_ = true;
     status_ = done < 0 ? 0 : WIFEXITED(status) ? (DWORD)WEXITSTATUS(status) : (DWORD)(128 + WTERMSIG(status));
     return true;
@@ -1222,8 +1266,11 @@ DWORD HelperProcess::Finish(DWORD ms) {
 void HelperProcess::Stop() {
     stopped_ = true;
     if (pid_ > 0 && !exited_) {
-        killpg(pid_, SIGKILL);
-        kill(pid_, SIGKILL);
+        std::lock_guard<std::mutex> lock(g_pidMx);
+        if (!exited_) {
+            killpg(pid_, SIGKILL);
+            kill(pid_, SIGKILL);
+        }
     }
 }
 

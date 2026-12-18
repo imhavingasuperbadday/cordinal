@@ -101,45 +101,48 @@ bool EditComments(sv old, const TagEdit& e, bool inlineCover, bool opus, std::st
         if (!v->empty()) entries.push_back(std::string(*keys.begin()) + "=" + *v);
     };
     // Number + total pairs ("TRACKNUMBER=3/12" or TRACKNUMBER + TRACKTOTAL): written as two fields.
-    auto pair = [&](const char* numKey, std::initializer_list<const char*> totalKeys, const std::optional<uint32_t>& a,
-                    const std::optional<uint32_t>& b) {
+    auto pair = [&](std::initializer_list<const char*> numKeys, std::initializer_list<const char*> totalKeys,
+                    const std::optional<uint32_t>& a, const std::optional<uint32_t>& b) {
         if (!a && !b) return;
-        std::string num = valueOf({numKey}), total = valueOf(totalKeys);
+        std::string num = valueOf(numKeys), total = valueOf(totalKeys);
         uint32_t oldA = (uint32_t)atoi(num.c_str()), oldB = (uint32_t)atoi(total.c_str());
         if (size_t slash = num.find('/'); slash != std::string::npos && !oldB) oldB = (uint32_t)atoi(num.c_str() + slash + 1);
         uint32_t na = a ? *a : oldA, nb = b ? *b : oldB;
-        drop({numKey});
+        drop(numKeys);
         drop(totalKeys);
-        if (na) entries.push_back(std::string(numKey) + "=" + std::to_string(na));
+        if (na) entries.push_back(std::string(*numKeys.begin()) + "=" + std::to_string(na));
         if (nb) entries.push_back(std::string(*totalKeys.begin()) + "=" + std::to_string(nb));
     };
     text({"TITLE"}, e.title);
-    text({"ARTIST"}, e.artist);
-    text({"ALBUM"}, e.album);
-    text({"ALBUMARTIST", "ALBUM ARTIST"}, e.albumArtist);
-    text({"GENRE"}, e.genre);
-    text({"DATE", "YEAR"}, e.date);
-    text({"COMPOSER"}, e.composer);
-    text({"COMMENT", "DESCRIPTION"}, e.comment);
-    text({"GROUPING", "CONTENTGROUP"}, e.grouping);
-    text({"LABEL", "PUBLISHER", "ORGANIZATION"}, e.label);
-    text({"LYRICS", "UNSYNCEDLYRICS"}, e.lyrics);
+    text({"ARTIST", "AUTHOR"}, e.artist);
+    text({"ALBUM", "WM/ALBUMTITLE"}, e.album);
+    text({"ALBUMARTIST", "ALBUM ARTIST", "WM/ALBUMARTIST"}, e.albumArtist);
+    text({"GENRE", "WM/GENRE"}, e.genre);
+    text({"DATE", "YEAR", "WM/YEAR"}, e.date);
+    text({"COMPOSER", "WM/COMPOSER"}, e.composer);
+    text({"COMMENT", "DESCRIPTION", "WM/COMMENTS"}, e.comment);
+    text({"GROUPING", "CONTENTGROUP", "WM/CONTENTGROUPDESCRIPTION"}, e.grouping);
+    text({"LABEL", "PUBLISHER", "ORGANIZATION", "WM/PUBLISHER"}, e.label);
+    text({"LYRICS", "UNSYNCEDLYRICS", "SYNCEDLYRICS", "SYNCHRONIZEDLYRICS", "WM/LYRICS", "WM/LYRICS_SYNCHRONISED"},
+         e.lyrics);
     text({"REPLAYGAIN_TRACK_GAIN"}, e.rgTrackGain);
     text({"REPLAYGAIN_TRACK_PEAK"}, e.rgTrackPeak);
     text({"REPLAYGAIN_ALBUM_GAIN"}, e.rgAlbumGain);
     text({"REPLAYGAIN_ALBUM_PEAK"}, e.rgAlbumPeak);
     text({"FMPS_RATING"}, e.rating);
     text({"FMPS_PLAYCOUNT"}, e.playCount);
-    text({"MUSICBRAINZ_ALBUMID", "MUSICBRAINZ_RELEASEID"}, e.musicBrainzRelease);
-    text({"MUSICBRAINZ_RELEASEGROUPID"}, e.musicBrainzReleaseGroup);
+    text({"MUSICBRAINZ_ALBUMID", "MUSICBRAINZ_RELEASEID", "MUSICBRAINZ ALBUM ID", "MUSICBRAINZ RELEASE ID"},
+         e.musicBrainzRelease);
+    text({"MUSICBRAINZ_RELEASEGROUPID", "MUSICBRAINZ RELEASE GROUP ID"}, e.musicBrainzReleaseGroup);
     if (opus) {
         text({"R128_TRACK_GAIN"}, e.r128TrackGain);
         text({"R128_ALBUM_GAIN"}, e.r128AlbumGain);
     }
-    pair("TRACKNUMBER", {"TRACKTOTAL", "TOTALTRACKS"}, e.track, e.trackTotal);
-    pair("DISCNUMBER", {"DISCTOTAL", "TOTALDISCS"}, e.disc, e.discTotal);
-    if (e.bpm) text({"BPM"}, std::optional<std::string>(*e.bpm ? std::to_string(*e.bpm) : ""));
-    if (e.compilation) text({"COMPILATION"}, std::optional<std::string>(*e.compilation ? "1" : ""));
+    pair({"TRACKNUMBER", "TRACK", "WM/TRACKNUMBER"}, {"TRACKTOTAL", "TOTALTRACKS"}, e.track, e.trackTotal);
+    pair({"DISCNUMBER", "DISC", "WM/PARTOFSET"}, {"DISCTOTAL", "TOTALDISCS"}, e.disc, e.discTotal);
+    if (e.bpm)
+        text({"BPM", "WM/BEATSPERMINUTE"}, std::optional<std::string>(*e.bpm ? std::to_string(*e.bpm) : ""));
+    if (e.compilation) text({"COMPILATION", "WM/ISCOMPILATION"}, std::optional<std::string>(*e.compilation ? "1" : ""));
     if (inlineCover && e.cover) {
         drop({"METADATA_BLOCK_PICTURE", "COVERART", "COVERARTMIME"});
         if (!e.cover->empty()) entries.push_back("METADATA_BLOCK_PICTURE=" + Base64(PictureBlock(*e.cover)));
@@ -372,7 +375,7 @@ bool WriteOgg(const std::wstring& path, const TagEdit& e, std::wstring& error) {
                 error = L"Only Ogg Vorbis and Opus files can be edited.";
                 return false;
             }
-            if (pages != 1 || pg.lacing.empty()) {
+            if (pages != 1 || pg.lacing.empty() || !partial.empty() || packets.size() != 1) {
                 error = L"The Ogg identification header isn't alone on its page.";
                 return false;
             }

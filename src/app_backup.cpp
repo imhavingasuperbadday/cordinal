@@ -18,15 +18,19 @@ struct Result {
     size_t unlocated = 0, missing = 0;
 };
 struct TrackStatBackup {
-    TrackId id = kInvalidTrack;
+    std::wstring path;
     uint32_t playCount = 0, skipCount = 0, added = 0, firstPlayed = 0, lastPlayed = 0;
     uint8_t rating = 0;
+};
+struct CreatedPlaylistBackup {
+    uint64_t identity = 0;
+    std::wstring name;
 };
 struct MigrationUndo {
     uint64_t when = 0;
     std::wstring description;
     std::vector<TrackStatBackup> tracks;
-    std::vector<std::wstring> createdPlaylists;
+    std::vector<CreatedPlaylistBackup> createdPlaylists;
 } migrationUndo;
 std::thread worker;
 std::atomic<bool> cancel{false};
@@ -139,7 +143,8 @@ void Roots(Result& r) {
             auto common = extra.back();
             while (common.size() > 3 && !PathIsUnder(dir + L"\\", common))
                 common = DirectoryOf(common);
-            if (PathIsUnder(dir + L"\\", common)) {
+            // Never collapse unrelated folders to a bare drive root such as C:\.
+            if (common.size() > 3 && PathIsUnder(dir + L"\\", common)) {
                 extra.back() = common;
                 continue;
             }
@@ -393,8 +398,9 @@ uint64_t NewestMigrationTime() {
 void UndoLastMigration() {
     if (migrationUndo.tracks.empty() && migrationUndo.createdPlaylists.empty()) return;
     for (const auto& s : migrationUndo.tracks) {
-        if (!g_lib.Contains(s.id)) continue;
-        Track& t = g_lib[s.id];
+        TrackId id = g_lib.Find(s.path);
+        if (id == kInvalidTrack) continue;
+        Track& t = g_lib[id];
         t.playCount = s.playCount;
         t.skipCount = s.skipCount;
         t.added = s.added;
@@ -402,9 +408,10 @@ void UndoLastMigration() {
         t.lastPlayed = s.lastPlayed;
         t.rating = s.rating;
     }
-    for (const auto& name : migrationUndo.createdPlaylists) {
+    for (const auto& created : migrationUndo.createdPlaylists) {
         for (int i = (int)g.playlists.size() - 1; i >= 0; --i) {
-            if (g.playlists[i].kind == PlaylistKind::Static && g.playlists[i].name == name) {
+            if (g.playlists[i].kind == PlaylistKind::Static &&
+                (created.identity ? g.playlists[i].identity == created.identity : g.playlists[i].name == created.name)) {
                 g.playlists.erase(g.playlists.begin() + i);
                 if (g.active >= (int)g.playlists.size()) g.active = std::max(0, (int)g.playlists.size() - 1);
                 break;
@@ -577,7 +584,7 @@ void OnBackupMessage(LPARAM lp) {
         for (const auto& [id, _] : plan.matched) {
             if (!g_lib.Contains(id)) continue;
             const Track& t = g_lib[id];
-            undo.tracks.push_back({id, t.playCount, t.skipCount, t.added, t.firstPlayed, t.lastPlayed, t.rating});
+            undo.tracks.push_back({g_lib.Path(id), t.playCount, t.skipCount, t.added, t.firstPlayed, t.lastPlayed, t.rating});
         }
         migration::ApplyStatistics(g_lib, plan);
         size_t createdPlaylists = 0;
@@ -586,7 +593,7 @@ void OnBackupMessage(LPARAM lp) {
             NewPlaylist(FromUtf8(pl.name));
             const int idx = (int)g.playlists.size() - 1;
             g.playlists[idx].items = std::move(pl.tracks);
-            undo.createdPlaylists.push_back(g.playlists[idx].name);
+            undo.createdPlaylists.push_back({g.playlists[idx].identity, g.playlists[idx].name});
             ++createdPlaylists;
         }
         undo.description = L"Undo import (" + std::to_wstring(plan.matched.size()) + L" tracks" +

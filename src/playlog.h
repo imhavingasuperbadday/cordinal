@@ -41,7 +41,6 @@ struct PeriodStats {
 // Local calendar helpers. A day is the number of days since 1970-01-01 in local time.
 int64_t LocalDay(uint32_t time);
 int LocalHour(uint32_t time);
-int LocalWeekday(uint32_t time);  // 0 = Monday
 
 void LogPlay(TrackId id, uint32_t time, double seconds, bool counted, bool skip);
 const std::vector<PlayEvent>& PlayLog();

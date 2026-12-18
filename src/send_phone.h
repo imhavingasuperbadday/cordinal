@@ -149,16 +149,12 @@ public:
     // Strictly enforces IsPrivateLanIp and verifies TLS cert fingerprint for HTTPS peers.
     bool ProbePeer(const std::string& ip, uint16_t port, bool useHttps, Peer& outPeer,
                    std::string& error, const std::atomic<bool>* cancel = nullptr);
-    void AddManualPeer(const Peer& peer);
 
     // Sends `items` to `peer` using LocalSend v2.1: streaming SHA-256 pre-hash, certificate-pinned
     // prepare-upload, up to 3 parallel streaming uploads, and clean remote /cancel on abort.
     SendResult SendToPeer(const Peer& peer, const std::vector<Item>& items, const std::string& pin,
                           const std::atomic<bool>& cancel,
                           const std::function<void(const SendProgress&)>& onProgress) const;
-
-    const std::string& LocalAlias() const;
-    const std::string& LocalFingerprint() const;
 
 private:
     struct Impl;

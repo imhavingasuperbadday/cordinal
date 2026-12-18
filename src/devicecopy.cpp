@@ -367,9 +367,18 @@ bool ParseCopyManifest(const std::string& text, std::vector<CopyRecord>& out) {
             at = tab + 1;
         }
         start = end;
-        if (fields.size() < 5 || fields[0].empty() || fields[0].find("..") != std::string::npos || fields[0][0] == '\\' ||
-            fields[0][0] == '/' || fields[0].find(':') != std::string::npos)
+        if (fields.size() < 5 || fields[0].empty() || fields[0][0] == '\\' || fields[0][0] == '/' ||
+            fields[0].find(':') != std::string::npos)
             continue;  // never a path outside the destination
+        bool safe = true;
+        for (size_t at = 0; at <= fields[0].size() && safe;) {
+            size_t slash = fields[0].find_first_of("\\/", at);
+            if (slash == std::string::npos) slash = fields[0].size();
+            const std::string_view part(fields[0].data() + at, slash - at);
+            if (part.empty() || part == "." || part == "..") safe = false;
+            at = slash + 1;
+        }
+        if (!safe) continue;
         CopyRecord r{ManifestRel(FromUtf8(fields[0]), L'\\', kPathSep), FromUtf8(fields[1]), strtoull(fields[2].c_str(), nullptr, 10),
                      strtoull(fields[3].c_str(), nullptr, 10), (unsigned)strtoul(fields[4].c_str(), nullptr, 10), {}};
         for (size_t i = 5; i < fields.size(); ++i)
@@ -444,7 +453,9 @@ std::vector<CopyItem> PlanCopy(const std::vector<TrackId>& ids, const std::wstri
             const std::wstring key = textcase::Path(rel);
             if (taken.count(key)) return false;
             auto r = records.find(key);
-            if (r != records.end()) return true;  // cordinal's own copy: it may be replaced
+            // Only an earlier copy of this same source may be reused; never overwrite a file another
+            // playlist or selection put there from a different track.
+            if (r != records.end()) return r->second->from == item.from;
             return device || !Exists(dest + kPathSep + rel);  // never over a file cordinal didn't put there
         };
         for (int n = 2; !free(item.rel) && n <= 99; ++n) item.rel = dir + name + L" (" + std::to_wstring(n) + L")." + ext;
@@ -515,6 +526,13 @@ CopyResult ExecuteCopy(const std::vector<CopyItem>& plan, const CopySettings& s,
     };
     std::vector<Sent> sent;
     size_t sinceSave = 0;
+    bool manifestFailed = false;
+    auto saveManifest = [&] {
+        if (target->SaveManifest(CopyManifestText(manifest))) return true;
+        if (!manifestFailed) result.failed.push_back({kCopyManifest, L"Couldn't save the copy manifest."});
+        manifestFailed = true;
+        return false;
+    };
     auto flush = [&](bool force) {
         if (sent.empty() || (!force && !target->Full())) return;
         std::wstring error;
@@ -530,7 +548,7 @@ CopyResult ExecuteCopy(const std::vector<CopyItem>& plan, const CopySettings& s,
         }
         sent.clear();
         if (ok && (s.device || force || ++sinceSave >= 20)) {
-            target->SaveManifest(CopyManifestText(manifest));
+            saveManifest();
             sinceSave = 0;
         }
     };
@@ -653,7 +671,7 @@ CopyResult ExecuteCopy(const std::vector<CopyItem>& plan, const CopySettings& s,
         }
         manifest = std::move(left);
     }
-    if (!s.device || result.copied || result.converted || result.removed) target->SaveManifest(CopyManifestText(manifest));
+    if (!s.device || result.copied || result.converted || result.removed) saveManifest();
     target.reset();
     RemoveTree(s.staging);
     if (SUCCEEDED(com)) CoUninitialize();

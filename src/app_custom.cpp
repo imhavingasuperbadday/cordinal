@@ -193,7 +193,7 @@ void Show(HWND h, bool on) { ShowWindow(h, on ? SW_SHOWNA : SW_HIDE); }
 
 // Whether the normal window's side-docked player runs its waveform vertically down the column.
 bool SeekVertical() {
-    return g.size == ViewSize::Normal && Side() && g.sideVerticalWave && !ApolloMode() && !FoobarMode();
+    return g.size == ViewSize::Normal && Side() && g.sideVerticalWave && !ApolloMode() && !FoobarMode() && !SpotifyMode();
 }
 
 // The times read toward the waveform in a band, sit left/right under the horizontal waveform in a
@@ -1091,11 +1091,15 @@ void ShowQuickCustomizeMenu(POINT pt, int clickedTokenIndex) {
         AppendMenuW(m, MF_STRING, 12, (L"Remove \"" + lbl + L"\"").c_str());
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     }
+    HMENU widgets = m;
+#ifndef CORDINAL_LITE
+    widgets = CreatePopupMenu();
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)widgets, L"Show &buttons");
+#endif
     for (int i = 0; i < (int)std::size(ui::kQuickBarWidgets); ++i) {
         const auto& w = ui::kQuickBarWidgets[i];
-        AppendMenuW(m, MF_STRING | (hasToken(w.id) ? MF_CHECKED : MF_UNCHECKED), 100 + i, FromUtf8(w.label).c_str());
+        AppendMenuW(widgets, MF_STRING | (hasToken(w.id) ? MF_CHECKED : MF_UNCHECKED), 100 + i, FromUtf8(w.label).c_str());
     }
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     static const char* const kExtraCmds[] = {
         "Edit > Edit tags...",
         "Edit > Tag album from MusicBrainz...",
@@ -1335,6 +1339,10 @@ void ColumnBodyTick() {
     }
     if (now == shown) return;
     shown = std::move(now);
+    InvalidateColumnBody();
+}
+
+void InvalidateColumnBody() {
     if (g.hwnd && !IsRectEmpty(&colBodyRect)) InvalidateRect(g.hwnd, &colBodyRect, FALSE);
 }
 
@@ -1684,14 +1692,19 @@ HMENU PartsMenu() {
 // blank canvas, then dock the player, size the waveform and show each part you want; Save this layout
 // keeps the result among the presets. The window's other arrangements follow: Up next, the window's
 // size, Big mode's panels and the mini player. The checks come from UpdateLayoutMenu.
-void FillLayoutMenu(HMENU m) {
-    AppendMenuW(m, MF_STRING, IDM_LAYOUT_BAR, L"&Customize layout bar");
-    AppendMenuW(m, MF_STRING, IDM_QUICKBAR_TOGGLE, L"&Quick top bar");
-    AppendMenuW(m, MF_STRING, IDM_QUICKBAR_EDIT, L"Customize quick &top bar...");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)PresetsMenu(), L"Start from a &preset");
-    AppendMenuW(m, MF_STRING, IDM_LAYOUT_BLANK, L"Start from a &blank canvas");
-    AppendMenuW(m, MF_STRING, IDM_LAYOUT_SAVE, L"Sa&ve this layout");
+void FillLayoutMenu(HMENU m, bool playerMenu = false) {
+    HMENU tools = m;
+    if (playerMenu) {
+        tools = CreatePopupMenu();
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)tools, L"Layout &tools");
+    }
+    AppendMenuW(tools, MF_STRING, IDM_LAYOUT_BAR, L"&Customize layout bar");
+    AppendMenuW(tools, MF_STRING, IDM_QUICKBAR_TOGGLE, L"&Quick top bar");
+    AppendMenuW(tools, MF_STRING, IDM_QUICKBAR_EDIT, L"Customize quick &top bar...");
+    AppendMenuW(tools, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(tools, MF_POPUP, (UINT_PTR)PresetsMenu(), L"Start from a &preset");
+    AppendMenuW(tools, MF_STRING, IDM_LAYOUT_BLANK, L"Start from a &blank canvas");
+    AppendMenuW(tools, MF_STRING, IDM_LAYOUT_SAVE, L"Sa&ve this layout");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     HMENU dock = CreatePopupMenu();
     const wchar_t* docks[] = {L"At the &top", L"At the &bottom", L"On the &left", L"On the &right"};
@@ -1909,7 +1922,12 @@ bool LayoutCommand(int id) {
 // menu bar's menus too while the bar is hidden.
 void ShowLayoutMenu(POINT pt) {
     if (pt.x == -1 && pt.y == -1) GetCursorPos(&pt);
-    HMENU m = LayoutMenu();
+    HMENU m = CreatePopupMenu();
+#ifdef CORDINAL_LITE
+    FillLayoutMenu(m);
+#else
+    FillLayoutMenu(m, true);
+#endif
     if (!GetMenu(g.hwnd)) {
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, IDM_LAYOUT_MENUS, L"Player me&nus...\tAlt");

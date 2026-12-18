@@ -20,6 +20,9 @@ inline bool AllFinite(const float* v,size_t n) {
     for (;i<n;++i) ok&=Finite(v[i]);
     return ok;
 }
+// Magnitudes raised to 4/3 for AAC (0..8191) and MP3 (0..8206).
+const float* InverseQuantPowers();
+
 // x64's SSE2 path is always available. AVX2/FMA is entered only after checking
 // CPU support and Windows' preservation of the YMM register state.
 #ifdef CORDINAL_AUDIO_NO_AVX2
@@ -96,4 +99,9 @@ uint32_t TtaFilterAvx2(int32_t* weights,const int32_t* dx,const int32_t* history
 // SBR QMF windowing/folding: 320 analysis taps into 64 polyphase inputs, and 640 synthesis taps from the 1280-sample ring.
 void AudioSbrQmfWindowAnaAvx2(const float* x,const float* cAna,float* u);
 void AudioSbrQmfWindowSynAvx2(const float* v,const float* cSyn,float* out);
+// FLAC encoder autocorrelation (13 lags r[0..12] in one pass over zero-padded x[0..n+11])
+// and vectorized LPC residual folding (pure FIR, 8-wide int32 when narrow else 4-wide exact double).
+void AudioFlacAutocorrAvx2(const double* x, size_t n, double* r);
+bool AudioFlacResidualAvx2(const int32_t* y, size_t n, unsigned order, const int32_t* q,
+                           unsigned shift, bool narrow32, uint32_t* u);
 }

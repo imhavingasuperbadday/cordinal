@@ -85,7 +85,6 @@ public:
 
     bool Scalable() const { return outlineKind_ != 0; }
     bool HasColor() const { return !cbdt_.Empty() || !sbix_.Empty(); }
-    bool ColorOnly() const { return !Scalable() && HasColor(); }
 
     uint16_t GlyphIndex(uint32_t ch) const;                    // 0 when unmapped
     uint16_t VariantGlyph(uint32_t ch, uint32_t selector) const; // cmap 14's non-default variant, else 0

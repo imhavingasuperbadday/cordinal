@@ -46,7 +46,7 @@ constexpr InnerTubeClient kClient{"VISIONOS", "1.02", "Apple", "RealityDevice17,
 const char kBaseUrl[] = "https://www.youtube.com";
 // The shape metadata_fetch.cpp uses: YouTube's endpoints dislike an empty agent, and cordinal
 // identifies itself rather than pretending to be a browser it is not.
-const char kUserAgent[] = "cordinal/0.1.15 (https://github.com/imhavingasuperbadday/cordinal)";
+const char kUserAgent[] = "cordinal/0.1.23 (https://github.com/imhavingasuperbadday/cordinal)";
 constexpr unsigned kApiTimeoutMs = 15000, kVisitorTimeoutMs = 8000;
 // Player replies carry every adaptive format and pass 1 MB on a long video.
 constexpr size_t kMaxReply = 8u << 20;

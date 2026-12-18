@@ -17,7 +17,7 @@ inline COLORREF Ref(Rgb c) { return RGB((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0
 
 // The themes, in the order settings.ini stores them (so entries are only ever appended). System
 // follows the current Windows preference between Light and Dark; the others pin their palette.
-enum class ThemeMode { System, Light, Dark, Deltarune, Foobar, Paper, Midnight, Terminal, Apollo, Count };
+enum class ThemeMode { System, Light, Dark, Deltarune, Foobar, Paper, Midnight, Terminal, Apollo, Spotify, Count };
 
 // One palette per theme, laid out as surfaces (bg..border), text (text/sub/faint), the accent pair,
 // interaction states (hover/select/selectText) and semantic colors (playing/error/amber/ok). Every
@@ -151,7 +151,8 @@ inline bool ThemeAvailable(ThemeMode mode) {
 #ifdef CORDINAL_LITE
     return (int)mode <= (int)ThemeMode::Dark;
 #else
-    return kExtraThemes || (int)mode <= (int)ThemeMode::Dark || mode == ThemeMode::Apollo || PackThemeMode(mode);
+    return kExtraThemes || (int)mode <= (int)ThemeMode::Dark || mode == ThemeMode::Apollo ||
+           mode == ThemeMode::Spotify || PackThemeMode(mode);
 #endif
 }
 // A saved theme this build leaves out opens as Light or Dark, whichever its palette is.

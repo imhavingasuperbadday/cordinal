@@ -673,8 +673,10 @@ void TestWeb(const std::wstring& scratch) {
         Check(ParseRange("bytes=-100", 20, range) && range.first == 0 && range.size == 20 &&
               ParseRange("bytes=19-", 20, range) && range.first == 19 && range.size == 1,
               L"suffix and open-ended ranges clamp to the representation");
+        Check(ParseRange("bytes=0-1,4-5", 20, range) && !range.partial && range.first == 0 && range.size == 20,
+              L"an unsupported multi-range request is ignored and sends the whole representation");
         Check(!ParseRange("bytes=20-", 20, range) && !ParseRange("bytes=9-4", 20, range) &&
-              !ParseRange("bytes=0-1,4-5", 20, range) && !ParseRange("bytes=-0", 20, range) &&
+              !ParseRange("bytes=-0", 20, range) &&
               !ParseRange("bytes=18446744073709551616-", 20, range), L"invalid and overflowing ranges are refused");
         web::Request r; size_t needed = 0;
         batch.Next(L"query text is decoded as UTF-8, ambiguous framing, encoded paths and embedded NULs are "
@@ -1063,9 +1065,9 @@ void TestWeb(const std::wstring& scratch) {
                       file.headers.find("contentFeatures.dlna.org: DLNA.ORG_OP=01") != std::string::npos &&
                       wav.status == 206 && wav.body.starts_with("RIFF"),
                   L"a listed song plays from its listed address as the exact file, by range, or as WAV");
-            auto saved = browse("pl/0", "BrowseDirectChildren");
+            auto savedPlaylist = browse("pl/0", "BrowseDirectChildren");
             auto item = browse("pl/0/2", "BrowseMetadata");
-            Check(saved.ends_with("|3|200") && item.find("id=\"pl/0/2\" parentID=\"pl/0\"") != std::string::npos &&
+            Check(savedPlaylist.ends_with("|3|200") && item.find("id=\"pl/0/2\" parentID=\"pl/0\"") != std::string::npos &&
                       item.find("Z page 2") != std::string::npos && browse("pl/9", "BrowseDirectChildren").ends_with("|500"),
                   L"a playlist keeps its order and repeats, each entry has its own metadata, and an unknown object is an error");
             server.TreatLoopbackAsAwayForTest(true);

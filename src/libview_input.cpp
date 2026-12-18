@@ -442,6 +442,9 @@ void UpdateHover(int x, int y) {
 }
 
 LRESULT CALLBACK LibViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    static POINT press;
+    static bool dragging;
+    static std::vector<TrackId> dragIds;
     switch (msg) {
         case WM_SIZE: {
             v.width = LOWORD(lp);
@@ -509,6 +512,15 @@ LRESULT CALLBACK LibViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_MOUSEMOVE:
+            if (GetCapture() == h && !dragIds.empty()) {
+                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                if (std::abs(pt.x - press.x) >= S(4) || std::abs(pt.y - press.y) >= S(4)) dragging = true;
+                if (dragging) {
+                    ClientToScreen(h, &pt);
+                    SetCursor(LoadCursorW(nullptr, FolderDragOver(&pt) ? IDC_HAND : IDC_ARROW));
+                    return 0;
+                }
+            }
             if (!v.tracking) {
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, h, 0};
                 v.tracking = TrackMouseEvent(&tme);
@@ -524,9 +536,32 @@ LRESULT CALLBACK LibViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) return TRUE;  // set in WM_MOUSEMOVE
             break;
-        case WM_LBUTTONDOWN:
-            OnClick(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), false, wp);
+        case WM_LBUTTONDOWN: {
+            press = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            Hit hit = HitTest(press.x, press.y);
+            bool canDrag = FolderPane() && (GetWindowLongW(FolderPane(), GWL_STYLE) & WS_VISIBLE) && hit.item >= 0 &&
+                           !hit.play && !hit.close && !hit.stars && !hit.editions && hit.action < 0 &&
+                           v.items[hit.item].kind != ItemKind::Section;
+            OnClick(press.x, press.y, false, wp);
+            if (canDrag) {
+                dragIds = LibViewSelection();
+                dragging = false;
+                if (!dragIds.empty()) SetCapture(h);
+            }
             return 0;
+        }
+        case WM_LBUTTONUP:
+            if (GetCapture() == h && !dragIds.empty()) {
+                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                ClientToScreen(h, &pt);
+                if (dragging) DropInFolder(pt, dragIds);
+                ReleaseCapture();
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            FolderDragOver(nullptr);
+            dragIds.clear();
+            break;
         case WM_LBUTTONDBLCLK:
             OnClick(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), true, wp);
             return 0;
@@ -545,6 +580,7 @@ LRESULT CALLBACK LibViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CONTEXTMENU:
             return SendMessageW(g.hwnd, msg, wp, lp);
         case WM_KEYDOWN:
+            if (wp == VK_ESCAPE && GetCapture() == h) ReleaseCapture();
             OnKey(wp);
             return 0;
         case WM_TIMER:

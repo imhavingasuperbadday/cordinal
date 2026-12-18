@@ -70,6 +70,22 @@ std::FILE* OpenFile(const path& file, bool write) {
     return stream;
 }
 
+bool SameContents(const path& left, const path& right) {
+    std::FILE* a = OpenFile(left, false);
+    std::FILE* b = OpenFile(right, false);
+    bool same = a && b;
+    char bufA[65536], bufB[65536];
+    while (same) {
+        const size_t na = std::fread(bufA, 1, sizeof(bufA), a);
+        const size_t nb = std::fread(bufB, 1, sizeof(bufB), b);
+        if (na != nb || (na && std::memcmp(bufA, bufB, na) != 0)) same = false;
+        if (!same || na == 0) break;
+    }
+    if (a) std::fclose(a);
+    if (b) std::fclose(b);
+    return same;
+}
+
 bool ReadSmallFile(const path& file, size_t maxBytes, std::string& out) {
     out.clear();
     std::FILE* stream = OpenFile(file, false);
@@ -447,26 +463,43 @@ SyncResult SyncRockbox(const std::vector<SourceTrack>& tracks, const path& mount
         stem += title;
         const std::string ext = LowerExtension(sourcePath);
 
-        // Avoid collisions within the same batch (e.g. two tracks with the same title in one album).
-        std::string fileName = stem + ext;
-        std::string relKey = LowerAscii("Music/" + artist + "/" + album + "/" + fileName);
-        for (int suffix = 2; !claimedLower.insert(relKey).second; ++suffix) {
-            fileName = stem + " (" + std::to_string(suffix) + ")" + ext;
-            relKey = LowerAscii("Music/" + artist + "/" + album + "/" + fileName);
-        }
-
+        // Avoid collisions within this batch and with unrelated files already on the player. Only an
+        // existing file with identical contents counts as already synced; never overwrite another
+        // song just because its name matches.
         const path destDir = mountpoint / "Music" / artist / album;
-        const path destFile = destDir / fileName;
-        const std::string m3uPath = "/Music/" + artist + "/" + album + "/" + fileName;
-
-        std::error_code existErr;
-        if (is_regular_file(destFile, existErr) && !existErr) {
-            std::error_code destSizeErr;
-            if (file_size(destFile, destSizeErr) == size && !destSizeErr) {
-                ++result.skippedExisting;
-                playlistEntries.push_back(m3uPath);
+        std::string fileName, relKey, m3uPath;
+        path destFile;
+        bool alreadyThere = false, choseName = false;
+        for (int suffix = 1; suffix <= 999; ++suffix) {
+            fileName = suffix == 1 ? stem + ext : stem + " (" + std::to_string(suffix) + ")" + ext;
+            relKey = LowerAscii("Music/" + artist + "/" + album + "/" + fileName);
+            if (claimedLower.count(relKey)) continue;
+            destFile = destDir / fileName;
+            std::error_code existErr;
+            if (is_regular_file(destFile, existErr) && !existErr) {
+                std::error_code destSizeErr;
+                if (file_size(destFile, destSizeErr) == size && !destSizeErr && SameContents(sourcePath, destFile)) {
+                    alreadyThere = true;
+                    claimedLower.insert(relKey);
+                    choseName = true;
+                    break;
+                }
                 continue;
             }
+            claimedLower.insert(relKey);
+            choseName = true;
+            break;
+        }
+        if (!choseName) {
+            ++result.failed;
+            Error(result, "Too many files with the same name for " + source.title);
+            continue;
+        }
+        m3uPath = "/Music/" + artist + "/" + album + "/" + fileName;
+        if (alreadyThere) {
+            ++result.skippedExisting;
+            playlistEntries.push_back(m3uPath);
+            continue;
         }
 
         if (freeBytes != 0 && size + (1u << 20) > freeBytes) {

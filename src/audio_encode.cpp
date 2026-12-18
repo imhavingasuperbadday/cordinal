@@ -18,6 +18,33 @@
 #include <cmath>
 #include <cstring>
 
+namespace mp4box {
+size_t Writer::Begin(const char type[4]) {
+    const size_t mark = out.size();
+    out.append(4, '\0');
+    out.append(type, 4);
+    return mark;
+}
+size_t Writer::BeginFull(const char type[4], uint32_t versionFlags) {
+    const size_t mark = Begin(type);
+    Be(versionFlags, 4);
+    return mark;
+}
+void Writer::End(size_t mark) {
+    const uint32_t size = (uint32_t)(out.size() - mark);
+    out[mark + 0] = (char)(size >> 24);
+    out[mark + 1] = (char)(size >> 16);
+    out[mark + 2] = (char)(size >> 8);
+    out[mark + 3] = (char)size;
+}
+void Writer::Be(uint64_t v, int bytes) {
+    for (int i = bytes - 1; i >= 0; --i) out.push_back((char)((v >> (i * 8)) & 0xFF));
+}
+void Writer::Zeros(size_t count) { out.append(count, '\0'); }
+void Writer::Bytes(const void* data, size_t size) { out.append(static_cast<const char*>(data), size); }
+void Writer::Matrix() { Be(0x10000, 4); Zeros(12); Be(0x10000, 4); Zeros(12); Be(0x40000000, 4); }
+}  // namespace mp4box
+
 namespace {
 std::string Be(uint64_t v, int bytes) {
     std::string s((size_t)bytes, '\0');
@@ -26,10 +53,6 @@ std::string Be(uint64_t v, int bytes) {
 }
 
 std::string Box(const char* type, const std::string& body) { return Be(body.size() + 8, 4) + type + body; }
-std::string FullBox(const char* type, uint32_t versionFlags, const std::string& body) { return Box(type, Be(versionFlags, 4) + body); }
-
-// The identity matrix every mvhd and tkhd carries.
-std::string Matrix() { return Be(0x10000, 4) + Be(0, 12) + Be(0x10000, 4) + Be(0, 12) + Be(0x40000000, 4); }
 
 // The codec's lookahead/overlap is excluded from playback by both standard gapless descriptions.
 // Native decoder checks cover the length and alignment, including the stream's final padding.
@@ -38,37 +61,117 @@ constexpr uint32_t kAacDelay = aac::kEncoderDelay;
 std::string Moov(const std::vector<uint32_t>& sizes, uint64_t frames, uint32_t mdatData, unsigned kbps, const std::string& metadata,
                  uint32_t frameSamples = 1024, uint32_t delay = kAacDelay, const std::string& asc = std::string("\x11\x90", 2)) {
     const uint64_t media = (uint64_t)sizes.size() * frameSamples;
-    const std::string mvhd = FullBox("mvhd", 0, Be(0, 8) + Be(48000, 4) + Be(frames, 4) + Be(0x10000, 4) + Be(0x100, 2) + Be(0, 10) +
-                                                    Matrix() + Be(0, 24) + Be(2, 4));
-    const std::string tkhd = FullBox("tkhd", 7, Be(0, 8) + Be(1, 4) + Be(0, 4) + Be(frames, 4) + Be(0, 8) + Be(0, 4) + Be(0x100, 2) +
-                                                    Be(0, 2) + Matrix() + Be(0, 8));
-    const std::string edts = Box("edts", FullBox("elst", 0, Be(1, 4) + Be(frames, 4) + Be(delay, 4) + Be(0x10000, 4)));
-    // MPEG-4 AudioSpecificConfig wrapped in ES_Descriptor (tag 0x03 -> 0x04 -> 0x05).
-    const std::string config = std::string("\x05", 1) + (char)asc.size() + asc;
-    const std::string decBody = std::string("\x40\x15", 2) + Be(6144, 3) + Be(kbps * 1000, 4) + Be(kbps * 1000, 4) + config;
-    const std::string decoder = std::string("\x04", 1) + (char)decBody.size() + decBody;
-    const std::string esBody = std::string("\x00\x01\x00", 3) + decoder + std::string("\x06\x01\x02", 3);
-    const std::string es = std::string("\x03", 1) + (char)esBody.size() + esBody;
-    const std::string mp4a = Box("mp4a", Be(0, 6) + Be(1, 2) + Be(0, 8) + Be(2, 2) + Be(16, 2) + Be(0, 4) + Be(48000u << 16, 4) +
-                                             FullBox("esds", 0, es));
-    std::string stsz = Be(0, 4) + Be(sizes.size(), 4);
-    for (uint32_t s : sizes) stsz += Be(s, 4);
-    const std::string stbl = Box("stbl", FullBox("stsd", 0, Be(1, 4) + mp4a) + FullBox("stts", 0, Be(1, 4) + Be(sizes.size(), 4) + Be(frameSamples, 4)) +
-                                             FullBox("stsc", 0, Be(1, 4) + Be(1, 4) + Be(sizes.size(), 4) + Be(1, 4)) +
-                                             FullBox("stsz", 0, stsz) + FullBox("stco", 0, Be(1, 4) + Be(mdatData, 4)));
-    const std::string minf = Box("minf", FullBox("smhd", 0, Be(0, 4)) +
-                                             Box("dinf", FullBox("dref", 0, Be(1, 4) + FullBox("url ", 1, ""))) + stbl);
-    const std::string mdia = Box("mdia", FullBox("mdhd", 0, Be(0, 8) + Be(48000, 4) + Be(media, 4) + Be(0x55C4, 2) + Be(0, 2)) +
-                                             FullBox("hdlr", 0, Be(0, 4) + "soun" + Be(0, 12) + std::string("SoundHandler", 13)) + minf);
-    // iTunSMPB, for players that read Apple's gapless note rather than the edit list.
-    const uint64_t padding = media > frames + delay ? media - frames - delay : 0;
-    char smpb[160];
-    sprintf_s(smpb, " 00000000 %08X %08X %016llX 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000",
-              delay, (unsigned)padding, (unsigned long long)frames);
-    const std::string ilst = Box("ilst", metadata + Box("----", FullBox("mean", 0, "com.apple.iTunes") + FullBox("name", 0, "iTunSMPB") +
-                                                         Box("data", Be(1, 4) + Be(0, 4) + smpb)));
-    const std::string meta = FullBox("meta", 0, FullBox("hdlr", 0, Be(0, 4) + "mdir" + "appl" + Be(0, 9)) + ilst);
-    return Box("moov", mvhd + Box("trak", tkhd + edts + mdia) + Box("udta", meta));
+    mp4box::Writer w;
+    w.out.reserve(1024 + sizes.size() * 4 + metadata.size());
+    const size_t moov = w.Begin("moov");
+    {
+        const size_t mvhd = w.BeginFull("mvhd", 0);
+        w.Zeros(8); w.Be(48000, 4); w.Be(frames, 4); w.Be(0x10000, 4); w.Be(0x100, 2);
+        w.Zeros(10); w.Matrix(); w.Zeros(24); w.Be(2, 4);
+        w.End(mvhd);
+    }
+    {
+        const size_t trak = w.Begin("trak");
+        {
+            const size_t tkhd = w.BeginFull("tkhd", 7);
+            w.Zeros(8); w.Be(1, 4); w.Zeros(4); w.Be(frames, 4);
+            w.Zeros(12); w.Be(0x100, 2); w.Zeros(2); w.Matrix(); w.Zeros(8);
+            w.End(tkhd);
+        }
+        {
+            const size_t edts = w.Begin("edts");
+            const size_t elst = w.BeginFull("elst", 0);
+            w.Be(1, 4); w.Be(frames, 4); w.Be(delay, 4); w.Be(0x10000, 4);
+            w.End(elst);
+            w.End(edts);
+        }
+        {
+            const size_t mdia = w.Begin("mdia");
+            {
+                const size_t mdhd = w.BeginFull("mdhd", 0);
+                w.Zeros(8); w.Be(48000, 4); w.Be(media, 4); w.Be(0x55C4, 2); w.Zeros(2);
+                w.End(mdhd);
+            }
+            {
+                const size_t hdlr = w.BeginFull("hdlr", 0);
+                w.Zeros(4); w.Str("soun"); w.Zeros(12); w.Bytes("SoundHandler", 13);
+                w.End(hdlr);
+            }
+            {
+                const size_t minf = w.Begin("minf");
+                { const size_t smhd = w.BeginFull("smhd", 0); w.Zeros(4); w.End(smhd); }
+                {
+                    const size_t dinf = w.Begin("dinf");
+                    const size_t dref = w.BeginFull("dref", 0);
+                    w.Be(1, 4);
+                    const size_t url = w.BeginFull("url ", 1);
+                    w.End(url);
+                    w.End(dref);
+                    w.End(dinf);
+                }
+                {
+                    const size_t stbl = w.Begin("stbl");
+                    {
+                        const size_t stsd = w.BeginFull("stsd", 0);
+                        w.Be(1, 4);
+                        const size_t mp4a = w.Begin("mp4a");
+                        w.Zeros(6); w.Be(1, 2); w.Zeros(8); w.Be(2, 2); w.Be(16, 2);
+                        w.Zeros(4); w.Be(48000u << 16, 4);
+                        {
+                            // MPEG-4 AudioSpecificConfig wrapped in ES_Descriptor (tag 0x03 -> 0x04 -> 0x05).
+                            const size_t esds = w.BeginFull("esds", 0);
+                            w.Be(0x03, 1); w.Be(23 + asc.size(), 1);
+                            w.Bytes("\x00\x01\x00", 3);
+                            w.Be(0x04, 1); w.Be(15 + asc.size(), 1);
+                            w.Bytes("\x40\x15", 2); w.Be(6144, 3); w.Be(kbps * 1000, 4); w.Be(kbps * 1000, 4);
+                            w.Be(0x05, 1); w.Be(asc.size(), 1); w.Str(asc);
+                            w.Bytes("\x06\x01\x02", 3);
+                            w.End(esds);
+                        }
+                        w.End(mp4a);
+                        w.End(stsd);
+                    }
+                    { const size_t stts = w.BeginFull("stts", 0); w.Be(1, 4); w.Be(sizes.size(), 4); w.Be(frameSamples, 4); w.End(stts); }
+                    { const size_t stsc = w.BeginFull("stsc", 0); w.Be(1, 4); w.Be(1, 4); w.Be(sizes.size(), 4); w.Be(1, 4); w.End(stsc); }
+                    {
+                        const size_t stsz = w.BeginFull("stsz", 0);
+                        w.Zeros(4); w.Be(sizes.size(), 4);
+                        for (uint32_t s : sizes) w.Be(s, 4);
+                        w.End(stsz);
+                    }
+                    { const size_t stco = w.BeginFull("stco", 0); w.Be(1, 4); w.Be(mdatData, 4); w.End(stco); }
+                    w.End(stbl);
+                }
+                w.End(minf);
+            }
+            w.End(mdia);
+        }
+        w.End(trak);
+    }
+    {
+        // iTunSMPB, for players that read Apple's gapless note rather than the edit list.
+        const uint64_t padding = media > frames + delay ? media - frames - delay : 0;
+        char smpb[160];
+        sprintf_s(smpb, " 00000000 %08X %08X %016llX 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000",
+                  delay, (unsigned)padding, (unsigned long long)frames);
+        const size_t udta = w.Begin("udta");
+        const size_t meta = w.BeginFull("meta", 0);
+        { const size_t hdlr = w.BeginFull("hdlr", 0); w.Zeros(4); w.Str("mdirappl"); w.Zeros(9); w.End(hdlr); }
+        {
+            const size_t ilst = w.Begin("ilst");
+            w.Str(metadata);
+            const size_t freeform = w.Begin("----");
+            { const size_t mean = w.BeginFull("mean", 0); w.Str("com.apple.iTunes"); w.End(mean); }
+            { const size_t name = w.BeginFull("name", 0); w.Str("iTunSMPB"); w.End(name); }
+            { const size_t data = w.Begin("data"); w.Be(1, 4); w.Zeros(4); w.Str(smpb); w.End(data); }
+            w.End(freeform);
+            w.End(ilst);
+        }
+        w.End(meta);
+        w.End(udta);
+    }
+    w.End(moov);
+    return std::move(w.out);
 }
 
 // --- EBML / WebM helpers -------------------------------------------------------------------------

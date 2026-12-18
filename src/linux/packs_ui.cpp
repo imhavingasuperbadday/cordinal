@@ -292,7 +292,9 @@ int FindCommand(const std::vector<PaletteCommand>& commands, const std::wstring&
     std::wstring want = CommandKey(name);
     // Keep existing pack shortcuts valid after the playback-order command was renamed.
     if (want == L"keep playing like this (radio)" || want == L"playback>keep playing like this (radio)")
-        want.erase(want.size() - wcslen(L" (radio)"));
+        want = L"playback>autoplay";
+    if (want == L"keep playing like this" || want == L"playback>keep playing like this")
+        want = L"playback>autoplay";
     for (const ui::MovedCommand& m : ui::kMovedToLayoutMenu)  // from View to the Layout menu
         if (want.rfind(m.from, 0) == 0) {
             want = m.to + want.substr(wcslen(m.from));
@@ -881,11 +883,6 @@ const PackGroups* PackGroupLook() {
     for (auto& p : g_packs)
         if (p->on && p->pack.groups.any) look = &p->pack.groups;
     return look;
-}
-
-const wchar_t* PackOwningFormat(PackFormatSlot slot) {
-    const Pack* owner = FormatOwner(slot);
-    return owner ? owner->name.c_str() : nullptr;
 }
 
 // The key of a pack theme, for settings.ini ("pack/theme"), or empty for a built-in one.

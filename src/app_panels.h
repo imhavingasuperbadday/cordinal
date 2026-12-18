@@ -76,7 +76,7 @@ void LyricsSourcesChanged();  // a lyrics source was turned on or off: look agai
 void LyricsTick();
 void LyricsTheme();
 std::vector<std::pair<double, std::wstring>> ParseLyrics(const std::wstring& text, bool& timed);
-void Layout();
+void Layout(bool splitterMove = false);
 // Nested HoldLayout calls coalesce Layout into one pass when ReleaseLayout unwinds to zero
 // (SetViewSize: Apply, SetWindowPlacement and MakeRoom would otherwise each layout).
 void HoldLayout();
@@ -91,6 +91,7 @@ void AlignTimes(bool column);
 void LayoutNormal(HDWP& dwp, RECT r);
 void PaintLayoutChrome(HDC dc);
 void ColumnBodyTick();  // repaints the side column details when "ends at" or the current chapter moves
+void InvalidateColumnBody();  // repaints only the side column details after a now-playing change
 void SetQuickFilterRect(RECT r);
 bool LayoutMouse(UINT msg, LPARAM lp);
 bool LayoutSetCursor(POINT pt);

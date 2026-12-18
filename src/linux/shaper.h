@@ -47,7 +47,6 @@ std::vector<Run> Itemize(const std::vector<uint32_t>& text, bool* rtlParagraph, 
 // The runs' indices left to right on screen (UAX #9 rule L2).
 std::vector<size_t> VisualOrder(const std::vector<Run>& runs);
 
-uint32_t ScriptOf(uint32_t ch);     // its ISO 15924 tag, 'Zyyy' common, 'Zinh' inherited
 bool IsDefaultIgnorable(uint32_t ch);
 bool IsMark(uint32_t ch);           // general category M
 bool IsEmojiPresentation(uint32_t ch);

@@ -317,9 +317,4 @@ void ShowReleaseRadar() {
 
 bool ReleaseRadarDialogMessage(MSG* msg) { return w.hwnd && IsDialogMessageW(w.hwnd, msg); }
 
-void StopReleaseRadar() {
-    if (w.hwnd) DestroyWindow(w.hwnd);
-    StopRun();
-}
-
 }  // namespace app

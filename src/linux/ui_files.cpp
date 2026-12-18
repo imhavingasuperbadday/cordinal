@@ -172,7 +172,7 @@ void OpenMix(MixPreset mix) {
     SetActiveTab((int)g.playlists.size() - 1);
 }
 
-void ClosePlaylist(int index) {
+void ClosePlaylist(int index, bool closeTab) {
     if (index < 0 || index >= (int)g.playlists.size()) return;
     PlaylistKind kind = g.playlists[index].kind;
     if (kind != PlaylistKind::Static && kind != PlaylistKind::Auto && kind != PlaylistKind::NowPlaying) return;
@@ -185,6 +185,12 @@ void ClosePlaylist(int index) {
         g.queuePos = -1;
         g.shuffleOrder.clear();
         g.shufflePos = -1;
+    }
+    if (closeTab && g.playlists[index].Folder()) {
+        g.playlists[index].rules[8] = '-';
+        g.libraryDirty = g.redraw = true;
+        if (g.active == index) SetActiveTab(0);
+        return;
     }
     g_closedPlaylists.push_back({std::move(g.playlists[index]), index});
     size_t retained = 0;
@@ -226,6 +232,16 @@ void ReopenPlaylist() {
 // stays where it is, since that tab keeps its place.
 void ReorderPlaylist(int direction) {
     EndRename(true);
+    if (Active().FolderShortcut()) {
+        auto folders = FolderRows(g.playlists);
+        int row = int(std::find(folders.begin(), folders.end(), g.active) - folders.begin()) + direction;
+        if (row >= 0 && row < (int)folders.size() && MovePlaylist(g.playlists, g.active, folders[row])) {
+            g.active = folders[row];
+            BuildLines();
+            g.libraryDirty = g.redraw = true;
+        }
+        return;
+    }
     const auto slots = CurrentTabSlots();
     int tab = TabOfPlaylist(g.playlists, slots, g.active), next = tab + direction;
     if (IsAutoGroupTab(g.playlists, slots, tab) || next < 0 || next >= (int)slots.size()) return;
@@ -235,6 +251,7 @@ void ReorderPlaylist(int direction) {
             if (g.playlists[i].kind == PlaylistKind::Auto && (direction > 0 || target > i)) target = i;
     if (g.active <= 0 || target <= 0 || !MovePlaylist(g.playlists, g.active, target)) return;
     g.active = target;
+    BuildLines();
     g.libraryDirty = true;
     g.redraw = true;
 }

@@ -51,6 +51,10 @@ inline constexpr double kTunings[] = {415.0, 432.0, 440.0, 442.0, 444.0, 452.0};
 // The window's parts, from DoLayout. The names follow ui::kLayout.
 struct Layout {
     Rect player, colBody, upNext, menuBar, layoutBar, quickBar, grip, buttons[6], elapsed, seek, remaining, speaker, volume, cover, title, subtitle, chip, lyrics;
+    Rect folderPane;
+    std::vector<int> folderRows;
+    int folderScroll = 0;
+    uint64_t expandedFolder = 0;
     Rect tabs, onlineTab, shelfTab, radioTab, search, viewRow, filterRow, browser, splitter, sideSplit, list, header, rows, scrollbar, online, status, visuals[2];
     Rect radioSaved, radioDiscover, radioGenre, radioCountry, radioState, radioSearch, radioGrid;
     std::vector<Rect> tabRects, barItems;
@@ -92,7 +96,7 @@ struct TrackDrag {
     int clicked = -1, target = -1;
     uint64_t playlist = 0;
     std::vector<size_t> sources;
-    std::vector<TrackId> snapshot;
+    std::vector<TrackId> snapshot, ids;
 };
 extern TrackDrag g_trackDrag;
 
@@ -110,10 +114,32 @@ struct Group {
 };
 struct Line {
     int row, group, part;
+    int runStart = 0, runCount = 0;  // folder album header/item run inside its folder (app_tabs.cpp)
 };
 extern std::vector<Group> g_groups;
 extern std::vector<Line> g_lines;
 extern std::vector<int> g_lineOfRow;
+
+// Expanded folder rows in the list (app_tabs.cpp): selected occurrences, keyboard/context actions and
+// drag-and-drop between folders or back to the Library.
+extern uint64_t folderSelIdentity;
+extern std::unordered_set<int> folderSel;
+extern int folderAnchor;
+struct FolderDragState {
+    bool pending = false, dragging = false;
+    uint64_t identity = 0;
+    int pressIndex = -1;
+    float x = 0, y = 0;
+    bool wasSelected = false, album = false, simpleClick = false;
+    std::vector<int> indices;
+    int dropFolder = -1;     // another folder receiving the dragged items
+    int reorderFolder = -1;  // source folder while reordering inside it
+    int reorderPos = -1;
+    int dropLine = -1;
+    bool dropAfter = false;
+    bool dropLibrary = false;
+};
+extern FolderDragState g_folderDrag;
 
 // Album covers (the list's album headers and the views), by the album, its first track's folder and
 // the size asked for. The views can ask for thousands, so the least recently drawn are let go past
@@ -149,14 +175,15 @@ enum Action {
     kAddFiles, kAddFolder, kOpenPlaylistFile, kSavePlaylistFile, kExit,
     kBackup, kRestore, kStatistics, kExportCollection, kImportCollection, kCancelCollection,
     kSelectAll, kRemove, kKeepSelected, kClear, kReloadTags, kRemoveDuplicates, kRemoveDead, kCancelDead, kFind,
-    kPlayPause, kStopAction, kMute, kPrevAction, kNextAction, kShuffleAction, kShuffleAlbumsAction, kRadio, kTaste, kKeepDiscovery, kRepeatSet, kStopAfter, kSpots, kPlayHistory, kSpeed, kTempo, kTuning, kReverb, kReverbMix, kNightMode, kBitcrush, kHeadphones, kShared, kExclusive,
-    kNewPl, kRenamePl, kClosePl, kDuplicatePl, kReopenPl, kMovePlLeft, kMovePlRight, kNextPl, kPrevPl, kReveal,
+    kPlayPause, kStopAction, kMute, kPrevAction, kNextAction, kShuffleAction, kShuffleAlbumsAction, kRadio, kKeepDiscovery, kRepeatSet, kStopAfter, kSpots, kPlayHistory, kSpeed, kTempo, kTuning, kReverb, kReverbMix, kNightMode, kBitcrush, kHeadphones, kShared, kExclusive,
+    kNewFolder, kFillFolder, kFillPl, kPinFolder, kDeleteFolder, kFolderColor, kNewPl, kRenamePl, kClosePl, kDuplicatePl, kReopenPl, kMovePlLeft, kMovePlRight, kNextPl, kPrevPl, kReveal,
     kFolders, kRelocateFolder, kRescan, kAcceptInbox, kAcceptAllInbox, kExcludeLibrary, kDuplicateAudio, kLintLibrary,
     kSteam, kCancelSteam, kWebServer, kConvert, kConvertUndo, kCancelConvert, kOrganize, kOrganizeUndo, kWebFetch, kCopyTo, kCancelCopy, kSendPhone, kCancelSendPhone,
     kIpodSync, kCancelIpodSync,
     kTheme, kOpenRadio, kOpenOnline, kGroupAlbums, kAlwaysOnTop, kStartOnLogin, kNameThatTrack, kWhichCameFirst, kCirclePong, kPoints, kReview, kPalette, kLyrics, kLayout, kViewSize, kBigPanel, kBigReset, kMini, kLightweight, kPickSong, kVolumeUp, kVolumeDown, kSeekBack, kSeekForward, kKeyboard, kPacks, kPackPlaylist, kHelpers, kHelperTool, kHelperCancel,
     kAbout, kDataCaches,
     kPlay, kPlayNext, kAddToQueue, kClearQueue, kAddToNowPlaying, kAddToPlaylist, kRemoveFromNowPlaying, kOpenFolder, kColumnToggle, kPackColumnSet,
+    kFolderItemUp, kFolderItemDown, kFolderRemove,
     kSectionPlay, kSectionLoop, kSectionStart, kSectionEnd, kSectionClear,
     kRating, kFavorite, kEditTags, kUndoTags, kUndo, kRedo, kEqualizer, kPreferences, kListenBrainz, kRgEnable, kRgScanSel, kRgScanPl, kRgCancel, kRgClear, kRgWrite, kWriteStatistics,
     kReleaseRadar,
@@ -173,11 +200,12 @@ enum Action {
     kFollowUp, kFollowUpClear,
     kParseTags, kPasteChapters, kClearChapters, kChapterPrev, kChapterNext, kHideEmptyColumns, kFindChapters,
     kOpenShelf, kShelfToTray, kShelfShow, kShelfClear, kShelfAssign,
+    kCardinalGrove,
 };
 extern std::function<void(int)> g_choicePick;  // the choice a panel's OpenChoice menu is for
 struct MenuItem {
     std::string label, shortcut;
-    int action = kNoAction, arg = 0;
+    int action = kNoAction, arg = 0, folder = -1;
     bool checked = false, radio = false, enabled = true, separator = false;
     std::vector<MenuItem> sub;
 };
@@ -291,6 +319,10 @@ extern SDL_Texture* g_cover;
 extern SDL_Texture* g_disc;
 extern TrackId g_coverFor, g_coverWanted;
 extern double g_coverHue;
+// While `shown`'s cover decodes, keep drawing the previous texture instead of blanking the pane.
+inline bool CoverVisibleFor(TrackId shown) {
+    return shown != kNone && g_cover && (g_coverFor == shown || g_coverWanted == shown);
+}
 extern atmosphere::ArtProfile g_artProfile;
 const atmosphere::TrackFeel& CurrentTrackFeel();
 const atmosphere::TrackFeel& TargetTrackFeel();
@@ -381,6 +413,14 @@ bool IsAutoTab(int tab);
 std::string TabLabel(size_t tab);  // the playlist's TabName, with a ▾ on the shared auto-playlist tab
 void OpenAutoTabMenu(int tab);
 void DoLayout();
+// The Spotify-style shell (spotify_ui.cpp): layout, chrome drawing and its own controls.
+bool SpotifyMode();
+void SpotifyLayout(float width, float height);
+void SpotifyDrawBackdrop(const Palette& palette);
+void SpotifyDrawChrome(const Palette& palette);
+bool SpotifyMouseDown(float x, float y, int button, int clicks);
+bool SpotifyWheel(float x, float y, float delta);
+bool SpotifyKey(const SDL_KeyboardEvent& event);
 float ContentHeight();
 float MaxScroll();
 void ClampScroll();
@@ -406,7 +446,7 @@ std::vector<MenuItem> ReplayGainMenu();
 std::vector<MenuItem> PlaylistDestinations();
 bool CanvasHasFocusedEdition();
 std::vector<MenuItem> BarMenu(int m);      // what the bar shows: trimmed when Essentials menus are on
-std::vector<MenuItem> FullBarMenu(int m);  // every command, for the command palette
+std::vector<MenuItem> FullBarMenu(int m, bool playerMenu = false);  // every command, for the command palette
 // The Layout menu's own parts (panel_setup.cpp), which BarMenu puts together with the window's sizes:
 // Start from a preset, Start from a blank canvas and Save this layout; then Show, every part's check.
 std::vector<MenuItem> LayoutStartItems();
@@ -424,6 +464,8 @@ void CloseMenus();
 void OpenBarMenu(int index);
 void OpenRowMenu(float x, float y);
 void OpenCoverMenu(float x, float y, TrackId id);
+void OpenFolderHeaderMenu(float x, float y, int folderIdx);
+void OpenFolderItemMenu(float x, float y, int folderIdx);
 // The queue editor, the Up next panel (queue_ui.cpp).
 void DrawUpNext(const Palette& p);
 bool QueueFocused();
@@ -447,7 +489,7 @@ void OpenChoice(float x, float y, const std::vector<std::string>& labels, int se
 size_t RemoveOccurrences(const std::vector<char>& remove, int index = -1, const wchar_t* what = L"remove");
 void RemoveFromPlaylist(bool all, bool keepSelected = false);
 // Undo / redo of the active playlist's contents; `description` names the step ("Undo remove").
-bool CanStepPlaylistEdit(bool redo, std::wstring* description = nullptr);
+bool CanStepPlaylistEdit(bool redo, std::wstring* description = nullptr, uint64_t* when = nullptr);
 void StepPlaylistEdit(bool redo);
 // Ctrl+Z: undoes whichever came last, a change to the active playlist or a tag edit.
 void UndoLatest();
@@ -472,7 +514,7 @@ void DuplicatePlaylist();
 // Playlist > Mixes: the ready-made local mixes (autoplaylist.h MixPreset), seeded from the playing or
 // selected track where one is needed; a tab with the same rules comes to the front.
 void OpenMix(MixPreset mix);
-void ClosePlaylist(int index);
+void ClosePlaylist(int index, bool closeTab = false);
 void ReopenPlaylist();
 void ReorderPlaylist(int direction);
 void ToggleMute();
@@ -480,6 +522,17 @@ void RunAction(const MenuItem& item);
 void SelectOnly(int row);
 void SelectRange(int from, int to);
 void MoveFocus(int row, bool extend);
+int FolderSelectionIndex();
+bool FolderSelectionActive();
+void ClearFolderSelection();
+void PruneFolderSelection(int folderIdx);
+std::vector<int> SortedFolderSelection(int folderIdx);
+std::vector<TrackId> FolderSelectedTracks(int folderIdx);
+int FolderIndexByIdentity(uint64_t identity);
+void RemoveFolderItems(int folderIdx, const std::vector<int>& indices, const wchar_t* label = L"remove");
+void MoveFolderBlock(int folderIdx, const std::vector<int>& indices, int targetPos);
+bool MoveFolderItemsToFolder(int sourceIdx, const std::vector<int>& indices, int targetIdx);
+bool RemoveSelectedFolderItems();
 void DrawFoldersDialog(const Palette& p);
 void DrawExcludeConfirm(const Palette& p);
 bool FoldersClick(float x, float y);
@@ -538,6 +591,7 @@ int HeaderHotColumn();
 float HeaderDropX();
 void SortBy(int c);
 void ClickGroup(int group, bool add);
+int FolderAt(float x, float y);
 void PrepareTrackDrag(float x, float y, int clicked, bool collapseOnClick);
 int TrackDropTarget(float y);
 void MoveDraggedTracks();

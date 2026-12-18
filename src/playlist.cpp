@@ -202,6 +202,13 @@ bool MovePlaylist(std::vector<Playlist>& playlists, int from, int to) {
     return true;
 }
 
+std::vector<int> FolderRows(const std::vector<Playlist>& playlists) {
+    std::vector<int> rows;
+    for (int i = 0; i < (int)playlists.size(); ++i)
+        if (playlists[i].Folder()) rows.push_back(i);
+    return rows;
+}
+
 std::vector<int> TabSlots(const std::vector<Playlist>& playlists, bool groupAuto, int shownAuto) {
     std::vector<int> slots;
     slots.reserve(playlists.size());
@@ -212,6 +219,7 @@ std::vector<int> TabSlots(const std::vector<Playlist>& playlists, bool groupAuto
     if (group && (shownAuto < 0 || shownAuto >= (int)playlists.size() || playlists[shownAuto].kind != PlaylistKind::Auto))
         shownAuto = first;
     for (int i = 0; i < (int)playlists.size(); ++i) {
+        if (playlists[i].FolderShortcut()) continue;
         if (!group || playlists[i].kind != PlaylistKind::Auto) slots.push_back(i);
         else if (i == first) slots.push_back(shownAuto);
     }

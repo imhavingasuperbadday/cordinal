@@ -622,7 +622,7 @@ namespace {
 struct WriteJob {
     std::vector<TrackPath> files;
     std::vector<TagEdit> edits;  // one per file
-    bool announce;               // the user just saved (not a deferred write catching up later)
+    bool announce = false;       // the user just saved (not a deferred write catching up later)
     std::wstring journalDir;     // empty: this write is not recorded for undo (it is an undo)
     std::wstring journalAfter;   // an existing undo record to remove once every write succeeds
 };
@@ -797,7 +797,8 @@ uint64_t NewestTagEditTime() {
 void UndoLatest() {
     uint64_t tagTime = NewestTagEditTime();
     uint64_t migTime = NewestMigrationTime();
-    uint64_t plTime = CanStepPlaylistEdit(false) ? Active().history.undo.back().when : 0;
+    int plIdx = UndoTargetPlaylist(false);
+    uint64_t plTime = plIdx >= 0 ? g.playlists[plIdx].history.undo.back().when : 0;
     if (migTime && migTime >= plTime && migTime >= tagTime)
         UndoLastMigration();
     else if (plTime && plTime >= tagTime)

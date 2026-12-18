@@ -144,9 +144,9 @@ void Fill(D2D1_RECT_F r, D2D1_COLOR_F c) {
 
 // A cover filling `r` (cropped to square), or the album's own tile with its initial (CoverTileFor),
 // with a faint hairline just inside its edge so a cover as dark or as light as the page keeps it.
-void DrawCover(const Album& a, D2D1_RECT_F r, const std::wstring& title) {
+void DrawCover(const Album* a, D2D1_RECT_F r, const std::wstring& title) {
     int size = (int)(r.right - r.left);
-    if (ID2D1Bitmap* bmp = Cover(a, size)) {
+    if (ID2D1Bitmap* bmp = a ? Cover(*a, size) : nullptr) {
         D2D1_SIZE_F s = bmp->GetSize();
         float side = std::min(s.width, s.height);
         D2D1_RECT_F src{(s.width - side) / 2, (s.height - side) / 2, (s.width + side) / 2, (s.height + side) / 2};
@@ -212,6 +212,7 @@ void DrawTrackRow(const Album& a, int t, D2D1_RECT_F r, bool hover) {
     bool sel = v.selTrack.count(id) != 0, playing = IsPlaying(id);
     if (sel) Fill(r, Col(P().select));
     else if (hover) Fill(r, Col(P().hover));
+    else if (g.libMode == LibraryMode::AlbumTracks && t % 2) Fill(r, Col(RowStripe(P())));
     Rgb text = sel ? P().selectText : playing ? P().playing : P().text;
     Rgb sub = sel ? P().selectText : P().sub;
     // One buffer each: a scroll paints the same row shapes again, and these stay on the UI thread.
@@ -360,7 +361,7 @@ void DrawItem(const Item& it, int index) {
             else if (hover) Fill(bg, Col(P().hover));
             D2D1_RECT_F art{it.rc.left, it.rc.top, it.rc.right, it.rc.top + TileArt()};
             const std::wstring& title = AlbumTitle(a);
-            DrawCover(a, art, title);
+            DrawCover(&a, art, title);
             bool playing = std::any_of(Tracks(a).begin(), Tracks(a).end(), IsPlaying);
             if (hover || playing) {
                 // A square play button in the cover's corner (shows the playing state too).
@@ -457,14 +458,14 @@ void DrawItem(const Item& it, int index) {
             }
             float side = std::min(PanelCover(it.rc.right), it.rc.bottom - it.rc.top - F(40));
             D2D1_RECT_F art{it.rc.right - Margin() - side, it.rc.top + F(20), it.rc.right - Margin(), it.rc.top + F(20) + side};
-            if (side > 0) DrawCover(a, art, AlbumTitle(a));
+            if (side > 0) DrawCover(&a, art, AlbumTitle(a));
             break;
         }
         case ItemKind::AlbumGroup: {
             const Album& a = v.albums[it.index];
             float side = GroupArt(it.rc.right - it.rc.left);
             D2D1_RECT_F art{it.rc.left, it.rc.top + F(4), it.rc.left + side, it.rc.top + F(4) + side};
-            DrawCover(a, art, AlbumTitle(a));
+            DrawCover(&a, art, AlbumTitle(a));
             // The heading: the title, and the year on the right over the rows' lengths, then the
             // details and a rule that ties the heading to its tracks.
             float x = GroupX(it.rc), right = it.rc.right - F(6);
@@ -489,8 +490,8 @@ void DrawItem(const Item& it, int index) {
             if (sel || hover)
                 Fill({it.rc.left - F(6), it.rc.top - F(6), it.rc.right + F(6), it.rc.bottom}, Col(sel ? P().select : P().hover));
             D2D1_RECT_F art{it.rc.left, it.rc.top, it.rc.right, it.rc.top + side};
-            const int coverIdx = ar.albums.empty() ? ar.coverAlbum : ar.albums[0];
-            DrawCover(v.albums[coverIdx], art, ArtistName(ar.name));
+            const int coverIdx = ui::ArtistCoverIndex(ar.albums);
+            DrawCover(coverIdx < 0 ? nullptr : &v.albums[coverIdx], art, ArtistName(ar.name));
             Rgb tc = sel ? P().selectText : P().text, sc = sel ? P().selectText : P().sub;
             Text(ArtistName(ar.name), v.fTitle.Get(), {it.rc.left, art.bottom + F(8), it.rc.right, art.bottom + F(26)}, Col(tc));
             static std::wstring info;

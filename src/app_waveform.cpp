@@ -515,10 +515,6 @@ bool WaveformStep(UINT_PTR id) {
     return true;
 }
 
-int ChapterCount() {
-    return (int)Chapters().size();
-}
-
 const std::vector<Chapter>& PlayingChapters() {
     return Chapters();
 }

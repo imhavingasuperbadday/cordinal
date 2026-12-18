@@ -9,7 +9,7 @@
 # D-Bus is spoken by its own client (src/linux/dbus.cpp), and sound goes to PipeWire or PulseAudio
 # through their native protocols (src/linux/pw_native.cpp, pulse_native.cpp), not a library.
 cmake_minimum_required(VERSION 3.20)
-project(cordinal VERSION 0.1.22 LANGUAGES C CXX)
+project(cordinal VERSION 0.1.23 LANGUAGES C CXX)
 
 if(WIN32)
     message(FATAL_ERROR "On Windows, build with build.bat")
@@ -163,7 +163,7 @@ add_executable(cordinal
     src/linux/platform/video.cpp src/linux/platform/render.cpp src/linux/platform/image_write.cpp src/linux/platform/keys.cpp
     src/linux/platform/desktop.cpp src/linux/platform/ime.cpp src/linux/platform/overlay.cpp src/linux/platform/x11.cpp src/linux/platform/x11_wire.cpp src/linux/platform/xkb_keymap.cpp src/linux/platform/wayland_wire.cpp src/linux/platform/wayland.cpp
     src/linux/helper_feed.cpp src/tests/selftest_linux_helpers.cpp)
-target_sources(cordinal PRIVATE src/linux/migration.cpp src/linux/fountain.cpp src/linux/alternate_ui.cpp src/linux/shelf_ui.cpp src/tests/selftest_linux_alternate.cpp)
+target_sources(cordinal PRIVATE src/linux/migration.cpp src/linux/fountain.cpp src/linux/alternate_ui.cpp src/linux/shelf_ui.cpp src/linux/spotify_ui.cpp src/tests/selftest_linux_alternate.cpp)
 target_sources(cordinal PRIVATE src/linux/big_ui.cpp src/tests/selftest_linux_big.cpp src/tests/selftest_linux_queue.cpp
     src/tests/selftest_linux_lightweight.cpp src/tests/selftest_linux_memory.cpp)
 

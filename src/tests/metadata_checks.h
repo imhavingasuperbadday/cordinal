@@ -1280,6 +1280,54 @@ inline Group OnlineSearch() {
     online::SearchTrack noAlbum{"youtube", "yt2", "Loose Upload", "Someone", "", "", 120};
     const bool rejectedNoAlbum = !online::FetchSearchAlbum(noAlbum, albumCancel, fetchedAlbum, albumErr) && !albumErr.empty();
     g.Add(rejectedNoAlbum, "FetchSearchAlbum reports an error when the track has no album");
+
+    // In-place Artist page, curated Playlist page, and Home feed parsers (offline canned replies).
+    auto mockHomeFetch = [](const std::string& url) {
+        online::Reply r;
+        r.status = 200;
+        if (url.find("/chart/0") != std::string::npos) {
+            r.body = R"({"tracks":{"data":[{"id":1,"title":"Starboy","duration":230,"rank":900000,"artist":{"name":"The Weeknd"},"album":{"id":10,"title":"Starboy","cover_medium":"https://cdn.example/s.jpg"}}]},)"
+                     R"("albums":{"data":[{"id":10,"title":"Starboy","nb_tracks":18,"release_date":"2016-11-25","cover_medium":"https://cdn.example/s.jpg","artist":{"name":"The Weeknd"}}]},)"
+                     R"("playlists":{"data":[{"id":500,"title":"Top Hits","nb_tracks":50,"picture_medium":"https://cdn.example/p.jpg","user":{"name":"Curator"}}]}})";
+        } else if (url.find("/search/artist") != std::string::npos) {
+            r.body = R"({"data":[{"id":27,"name":"Daft Punk","picture_big":"https://cdn.example/dp.jpg"}]})";
+        } else if (url.find("/artist/27/top") != std::string::npos) {
+            r.body = R"({"data":[{"id":11,"title":"Digital Love","duration":301,"rank":850000,"artist":{"name":"Daft Punk"},"album":{"id":20,"title":"Discovery","cover_medium":"https://cdn.example/d.jpg"}}]})";
+        } else if (url.find("/artist/27/albums") != std::string::npos) {
+            r.body = R"({"data":[{"id":20,"title":"Discovery","nb_tracks":14,"release_date":"2001-03-12","cover_medium":"https://cdn.example/d.jpg","artist":{"name":"Daft Punk"}},{"id":21,"title":"Random Access Memories","nb_tracks":13,"release_date":"2013-05-17","cover_medium":"https://cdn.example/ram.jpg","artist":{"name":"Daft Punk"}}]})";
+        } else if (url.find("/artist/27/related") != std::string::npos) {
+            r.body = R"({"data":[{"id":99,"name":"Justice","picture_medium":"https://cdn.example/j.jpg"}]})";
+        } else if (url.find("/artist/99/top") != std::string::npos) {
+            r.body = R"({"data":[{"id":901,"title":"D.A.N.C.E.","duration":242,"rank":800000,"artist":{"name":"Justice"},"album":{"id":91,"title":"Cross","cover_medium":"https://cdn.example/c.jpg"}}]})";
+        } else if (url.find("/playlist/500") != std::string::npos) {
+            r.body = R"({"id":500,"title":"Top Hits","picture_big":"https://cdn.example/p.jpg","creator":{"name":"Curator"},"tracks":{"data":[{"id":1,"title":"Starboy","duration":230,"artist":{"name":"The Weeknd"},"album":{"id":10,"title":"Starboy","cover_medium":"https://cdn.example/s.jpg"}}]}})";
+        } else {
+            r.status = 404;
+        }
+        return r;
+    };
+    online::ArtistProfile prof;
+    std::string profErr;
+    const bool artistOk = online::FetchArtistProfile("Daft Punk", 0, albumCancel, prof, profErr, mockHomeFetch);
+    g.Add(artistOk && prof.id == 27 && prof.pictureUrl == "https://cdn.example/dp.jpg" &&
+              prof.topTracks.size() == 1 && prof.albums.size() == 2 && prof.related.size() == 1 &&
+              prof.related[0].name == "Justice",
+          "FetchArtistProfile resolves artist portrait, top tracks, discography, and related artists");
+
+    online::PlaylistDetail pld;
+    std::string plErr;
+    const bool plOk = online::FetchOnlinePlaylist(500, albumCancel, pld, plErr, mockHomeFetch);
+    g.Add(plOk && pld.title == "Top Hits" && pld.creator == "Curator" && pld.tracks.size() == 1 &&
+              pld.tracks[0].title == "Starboy",
+          "FetchOnlinePlaylist resolves curated playlist title, creator, cover, and tracks");
+
+    online::HomeFeed hf;
+    const bool homeOk = online::FetchHomeFeed({"Daft Punk"}, owned, albumCancel, hf, mockHomeFetch);
+    g.Add(homeOk && !hf.chartTracks.empty() && !hf.chartAlbums.empty() && !hf.chartPlaylists.empty() &&
+              !hf.newReleases.empty() && hf.newReleases[0].year == 2013 &&
+              hf.becauseShelves.size() == 1 && hf.becauseShelves[0].seedArtist == "Daft Punk" &&
+              hf.discoverWeekly.size() == 1 && hf.discoverWeekly[0].title == "D.A.N.C.E.",
+          "FetchHomeFeed populates charts, newest releases, Because you listen to shelves, and unowned Discover Weekly");
     return g;
 }
 

@@ -130,7 +130,6 @@ public:
     bool Active() const { return activeCount_ > 0 && masterFade_ > 0.002f; }
     float Beat() const { return beatSpring_; }
     float MasterFade() const { return masterFade_; }
-    FeelKind Kind() const { return kind_; }
     Rgb Primary() const { return primary_; }
     Rgb Secondary() const { return secondary_; }
     const std::array<Orb, kMaxOrbs>& Orbs() const { return orbs_; }

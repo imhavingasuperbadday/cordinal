@@ -139,11 +139,11 @@ int After(int index, bool manual) {
     return g.settings.repeat != Repeat::Off ? 0 : -1;
 }
 
-// A weighted draw from `items` for Keep playing like this and its taste picks: the weights follow
+// A weighted draw from `items` for Autoplay and its taste picks: the weights follow
 // `from`, which can't be drawn itself, failed tracks are out and the last five heard count for less.
 // With `skipQueued` the queue and the playing track are out too. -1 when nothing can be drawn.
 int DrawLikeThis(const std::vector<TrackId>& items, TrackId from, bool skipQueued) {
-    auto weights = OrderWeights(g_lib, items, from, UnixNow(), g.settings.taste);
+    auto weights = OrderWeights(g_lib, items, from, UnixNow(), true);
     auto recent = std::min<size_t>(5, g_radioHistory.size());
     double total = 0;
     for (size_t i = 0; i < items.size(); ++i) {
@@ -488,12 +488,12 @@ size_t QueuedByYou() { return g.queue.size() - std::min(g.queuePicks, g.queue.si
 // like this, while something from Now Playing plays. Album shuffle keeps albums in order, Repeat
 // track repeats and a station plays itself.
 bool TastePicking() {
-    return g.settings.taste && (g.settings.radio || g.settings.shuffle == kShuffleTracks) &&
+    return (g.settings.radio || (g.settings.taste && g.settings.shuffle == kShuffleTracks)) &&
            g.settings.repeat != Repeat::One && !RadioPlaying() && g.playing != kNone && !Queue().empty();
 }
 
 // Keeps kTastePicks picks after what you queued, drawn the way Now Playing would have gone on: the
-// shuffle order after the last pick, or Keep playing like this from it. Each pick plays at its own
+// shuffle order after the last pick, or Autoplay from it. Each pick plays at its own
 // Now Playing position, so the list goes on after it and nothing comes up twice. Picks drawn in
 // another order, or no longer at their position, are dropped, as are all of them when taste stops
 // choosing.
@@ -1057,7 +1057,7 @@ void SetRadio(bool on) {
     RefreshNext();
     SaveSettings();
     if (on) DiscoverMaybe();
-    ShowMessage(on ? L"Radio is on." : L"Radio is off.");
+    ShowMessage(on ? L"Autoplay is on." : L"Autoplay is off.");
 }
 
 void SetTaste(bool on) {

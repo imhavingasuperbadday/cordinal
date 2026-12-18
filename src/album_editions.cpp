@@ -484,8 +484,6 @@ std::string AlbumBaseTitle(std::string_view album, EditionKind* kind) {
     return NormalizeAlbumText(ToUtf8(info.base));
 }
 
-uint32_t AlbumGroupsRevision() { return s_revision; }
-
 void AlbumGroupsChanged() {
     ++s_revision;
     s_idsDirty = true;

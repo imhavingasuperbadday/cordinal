@@ -24,9 +24,8 @@ void StopCovers();
 // replaces one not yet started.
 void RequestCover(TrackId id);
 // Decodes a small cover for an album header (at most `size` pixels); it arrives as WM_APP_THUMB.
-// Requests queue behind the playing track's cover; `ForgetThumbs` drops those not yet started.
+// Requests queue behind the playing track's cover.
 void RequestThumb(TrackId id, int size);
-void ForgetThumbs();
 // On the calling thread, for the tag editor: a track's own cover as encoded bytes ("" if none; a
 // cover chosen in cordinal is left out), and encoded bytes decoded to at most `size` pixels (false
 // if they aren't a readable image).

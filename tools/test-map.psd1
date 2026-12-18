@@ -18,7 +18,8 @@
            Suites = @('native-codecs', 'exact-pcm') }
         @{ Paths = @('src/tests/metadata_checks.h'); Suites = @('metadata', 'cd-rip', 'discovery') }
         @{ Paths = @('src/tests/cdrip_checks.h'); Suites = @('cd-rip') }
-        @{ Paths = @('src/tests/selftest_linux_*', 'src/tests/selftest_hls.cpp', 'src/tests/selftest_radio_stream.cpp')
+        @{ Paths = @('src/tests/selftest_linux_*.cpp'); Suites = @(); Note = 'Linux only: .\linux.bat smoke' }
+        @{ Paths = @('src/tests/selftest_hls.cpp', 'src/tests/selftest_radio_stream.cpp')
            Suites = @('radio', 'live-audio'); Note = 'Linux test sources also run under .\linux.bat.' }
         @{ Paths = @('src/tests/*'); Suites = @() }  # mapped through --list-tests; listed so the check sees a rule
 
@@ -39,6 +40,7 @@
         @{ Paths = @('src/app_rip.*'); Suites = @('cd-rip', 'ui') }
         @{ Paths = @('src/duplicates.*', 'src/app_duplicates.*'); Suites = @('duplicates', 'ui') }
         @{ Paths = @('src/library_lint.*', 'src/app_lint.*'); Suites = @('library-lint', 'ui') }
+        @{ Paths = @('src/column_menu.h'); Suites = @('ui'); Note = 'Shared header menu: also run .\linux.bat test -Suite layout.' }
         @{ Paths = @('src/column_layout.*'); Suites = @('ui'); Note = 'Shared with Linux: also run .\linux.bat.' }
         @{ Paths = @('src/playlist.*', 'src/playlist_files.*', 'src/playlist_shuffle.*', 'src/app_playlists.*')
            Suites = @('playlist-files', 'storage', 'sorting') }
@@ -46,6 +48,7 @@
         @{ Paths = @('src/playlog.*', 'src/foobar_stats.*', 'src/app_foobar.*'); Suites = @('play-log', 'migration') }
         @{ Paths = @('src/migration.*', 'src/migration_importers.*', 'src/backup.*', 'src/app_backup.*', 'src/app_import.*'); Suites = @('migration') }
         @{ Paths = @('src/rediscover.*', 'src/taste.*', 'src/app_recent.*'); Suites = @('listening-model', 'play-log') }
+        @{ Paths = @('tools/grove/*', 'src/grove_path.h'); Suites = @('points', 'library-db') }
         @{ Paths = @('src/points.*', 'src/app_points.*', 'src/app_badges.*'); Suites = @('points') }
         @{ Paths = @('src/streamfile.*', 'src/recycle.*'); Suites = @('storage', 'playlist-files', 'organize', 'tag-undo') }
         @{ Paths = @('src/organize.*', 'src/app_organize.*'); Suites = @('organize') }
@@ -112,8 +115,8 @@
         # Discover outside my library: MusicBrainz choices and the preview the radio queue plays.
         @{ Paths = @('src/discovery.*', 'src/app_discover.*', 'src/linux/discover_ui.cpp')
             Suites = @('discovery', 'webfetch', 'ui'); Note = 'Shared with Linux: also run .\linux.bat.' }
-        # Unified online search: track search parsers, dedup/cache and Windows/Linux search panes.
-        @{ Paths = @('src/online_search.*', 'src/app_search_online.*', 'src/linux/search_online_ui.*')
+        # Unified online search & Spotify theme shell: track search parsers, dedup/cache, and browse/home views.
+        @{ Paths = @('src/online_search.*', 'src/app_search_online.*', 'src/app_spotify.*', 'src/linux/search_online_ui.*')
             Suites = @('metadata', 'webfetch', 'ui'); Note = 'Shared with Linux: also run .\linux.bat.' }
         # The fragmented-MP4 rewrite runs on the save queue and reuses audio_mp4.cpp's parser.
         @{ Paths = @('src/mp4_remux.*')
@@ -149,7 +152,7 @@
         @{ Paths = @('src/linux/*', 'CMakeLists.txt', 'linux/*', 'linux.bat', 'tools/linux.ps1',
                      'tools/audio-check.sh', 'tools/platform-gui-test.sh', 'tools/wl-inject.py')
            Suites = @(); Note = 'Linux sources: run .\linux.bat (and .\linux.bat test -Suite e2e for UI changes).' }
-        @{ Paths = @('tools/test.ps1', 'tools/test-runner.ps1', 'tools/test-map.psd1', 'tools/verify.ps1', 'tools/dev.ps1', 'test.bat', 'dev.bat')
+        @{ Paths = @('tools/test.ps1', 'tools/test-results.ps1', 'tools/test-runner.ps1', 'tools/test-map.psd1', 'tools/verify.ps1', 'tools/verify.py', 'tools/test-verify.py', 'tools/dev.ps1', 'test.bat', 'dev.bat')
            Suites = @('harness'); Note = 'Test runner changed: also run pwsh -File tools\test-runner.ps1.' }
         @{ Paths = @('tools/make-fixtures.ps1'); Suites = @('*') }
         @{ Paths = @('tools/generate-*', 'tools/test-native-decoders.*')
@@ -172,5 +175,7 @@
            Suites = @(); Note = 'Decision model: run py -3 tools\decide.py --selftest and dev.bat decide validate.' }
         @{ Paths = @('tools/dm.py', 'tools/dm_data.py', 'tools/dm_weights.npz', 'docs/dm-feedback.jsonl')
            Suites = @(); Note = 'Neural decision model (Cordinal-DM): run py -3 tools\dm.py --selftest and dev.bat dm eval.' }
+        @{ Paths = @('tools/neon/*', 'tools/test-neon.py')
+           Suites = @(); Note = 'Neon code intelligence tooling: run py -3 -B tools\test-neon.py.' }
     )
 }

@@ -233,10 +233,10 @@ int CheckLayout() {
         // The e2e test's menu walk (WalkMenu) chooses by name through the menu keys, and says plainly when
         // an item isn't there or can't be chosen, so a menu change fails the step that meant it.
         const bool night = g.settings.nightMode;
-        const bool flipped = WalkMenu("Playback > Night mode", false) == "ok" && g.settings.nightMode != night &&
+        const bool flipped = WalkMenu("Playback > Sound effects > Night mode", false) == "ok" && g.settings.nightMode != night &&
                              g_popups.empty();
-        const bool back = WalkMenu("Playback > Night m*", false) == "ok" && g.settings.nightMode == night;
-        const bool submenu = WalkMenu("Playback > Tempo (pitch stays) > Normal", false) == "ok" && g_popups.empty();
+        const bool back = WalkMenu("Playback > Sound effects > Night m*", false) == "ok" && g.settings.nightMode == night;
+        const bool submenu = WalkMenu("Playback > Speed and pitch > Tempo (pitch stays) > Normal", false) == "ok" && g_popups.empty();
         const bool missing = WalkMenu("Playback > No such item", false) == "no \"No such item\" in Playback" &&
                              WalkMenu("Nowhere > Night mode", false) == "no \"Nowhere\" on the menu bar" &&
                              WalkMenu("Rating", true) == "no menu is open" && g_popups.empty();
@@ -295,7 +295,8 @@ int CaptureUi(const std::string& dir) {
         }
         if (s) SDL_DestroySurface(s);
     };
-    static const char* names[] = {"light", "dark", "deltarune", "foobar2000", "paper", "midnight", "terminal", "apollo"};
+    static const char* names[] = {"light", "dark", "deltarune", "foobar2000", "paper", "midnight", "terminal", "apollo",
+                                  "spotify"};
     static_assert(std::size(names) == (size_t)ThemeMode::Count - 1);
     for (int t = (int)ThemeMode::Light; t < (int)ThemeMode::Count; ++t) {
         std::string name = names[t - 1];

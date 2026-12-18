@@ -1,0 +1,115 @@
+<!doctype html><html lang="en"><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Cardinal Grove</title>
+<style>body{margin:0;background:#202a32}canvas{display:block;width:100vw;height:100dvh;image-rendering:pixelated;touch-action:none}
+body{overflow:hidden;user-select:none}canvas{cursor:grab}canvas:active{cursor:grabbing}
+nav{position:fixed;bottom:max(18px,env(safe-area-inset-bottom));left:20px;right:20px;display:flex;gap:10px;align-items:center;transition:opacity .23s;pointer-events:none}
+button{pointer-events:all;display:flex;align-items:center;justify-content:center;gap:9px;border:0;background:#43312e;color:#fff3c8;font:700 15px/1.1 'Courier New',monospace;padding:0 12px;height:40px;box-shadow:0 3px #241c24,0 -3px #241c24,3px 0 #241c24,-3px 0 #241c24,inset 0 3px #785345,inset 0 -3px #302329;cursor:pointer}
+button svg{width:20px;height:20px;fill:currentColor;shape-rendering:crispEdges}button:hover,button:focus-visible,#audio[aria-pressed=false]{color:#472d24;background:#ffdb83;box-shadow:0 3px #37242c,0 -3px #37242c,3px 0 #37242c,-3px 0 #37242c,inset 0 3px #fff5c7,inset 0 -3px #d98a46}button:active{transform:translateY(2px)}
+#walk{margin-left:auto}
+@media(max-width:720px){#walk span{display:none}}
+@media(max-width:450px){#walk{display:none}#camera{margin-left:auto}}
+.idle nav{opacity:0}.idle button{pointer-events:none}.idle canvas{cursor:none}
+@media(max-width:610px){nav{left:12px;right:12px;gap:8px}button{padding:0 8px;height:36px;font-size:13px}#fly span,#camera span{display:none}}
+
+#calendar{top:max(16px,env(safe-area-inset-top));bottom:auto;justify-content:center;gap:9px}
+#calendar button{font-size:14px;height:34px;padding:0 11px;gap:7px}
+#calendar button[aria-pressed=true]{background:#ffe19b;color:#3e2a27;box-shadow:0 3px #382329,0 -3px #382329,3px 0 #382329,-3px 0 #382329,inset 0 3px #fff0b7,inset 0 -3px #d48547}
+#calendar #weather{margin-left:10px}
+#calendar .spring{color:#ffadbc}#calendar .summer{color:#aee85f}#calendar .fall{color:#ff8942}#calendar .winter{color:#a4edff}
+#hint{position:fixed;left:50%;bottom:78px;transform:translateX(-50%);background:#2e2328db;color:#fff6d8;font:bold 14px monospace;text-align:center;padding:9px 15px;max-width:90vw;width:max-content;pointer-events:none;opacity:0;transition:opacity .3s}
+#hint.active{opacity:1}
+@media(max-width:660px){#calendar button{padding:0 7px}#calendar button span{display:none}#calendar button[aria-pressed=true] span{display:inline}#calendar #weather{margin-left:1px}#camera span{display:inline}#calendar #weather span{display:none}#hint{font-size:12px}}
+@media(max-width:380px){#camera span,#calendar button[aria-pressed=true] span{display:none}}
+button[hidden]{display:none}
+#calendar{justify-content:space-between}
+aside{position:fixed;top:68px;right:18px;width:min(314px,calc(100vw - 34px));max-height:calc(100dvh - 153px);overflow:auto;box-sizing:border-box;padding:16px;background:#30232bf5;color:#ffeac5;font:bold 14px/1.4 'Courier New',monospace;box-shadow:0 0 0 3px #22191f, inset 0 0 0 3px #745143}
+#field{right:auto;left:18px}
+aside b{font-size:16px;color:#ffdb83}
+aside small{display:block;color:#e5c9ac;font-size:12px;margin:9px 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:12px 0}
+aside button{height:34px;font-size:13px;padding:0 7px;gap:6px}
+#time{width:100%;accent-color:#ffb44c}
+meter{width:100%;height:17px;accent-color:#9cde72}
+aside label{display:grid;grid-template-columns:86px 1fr;gap:8px;margin-top:6px}
+#local,#weather{width:100%;margin:10px 0}
+button[aria-pressed=true]:not(#audio){background:#ffdc8d;color:#44262a}
+#score{overflow-wrap:anywhere}#treeHeight{float:right}
+#calendar button{height:37px}#calendar #family{margin-left:auto}
+#calendar #clockBtn{font-variant-numeric:tabular-nums}
+#nestBar{display:flex;gap:9px}
+#nestBar button{flex:1}
+#field button span{display:inline}
+#hint{z-index:4}
+@media(max-width:770px){#fly span,#camera span,#audio span{display:none}nav{gap:8px;left:13px;right:13px}nav button{padding:0 8px}}
+@media(max-width:450px){#walk{display:flex;font-size:12px;margin-left:auto}#camera{margin-left:0}#calendar button{font-size:12px}button svg{height:16px;width:16px}#full{display:none}}
+#returnBall{position:fixed;bottom:22%;left:50%;transform:translateX(-50%);z-index:10}#returnBall.ready{background:#ffdc8d;color:#44262a}
+#field a,summary{color:#ffdc8d;cursor:pointer}#coords input{min-width:0}#setPlace{margin:10px 0}
+#startup{position:fixed;inset:0;display:grid;place-content:center;text-align:center;z-index:20;background:#203532;color:#ffe7ad;font:bold 18px/1.6 monospace;padding:24px}
+#startup[hidden]{display:none}#startup button{margin:18px auto}
+</style>
+<div id="startup" role="status"><span id="startupText">Opening Cardinal Grove…</span><button hidden id="retry">Try again</button></div>
+<script>
+function showStartupError(message){
+ document.getElementById('startupText').textContent=message
+ document.getElementById('startup').hidden=false
+ document.getElementById('retry').hidden=false
+}
+document.getElementById('retry').onclick=()=>location.reload()
+window.addEventListener('error',event=>{
+ if(document.getElementById('startup').hidden)return
+ const reason=event.message||''
+ showStartupError(reason.includes('SCRIPT_'+'HERE')?'Open Cardinal Grove from View → Games and stats in Cordinal.':
+ reason.includes('WebGL')?'WebGL 2 could not start. Enable graphics acceleration in your browser, then try again.':
+ 'The grove could not start. Close this window and reopen Cardinal Grove from Cordinal.')
+})
+</script>
+<canvas id=view></canvas><audio id=sound src="data:audio/mpeg;base64,MP3_HERE" loop></audio>
+<audio id="rainSound" src="data:audio/mpeg;base64,RAIN_HERE" loop></audio><audio id="windSound" src="data:audio/mpeg;base64,WIND_HERE" loop></audio>
+<nav aria-label="Grove" id="calendar">
+<button id="clockBtn" title="Time, seasons and location (T)">Time</button>
+<button id="family" title="Care for your birds and see Cordinal points (G)">Nest &amp; play</button>
+</nav>
+<aside id="field" hidden>
+<b>Sky &amp; seasons</b>
+<small>One day lasts six minutes. Use your location for real time and local seasons.</small>
+<input type="range" id="time" aria-label="Hour" min="0" max="23.99" step=".01">
+<div class="grid"><button data-hour="6.45">Dawn</button><button data-hour="12">Noon</button><button data-hour="17.49">Sunset</button><button data-hour="22">Night</button></div>
+<div class="grid"><button id="season0"></button><button id="season1"></button><button id="season2"></button><button id="season3"></button></div>
+<button id="weather" title="Change weather (R)">Clear</button>
+<small id="conditions" aria-live="polite">Simulated weather · Click above to change it.</small>
+<small>Local sky sends coordinates rounded to 0.01° to <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a> for current weather every 15 minutes. Select a time or season to stop.</small>
+<button id="local">Use local sky</button>
+<details id="coords"><summary>Enter coordinates instead</summary>
+<label>Latitude<input id="latitude" type="number" step="any" min="-90" max="90" placeholder="40.71"></label>
+<label>Longitude<input id="longitude" type="number" step="any" min="-180" max="180" placeholder="-74.01"></label>
+<button id="setPlace">Use these coordinates</button></details>
+</aside>
+<aside id="drawer" hidden>
+<b>Cardinal family</b>
+<small id="mood"></small>
+<label>Adult<meter id="adult"></meter></label><label>Chick 1<meter id="baby1"></meter></label><label>Chick 2<meter id="baby2"></meter></label>
+<div class="grid">
+<button data-action="feed" title="E">Offer seeds</button><button data-action="care" title="B">Feed chicks</button>
+<button data-action="catch" title="X">Play catch</button><button data-action="bug" title="J">Hunt bugs</button>
+<button data-action="bath" title="L">Bathe</button><button data-action="nest" title="N">Go to nest</button>
+</div>
+<small id="tally"></small>
+<b>Tree growth <span id="treeHeight"></span></b>
+<small id="score"></small>
+<small>Playtime, care and listening points grow your tree. Your points stay in Cordinal.</small>
+<div class="grid"><button id="auto">Auto</button><button id="grove">Grove</button><button id="watch">Bird</button><button id="chicks">Chicks</button></div>
+<small>WASD to move. Drag to look. As a cardinal, use Space to climb and Shift to descend. Press N to land in the nest. Press X to throw a ball and X again as it returns.</small>
+</aside>
+<output id="hint"></output><button id="returnBall" hidden>Catch</button>
+<nav aria-label="Scene controls">
+<button id="audio" title="Toggle sound (M)"></button>
+<button id="walk" title="Walk at eye level (V)">Human</button>
+<button id="fly" title="Play as the cardinal (F)"></button>
+<button id="camera" title="Change view (C)"></button>
+<button id="pause" title="Pause or resume (P)"></button>
+<button id="full" title="Toggle fullscreen"></button>
+</nav>
+<!-- Northern Cardinal field recording by G. McGrane, public domain. https://commons.wikimedia.org/wiki/File:Northern_Cardinal.ogg
+Excerpts filtered, faded, mixed with procedural ambience.
+LICENSE_HERE-->
+<script>SCRIPT_HERE</script></html>

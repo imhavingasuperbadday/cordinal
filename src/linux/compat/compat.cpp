@@ -487,8 +487,6 @@ BOOL MoveFileExW(LPCWSTR from, LPCWSTR to, DWORD flags) {
     return Ok();
 }
 
-BOOL MoveFileW(LPCWSTR from, LPCWSTR to) { return MoveFileExW(from, to, MOVEFILE_COPY_ALLOWED); }
-
 BOOL CopyFileW(LPCWSTR from, LPCWSTR to, BOOL failIfExists) {
     return CopyBytes(ToPath(from), ToPath(to), failIfExists) ? Ok() : Fail();
 }
@@ -645,7 +643,6 @@ DWORD GetModuleFileNameW(HMODULE, LPWSTR out, DWORD size) {
 }
 
 DWORD GetLastError() { return t_lastError; }
-void SetLastError(DWORD error) { t_lastError = error; }
 
 DWORD FormatMessageW(DWORD flags, const void*, DWORD id, DWORD, LPWSTR buffer, DWORD size, void*) {
     int e = (id & 0x20000000u) ? (int)(id & ~0x20000000u) : id == t_lastError ? t_lastErrno : 0;

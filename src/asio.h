@@ -193,14 +193,12 @@ public:
 
     unsigned Rate() const { return rate_; }
     long Type() const { return type_; }
-    unsigned BufferFrames() const { return bufferFrames_; }
     // Frames between the buffer being filled and the speakers: the driver's output latency, at least
     // one buffer.
     unsigned Latency() const { return latency_; }
     const std::wstring& DriverName() const { return driverName_; }
     // A rate the driver can't do is replaced by its own; this says so (empty otherwise).
     const std::wstring& Problem() const { return problem_; }
-    const CLSID& Clsid() const { return clsid_; }
     AsioDsd Dsd() const { return dsd_; }  // what the stream is playing
 
 private:

@@ -193,7 +193,23 @@ bool SeekVertical() {
            !AlternateMode();
 }
 
+int FolderAt(float x, float y) {
+    if (!CanvasActive() && L.rows.In(x, y)) {
+        int line = LineAt(y);
+        if (line >= 0 && g_lines[line].row == -2) {
+            int i = g_lines[line].group;
+            if (i < (int)g.playlists.size() && g.playlists[i].Folder()) return i;
+        }
+    }
+    if (!L.folderPane.In(x, y)) return -1;
+    int row = int((y - L.folderPane.y) / S(kFolderRowHeight));
+    if (row < 0 || row + L.folderScroll >= (int)L.folderRows.size()) return -1;
+    int index = L.folderRows[row + L.folderScroll];
+    return index < (int)g.playlists.size() && g.playlists[index].Folder() ? index : -1;
+}
+
 void DoLayout() {
+    L.folderPane = {};
     int pw = 0, ph = 0;
     SDL_GetRenderOutputSize(g.renderer, &pw, &ph);
     float W = (float)pw, H = (float)ph;
@@ -209,6 +225,10 @@ void DoLayout() {
         mx += w;
     }
     bool normal = g.settings.size == ViewSize::Normal;
+    if (SpotifyMode()) {
+        SpotifyLayout(W, H);
+        return;
+    }
     L.layoutBar = {0, L.menuBar.B(), W, g.settings.layoutBar && normal ? S(ui::kLayoutBarHeight) : 0};
     L.quickBar = {0, L.layoutBar.B(), W, g.settings.quickBar && normal ? S(ui::kQuickBarHeight) : 0};
     L.status = !(hide & kPartStatus) && normal ? Rect{0, H - S(ui::kStatus), W, S(ui::kStatus)} : Rect{0, H, W, 0};
@@ -261,7 +281,8 @@ void DoLayout() {
     float tx = content.x + S(2);
     std::vector<float> labels;
     for (size_t t = 0; t < L.tabSlots.size(); ++t)
-        labels.push_back(TextWidth(Font::Normal, L.tabSlots[t] == g_renameIndex ? Utf8(g_renameText) : TabLabel(t)));
+        labels.push_back((g.playlists[L.tabSlots[t]].Folder() ? S(18) : 0) +
+                         TextWidth(Font::Normal, L.tabSlots[t] == g_renameIndex ? Utf8(g_renameText) : TabLabel(t)));
     int count = (int)labels.size(), room = (int)(L.tabs.w - S(4)), total = 0;
     // Sum the exact widths before rounding, as Windows does: a fraction lost per tab adds up
     // to whole pixels the strip would tighten early for.
@@ -349,6 +370,18 @@ void DoLayout() {
             L.online = {content.x, y + listH, content.w, onlineH};
         }
     }
+    L.folderRows = FolderRows(g.playlists);
+    if (CanvasActive() && !L.folderRows.empty() && listH >= S(2 * kFolderRowHeight)) {
+        int page = std::min({4, int(L.folderRows.size()), int(listH / (2 * S(kFolderRowHeight)))});
+        L.folderPane = {content.x, y, content.w, page * S(kFolderRowHeight)};
+        y += L.folderPane.h;
+        listH -= L.folderPane.h;
+        if (g_renameIndex >= 0 && g.playlists[g_renameIndex].FolderShortcut()) {
+            int row = int(std::find(L.folderRows.begin(), L.folderRows.end(), g_renameIndex) - L.folderRows.begin());
+            L.folderScroll = std::clamp(L.folderScroll, row - page + 1, row);
+        }
+        L.folderScroll = std::clamp(L.folderScroll, 0, std::max(0, int(L.folderRows.size()) - page));
+    }
     L.list = {content.x, y, content.w, listH};
     float gap = S(6), field = std::max(S(30), std::min(S(150), (content.w - S(70) - 5 * gap) / 3));
     float x = content.x;
@@ -379,7 +412,7 @@ void EnsureVisible(int row) {
     if (row < 0 || row >= (int)g_lineOfRow.size()) return;
     int line = g_lineOfRow[row];
     // Show an album's header with its first track.
-    if (line >= 2 && g_lines[line - 1].row < 0 && g_lines[line - 2].row < 0) line -= 2;
+    if (line >= 2 && g_lines[line - 1].row == -1 && g_lines[line - 2].row == -1) line -= 2;
     float top = line * L.rowH, bottom = (g_lineOfRow[row] + 1) * L.rowH;
     if (top < g.scroll) g.scroll = top;
     else if (bottom > g.scroll + L.rows.h) g.scroll = bottom - L.rows.h;
