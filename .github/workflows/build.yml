@@ -46,7 +46,11 @@ jobs:
       # relocation) run on this runner's Windows.
       - name: Check the packer
         shell: pwsh
+        env:
+          CDPACK_PYTHON: ${{ steps.python.outputs.python-path }}
         run: |
+          & cdpack/tools/build.ps1 -Out build/tools/cdpack
+          if ($LASTEXITCODE) { throw 'cdpack fixture build failed.' }
           & '${{ steps.python.outputs.python-path }}' cdpack/tests/verify.py --tools build/tools/cdpack
           if ($LASTEXITCODE) { throw 'cdpack checks failed.' }
       - name: Checksum
