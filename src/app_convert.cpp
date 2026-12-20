@@ -301,15 +301,8 @@ void ShowConvert(const std::vector<TrackId>& ids) {
     if (w.hwnd) DestroyWindow(w.hwnd);
     RegisterAppClass(kConvertClass, ConvertProc);
     w.ids = ids;
-    RECT r{0, 0, S(640), S(360)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    const int width = r.right - r.left, height = r.bottom - r.top;
     const std::wstring title = L"Convert " + std::to_wstring(ids.size()) + (ids.size() == 1 ? L" song" : L" songs");
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kConvertClass, title.c_str(),
-                    WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX | WS_CLIPCHILDREN, owner.left + (owner.right - owner.left - width) / 2,
-                    owner.top + S(80), width, height, g.hwnd, nullptr, g.inst, nullptr);
+    OpenPlayerView(kConvertClass, title.c_str(), 640, 360);
     ShowWindow(w.hwnd, SW_SHOW);
 }
 

@@ -7,6 +7,7 @@
 // while they run. Safe mode (Shift at start, or --safe) and a cordinal running as administrator
 // start no helper program at all.
 #include "app.h"
+#include "app_helpers.h"
 #include "cue.h"
 #include "helpers.h"
 

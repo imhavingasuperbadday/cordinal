@@ -34,7 +34,8 @@ struct Panels {
     COLORREF grid[4][4]{};
     std::vector<uint32_t> backdrop;
     int backdropW = 0, backdropH = 0;
-    bool backdropDark = false;
+    COLORREF backdropSurface = 0;
+    const uint32_t* pixels = nullptr;
     HFONT fontBig = nullptr, fontMid = nullptr;
     UINT fontDpi = 0;
     RECT title{};
@@ -125,19 +126,18 @@ std::vector<Row> Upcoming(size_t limit, bool labels) {
 // ---------------------------------------------------------------------------
 // Now playing
 
-// Samples a small (64px) copy of the current or last cover into the 4x4 grid; with no cover a
-// diagonal blend of the accent pair stands in. Early-outs when the track hasn't changed.
+// Use the cover the art worker already decoded. Never open a music file during paint.
 void LoadCover() {
-    TrackId id = g.playing != kNone ? g.playing : g.resumeTrack;
-    if (id == p.artFor) return;
-    p.artFor = id;
+    const ArtImage& art = g.art;
+    bool ready = ArtLoaded() && !art.Empty();
+    const auto pixels = ready ? art.pixels.data() : nullptr;
+    if (g.artFor == p.artFor && p.pixels == pixels && SurfaceColor() == p.backdropSurface && !p.backdrop.empty()) return;
+    p.artFor = g.artFor;
+    p.pixels = pixels;
     p.backdropW = 0;
-    // The cover, small: only its colors matter. Without one, the accents.
-    ArtImage art;
-    if (id != kNone) LoadAlbumArt(g_lib.Path(id), 64, art);
     for (int gy = 0; gy < 4; ++gy)
         for (int gx = 0; gx < 4; ++gx) {
-            if (art.Empty()) {
+            if (!ready) {
                 p.grid[gy][gx] = Mix(Ref(P().accent), Ref(P().accent2), (gx + gy) * 100 / 6);
                 continue;
             }
@@ -170,41 +170,60 @@ void EnsureFonts() {
 
 // The backdrop: the grid's colors blended smoothly across the panel (a heavy blur of the cover),
 // toned toward the surface so the text stays readable, and fading into it at the bottom edge.
-// It is smooth enough to be built at a quarter of the panel's size and stretched when painted.
-constexpr int kBackdropDiv = 4;
-int BackdropSize(int full) { return std::max(1, (full + kBackdropDiv - 1) / kBackdropDiv); }
+// Built at panel resolution with a 4x4 ordered dither so dark gradients have no banding or
+// GDI HALFTONE stretch blocks.
+int BackdropSize(int full) { return std::max(1, full); }
 
-// Rebuilds the stretched bitmap only when the panel's size, the theme or the grid has changed.
+// Rebuilds the bitmap only when the panel's size, the theme or the grid has changed.
 void BuildBackdrop(int panelW, int panelH) {
-    if (panelW == p.backdropW && panelH == p.backdropH && g.dark == p.backdropDark && !p.backdrop.empty()) return;
+    if (panelW == p.backdropW && panelH == p.backdropH && p.backdropSurface == SurfaceColor() && !p.backdrop.empty()) return;
     p.backdropW = panelW;
     p.backdropH = panelH;
-    p.backdropDark = g.dark;
+    p.backdropSurface = SurfaceColor();
     int w = BackdropSize(panelW), h = BackdropSize(panelH);
     p.backdrop.assign((size_t)w * h, 0);
     COLORREF surface = SurfaceColor();
-    int tone = g.dark ? 52 : 62;  // how far toward the surface
+    int tone = g.dark ? 70 : 79;  // how far toward the surface
+    static constexpr float kBayer4[16] = {
+        0.0f / 16 - 0.5f,  8.0f / 16 - 0.5f,  2.0f / 16 - 0.5f, 10.0f / 16 - 0.5f,
+       12.0f / 16 - 0.5f,  4.0f / 16 - 0.5f, 14.0f / 16 - 0.5f,  6.0f / 16 - 0.5f,
+        3.0f / 16 - 0.5f, 11.0f / 16 - 0.5f,  1.0f / 16 - 0.5f,  9.0f / 16 - 0.5f,
+       15.0f / 16 - 0.5f,  7.0f / 16 - 0.5f, 13.0f / 16 - 0.5f,  5.0f / 16 - 0.5f,
+    };
+    const double fadeSpan = std::max(1, S(48));
+    double chGrid[4][4][3];
+    for (int gy = 0; gy < 4; ++gy)
+        for (int gx = 0; gx < 4; ++gx)
+            for (int c = 0; c < 3; ++c)
+                chGrid[gy][gx][c] = (double)((p.grid[gy][gx] >> (8 * c)) & 0xFF);
+    const double surf[3] = {
+        (double)(surface & 0xFF),
+        (double)((surface >> 8) & 0xFF),
+        (double)((surface >> 16) & 0xFF),
+    };
     for (int y = 0; y < h; ++y) {
         double fy = std::clamp((y + 0.5) / h * 4 - 0.5, 0.0, 3.0);
         int y0 = std::min((int)fy, 2);
         double ty = fy - y0;
-        double yFull = (y + 0.5) * panelH / h;
-        int fade = std::max(0, 100 - (int)((panelH - yFull) * 100 / std::max(1, S(48))));  // into the surface below
+        double yFull = y + 0.5;
+        double fade = std::max(0.0, 100.0 - (panelH - yFull) * 100.0 / fadeSpan);  // into the surface below
+        double mix = (tone + (100.0 - tone) * fade / 100.0) / 100.0;
+        const float* bayerRow = kBayer4 + (y & 3) * 4;
+        uint32_t* row = p.backdrop.data() + (size_t)y * w;
         for (int x = 0; x < w; ++x) {
             double fx = std::clamp((x + 0.5) / w * 4 - 0.5, 0.0, 3.0);
             int x0 = std::min((int)fx, 2);
             double tx = fx - x0;
+            double d = bayerRow[x & 3] + 0.5;
             uint32_t px = 0;
             for (int c = 0; c < 3; ++c) {
-                auto ch = [&](int gy, int gx) { return (double)((p.grid[gy][gx] >> (8 * c)) & 0xFF); };
-                double top = ch(y0, x0) * (1 - tx) + ch(y0, x0 + 1) * tx;
-                double bottom = ch(y0 + 1, x0) * (1 - tx) + ch(y0 + 1, x0 + 1) * tx;
+                double top = chGrid[y0][x0][c] * (1 - tx) + chGrid[y0][x0 + 1][c] * tx;
+                double bottom = chGrid[y0 + 1][x0][c] * (1 - tx) + chGrid[y0 + 1][x0 + 1][c] * tx;
                 double v = top * (1 - ty) + bottom * ty;
-                double s = (surface >> (8 * c)) & 0xFF;
-                v = v + (s - v) * (tone + (100 - tone) * fade / 100.0) / 100;
+                v = v + (surf[c] - v) * mix + d;
                 px |= (uint32_t)std::clamp(v, 0.0, 255.0) << (8 * (2 - c));  // COLORREF is BGR; DIBs want RGB
             }
-            p.backdrop[(size_t)y * w + x] = px;
+            row[x] = px;
         }
     }
 }
@@ -214,16 +233,8 @@ void BuildBackdrop(int panelW, int panelH) {
 // testing.
 void PaintNow(HDC dc, RECT rc) {
     EnsureFonts();
-    LoadCover();
-    int w = rc.right, h = rc.bottom, pad = S(24);
-    if (w <= 0 || h <= 0) return;
-    BuildBackdrop(w, h);
-    int bw = BackdropSize(w), bh = BackdropSize(h);
-    BITMAPINFO bi{};
-    bi.bmiHeader = {sizeof(bi.bmiHeader), bw, -bh, 1, 32};
-    SetStretchBltMode(dc, HALFTONE);
-    SetBrushOrgEx(dc, 0, 0, nullptr);
-    StretchDIBits(dc, 0, 0, w, h, 0, 0, bw, bh, p.backdrop.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+    int w = rc.right, pad = S(24), h = rc.bottom;
+    DrawPlayerBackdrop(dc, rc);
     SetBkMode(dc, TRANSPARENT);
 
     // Title, artist line and what's next, centered as a block.
@@ -821,6 +832,17 @@ LRESULT CALLBACK NextProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 }  // namespace
 
+void DrawPlayerBackdrop(HDC dc, RECT rc) {
+    LoadCover();
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+    BuildBackdrop(w, h);
+    int bw = BackdropSize(w), bh = BackdropSize(h);
+    BITMAPINFO bi{};
+    bi.bmiHeader = {sizeof(bi.bmiHeader), bw, -bh, 1, 32};
+    SetDIBitsToDevice(dc, rc.left, rc.top, w, h, 0, 0, 0, (UINT)bh, p.backdrop.data(), &bi, DIB_RGB_COLORS);
+}
+
 void CreatePanels(HWND parent) {
     RegisterAppClass(kNowClass, NowProc, CS_HREDRAW | CS_VREDRAW, false);
     RegisterAppClass(kNextClass, NextProc, CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW, false);
@@ -831,13 +853,17 @@ void CreatePanels(HWND parent) {
 HWND NowPlayingPanel() { return p.now; }
 HWND UpNextPanel() { return p.next; }
 
+TrackId NextInQueue() {
+    auto rows = Upcoming(1, false);
+    return rows.empty() ? kNone : rows.front().id;
+}
+
 // Periodic refresh (driven by the app timer). Each panel redraws only when its visible content
 // string / row list actually differs, so an idle player stays cheap.
 void PanelsTick() {
     if (IsWindowVisible(p.now)) {
-        auto next = Upcoming(1, false);
         std::wstring shown = WindowText(g.npTitle) + L'\n' + WindowText(g.npSub) + L'\n' +
-                             std::to_wstring(next.empty() ? kNone : next[0].id) + L'\n' +
+                             std::to_wstring(NextInQueue()) + L'\n' +
                              std::to_wstring(g.playing != kNone ? g.playing : g.resumeTrack) + (g.dark ? L"d" : L"l");
         if (shown != p.shown) {
             p.shown = shown;
@@ -845,6 +871,7 @@ void PanelsTick() {
         }
     }
     if (IsWindowVisible(p.next) && !p.press) Refresh(false);
+    LeanBackTick();
 }
 
 // A track drag from the list (app_playlists.cpp) over the queue: shows where the tracks would land

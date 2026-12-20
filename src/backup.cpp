@@ -2,7 +2,6 @@
 // directories after shutdown; a durable journal lets startup roll back an interrupted swap.
 #include "backup.h"
 #include "inflate.h"
-#include "streamfile.h"
 #include <algorithm>
 #include <charconv>
 #include <set>
@@ -199,26 +198,6 @@ bool Failed(const Error& e, std::wstring& error) {
     return false;
 }
 } // namespace
-
-bool ReadBytes(const std::wstring& file, std::string& bytes, uint64_t max) {
-    FileSource input(file);
-    return input.Valid() && input.Size() <= max && input.Read(0, (size_t)input.Size(), bytes);
-}
-bool WriteBytes(const std::wstring& file, std::string_view bytes) {
-    HANDLE h =
-        CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    bool ok = true;
-    for (size_t at = 0; at < bytes.size() && ok;) {
-        DWORD n = (DWORD)std::min<size_t>(65536, bytes.size() - at), written = 0;
-        ok = WriteFile(h, bytes.data() + at, n, &written, nullptr) && written == n;
-        at += written;
-    }
-    ok = ok && FlushFileBuffers(h);
-    CloseHandle(h);
-    if (!ok) DeleteFileW(file.c_str());
-    return ok;
-}
 
 bool Create(const std::wstring& folder, const std::wstring& profile, const std::string& settings,
             const LibraryArchive& data, const std::atomic<bool>& cancel, std::wstring& error) {

@@ -4,6 +4,7 @@
 // duration, seeking, clean endings and sticky failures, without a device or screenshots.
 #include "native_audio.h"
 #include "audio_bits.h"
+#include "encode/bitwriter.h"
 #include "audio_kernels.h"
 #include "audio_lsb.h"
 #include "cord_codec.h"
@@ -317,6 +318,81 @@ bool FailedPlayback(std::unique_ptr<Decoder> decoder) {
         !decoder->Failed() && tail[0] == first[0] && tail[1] == first[1];
     return sticky && recovered && decoder->Seek(decoder->Duration()) && !decoder->Failed() &&
         !decoder->Read(tail, 1) && !decoder->Failed();
+}
+
+// These modes are independent of the choices made by our encoders.
+void TestStereoBands(const std::wstring& scratch) {
+    using cordinal::encode::BitWriter;
+    auto write = [](const std::wstring& path, BitWriter& frame, size_t bytes) {
+        auto data = frame.Finish();
+        if (data.size() > bytes) return false;
+        data.resize(bytes);
+        std::string stream;
+        for (int i = 0; i < 6; ++i) stream.append((const char*)data.data(), bytes);
+        return WriteTestBytes(path, stream);
+    };
+    // MPEG-1, 48 kHz, 128 kbps. The only nonzero line belongs to the
+    // long part of a mixed block. Position 2 pans it in a 1:sqrt(3) ratio.
+    for (bool ms : {false, true}) {
+        BitWriter frame;
+        frame.Put(ms ? 0xfffb9470u : 0xfffb9450u, 32);
+        frame.PutZeros(20);
+        for (int gr = 0; gr < 2; ++gr) for (int ch = 0; ch < 2; ++ch) {
+            frame.Put(ch ? 51 : 3, 12);
+            frame.Put(ch ? 0 : 1, 9);
+            frame.Put(180, 8);
+            frame.Put(ch ? 4 : 0, 4);
+            frame.Put(0b1101, 4); // switched, short, mixed
+            frame.Put(1, 5);
+            frame.Put(1, 5);
+            frame.PutZeros(12);
+        }
+        for (int gr = 0; gr < 2; ++gr) {
+            frame.Put(0b010, 3); // book 1, (+1, 0)
+            for (int band = 0; band < 17; ++band) frame.Put(2, 3);
+        }
+        const auto path = scratch + L"\\intensity.mp3";
+        auto decoder = write(path, frame, 384) ? OpenMpegDecoder(path) : nullptr;
+        float pcm[2304 * 2];
+        bool ok = decoder && decoder->Read(pcm, 2304) == 2304;
+        float peak = 0;
+        for (size_t i = 1152 * 2; ok && i < std::size(pcm); i += 2) {
+            peak = std::max(peak, std::abs(pcm[i]));
+            ok = std::abs(pcm[i+1] - 1.7320508f * pcm[i]) < 1e-7f;
+        }
+        Check(ok && peak > 0.00142f && peak < 0.00144f,
+              L"MP3 mixed-block intensity stereo preserves pan and level (M/S %d)", (int)ms);
+    }
+
+    // AAC-LC, 48 kHz. One shared noise band with gain 150 - 90 = 60
+    // gives unit spectral norm. Repeating it eliminates window edge effects.
+    BitWriter frame;
+    frame.Put(0xfff14c80u, 32);
+    frame.Put(18, 11);
+    frame.Put(0x1ffc, 13);
+    frame.Put(0x21, 8); // stereo pair with common window
+    frame.PutZeros(4);
+    frame.Put(1, 6);
+    frame.Put(0, 1);
+    frame.Put(2, 2); // correlated noise
+    for (int ch = 0; ch < 2; ++ch) {
+        frame.Put(150, 8);
+        frame.Put(13, 4);
+        frame.Put(1, 5);
+        frame.Put(256, 9);
+        frame.PutZeros(3);
+    }
+    frame.Put(7, 3);
+    const auto path = scratch + L"\\noise-band.aac";
+    auto decoder = write(path, frame, 18) ? OpenAacDecoder(path) : nullptr;
+    float pcm[2048 * 2];
+    bool ok = decoder && decoder->Read(pcm, 2048) == 2048;
+    double energy = 0;
+    for (size_t i = 1024 * 2; ok && i < std::size(pcm); i += 2) {
+        energy += pcm[i] * pcm[i];
+        ok = pcm[i] == pcm[i+1];
+    }
+    Check(ok && std::abs(energy * 2048 - 1) < 0.001, L"AAC noise bands keep their coded level and correlation");
 }
 
 // Exercise vector groups, scalar tails and mapping changes with integer extrema.
@@ -993,6 +1069,7 @@ void TestNativeCodecs(const std::wstring& root, const std::wstring& scratch) {
     TestMoreContainers(root, scratch);
     TestWaveformPreviews(root, scratch);
     TestPcmBlocks(scratch);
+    TestStereoBands(scratch);
     TestCrc16();
     TestPackedPackets();
     TestBitWindows();

@@ -2,6 +2,8 @@
 // playlist tabs and search box, the list view, the browser/lyrics panels, the status bar and the
 // tooltips. Every control starts at zero size; app_layout.cpp places them. Handles live in `g`.
 #include "app.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
 
 namespace app {
 

@@ -50,6 +50,7 @@ const import::OwnedIndex& OnlineSearchOwnedSnapshot();
 
 void OnOnlineSearchMessage(WPARAM wp, LPARAM lp);
 void OnOnlineResolveMessage(WPARAM wp, LPARAM lp);
+void OnlineSearchRemapTracks(const std::vector<TrackId>& mapping);
 void StopOnlineSearch();
 
 // For self-tests (selftest_ui.cpp): inspect pane/browse state and cover unloading without hitting the network.

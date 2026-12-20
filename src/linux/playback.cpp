@@ -482,6 +482,23 @@ void ClearQueue() {
     g.redraw = true;
 }
 
+void SyncQueueForTheme(bool spotify) {
+    if (g.spotifyQueueActive == spotify) return;
+    std::swap(g.queue, g.altQueue);
+    std::swap(g.queuePicks, g.altQueuePicks);
+    g.spotifyQueueActive = spotify;
+    const size_t yours = g.queue.size() - std::min(g.queuePicks, g.queue.size());
+    size_t erasedPicks = 0;
+    for (size_t i = yours; i < g.queue.size(); ++i)
+        if (!g_lib.Contains(g.queue[i])) ++erasedPicks;
+    std::erase_if(g.queue, [](TrackId id) { return !g_lib.Contains(id); });
+    g.queuePicks = g.queuePicks > erasedPicks ? g.queuePicks - erasedPicks : 0;
+    g.queuePicks = std::min(g.queuePicks, g.queue.size());
+    g.pickIndex.clear();
+    RefreshNext();
+    g.redraw = true;
+}
+
 size_t QueuedByYou() { return g.queue.size() - std::min(g.queuePicks, g.queue.size()); }
 
 // Choose by taste fills the queue only where it does the choosing: track shuffle and Keep playing
@@ -713,7 +730,7 @@ bool Resume() {
     }
     double position = g.resumePosition;
     double duration = g_lib[id].Duration();
-    if (position <= 1 || position >= duration - 2) position = 0;
+    if (position <= 1 || (duration > 0 && position >= duration - 2)) position = 0;
     PlayFromQueue(index, position);
     return true;
 }
@@ -745,7 +762,7 @@ void ReopenLastTrack() {
     }
     double position = g.resumePosition;
     double duration = g_lib[id].Duration();
-    if (position <= 1 || position >= duration - 2) position = 0;
+    if (position <= 1 || (duration > 0 && position >= duration - 2)) position = 0;
     if (index < 0) {
         queue.assign(1, id);
         index = 0;
@@ -1179,7 +1196,7 @@ void ToggleStopAfterCurrent() {
         // buffered next tracks so stopping here doesn't consume the listener's queue.
         std::vector<unsigned long long> ahead;
         for (const auto& [token, info] : g_tokens)
-            if (token > g.token && info.queued && info.popped) ahead.push_back(token);
+            if (token > g.token && info.queued && info.popped && !info.followUp) ahead.push_back(token);
         std::sort(ahead.rbegin(), ahead.rend());
         for (auto token : ahead) {
             auto& info = g_tokens[token];

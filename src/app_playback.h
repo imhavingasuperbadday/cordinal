@@ -13,6 +13,10 @@ namespace app {
 void PlayList(const std::vector<TrackId>& items, int index, double start = 0, bool paused = false);
 void QueueTracks(const std::vector<TrackId>& ids, bool next);
 void ClearQueue();
+// Swaps g.queue between the Spotify theme's queue and the normal themes' queue without interrupting playback.
+void SyncQueueForTheme(bool spotify);
+// Plays a single track directly without overwriting the user's queue (used for Spotify online streams).
+void PlayImmediateTrack(TrackId id);
 int QueuePosition(TrackId id);
 // The queue editor's edits (app_panels.cpp). Positions are queue indexes; see app_playback.cpp.
 void InsertIntoQueue(const std::vector<TrackId>& ids, int at);

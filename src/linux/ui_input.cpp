@@ -668,6 +668,28 @@ void MouseDown(const SDL_MouseButtonEvent& e) {
             }
             px += bw + S(5);
         }
+    } else if (L.libPlaylists.h > 0 && L.libPlaylists.In(x, y)) {
+        const float bh = S(24), by = L.libPlaylists.y + (L.libPlaylists.h - bh) / 2;
+        float px = L.libPlaylists.x + S(8) + TextWidth(Font::Bold, "Playlists") + S(10);
+        for (int i = 1; i < (int)g.playlists.size(); ++i) {
+            const Playlist& pl = g.playlists[i];
+            if (pl.kind == PlaylistKind::Library || pl.kind == PlaylistKind::Inbox ||
+                pl.kind == PlaylistKind::NowPlaying || pl.Folder())
+                continue;
+            std::string lbl = Utf8(pl.name);
+            if (!pl.items.empty()) lbl += " · " + std::to_string(pl.items.size());
+            float bw = std::min(S(210), TextWidth(Font::Normal, lbl) + S(18));
+            if (px + bw + S(34) > L.libPlaylists.R() - S(6)) break;
+            if (Rect{px, by, bw, bh}.In(x, y)) {
+                SetActiveTab(i);
+                return;
+            }
+            px += bw + S(6);
+        }
+        if (Rect{px, by, S(26), bh}.In(x, y)) {
+            NewPlaylist();
+            return;
+        }
     } else if (L.splitter.h > 0 && L.splitter.In(x, y)) {
         g_drag = Drag::Splitter;
         g_dragStart = y;
@@ -1280,6 +1302,7 @@ void Key(const SDL_KeyboardEvent& e) {
     if (ctrl) {  // the menus' shortcuts
         switch (e.key) {
             case SDLK_F:
+                if (shift) { OpenLeanBack(); return; }
                 if (InternetRadio().active) InternetRadio().filterFocus = 0;
                 g.searchFocused = true;
                 SDL_StartTextInput(g.window);
@@ -1303,7 +1326,10 @@ void Key(const SDL_KeyboardEvent& e) {
                 }
                 ToggleMute();
                 return;
-            case SDLK_H: ToggleShuffle(); return;
+            case SDLK_H:
+                if (shift) { OpenReview(false); return; }
+                ToggleShuffle();
+                return;
             case SDLK_R:
                 if (shift) OpenRadio(); else SetRepeat(Repeat::All);
                 return;

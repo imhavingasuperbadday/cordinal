@@ -4,6 +4,7 @@
 // by hand, past a cached miss, and offers to turn the source on first. Found chapters are saved in
 // [Chapters] like pasted ones, so Clear pasted chapters removes them and they never touch the file.
 #include "app.h"
+#include "app_search_online.h"
 
 #include "chapters_online.h"
 #include "chapters_user.h"

@@ -44,7 +44,7 @@ extern char** environ;
 namespace web {
 namespace {
 
-constexpr char kHttpUserAgent[] = "cordinal/0.1.23";
+constexpr char kHttpUserAgent[] = "cordinal/0.1.24";
 
 bool Random(void* out, size_t size) {
     for (size_t at = 0; at < size;) {
@@ -895,10 +895,16 @@ bool Unchunk(std::string_view in, std::string& out) {
     for (size_t at = 0;;) {
         size_t line = in.find("\r\n", at);
         if (line == in.npos) return false;
-        size_t size = strtoul(std::string(in.substr(at, line - at)).c_str(), nullptr, 16);
+        std::string_view head = in.substr(at, line - at);
+        if (size_t semi = head.find(';'); semi != head.npos) head = head.substr(0, semi);
+        while (!head.empty() && (head.front() == ' ' || head.front() == '\t')) head.remove_prefix(1);
+        while (!head.empty() && (head.back() == ' ' || head.back() == '\t')) head.remove_suffix(1);
+        size_t size = 0;
+        auto [ptr, ec] = std::from_chars(head.data(), head.data() + head.size(), size, 16);
+        if (head.empty() || ec != std::errc{} || ptr != head.data() + head.size()) return false;
         at = line + 2;
         if (!size) return true;
-        if (at + size + 2 > in.size()) return false;
+        if (in.size() - at < 2 || size > in.size() - at - 2) return false;
         out.append(in.substr(at, size));
         at += size + 2;
     }

@@ -26,6 +26,8 @@ void SpotifySearchTimer();
 bool SpotifyHandleKey(UINT vk, bool alt);
 void SpotifyOpenPlayingAlbum();
 void SpotifyOpenPlayingArtist();
+void SpotifyOpenArtist(const std::string& artist);
+void SpotifyOpenAlbum(const std::string& artist, const std::string& album);
 void SpotifyTogglePlayingHeart();
 
 // Preferences > View > Spotify: when false (default), hides cordinal-specific UI chrome
@@ -37,6 +39,7 @@ void SetSpotifyShowCordinalUi(bool on);
 // Lifecycle & playback hooks (safe to call in any theme).
 void SpotifyTrackStarted();
 void SpotifyNotifyTrackSaved(TrackId id);
+void SpotifyRemapTracks(const std::vector<TrackId>& mapping);
 void SpotifyOnlineChanged();  // online discovery setting changed while the Spotify shell may exist
 void OnSpotifyMessage(WPARAM wp, LPARAM lp);
 void StopSpotify();

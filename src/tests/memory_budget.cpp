@@ -89,7 +89,17 @@ constexpr Budget kBudgets[] = {
 // Crate, optical Disc Tray, Tag Doctor superpowers, and lightweight 32-bit BGRA 3D software renderer;
 // all 3D surfaces and thumbnail caches are allocated only while Shelf is active and freed on leave,
 // keeping all runtime working-set scenarios within their existing budgets; docs/memory.md).
-constexpr double kProgramBudget = 6.15;
+// Raised from 6.15 to 6.25 on December 20, 2026, with the maintainer's agreement: Spotify theme visual
+// overhaul, fast 8-worker cover loader with atomic disk thumbnail cache, upgraded recommendations,
+// Spotify playlist tools, separate Spotify queue, and opt-in Library playlists strip (native image
+// measured 6.20 MiB; all Spotify surfaces/workers are freed when leaving Spotify mode; docs/memory.md).
+// Raised from 6.25 to 6.35 on December 20, 2026, with the maintainer's agreement: unified top-level
+// Listening history (Overview discovery-year stream, per-year On this day, personal history facts,
+// merged Recent plays timeline), Lean back blurred-cover Now Playing mode, Spotify streaming history
+// JSON / history.csv undoable play-log import, and .cue / EAC & XLD .log sidecar MusicBrainz Disc-ID
+// tagging (native image measured 6.26 MiB; all new code lives in cold cdpack chunks and Lean back frees
+// its 48x48 blur buffer on close, so every runtime working-set scenario stays within budget; docs/memory.md).
+constexpr double kProgramBudget = 6.35;
 
 // Where the budgets are heading: what the packed release player should show in Task Manager while
 // playing. docs/memory.md has the plan; the log reports the distance on every run.

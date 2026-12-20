@@ -601,15 +601,8 @@ void ShowTagEditor(const std::vector<TrackId>& ids) {
     if (e.hwnd) DestroyWindow(e.hwnd);
     RegisterAppClass(kTagClass, TagEditorProc);
     e.ids = ids;
-    RECT r{0, 0, S(720), S(620)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    int w = r.right - r.left, h = r.bottom - r.top;
     std::wstring title = ids.size() == 1 ? L"Edit tags" : L"Edit tags (" + std::to_wstring(ids.size()) + L" tracks)";
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kTagClass, title.c_str(),
-                    WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX | WS_CLIPCHILDREN, owner.left + (owner.right - owner.left - w) / 2,
-                    owner.top + S(60), w, h, g.hwnd, nullptr, g.inst, nullptr);
+    OpenPlayerView(kTagClass, title.c_str(), 720, 620);
     ShowWindow(e.hwnd, SW_SHOW);
     SetFocus(e.edits[Title]);
 }

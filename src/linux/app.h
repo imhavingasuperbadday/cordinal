@@ -169,6 +169,7 @@ struct Settings {
     ui::AlbumSort albumSort = ui::AlbumSort::Artist;
     uint32_t albumSortSeed = 1;
     bool quickFilters = false;   // optional one-click quick filter pills row in Library
+    bool showLibraryPlaylists = false;  // opt-in horizontal playlists strip inside Library in normal themes
     int activeQuickFilter = 0;   // index into ui::kQuickFilters
     bool sideVerticalWave = false;  // side-docked player runs the waveform vertically down the column
     bool sideDetails = true;        // horizontal side-docked player shows format / mix / chapters / up next
@@ -341,6 +342,9 @@ struct App {
     std::vector<Playlist> playlists;
     int active = 0;
     std::deque<TrackId> queue;  // Play next / Add to queue: played before Now Playing continues (playback.cpp)
+    bool spotifyQueueActive = false;
+    std::deque<TrackId> altQueue;
+    size_t altQueuePicks = 0;
     // Choose by taste's picks are the queue's last `queuePicks` entries, after what you queued;
     // pickIndex holds each one's Now Playing position, and picksMode the order that drew them
     // (1 track shuffle, 2 Keep playing like this); pickFrom is the position the next shuffle pick
@@ -818,6 +822,7 @@ void ShutdownSounds();
 // The playback queue (playback.cpp): Play next / Add to queue, played before the playlist continues.
 void QueueTracks(const std::vector<TrackId>& ids, bool next);
 void ClearQueue();
+void SyncQueueForTheme(bool spotify);
 std::vector<TrackId> UpNextTracks();
 TrackId FollowUpNext();  // Always play after: the playing track's follow-up when it plays next, else kNone
 void RefreshNext();

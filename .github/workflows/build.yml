@@ -49,11 +49,19 @@ jobs:
         run: |
           & '${{ steps.python.outputs.python-path }}' cdpack/tests/verify.py --tools build/tools/cdpack
           if ($LASTEXITCODE) { throw 'cdpack checks failed.' }
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath build/cordinal.exe).Hash.ToLowerInvariant()
+          "$hash  cordinal.exe" | Set-Content -LiteralPath build/cordinal.exe.sha256 -NoNewline -Encoding ascii
+          "`n" | Add-Content -LiteralPath build/cordinal.exe.sha256 -NoNewline -Encoding ascii
+          Get-Content -LiteralPath build/cordinal.exe.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows
           path: |
             build/cordinal.exe
+            build/cordinal.exe.sha256
             build/cordinal-test.exe
           if-no-files-found: error
 
@@ -290,5 +298,5 @@ jobs:
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release $tag exists already"; exit 0
           fi
-          gh release create "$tag" artifacts/linux/* artifacts/windows/cordinal.exe --target "$GITHUB_SHA" \
+          gh release create "$tag" artifacts/linux/* artifacts/windows/cordinal.exe artifacts/windows/cordinal.exe.sha256 --target "$GITHUB_SHA" \
             --title "cordinal $version" --generate-notes

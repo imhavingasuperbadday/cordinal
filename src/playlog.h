@@ -27,6 +27,47 @@ struct TopEntry {
     StringPool::Handle key;  // tracks: title; artists: artist; albums: album
     uint32_t plays;          // counted plays
     uint32_t seconds;        // listened seconds (counted plays and skips)
+    uint16_t firstYear = 0;  // local year first heard (all-time)
+    uint16_t peakYear = 0;   // local year most played (all-time)
+};
+
+// Monthly listening stream layered by the year each artist was first heard.
+// For year == 0 (all time): one bucket per month across the listening span, up to 6 discovery-year cohorts
+// (if older cohorts exist, cohort 0 collects artists first heard in or before cohorts[0]).
+// For year > 0: 12 months with 2 cohorts (0 = earlier artists, year = artists first heard that year).
+struct HistoryStream {
+    struct Month {
+        int year = 0;
+        int month = 0;  // 1..12
+        uint32_t total = 0;
+        uint32_t newArtistPlays = 0;  // plays of artists first heard in `year`
+        StringPool::Handle topArtist = 0;
+        uint32_t topArtistPlays = 0;
+        std::vector<uint32_t> byCohort;
+    };
+    std::vector<int> cohorts;
+    bool collapsedOldest = false;  // true when cohorts[0] also includes earlier years
+    std::vector<Month> months;
+    uint32_t maxMonthPlays = 0;
+};
+
+struct OnThisDayYear {
+    int year = 0;
+    uint32_t plays = 0;
+    StringPool::Handle topArtist = 0;
+    uint32_t topArtistPlays = 0;
+    TrackId topTrack = UINT32_MAX;
+};
+
+struct HistoryFacts {
+    uint32_t plays = 0;
+    uint32_t thisYearPlays = 0;
+    uint32_t firstPlayed = 0;
+    uint32_t lastPlayed = 0;
+    uint64_t seconds = 0;
+    int firstYear = 0;
+    int peakYear = 0;
+    uint32_t peakYearPlays = 0;
 };
 
 struct PeriodStats {
@@ -45,6 +86,9 @@ int LocalHour(uint32_t time);
 void LogPlay(TrackId id, uint32_t time, double seconds, bool counted, bool skip);
 const std::vector<PlayEvent>& PlayLog();
 void SetPlayLog(std::vector<PlayEvent>&& events);
+// Merges imported events into the play log chronologically, skipping duplicates of (id, time).
+// Returns the number of newly added events.
+size_t MergePlayEvents(const std::vector<PlayEvent>& incoming);
 void RemapPlayLog(const std::vector<TrackId>& mapping);
 
 // True when `e` began within two minutes of `prior` ending, continuing the same sitting. A start is
@@ -79,6 +123,14 @@ std::vector<double> ListeningWeights(const std::vector<TrackId>& candidates, Tra
 PeriodStats ComputeStats(uint32_t from, uint32_t to, size_t topN);
 // Counted plays on today's month and day in earlier years, most-played first, distinct.
 std::vector<TrackId> PlayedOnThisDay(uint32_t now);
+// Past years with counted plays on today's month and day, newest year first.
+std::vector<OnThisDayYear> ComputeOnThisDay(uint32_t now, size_t maxYears = 4);
+// Monthly listening stream layered by artist discovery year (year == 0 for all time).
+HistoryStream ComputeHistoryStream(int year);
+// Personal listening history facts for a single track, artist, or album.
+HistoryFacts TrackHistoryFacts(TrackId id, uint32_t now);
+HistoryFacts ArtistHistoryFacts(StringPool::Handle artist, uint32_t now);
+HistoryFacts AlbumHistoryFacts(StringPool::Handle album, StringPool::Handle albumArtist, uint32_t now);
 
 // library.cdb support. Encoding skips events whose track isn't saved (newId = UINT32_MAX) and
 // writes the rest with their saved index. Decoding checks every field; `savedToId` maps saved

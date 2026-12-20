@@ -13,6 +13,7 @@
 namespace lx::panel {
 
 Kind g_kind = Kind::None;
+bool leanActive = false;
 float g_mx = -1, g_my = -1;
 
 Rect OutputRect() {
@@ -256,7 +257,7 @@ const Ops kWebFetchOps{
 
 const Ops* const kOps[] = {
     nullptr, &kEqOps, &kHeadphonesOps, &kTagsOps, &kPrefsOps, &kRulesOps, &kOrganizeOps, &kCopyOps, &kSendOps, &kListenBrainzOps,
-    &kFormatOps, &kDeviceOps, &kPointsOps, &kReviewOps, &kPaletteOps, &kLayoutOps, &kPacksOps, &kHelpersOps, &kGamesOps, &kPongOps,
+    &kFormatOps, &kDeviceOps, &kPointsOps, &kReviewOps, &kLeanBackOps, &kPaletteOps, &kLayoutOps, &kPacksOps, &kHelpersOps, &kGamesOps, &kPongOps,
     &kEditionsOps, &kCoversOps, &kArtistOps, &kExportOps, &kAlbumOps, &kKeysOps, &kComebackOps, &kAlbumTagOps, &kDuplicatesOps, &kLintOps, &kConvertOps, &kRipOps, &kWebFetchOps,
     &kRadarOps,
 };
@@ -365,6 +366,7 @@ void OpenAlbumEditionComparison(uint32_t group, TrackId focusTrack) {
 }
 
 void ResetPanelRenderer(bool restore) {
+    if (!restore) ReleaseLeanCover();
     TagsRenderer(restore);
     AlbumRenderer(restore);
     CoverPanelRenderer(restore);
@@ -378,7 +380,7 @@ void ClosePanel() {
     if (ops && ops->close) ops->close();
     if (ops && ops->typing) SDL_StopTextInput(g.window);
     const bool exporting = g_kind == Kind::Export;
-    g_kind = Kind::None;
+    g_kind = leanActive ? Kind::LeanBack : Kind::None;
     g.redraw = true;
     if (exporting) ExportPanelClose();  // last: Export... goes on to the save dialog
 }
@@ -431,6 +433,7 @@ void CoverPanelDone() {
 void DrawPanel(const Palette& p, float mouseX, float mouseY) {
     g_mx = mouseX;
     g_my = mouseY;
+    if (leanActive && g_kind != Kind::LeanBack) kLeanBackOps.draw(p);
     if (const Ops* ops = OpenOps()) ops->draw(p);
 }
 

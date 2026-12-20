@@ -318,17 +318,11 @@ LRESULT CALLBACK PointsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 void ShowPoints() {
     if (w.hwnd) {
-        SetForegroundWindow(w.hwnd);
+        FocusPlayerView(w.hwnd);
         return;
     }
     RegisterAppClass(kPointsClass, PointsProc);
-    RECT r{0, 0, S(520), S(640)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    int ww = r.right - r.left, hh = r.bottom - r.top;
-    CreateWindowExW(0, kPointsClass, L"cordinal points", WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX, owner.right - ww - S(40),
-                    owner.top + S(60), ww, hh, g.hwnd, nullptr, g.inst, nullptr);
+    OpenPlayerView(kPointsClass, L"cordinal points", 520, 640);
     ShowWindow(w.hwnd, SW_SHOW);
 }
 

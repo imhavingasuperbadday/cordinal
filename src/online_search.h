@@ -145,11 +145,19 @@ struct HomeShelf {
     std::vector<SearchArtist> artists;
 };
 
+struct HomeTaste {
+    std::vector<std::string> topArtists;     // weighted favorite / most-played artists
+    std::vector<std::string> recentArtists;  // recently played / currently playing artists
+    std::vector<std::string> topGenres;      // top library genres
+};
+
 struct HomeFeed {
     bool ok = false;
-    std::vector<SearchTrack> discoverWeekly;  // unowned tracks from related artists of top library artists
-    std::vector<SearchTrack> newReleases;     // newest albums by top library artists
-    std::vector<HomeShelf> becauseShelves;    // 1-2 dynamic "Because you listen to [Artist]" rows
+    std::vector<SearchTrack> discoverWeekly;  // unowned tracks from related artists & radio, anti-junk scored
+    std::vector<SearchTrack> dailyMix;        // familiar artists + close discoveries blended
+    std::string dailyMixSubtitle;             // e.g. "Daft Punk, Justice, Kavinsky and more"
+    std::vector<SearchTrack> newReleases;     // newest verified albums by favorite & high-affinity artists
+    std::vector<HomeShelf> becauseShelves;    // dynamic "Because you listen to [Artist]" rows
     std::vector<SearchTrack> chartTracks;     // trending chart tracks
     std::vector<SearchTrack> chartAlbums;     // trending chart albums
     std::vector<SearchPlaylist> chartPlaylists;
@@ -160,6 +168,8 @@ bool FetchArtistProfile(const std::string& artistName, uint64_t artistId, Cancel
                         std::string& error, const SearchFetchFn& fetch = {});
 bool FetchOnlinePlaylist(uint64_t playlistId, Cancel& cancel, PlaylistDetail& out, std::string& error,
                          const SearchFetchFn& fetch = {});
+bool FetchHomeFeed(const HomeTaste& taste, const import::OwnedIndex& owned, Cancel& cancel,
+                   HomeFeed& out, const SearchFetchFn& fetch = {});
 bool FetchHomeFeed(const std::vector<std::string>& seedArtists, const import::OwnedIndex& owned, Cancel& cancel,
                    HomeFeed& out, const SearchFetchFn& fetch = {});
 

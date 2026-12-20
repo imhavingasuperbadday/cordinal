@@ -3,6 +3,14 @@
 // count plays and skips. Runs on the UI thread: the engine's WM_ENGINE messages arrive through
 // OnEngineEvent, and UI ticks call UpdateStatus/WaveformTick from MainTick.
 #include "app.h"
+#include "app_apollo.h"
+#include "app_packs.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
+#include "app_helpers.h"
+#include "app_discover.h"
+#include "app_foobar.h"
+#include "app_spotify.h"
 #include "asio.h"
 #include "atmosphere.h"
 #include "audio_output.h"
@@ -510,6 +518,49 @@ void ClearQueue() {
     g.queue.clear();
     g.queuePicks = 0;
     QueueChanged();
+}
+
+void SyncQueueForTheme(bool spotify) {
+    if (g.spotifyQueueActive == spotify) return;
+    const bool hadItems = !g.queue.empty() || !g.altQueue.empty();
+    std::swap(g.queue, g.altQueue);
+    std::swap(g.queuePicks, g.altQueuePicks);
+    g.spotifyQueueActive = spotify;
+    const size_t yours = g.queue.size() - std::min(g.queuePicks, g.queue.size());
+    size_t erasedPicks = 0;
+    for (size_t i = yours; i < g.queue.size(); ++i)
+        if (!g_lib.Contains(g.queue[i])) ++erasedPicks;
+    std::erase_if(g.queue, [](TrackId id) { return !g_lib.Contains(id); });
+    g.queuePicks = g.queuePicks > erasedPicks ? g.queuePicks - erasedPicks : 0;
+    g.queuePicks = std::min(g.queuePicks, g.queue.size());
+    if (g.hwnd && hadItems) {
+        RefreshNext();
+        InvalidateRect(g.list, nullptr, FALSE);
+        PanelsTick();
+    }
+}
+
+void PlayImmediateTrack(TrackId id) {
+    if (!g_lib.Contains(id)) return;
+    RadioCancelPlayback();
+    RememberSpot();
+    FinishListening(true);
+    if (g.playing != kNone && !DiscoverIsPreview(g.playing)) {
+        g.history.push_back(g.playing);
+        if (g.history.size() > 256) g.history.erase(g.history.begin());
+    }
+    g_lib[id].flags &= ~Track::kFailed;
+    int np = FindPlaylist(PlaylistKind::NowPlaying);
+    if (np < 0) {
+        np = 1;
+        InsertPlaylist(np, Playlist{L"Now Playing", {}, PlaylistKind::NowPlaying});
+    }
+    unsigned long long token = NewToken(id, np, UINT32_MAX);
+    g.firstValidToken = token;
+    g.consecutiveErrors = 0;
+    g.decodingToken = token;
+    PrepareWaveform(id);
+    g.engine.Play(MakeItem(token, id), 0, false);
 }
 
 void InsertIntoQueue(const std::vector<TrackId>& ids, int at) {

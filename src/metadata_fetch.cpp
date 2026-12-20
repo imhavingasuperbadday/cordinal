@@ -29,7 +29,7 @@ namespace online {
 
 // The version is kept with the others in tools/check-updates.ps1.
 const char kRequestHeaders[] =
-    "User-Agent: cordinal/0.1.23 (https://github.com/imhavingasuperbadday/cordinal)\r\n"
+    "User-Agent: cordinal/0.1.24 (https://github.com/imhavingasuperbadday/cordinal)\r\n"
     "Accept: application/json\r\n";
 
 namespace {
@@ -62,7 +62,7 @@ int Int(const web::JsonValue& value) { return atoi(value.text.c_str()); }
 
 Cancel::Cancel() {
 #ifdef _WIN32
-    session_ = WinHttpOpen(L"cordinal/0.1.23 (https://github.com/imhavingasuperbadday/cordinal)",
+    session_ = WinHttpOpen(L"cordinal/0.1.24 (https://github.com/imhavingasuperbadday/cordinal)",
                            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 #endif
 }
@@ -605,13 +605,8 @@ void Stop() {
         if (key.starts_with("covermiss\x1f") || now - entry.checked < keep)
             bytes += Escape(key) + '\t' + std::to_string(entry.checked) + '\t' + (entry.found ? "1" : "0") + '\t' +
                      Escape(entry.value) + '\n';
-    std::wstring temp = g_cache.path + L".tmp";
-    DeleteFileW(temp.c_str());
-    if (backup::WriteBytes(temp, bytes) &&
-        MoveFileExW(temp.c_str(), g_cache.path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        g_cache.dirty = false;
-    else
-        DeleteFileW(temp.c_str());
+    if (!backup::WriteAtomic(g_cache.path, bytes)) return;
+    g_cache.dirty = false;
 }
 
 std::string AutoCoverMissKey(std::string_view dirUtf8, std::string_view artist, std::string_view album) {
@@ -1025,7 +1020,9 @@ FolderWrite WriteFolderCover(const std::wstring& dir, const std::string& image, 
             }
         }
     std::wstring target = dir + kPathSep + (type == ImageType::Png ? L"cover.png" : L"cover.jpg");
-    std::wstring temp = dir + kPathSep + L".cordinal-cover-" + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    static std::atomic<unsigned> serial{0};
+    std::wstring temp = dir + kPathSep + L".cordinal-cover-" + std::to_wstring(GetCurrentProcessId()) + L"." +
+                        std::to_wstring(++serial) + L".tmp";
     DeleteFileW(temp.c_str());
     if (!backup::WriteBytes(temp, image)) {
         DeleteFileW(temp.c_str());
@@ -1586,7 +1583,9 @@ FolderWrite WriteLrcFile(const std::wstring& audioPath, const std::string& text,
     }
     std::wstring target = audioPath.substr(0, dot) + L".lrc";
     if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) return FolderWrite::Exists;
-    std::wstring temp = target + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    static std::atomic<unsigned> serial{0};
+    std::wstring temp = target + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
+                        std::to_wstring(++serial) + L".tmp";
     DeleteFileW(temp.c_str());
     if (!backup::WriteBytes(temp, text)) {
         DeleteFileW(temp.c_str());

@@ -1,6 +1,11 @@
 // The stock controls cordinal subclasses itself: search box keys, the flat list header and the
 // owner-drawn toolbar buttons with their hot state.
 #include "app_ui_internal.h"
+#include "app_apollo.h"
+#include "app_foobar.h"
+#include "app_search_online.h"
+#include "app_shelf.h"
+#include "app_spotify.h"
 #include "search_query.h"
 
 namespace app {
@@ -91,7 +96,7 @@ void HideSearchSuggest() {
 }
 
 void UpdateSearchSuggest() {
-    if (!g.search || GetFocus() != g.search || RadioActive() || ShelfActive() || g.closing) {
+    if (!g.search || GetFocus() != g.search || RadioActive() || ShelfActive() || SpotifyMode() || g.closing) {
         HideSearchSuggest();
         return;
     }
@@ -130,6 +135,13 @@ LRESULT CALLBACK SearchSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR
         if (RadioActive() && wp == VK_ESCAPE) { SetWindowTextW(h, L""); RadioFocus(); return 0; }
         if (OnlineBrowseActive() && wp == VK_ESCAPE) { SetWindowTextW(h, L""); OnlineBrowseFocus(); return 0; }
         if (ShelfActive() && wp == VK_ESCAPE) { SetWindowTextW(h, L""); ShelfFocus(); return 0; }
+        if (SpotifyMode() && wp == VK_RETURN) { SpotifySearchTimer(); return 0; }
+        if (SpotifyMode() && wp == VK_ESCAPE) {
+            SetWindowTextW(h, L"");
+            if (SpotifyActivePageKind() == 1 /* PageKind::Search */) SpotifySearchTimer();
+            SetFocus(g.hwnd);
+            return 0;
+        }
         if (wp == 'A' && GetKeyState(VK_CONTROL) < 0) {
             SendMessageW(h, EM_SETSEL, 0, -1);
             return 0;
@@ -411,9 +423,33 @@ void DrawToolbarButton(const DRAWITEMSTRUCT* di) {
     RECT gr = r;
     if (active) OffsetRect(&gr, 0, -S(2));
     if (primaryPlay && glyph[0] == L'\xE768') OffsetRect(&gr, S(1), 0);  // optically center Play triangle
-    HGDIOBJ old = SelectObject(di->hDC, height >= S(46) ? g.fontIconsHuge : height >= S(34) ? g.fontIconsBig : g.fontIcons);
-    DrawTextW(di->hDC, glyph, -1, &gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(di->hDC, old);
+    // In Spotify mode, draw a crisp solid filled Play triangle or bold Pause bars inside the white
+    // circle (Segoe MDL2's E768 is a hollow outline, unlike real Spotify's solid black glyph).
+    if (spMode && primaryPlay) {
+        const bool showPause = (g.playing != kNone || RadioPlaying()) && !g.engine.Paused();
+        const int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+        HBRUSH br = CreateSolidBrush(color);
+        HPEN pen = CreatePen(PS_SOLID, 1, color);
+        HGDIOBJ ob = SelectObject(di->hDC, br), op = SelectObject(di->hDC, pen);
+        if (showPause) {
+            const int bw = std::max(3, S(4)), bh = std::max(10, S(13)), gap = std::max(3, S(4));
+            Rectangle(di->hDC, cx - gap / 2 - bw, cy - bh / 2, cx - gap / 2, cy + bh / 2 + 1);
+            Rectangle(di->hDC, cx + (gap + 1) / 2, cy - bh / 2, cx + (gap + 1) / 2 + bw, cy + bh / 2 + 1);
+        } else {
+            const int sz = std::max(5, S(7));
+            const int ox = cx + S(1);  // optical centering for right-pointing triangle
+            POINT pts[3] = {{ox - sz + S(1), cy - sz}, {ox + sz, cy}, {ox - sz + S(1), cy + sz}};
+            Polygon(di->hDC, pts, 3);
+        }
+        SelectObject(di->hDC, ob);
+        SelectObject(di->hDC, op);
+        DeleteObject(br);
+        DeleteObject(pen);
+    } else {
+        HGDIOBJ old = SelectObject(di->hDC, height >= S(46) ? g.fontIconsHuge : height >= S(34) ? g.fontIconsBig : g.fontIcons);
+        DrawTextW(di->hDC, glyph, -1, &gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(di->hDC, old);
+    }
     if (active) {
         int cx = (r.left + r.right) / 2, cy = r.bottom - S(5), d = std::max(2, S(3));
         RECT dot{cx - d / 2, cy - d / 2, cx - d / 2 + d, cy - d / 2 + d};

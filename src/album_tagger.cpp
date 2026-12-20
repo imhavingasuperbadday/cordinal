@@ -2,14 +2,19 @@
 // preview and the edit need; matching is greedy over pair scores, which is exact enough at album
 // sizes and keeps a wrong pairing from ever scoring well, since every pair has to agree on its own.
 #include "album_tagger.h"
+#include "cdrip.h"
 #include "sort.h"
 
 #include "web_remote.h"
 
+#include <windows.h>
+
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <cwctype>
 #include <map>
 
 namespace albumtag {
@@ -274,12 +279,295 @@ void Rank(SearchResult& result) {
                         c[1].release.groupId == c[0].release.groupId);
 }
 
-SearchResult Search(const std::vector<LocalTrack>& local, online::Cancel& cancel, const Fetch& fetch) {
+namespace {
+
+std::string NormalizeSidecarText(std::string_view raw) {
+    if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) {
+        std::string out;
+        out.reserve(raw.size() / 2);
+        for (size_t i = 2; i + 1 < raw.size(); i += 2) {
+            uint16_t u = (uint8_t)raw[i] | ((uint16_t)(uint8_t)raw[i + 1] << 8);
+            out += u < 0x80 ? (char)u : '?';
+        }
+        return out;
+    }
+    if (raw.starts_with("\xEF\xBB\xBF")) raw.remove_prefix(3);
+    return std::string(raw);
+}
+
+std::string_view TrimWs(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.remove_suffix(1);
+    return s;
+}
+
+bool ParseU32(std::string_view s, uint32_t& out) {
+    s = TrimWs(s);
+    if (s.empty()) return false;
+    auto r = std::from_chars(s.data(), s.data() + s.size(), out);
+    return r.ec == std::errc() && r.ptr == s.data() + s.size();
+}
+
+bool StartsWithAsciiCi(std::string_view s, std::string_view prefix) {
+    if (s.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i)
+        if (std::tolower((unsigned char)s[i]) != std::tolower((unsigned char)prefix[i])) return false;
+    return true;
+}
+
+bool FinalizeLayout(const cdrip::Toc& toc, DiscLayout& out) {
+    out = {};
+    if (toc.tracks.empty() || toc.leadout <= toc.tracks.back().start) return false;
+    const auto audio = toc.Audio();
+    if (audio.empty()) return false;
+    out.discId = cdrip::DiscId(toc);
+    out.tocParam = cdrip::TocParameter(toc);
+    out.tracks = audio.size();
+    return !out.discId.empty() && !out.tocParam.empty();
+}
+
+bool ReadSidecarFile(const std::wstring& path, std::string& out) {
+    out.clear();
+    constexpr DWORD kMaxSidecar = 1u << 20;  // 1 MiB cap
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    bool ok = GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= kMaxSidecar;
+    if (ok) {
+        out.resize((size_t)sz.QuadPart);
+        DWORD got = 0;
+        ok = ReadFile(h, out.data(), (DWORD)out.size(), &got, nullptr) && got == out.size();
+    }
+    CloseHandle(h);
+    if (!ok) out.clear();
+    return ok;
+}
+
+}  // namespace
+
+bool ParseRipLogLayout(std::string_view raw, DiscLayout& out) {
+    out = {};
+    std::string text = NormalizeSidecarText(raw);
+    cdrip::Toc toc;
+    bool inTable = false;
+    uint32_t lastEnd = 0;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) nl = text.size();
+        std::string_view line = TrimWs(std::string_view(text).substr(pos, nl - pos));
+        pos = nl + 1;
+        if (!inTable) {
+            if (line.find('|') != line.npos && line.find("sector") != line.npos &&
+                (StartsWithAsciiCi(line, "Track") || line.find("Track") != line.npos)) {
+                inTable = true;
+            }
+            continue;
+        }
+        if (line.empty()) {
+            if (!toc.tracks.empty()) break;
+            continue;
+        }
+        if (line.find_first_not_of("-=+ ") == line.npos) continue;
+        // Expect 5 pipe-separated columns: Track | Start | Length | Start sector | End sector
+        std::string_view cols[5];
+        size_t c = 0, start = 0;
+        while (c < 5 && start <= line.size()) {
+            size_t bar = line.find('|', start);
+            if (bar == line.npos) {
+                cols[c++] = TrimWs(line.substr(start));
+                break;
+            }
+            cols[c++] = TrimWs(line.substr(start, bar - start));
+            start = bar + 1;
+        }
+        uint32_t num = 0, sStart = 0, sEnd = 0;
+        if (c < 5 || !ParseU32(cols[0], num) || !ParseU32(cols[3], sStart) || !ParseU32(cols[4], sEnd) ||
+            num < 1 || num > 99 || sEnd < sStart) {
+            if (!toc.tracks.empty()) break;
+            continue;
+        }
+        if (!toc.tracks.empty()) {
+            if (num <= toc.tracks.back().number || sStart <= toc.tracks.back().start) break;
+            // Enhanced CD data track sits after an ~11,400-sector session gap; keep audio session only.
+            if ((uint64_t)sStart > (uint64_t)lastEnd + 1001ull) break;
+        }
+        toc.tracks.push_back({(uint8_t)num, sStart, true});
+        lastEnd = sEnd;
+    }
+    if (toc.tracks.empty()) return false;
+    toc.leadout = lastEnd + 1;
+    return FinalizeLayout(toc, out);
+}
+
+bool ParseCueLayout(std::string_view raw, const std::vector<double>& trackDurations, DiscLayout& out) {
+    out = {};
+    std::string text = NormalizeSidecarText(raw);
+    struct CueTrack {
+        uint8_t number = 0;
+        bool audio = true;
+        bool hasIndex1 = false;
+        uint32_t index1 = 0;
+        size_t fileIndex = 0;
+    };
+    std::vector<CueTrack> tracks;
+    size_t fileCount = 0;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) nl = text.size();
+        std::string_view line = TrimWs(std::string_view(text).substr(pos, nl - pos));
+        pos = nl + 1;
+        auto isDir = [](std::string_view l, std::string_view kw) {
+            return l.size() > kw.size() && StartsWithAsciiCi(l, kw) && (l[kw.size()] == ' ' || l[kw.size()] == '\t');
+        };
+        if (isDir(line, "FILE")) {
+            ++fileCount;
+        } else if (isDir(line, "TRACK")) {
+            std::string_view rest = TrimWs(line.substr(6));
+            size_t sp = rest.find_first_of(" \t");
+            uint32_t num = 0;
+            if (sp != rest.npos && ParseU32(rest.substr(0, sp), num) && num >= 1 && num <= 99) {
+                std::string_view kind = TrimWs(rest.substr(sp));
+                CueTrack ct;
+                ct.number = (uint8_t)num;
+                ct.audio = StartsWithAsciiCi(kind, "AUDIO");
+                ct.fileIndex = fileCount;
+                tracks.push_back(ct);
+            }
+        } else if (isDir(line, "INDEX") && !tracks.empty()) {
+            std::string_view rest = TrimWs(line.substr(6));
+            size_t sp = rest.find_first_of(" \t");
+            uint32_t idx = 0;
+            if (sp != rest.npos && ParseU32(rest.substr(0, sp), idx) && idx == 1) {
+                std::string_view msf = TrimWs(rest.substr(sp));
+                size_t c1 = msf.find(':'), c2 = c1 != msf.npos ? msf.find(':', c1 + 1) : msf.npos;
+                uint32_t mm = 0, ss = 0, ff = 0;
+                if (c2 != msf.npos && ParseU32(msf.substr(0, c1), mm) &&
+                    ParseU32(msf.substr(c1 + 1, c2 - c1 - 1), ss) && ParseU32(msf.substr(c2 + 1), ff) &&
+                    ss < 60 && ff < 75 && mm < 600) {
+                    tracks.back().hasIndex1 = true;
+                    tracks.back().index1 = (mm * 60u + ss) * 75u + ff;
+                }
+            }
+        }
+    }
+    if (tracks.empty()) return false;
+    size_t audioCount = 0;
+    for (const auto& ct : tracks) {
+        if (!ct.hasIndex1) return false;
+        if (ct.audio) ++audioCount;
+    }
+    if (!audioCount) return false;
+
+    cdrip::Toc toc;
+    if (fileCount <= 1) {
+        // Single-file disc image: INDEX 01 is absolute LBA; lead-out comes from total audio duration.
+        double totalSec = 0;
+        for (double d : trackDurations)
+            if (d > 0) totalSec += d;
+        if (totalSec <= 0) return false;
+        for (const auto& ct : tracks) {
+            if (!ct.audio) break;
+            if (!toc.tracks.empty() && (ct.number <= toc.tracks.back().number || ct.index1 <= toc.tracks.back().start))
+                return false;
+            toc.tracks.push_back({ct.number, ct.index1, true});
+        }
+        toc.leadout = (uint32_t)std::llround(totalSec * 75.0);
+    } else if (trackDurations.size() == audioCount) {
+        // Multi-file rip CUE: accumulate each track's duration in sectors.
+        uint32_t offset = 0;
+        size_t ai = 0;
+        for (const auto& ct : tracks) {
+            if (!ct.audio) break;
+            if (trackDurations[ai] <= 0) return false;
+            uint32_t start = offset + ct.index1;
+            if (!toc.tracks.empty() && (ct.number <= toc.tracks.back().number || start <= toc.tracks.back().start))
+                return false;
+            toc.tracks.push_back({ct.number, start, true});
+            offset += (uint32_t)std::llround(trackDurations[ai] * 75.0);
+            ++ai;
+        }
+        toc.leadout = offset;
+    } else {
+        return false;
+    }
+    return FinalizeLayout(toc, out);
+}
+
+bool FindFolderDiscLayout(const std::wstring& folder, const std::vector<double>& trackDurations, DiscLayout& out) {
+    out = {};
+    if (folder.empty()) return false;
+    std::vector<std::wstring> logs, cues;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((folder + kPathSep + L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring name = fd.cFileName;
+        size_t dot = name.rfind(L'.');
+        if (dot == std::wstring::npos) continue;
+        std::wstring ext = name.substr(dot + 1);
+        for (wchar_t& c : ext) c = (wchar_t)std::towlower(c);
+        if (ext == L"log") logs.push_back(folder + kPathSep + name);
+        else if (ext == L"cue") cues.push_back(folder + kPathSep + name);
+    } while (FindNextFileW(h, &fd) && logs.size() + cues.size() < 64);
+    FindClose(h);
+
+    auto accept = [&](const DiscLayout& cand) {
+        return !cand.Empty() && (trackDurations.empty() || cand.tracks == trackDurations.size());
+    };
+    std::string bytes;
+    for (const auto& p : logs) {
+        DiscLayout cand;
+        if (ReadSidecarFile(p, bytes) && ParseRipLogLayout(bytes, cand) && accept(cand)) {
+            out = std::move(cand);
+            return true;
+        }
+    }
+    for (const auto& p : cues) {
+        DiscLayout cand;
+        if (ReadSidecarFile(p, bytes) && ParseCueLayout(bytes, trackDurations, cand) && accept(cand)) {
+            out = std::move(cand);
+            return true;
+        }
+    }
+    return false;
+}
+
+SearchResult Search(const std::vector<LocalTrack>& local, online::Cancel& cancel, const Fetch& fetch,
+                    const DiscLayout* layout) {
     SearchResult result;
     auto get = [&](const std::string& url, size_t maxBody) {
         return fetch ? fetch(url) : online::Get(url, cancel, 10000, maxBody);
     };
     if (local.empty()) return result;
+
+    // Exact disc-id lookup first when a sidecar .cue or rip .log gave us the CD's table of contents.
+    if (layout && !layout->Empty()) {
+        const std::string url = "https://musicbrainz.org/ws/2/discid/" + layout->discId + "?toc=" + layout->tocParam +
+                                "&inc=recordings+artist-credits+release-groups+labels&fmt=json";
+        const online::Reply reply = get(url, 4u << 20);
+        if (cancel.Stopped()) return result;
+        if (reply.status == 0) {
+            result.offline = true;
+            return result;
+        }
+        if (reply.status == 200) {
+            for (auto& release : ParseDiscLookup(reply.body, layout->discId, layout->tracks)) {
+                Candidate candidate;
+                candidate.match = MatchRelease(local, release);
+                candidate.release = std::move(release);
+                result.candidates.push_back(std::move(candidate));
+            }
+            if (!result.candidates.empty()) {
+                Rank(result);
+                result.byDiscId = true;
+                return result;
+            }
+        }
+    }
     // The album's title and artist as most of its tracks have them.
     std::map<std::string, size_t> albums, artists;
     for (const auto& t : local) {

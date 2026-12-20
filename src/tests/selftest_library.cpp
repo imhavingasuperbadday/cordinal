@@ -253,6 +253,20 @@ void TestSearch() {
         const bool strictParsedShort = SearchToAutoPlaylist(L"length:<5m", strictLength) &&
                                        strictLength.root.rules.size() == 1 && strictLength.root.rules[0].value == "299";
         cases.Add(strictParsed && strictParsedShort, L"strict length filters leave a one-second margin at the boundary");
+        AutoPlaylist edgeRule;
+        auto fellBackToAny = [&](const wchar_t* q) {
+            return SearchToAutoPlaylist(q, edgeRule) && edgeRule.root.rules.size() == 1 &&
+                   edgeRule.root.rules[0].field == RuleField::Any;
+        };
+        const bool hugeOk = SearchToAutoPlaylist(L"played:1e30d", edgeRule) && edgeRule.root.rules.size() == 1 &&
+                            edgeRule.root.rules[0].op != RuleOp::InLastDays &&
+                            edgeRule.root.rules[0].op != RuleOp::NotInLastDays;
+        cases.Add(fellBackToAny(L"played:>") && fellBackToAny(L"added:<") && hugeOk,
+                  L"malformed bare or huge date filters do not crash or emit bogus relative-day rules");
+        std::string deep = "cordinal-auto 1\n";
+        for (int i = 0; i < 64; ++i) deep += "group all\n";
+        for (int i = 0; i < 64; ++i) deep += "end\n";
+        cases.Add(!ParseAutoPlaylist(deep, edgeRule), L"deeply nested auto-playlist groups are rejected");
 #endif
         Check(cases.Passed(), L"SEARCH diacritics, inline filters, lyrics, autocomplete and auto-playlist%ls",
               cases.failed.c_str());
@@ -1337,6 +1351,37 @@ void TestPlayLog(const std::wstring& scratch) {
     LogPlay(b, LocalAt(2025, 1, 6, 9), 100, true, false);
     std::vector<TrackId> onThisDay = PlayedOnThisDay(LocalAt(2026, 1, 5, 12));
     Check(onThisDay == std::vector<TrackId>{a, c}, L"PLAY LOG on this day: earlier years only, most played first");
+
+    batch.Next(L"PLAY LOG per-year on-this-day, discovery-year stream, personal facts, and deduplicated merge");
+    const auto otdYears = ComputeOnThisDay(LocalAt(2026, 1, 5, 12), 4);
+    Check(otdYears.size() == 2 && otdYears[0].year == 2025 && otdYears[0].plays == 2 &&
+              otdYears[1].year == 2024 && otdYears[1].plays == 1 && otdYears[1].topTrack == a,
+          L"PLAY LOG ComputeOnThisDay groups earlier years newest first with play counts and top track");
+    const HistoryStream allStream = ComputeHistoryStream(0);
+    const HistoryStream yearStream = ComputeHistoryStream(2026);
+    Check(!allStream.months.empty() && allStream.cohorts.size() >= 2 && allStream.cohorts.front() == 2024 &&
+              yearStream.months.size() == 12 && yearStream.months[0].total == 3 &&
+              yearStream.months[0].byCohort.size() == 2 && yearStream.months[0].byCohort[0] == 3,
+          L"PLAY LOG ComputeHistoryStream layers all-time discovery cohorts and single-year returning vs new plays");
+    const HistoryFacts tf = TrackHistoryFacts(a, LocalAt(2026, 1, 10, 12));
+    const HistoryFacts af = ArtistHistoryFacts(g_lib[a].artist, LocalAt(2026, 1, 10, 12));
+    Check(tf.plays == 4 && tf.thisYearPlays == 2 && tf.firstYear == 2024 && tf.peakYear == 2026 &&
+              tf.peakYearPlays == 2 && af.firstYear == 2024 && af.peakYear == 2026,
+          L"PLAY LOG personal history facts compute first year, peak year, and counts for track and artist");
+    const PeriodStats withYears = ComputeStats(LocalAt(2026, 1, 1), LocalAt(2027, 1, 1), 5);
+    Check(!withYears.topArtists.empty() && withYears.topArtists[0].firstYear == 2024 &&
+              withYears.topArtists[0].peakYear == 2026,
+          L"PLAY LOG ComputeStats annotates top entries with all-time discovery and peak year");
+    const size_t beforeMerge = PlayLog().size();
+    const uint32_t dupTime = LocalAt(2024, 1, 5, 9), freshTime = LocalAt(2023, 6, 1, 12);
+    const size_t added = MergePlayEvents({{a, dupTime, 200, PlayEvent::kCounted}, {a, freshTime, 150, PlayEvent::kCounted}});
+    const size_t addedAgain = MergePlayEvents({{a, freshTime, 150, PlayEvent::kCounted}});
+    Check(added == 1 && addedAgain == 0 && PlayLog().size() == beforeMerge + 1 && PlayLog().front().time == freshTime,
+          L"PLAY LOG MergePlayEvents inserts chronologically and skips duplicate (track, time) events");
+    // Compacted/dropped tracks leave UINT32_MAX ids in PlayLog; ComputeStats must skip them safely.
+    MergePlayEvents({{UINT32_MAX, LocalAt(2026, 2, 1, 10), 120, PlayEvent::kCounted}});
+    const PeriodStats afterCompacted = ComputeStats(LocalAt(2026, 1, 1), LocalAt(2027, 1, 1), 5);
+    Check(afterCompacted.plays == withYears.plays, L"PLAY LOG ComputeStats skips compacted UINT32_MAX track ids");
 
     batch.Next(L"PLAY LOG and points round trip retain tracks referenced only by listening history");
     // Listening history keeps a track even after it leaves the library and every playlist.

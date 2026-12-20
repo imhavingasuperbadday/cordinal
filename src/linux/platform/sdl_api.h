@@ -103,6 +103,7 @@ bool SDL_SetWindowAlwaysOnTop(SDL_Window* window, bool onTop);
 // The mini player's rounded corners: pixels with alpha 0 are cut out (X11 SHAPE; Wayland keeps the
 // rectangle, as SDL's Wayland backend does without a transparent window). Null restores the rectangle.
 bool SDL_SetWindowShape(SDL_Window* window, SDL_Surface* shape);
+bool SDL_SetWindowFullscreen(SDL_Window* window, bool fullscreen);
 bool SDL_MaximizeWindow(SDL_Window* window);
 bool SDL_RestoreWindow(SDL_Window* window);
 bool SDL_RaiseWindow(SDL_Window* window);
@@ -196,7 +197,7 @@ constexpr SDL_Keymod SDL_KMOD_NONE = 0, SDL_KMOD_LSHIFT = 0x1, SDL_KMOD_RSHIFT =
 #define SDLK_SCANCODE_MASK (1u << 30)
 constexpr SDL_Keycode SDLK_UNKNOWN = 0, SDLK_RETURN = 0x0d, SDLK_ESCAPE = 0x1b, SDLK_BACKSPACE = 0x08, SDLK_TAB = 0x09,
                       SDLK_SPACE = 0x20, SDLK_COMMA = 0x2c, SDLK_MINUS = 0x2d, SDLK_PERIOD = 0x2e, SDLK_0 = 0x30,
-                      SDLK_9 = 0x39, SDLK_EQUALS = 0x3d, SDLK_LEFTBRACKET = 0x5b, SDLK_RIGHTBRACKET = 0x5d,
+                      SDLK_5 = 0x35, SDLK_9 = 0x39, SDLK_EQUALS = 0x3d, SDLK_LEFTBRACKET = 0x5b, SDLK_RIGHTBRACKET = 0x5d,
                       SDLK_A = 0x61, SDLK_B = 0x62, SDLK_C = 0x63, SDLK_D = 0x64, SDLK_E = 0x65, SDLK_F = 0x66, SDLK_H = 0x68,
                       SDLK_J = 0x6a, SDLK_L = 0x6c, SDLK_M = 0x6d, SDLK_N = 0x6e, SDLK_O = 0x6f, SDLK_P = 0x70,
                       SDLK_Q = 0x71, SDLK_R = 0x72, SDLK_S = 0x73, SDLK_T = 0x74, SDLK_V = 0x76, SDLK_W = 0x77,

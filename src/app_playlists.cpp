@@ -5,6 +5,15 @@
 // playlists (Library/Inbox/Auto) are computed from the library; static ones own their items.
 // Album grouping adds two header rows per album, so a list row is not a view position.
 #include "app.h"
+#include "app_keys.h"
+#include "app_apollo.h"
+#include "app_packs.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
+#include "app_editions.h"
+#include "app_helpers.h"
+#include "app_foobar.h"
+#include "app_spotify.h"
 #include "app_mystery.h"
 #include "atmosphere.h"
 #include "sort.h"

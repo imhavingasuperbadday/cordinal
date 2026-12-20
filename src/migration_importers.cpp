@@ -156,21 +156,44 @@ bool ParseIsoDate(std::string_view s, uint32_t& out) {
         return r.ec == std::errc() && r.ptr == s.data() + at + len;
     };
     unsigned yr = 0, mo = 0, dy = 0, hr = 0, mn = 0, sc = 0;
-    if (s.size() != 10 && s.size() != 19 && !(s.size() == 20 && (s[19] == 'Z' || s[19] == 'z')))
-        return false;
+    int64_t tzOffsetSecs = 0;
     if (!parseNum(0, 4, yr) || !parseNum(5, 2, mo) || !parseNum(8, 2, dy)) return false;
     static constexpr unsigned kDaysInMonth[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
     if (mo < 1 || mo > 12) return false;
     const unsigned maxDay = kDaysInMonth[mo] + (mo == 2 && ((yr % 4 == 0 && yr % 100 != 0) || yr % 400 == 0));
     if (dy < 1 || dy > maxDay) return false;
-    if (s.size() >= 19) {
-        if (s[10] != 'T' && s[10] != ' ') return false;
-        if (s[13] != ':' || s[16] != ':') return false;
-        if (!parseNum(11, 2, hr) || !parseNum(14, 2, mn) || !parseNum(17, 2, sc)) return false;
+    if (s.size() > 10) {
+        if (s.size() < 16 || (s[10] != 'T' && s[10] != ' ') || s[13] != ':') return false;
+        if (!parseNum(11, 2, hr) || !parseNum(14, 2, mn)) return false;
+        size_t pos = 16;
+        if (pos < s.size() && s[pos] == ':') {
+            if (pos + 3 > s.size() || !parseNum(pos + 1, 2, sc)) return false;
+            pos += 3;
+        }
         if (hr > 23 || mn > 59 || sc > 59) return false;
+        if (pos < s.size() && s[pos] == '.') {
+            ++pos;
+            size_t fStart = pos;
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') ++pos;
+            if (pos == fStart) return false;
+        }
+        if (pos < s.size()) {
+            if ((s[pos] == 'Z' || s[pos] == 'z') && pos + 1 == s.size()) {
+                ++pos;
+            } else if ((s[pos] == '+' || s[pos] == '-') && pos + 6 == s.size() && s[pos + 3] == ':') {
+                int sign = s[pos] == '+' ? 1 : -1;
+                unsigned tzh = 0, tzm = 0;
+                if (!parseNum(pos + 1, 2, tzh) || !parseNum(pos + 4, 2, tzm) || tzh > 23 || tzm > 59) return false;
+                tzOffsetSecs = sign * ((int64_t)tzh * 3600 + (int64_t)tzm * 60);
+                pos += 6;
+            } else {
+                return false;
+            }
+        }
+        if (pos != s.size()) return false;
     }
     int64_t days = DaysFromCivil((int)yr, mo, dy);
-    int64_t secs = days * 86400ll + hr * 3600ll + mn * 60ll + sc;
+    int64_t secs = days * 86400ll + hr * 3600ll + mn * 60ll + sc - tzOffsetSecs;
     if (secs <= 0 || secs > UINT32_MAX) {
         out = 0;
         return secs == 0;
@@ -901,6 +924,304 @@ bool ReadXspfPlaylist(std::string_view xml, const std::string& fallbackName, Imp
     return true;
 }
 
+namespace {
+struct JsonCursor {
+    std::string_view s;
+    size_t pos = 0;
+    bool error = false;
+
+    void SkipWs() {
+        while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) ++pos;
+    }
+
+    bool Expect(char ch) {
+        SkipWs();
+        if (pos >= s.size() || s[pos] != ch) { error = true; return false; }
+        ++pos;
+        return true;
+    }
+
+    bool ReadString(std::string& out) {
+        out.clear();
+        if (!Expect('"')) return false;
+        while (pos < s.size()) {
+            char c = s[pos++];
+            if (c == '"') return true;
+            if ((unsigned char)c < 0x20) { error = true; return false; }
+            if (c != '\\') { out += c; continue; }
+            if (pos >= s.size()) { error = true; return false; }
+            char e = s[pos++];
+            switch (e) {
+                case '"': case '\\': case '/': out += e; break;
+                case 'b': out += '\b'; break;
+                case 'f': out += '\f'; break;
+                case 'n': out += '\n'; break;
+                case 'r': out += '\r'; break;
+                case 't': out += '\t'; break;
+                case 'u': {
+                    auto hex4 = [&](uint32_t& v) {
+                        if (pos + 4 > s.size()) return false;
+                        v = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            int d = HexVal(s[pos++]);
+                            if (d < 0) return false;
+                            v = (v << 4) | (uint32_t)d;
+                        }
+                        return true;
+                    };
+                    uint32_t cp = 0;
+                    if (!hex4(cp)) { error = true; return false; }
+                    if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= s.size() && s[pos] == '\\' && s[pos + 1] == 'u') {
+                        size_t save = pos;
+                        pos += 2;
+                        uint32_t lo = 0;
+                        if (hex4(lo) && lo >= 0xDC00 && lo <= 0xDFFF)
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        else
+                            pos = save;
+                    }
+                    if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;  // unpaired surrogate
+                    if (cp > 0) AppendUtf8(out, cp);
+                    break;
+                }
+                default: error = true; return false;
+            }
+        }
+        error = true;
+        return false;
+    }
+
+    bool SkipValue(int depth = 0) {
+        if (depth > 32) { error = true; return false; }
+        SkipWs();
+        if (pos >= s.size()) { error = true; return false; }
+        char c = s[pos];
+        if (c == '"') {
+            std::string tmp;
+            return ReadString(tmp);
+        }
+        if (c == '{') {
+            ++pos;
+            SkipWs();
+            if (pos < s.size() && s[pos] == '}') { ++pos; return true; }
+            for (;;) {
+                std::string k;
+                if (!ReadString(k) || !Expect(':') || !SkipValue(depth + 1)) return false;
+                SkipWs();
+                if (pos < s.size() && s[pos] == ',') { ++pos; continue; }
+                return Expect('}');
+            }
+        }
+        if (c == '[') {
+            ++pos;
+            SkipWs();
+            if (pos < s.size() && s[pos] == ']') { ++pos; return true; }
+            for (;;) {
+                if (!SkipValue(depth + 1)) return false;
+                SkipWs();
+                if (pos < s.size() && s[pos] == ',') { ++pos; continue; }
+                return Expect(']');
+            }
+        }
+        if (s.substr(pos).starts_with("true")) { pos += 4; return true; }
+        if (s.substr(pos).starts_with("false")) { pos += 5; return true; }
+        if (s.substr(pos).starts_with("null")) { pos += 4; return true; }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            if (s[pos] == '-') ++pos;
+            size_t start = pos;
+            while (pos < s.size() && ((s[pos] >= '0' && s[pos] <= '9') || s[pos] == '.' || s[pos] == 'e' ||
+                                      s[pos] == 'E' || s[pos] == '+' || s[pos] == '-'))
+                ++pos;
+            if (pos == start) { error = true; return false; }
+            return true;
+        }
+        error = true;
+        return false;
+    }
+};
+
+void AggregatePlayStats(ImportBundle& out) {
+    // Roll plays up into per-track Statistics so counts and first/last-played dates update alongside PlayLog().
+    std::map<std::string, size_t> index;
+    for (const auto& p : out.plays) {
+        std::string key = ToUtf8(p.path);
+        key += '\x1F';
+        key += LowerAscii(p.artist);
+        key += '\x1F';
+        key += LowerAscii(p.title);
+        auto [it, inserted] = index.emplace(std::move(key), out.statistics.size());
+        if (inserted) {
+            Statistics s;
+            s.path = p.path;
+            s.artist = p.artist;
+            s.title = p.title;
+            s.album = p.album;
+            s.hasCount = true;
+            s.hasSkips = true;
+            out.statistics.push_back(std::move(s));
+        }
+        Statistics& s = out.statistics[it->second];
+        if (s.album.empty() && !p.album.empty()) s.album = p.album;
+        if (p.flags & PlayEvent::kCounted) {
+            ++s.count;
+            if (!s.first || p.time < s.first) s.first = p.time;
+            if (p.time > s.last) s.last = p.time;
+        }
+        if (p.flags & PlayEvent::kSkip) ++s.skips;
+    }
+}
+}  // namespace
+
+bool ReadSpotifyHistoryJson(std::string_view json, ImportBundle& out, std::wstring& error) {
+    out = {};
+    json = StripBom(json);
+    if (json.empty() || json.size() > kMaxImportBytes) {
+        error = L"The Spotify streaming history file is empty or too large.";
+        return false;
+    }
+    JsonCursor cur{json};
+    if (!cur.Expect('[')) {
+        error = L"This file is not a Spotify streaming history JSON array.";
+        return false;
+    }
+    cur.SkipWs();
+    bool sawSchema = false;
+    if (cur.pos < cur.s.size() && cur.s[cur.pos] == ']') {
+        ++cur.pos;
+    } else {
+        for (;;) {
+            if (!cur.Expect('{')) break;
+            std::string ts, track, artist, album;
+            uint64_t msPlayed = 0;
+            bool hasMs = false, skipped = false;
+            cur.SkipWs();
+            if (cur.pos < cur.s.size() && cur.s[cur.pos] == '}') {
+                ++cur.pos;
+            } else {
+                for (;;) {
+                    std::string key;
+                    if (!cur.ReadString(key) || !cur.Expect(':')) break;
+                    cur.SkipWs();
+                    if (cur.pos < cur.s.size() && cur.s.substr(cur.pos).starts_with("null")) {
+                        cur.pos += 4;
+                    } else if (key == "ts" || key == "endTime") {
+                        sawSchema = true;
+                        if (!cur.ReadString(ts)) break;
+                    } else if (key == "master_metadata_track_name" || key == "trackName") {
+                        sawSchema = true;
+                        if (!cur.ReadString(track)) break;
+                    } else if (key == "master_metadata_album_artist_name" || key == "artistName") {
+                        if (!cur.ReadString(artist)) break;
+                    } else if (key == "master_metadata_album_album_name") {
+                        if (!cur.ReadString(album)) break;
+                    } else if (key == "ms_played" || key == "msPlayed") {
+                        sawSchema = true;
+                        size_t start = cur.pos;
+                        if (cur.pos < cur.s.size() && cur.s[cur.pos] == '-') ++cur.pos;
+                        while (cur.pos < cur.s.size() && cur.s[cur.pos] >= '0' && cur.s[cur.pos] <= '9') ++cur.pos;
+                        if (cur.pos == start) { cur.error = true; break; }
+                        if (cur.s[start] != '-') hasMs = ParseUint64(cur.s.substr(start, cur.pos - start), msPlayed);
+                    } else if (key == "skipped") {
+                        if (cur.s.substr(cur.pos).starts_with("true")) { skipped = true; cur.pos += 4; }
+                        else if (cur.s.substr(cur.pos).starts_with("false")) { skipped = false; cur.pos += 5; }
+                        else if (!cur.SkipValue()) break;
+                    } else if (!cur.SkipValue()) {
+                        break;
+                    }
+                    cur.SkipWs();
+                    if (cur.pos < cur.s.size() && cur.s[cur.pos] == ',') { ++cur.pos; continue; }
+                    if (!cur.Expect('}')) break;
+                    break;
+                }
+            }
+            if (cur.error) break;
+            uint32_t when = 0;
+            if (!track.empty() && hasMs && ParseIsoDate(ts, when) && when > 0) {
+                const bool counted = msPlayed >= 30000;
+                const bool skip = skipped || (!counted && msPlayed > 0);
+                if (counted || skip) {
+                    ImportedPlay p;
+                    p.artist = std::move(artist);
+                    p.title = std::move(track);
+                    p.album = std::move(album);
+                    p.time = when;
+                    p.seconds = (uint16_t)std::min<uint64_t>(msPlayed / 1000, 65535);
+                    p.flags = (uint8_t)((counted ? PlayEvent::kCounted : 0) | (skip ? PlayEvent::kSkip : 0));
+                    out.plays.push_back(std::move(p));
+                }
+            }
+            cur.SkipWs();
+            if (cur.pos < cur.s.size() && cur.s[cur.pos] == ',') { ++cur.pos; continue; }
+            if (!cur.Expect(']')) break;
+            break;
+        }
+    }
+    if (cur.error) {
+        error = L"The Spotify streaming history JSON is malformed.";
+        return false;
+    }
+    if (!sawSchema || out.plays.empty()) {
+        error = L"No music listening events were found in this Spotify history file.";
+        return false;
+    }
+    AggregatePlayStats(out);
+    return true;
+}
+
+bool ReadHistoryCsv(std::string_view csv, ImportBundle& out, std::wstring& error) {
+    out = {};
+    csv = StripBom(csv);
+    if (csv.empty() || csv.size() > kMaxImportBytes || csv.find('\0') != csv.npos) {
+        error = L"The history CSV file is empty or invalid.";
+        return false;
+    }
+    std::vector<std::vector<std::string>> table;
+    if (!ParseDelimitedTable(csv, ',', table) || table.size() < 2) {
+        error = L"Couldn't read rows from history.csv.";
+        return false;
+    }
+    int colPath = -1, colTime = -1, colSecs = -1, colCounted = -1, colSkipped = -1;
+    for (size_t c = 0; c < table[0].size(); ++c) {
+        std::string h = LowerAscii(TrimAscii(table[0][c]));
+        if (h == "path") colPath = (int)c;
+        else if (h == "played_at_utc") colTime = (int)c;
+        else if (h == "listened_seconds") colSecs = (int)c;
+        else if (h == "counted") colCounted = (int)c;
+        else if (h == "skipped") colSkipped = (int)c;
+    }
+    if (colPath < 0 || colTime < 0 || colSecs < 0 || colCounted < 0 || colSkipped < 0) {
+        error = L"This file does not have cordinal history.csv columns.";
+        return false;
+    }
+    for (size_t r = 1; r < table.size(); ++r) {
+        const auto& row = table[r];
+        auto cell = [&](int c) -> std::string_view {
+            return c >= 0 && (size_t)c < row.size() ? std::string_view(row[(size_t)c]) : std::string_view();
+        };
+        uint32_t when = 0;
+        uint64_t secs = 0, counted = 0, skipped = 0;
+        if (!ParseIsoDate(cell(colTime), when) || !when) continue;
+        ParseUint64(TrimAscii(cell(colSecs)), secs);
+        ParseUint64(TrimAscii(cell(colCounted)), counted);
+        ParseUint64(TrimAscii(cell(colSkipped)), skipped);
+        uint8_t flags = (uint8_t)((counted ? PlayEvent::kCounted : 0) | (skipped ? PlayEvent::kSkip : 0));
+        if (!flags) continue;
+        ImportedPlay p;
+        p.path = FromUtf8(TrimAscii(cell(colPath)));
+        if (p.path.empty()) continue;
+        p.time = when;
+        p.seconds = (uint16_t)std::min<uint64_t>(secs, 65535);
+        p.flags = flags;
+        out.plays.push_back(std::move(p));
+    }
+    if (out.plays.empty()) {
+        error = L"No valid listening events were found in history.csv.";
+        return false;
+    }
+    AggregatePlayStats(out);
+    return true;
+}
+
 bool ReadImportBytes(std::string_view bytes, const std::string& fallbackName, ImportBundle& out,
                      ImportFormat& format, std::wstring& error) {
     out = {};
@@ -909,6 +1230,10 @@ bool ReadImportBytes(std::string_view bytes, const std::string& fallbackName, Im
     while (!head.empty() && (head.front() == ' ' || head.front() == '\t' || head.front() == '\r' || head.front() == '\n'))
         head.remove_prefix(1);
     std::string_view prefix = head.substr(0, std::min<size_t>(head.size(), 1024));
+    if (prefix.starts_with("[")) {
+        format = ImportFormat::SpotifyHistoryJson;
+        return ReadSpotifyHistoryJson(bytes, out, error);
+    }
     if (prefix.find("<plist") != prefix.npos) {
         format = ImportFormat::ItunesXml;
         return ReadItunesLibrary(bytes, out, error);
@@ -924,6 +1249,10 @@ bool ReadImportBytes(std::string_view bytes, const std::string& fallbackName, Im
         format = ImportFormat::FoobarXml;
         error = L"foobar2000 PlaybackStatistics XML should be opened with ReadFoobarStatistics.";
         return false;
+    }
+    if (prefix.starts_with("track_id,path,played_at_utc,listened_seconds,counted,skipped")) {
+        format = ImportFormat::CordinalHistoryCsv;
+        return ReadHistoryCsv(bytes, out, error);
     }
     if (prefix.starts_with("path,title,artist,album,rating,play_count,skip_count,added,first_played,last_played") ||
         prefix.starts_with("path,play_count,skip_count,rating,added,first_played,last_played")) {

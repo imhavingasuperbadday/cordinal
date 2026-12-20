@@ -31,6 +31,7 @@ public:
     virtual void SetBordered(bool on) = 0;
     virtual void SetAlwaysOnTop(bool on) = 0;
     virtual bool SetShape(int w, int h, const uint8_t* alpha) = 0;  // null: the full rectangle
+    virtual void Fullscreen(bool on) = 0;
     virtual void Maximize() = 0;
     virtual void Restore() = 0;
     virtual void Raise() = 0;

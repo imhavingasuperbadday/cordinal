@@ -118,7 +118,7 @@ bool ReadAiff(const File& f, TagData& t, ArtSink& art) {
             if (len >= 22 && f.Read(8, 4) == "AIFC" && Sub(c, 18, 4) == "ima4") { frames *= 64; bits = 34 * 8 / 64; }
             t.sampleRate = RateFrom(Extended80(c, 8));
             if (t.sampleRate) t.duration = (double)frames / t.sampleRate;
-            t.bitrate = (uint32_t)(t.sampleRate * t.channels * bits / 1000);
+            t.bitrate = (uint32_t)((uint64_t)t.sampleRate * t.channels * bits / 1000);
         } else if ((id == "ID3 " || id == "id3 ") && len < (64u << 20)) {
             ParseId3v2(f.Read(pos + 8, (size_t)len), t, art);
         }
@@ -222,7 +222,10 @@ bool ReadCaf(const File& f, TagData& t) {
     if (!desc || !t.sampleRate || !t.channels) return false;
     uint64_t frames = 0;
     if (valid) frames = valid;
-    else if (packets && packetFrames) frames = packets * packetFrames - std::min<uint64_t>(packets * packetFrames, trimmed < 0 ? 0 : (uint64_t)trimmed);
+    else if (packets && packetFrames) {
+        uint64_t total = packets <= UINT64_MAX / packetFrames ? packets * packetFrames : UINT64_MAX;
+        frames = total - std::min<uint64_t>(total, trimmed < 0 ? 0 : (uint64_t)trimmed);
+    }
     else if (packetBytes && packetFrames) frames = dataBytes / packetBytes * packetFrames;
     t.duration = (double)frames / t.sampleRate;
     if (t.duration > 0) t.bitrate = Kbps(dataBytes, t.duration);
@@ -262,7 +265,7 @@ bool ReadDff(const File& f, TagData& t, ArtSink& art) {
         else if (id == "CHNL") t.channels = BE16(f.Read(pos + 12, 2), 0);
         else if (id == "DSD ") bytes = len;
         else if ((id == "ID3 " || id == "id3 ") && len < (64u << 20)) ParseId3v2(f.Read(pos + 12, (size_t)len), t, art);
-        if (len > size) break;
+        if (len > size - pos - 12) break;
         pos += 12 + len + (len & 1);
     }
     if (!t.sampleRate || !t.channels) return false;

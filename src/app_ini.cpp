@@ -17,6 +17,7 @@
 #include "app.h"
 #include "backup.h"
 #include "ini_doc.h"
+#include <atomic>
 
 namespace app {
 namespace {
@@ -33,6 +34,7 @@ struct Store {
     uint64_t edits = 0, saved = 0;  // edits made / edits on disk
     uint64_t fingerprint = 0;       // the file as last read or written
     bool failed = false, reported = false, writer = false;
+    DWORD lastError = 0;
     Store() { InitializeCriticalSection(&writing); }
 } store;
 
@@ -84,39 +86,85 @@ std::string SerializeDoc(const ini::Doc<wchar_t>& doc) {
     return bytes;
 }
 
-void Load(const std::wstring& path, const std::string& bytes) {
+void Load(const std::wstring& path, const std::string& bytes, bool readFailed = false) {
     Exclusive hold;
     store.path = path;
-    store.loaded = true;
+    store.loaded = !readFailed;
     store.fingerprint = ini::Fingerprint(bytes);
     store.saved = store.edits;
     store.pending.Clear();
     store.failed = store.reported = false;
+    store.lastError = 0;
     store.doc.Parse(Decode(bytes));
 }
 
-bool WriteAtomically(const std::wstring& path, const std::string& bytes) {
-    const std::wstring temp = path + L".cordinal-tmp";
-    HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+bool TransientLock(DWORD code) { return code == ERROR_SHARING_VIOLATION || code == ERROR_ACCESS_DENIED; }
+
+template <class Op>
+bool RetryTransient(Op&& op, DWORD& error, bool allowRetry = true) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (op()) {
+            error = 0;
+            return true;
+        }
+        error = GetLastError();
+        if (!allowRetry || attempt == 2 || !TransientLock(error)) return false;
+        Sleep(25);
+    }
+    return false;
+}
+
+bool WriteAtomically(const std::wstring& path, const std::string& bytes, DWORD& error) {
+    static std::atomic<unsigned> serial{0};
+    const std::wstring temp = path + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." +
+                              std::to_wstring(++serial);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    if (!RetryTransient([&] {
+            h = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            return h != INVALID_HANDLE_VALUE;
+        }, error))
+        return false;
     DWORD written = 0;
     bool ok = WriteFile(h, bytes.data(), (DWORD)bytes.size(), &written, nullptr) && written == bytes.size() &&
               FlushFileBuffers(h);
+    if (!ok) error = GetLastError();
     CloseHandle(h);
     // ReplaceFile keeps the original's attributes and permissions, and refuses a read-only settings.ini.
-    if (ok && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        ok = ReplaceFileW(path.c_str(), temp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr);
+    const DWORD destAttrs = ok ? GetFileAttributesW(path.c_str()) : INVALID_FILE_ATTRIBUTES;
+    if (ok && destAttrs != INVALID_FILE_ATTRIBUTES) {
+        ok = RetryTransient([&] {
+            return ReplaceFileW(path.c_str(), temp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr,
+                                nullptr) != FALSE;
+        }, error, (destAttrs & FILE_ATTRIBUTE_READONLY) == 0);
         // If the old file vanished during the failed replacement, put the new file in its place rather
         // than deleting the only copy of this save.
         if (!ok && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES &&
             GetFileAttributesW(temp.c_str()) != INVALID_FILE_ATTRIBUTES)
-            ok = MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH);
+            ok = RetryTransient([&] {
+                return MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+            }, error);
     } else if (ok) {
-        ok = MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH);
+        ok = RetryTransient([&] {
+            return MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+        }, error);
     }
     // Never remove the temporary when the destination is absent: it is the only remaining copy.
     if (!ok && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) DeleteFileW(temp.c_str());
     return ok;
+}
+
+std::wstring FormatSaveFailure(const std::wstring& path, DWORD error) {
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY))
+        return L"Couldn't save settings to " + path + L". Is the file read-only?";
+    if (error == 0) return L"Couldn't save settings to " + path + L".";
+    wchar_t message[512]{};
+    const DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, error, 0,
+                                   message, (DWORD)std::size(message), nullptr);
+    std::wstring text(message, n);
+    while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n')) text.pop_back();
+    if (text.empty()) return L"Couldn't save settings to " + path + L" (" + std::to_wstring(error) + L").";
+    return L"Couldn't save settings to " + path + L" (" + std::to_wstring(error) + L"): " + text;
 }
 
 // Writes the copy if it has unsaved edits. Safe from any thread; saves happen one at a time, in order.
@@ -148,8 +196,12 @@ bool Save() {
     std::string diskBytes;
     const DiskRead read = ReadAll(path, diskBytes);
     if (read == DiskRead::Error) {
+        const DWORD error = GetLastError();
         Exclusive hold;
-        if (path == store.path) store.failed = true;
+        if (path == store.path) {
+            store.failed = true;
+            store.lastError = error;
+        }
         LeaveCriticalSection(&store.writing);
         return false;
     }
@@ -164,7 +216,8 @@ bool Save() {
         bytes = std::move(fastBytes);
     }
 
-    const bool ok = WriteAtomically(path, bytes);
+    DWORD saveError = 0;
+    const bool ok = WriteAtomically(path, bytes, saveError);
     {
         Exclusive hold;
         if (path == store.path) {
@@ -176,6 +229,9 @@ bool Save() {
                 }
                 store.saved = edits;
                 store.fingerprint = ini::Fingerprint(bytes);
+                store.lastError = 0;
+            } else {
+                store.lastError = saveError;
             }
             store.failed = !ok;
         }
@@ -206,8 +262,8 @@ void Follow() {
     }
     Save();
     std::string bytes;
-    ReadAll(path, bytes);
-    Load(path, bytes);
+    const DiskRead read = ReadAll(path, bytes);
+    Load(path, bytes, read == DiskRead::Error);
 }
 
 // Called with the lock held, after an edit.
@@ -226,13 +282,17 @@ uint64_t Edited() {
 // Returns false while the last save failed.
 bool ReportFailure() {
     bool show = false, failed;
+    DWORD error = 0;
     {
         Exclusive hold;
         failed = store.failed;
         if (!failed) store.reported = false;
-        else if (!store.reported) show = store.reported = true;
+        else if (!store.reported) {
+            show = store.reported = true;
+            error = store.lastError;
+        }
     }
-    if (show) ShowMessage(L"Couldn't save settings to " + g.iniPath + L". Is the file read-only?");
+    if (show) ShowMessage(FormatSaveFailure(g.iniPath, error));
     return !failed;
 }
 
@@ -338,15 +398,20 @@ bool IniFlush() {
 void IniRefresh() {
     if (g.safeMode) return;
     Follow();
+    EnterCriticalSection(&store.writing);
+    const std::wstring path = g.iniPath;
     std::string bytes;
-    if (ReadAll(g.iniPath, bytes) == DiskRead::Error) return;
-    const uint64_t fp = ini::Fingerprint(bytes);
-    Exclusive hold;
-    if (fp == store.fingerprint) return;
-    store.doc.Parse(Decode(bytes));
-    // Re-apply any unsaved edits from this process on top of the updated disk file.
-    store.pending.Apply(store.doc);
-    store.fingerprint = fp;
+    if (ReadAll(path, bytes) != DiskRead::Error) {
+        const uint64_t fp = ini::Fingerprint(bytes);
+        Exclusive hold;
+        if (path == store.path && fp != store.fingerprint) {
+            store.doc.Parse(Decode(bytes));
+            // Re-apply any unsaved edits from this process on top of the updated disk file.
+            store.pending.Apply(store.doc);
+            store.fingerprint = fp;
+        }
+    }
+    LeaveCriticalSection(&store.writing);
 }
 
 }  // namespace app

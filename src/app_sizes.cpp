@@ -10,6 +10,7 @@
 //               strip in the middle of the window, then Up next (app_panels.cpp)
 //   Big         ("Big mode") the panels in tabs, docked above and below that strip (app_big.cpp)
 #include "app.h"
+#include "app_apollo.h"
 
 namespace app {
 
@@ -66,7 +67,7 @@ void MakeRoom(int w, int h) {
 // The menu bar shows in the normal window unless its layout hides it; detached, it is kept for the
 // right-click menus (ShowCompactMenu).
 void SyncMenuBar() {
-    if (g.size != ViewSize::Normal || !g.layout.menuBar || ApolloMode()) {
+    if (g.size != ViewSize::Normal || !g.layout.menuBar || ApolloMode() || LeanBackWindow()) {
         if (HMENU bar = GetMenu(g.hwnd)) g_menuBar = bar;
         SetMenu(g.hwnd, nullptr);
     } else if (g_menuBar && !GetMenu(g.hwnd)) {

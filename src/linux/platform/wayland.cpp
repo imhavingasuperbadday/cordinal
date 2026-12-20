@@ -102,6 +102,7 @@ public:
     void SetBordered(bool on) override;
     void SetAlwaysOnTop(bool) override {}  // no protocol for it
     bool SetShape(int w, int h, const uint8_t* alpha) override;
+    void Fullscreen(bool on) override;
     void Maximize() override;
     void Restore() override;
     void Raise() override;
@@ -1268,7 +1269,9 @@ std::optional<std::string> Wayland::Receive(uint32_t offer, const std::string& m
         const uint64_t now = NowMs();
         if (now >= deadline) break;
         pollfd pf[2] = {{p[0], POLLIN, 0}, {fd_, POLLIN, 0}};
-        if (poll(pf, fd_ >= 0 ? 2 : 1, (int)(deadline - now)) <= 0) break;
+        int pr = poll(pf, fd_ >= 0 ? 2 : 1, (int)(deadline - now));
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) break;
         if (pf[0].revents) {
             char buf[65536];
             ssize_t n = read(p[0], buf, sizeof buf);
@@ -1597,6 +1600,14 @@ bool WlWindow::SetShape(int w, int h, const uint8_t* alpha) {
     wl_.Destroyed(region);
     wl_.FlushOut();
     return true;
+}
+
+void WlWindow::Fullscreen(bool on) {
+    if (!toplevel_) return;
+    // xdg_toplevel.set_fullscreen with the compositor choosing the output, or unset_fullscreen.
+    if (on) wl_.Send(std::move(Msg(toplevel_, 11).U(0)));
+    else wl_.Send(Msg(toplevel_, 12));
+    wl_.FlushOut();
 }
 
 void WlWindow::Maximize() {

@@ -7,6 +7,7 @@
 // mode every filter is a point to drag, scroll, add or delete, paired with direct frequency/gain/Q/type
 // controls below the curve.
 #include "app.h"
+#include "app_packs.h"
 #include "streamfile.h"
 
 namespace app {
@@ -1307,24 +1308,11 @@ void ThemeEqControls() {
 // main window; otherwise brings an existing one forward.
 void ShowEqualizer() {
     if (g.eqWnd) {
-        SetForegroundWindow(g.eqWnd);
+        FocusPlayerView(g.eqWnd);
         return;
     }
-    RECT r{0, 0, S(740), S(640)};
-    AdjustWindowRectExForDpi(&r, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_TOOLWINDOW, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    int w = r.right - r.left, h = r.bottom - r.top;
-    MONITORINFO monitor{sizeof(monitor)};
-    GetMonitorInfoW(MonitorFromWindow(g.hwnd, MONITOR_DEFAULTTONEAREST), &monitor);
-    int x = std::max((int)monitor.rcWork.left, std::min((int)(owner.left + (owner.right - owner.left - w) / 2),
-                                                     (int)monitor.rcWork.right - w));
-    int y = std::max((int)monitor.rcWork.top, std::min((int)owner.top + S(60), (int)monitor.rcWork.bottom - h));
-    g.eqWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT, kEqClass, L"Equalizer",
-                              WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_CLIPCHILDREN,
-                              x, y, w, h, g.hwnd, nullptr,
-                              g.inst, nullptr);
-    ShowWindow(g.eqWnd, SW_SHOW);
+    g.eqWnd = OpenPlayerView(kEqClass, L"Equalizer", 740, 640, true);
+    if (!g.eqWnd) return;
     EqDeviceSync(false);
 }
 

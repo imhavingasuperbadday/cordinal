@@ -8,6 +8,7 @@
 #include <bcrypt.h>
 #include <shlobj.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -351,18 +352,21 @@ Edition LoadDefaultEdition() {
 }
 
 void SaveDefaultEdition(Edition ed) {
+    static std::atomic<unsigned> serial{0};
     std::wstring path = ConfigPath();
-    std::wstring tmp = path + L".tmp";
+    std::wstring tmp = path + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(++serial);
     const char* val = (ed == Edition::Lite) ? "[launcher]\r\nDefault=lite\r\n"
                     : (ed == Edition::Full) ? "[launcher]\r\nDefault=full\r\n"
                                             : "[launcher]\r\nDefault=ask\r\n";
-    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const DWORD len = (DWORD)strlen(val);
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
     DWORD written = 0;
-    WriteFile(h, val, (DWORD)strlen(val), &written, nullptr);
-    FlushFileBuffers(h);
+    bool ok = WriteFile(h, val, len, &written, nullptr) && written == len;
+    if (ok) ok = FlushFileBuffers(h) != FALSE;
     CloseHandle(h);
-    MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (ok) ok = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    if (!ok) DeleteFileW(tmp.c_str());
 }
 
 // --- WinHTTP helpers --------------------------------------------------------------------------------
@@ -498,9 +502,12 @@ bool DownloadAndInstallAsset(const ReleaseAsset& asset, const std::wstring& targ
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_HASH_HANDLE hash = nullptr;
     const bool checkHash = asset.sha256.size() == 64;
+    bool ok = true;
     if (checkHash) {
-        if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
-            BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0);
+        if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0 ||
+            BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) != 0) {
+            error = L"Could not initialize SHA-256 verification.";
+            ok = false;
         }
     }
 
@@ -510,9 +517,8 @@ bool DownloadAndInstallAsset(const ReleaseAsset& asset, const std::wstring& targ
     ULONGLONG startMs = GetTickCount64();
     ULONGLONG lastReportMs = 0;
     std::vector<char> buf(65536);
-    bool ok = true;
 
-    for (;;) {
+    for (; ok;) {
         if (cancel.load()) {
             error = L"Download cancelled.";
             ok = false;
@@ -537,7 +543,11 @@ bool DownloadAndInstallAsset(const ReleaseAsset& asset, const std::wstring& targ
             size_t take = std::min<size_t>(got, 1024 - headerPrefix.size());
             headerPrefix.append(buf.data(), take);
         }
-        if (hash) BCryptHashData(hash, reinterpret_cast<PUCHAR>(buf.data()), got, 0);
+        if (hash && BCryptHashData(hash, reinterpret_cast<PUCHAR>(buf.data()), got, 0) != 0) {
+            error = L"SHA-256 verification failed during download.";
+            ok = false;
+            break;
+        }
         DWORD written = 0;
         if (!WriteFile(file, buf.data(), got, &written, nullptr) || written != got) {
             error = WinErrorMessage(L"Disk write failed", GetLastError());
@@ -576,11 +586,15 @@ bool DownloadAndInstallAsset(const ReleaseAsset& asset, const std::wstring& targ
     }
     if (alg) BCryptCloseAlgorithmProvider(alg, 0);
 
+    if (ok && total > 0 && downloaded != total) {
+        error = L"Download ended early before all bytes were received.";
+        ok = false;
+    }
     if (ok && !ValidatePe64Header(headerPrefix)) {
         error = L"Downloaded file is not a valid 64-bit Windows executable.";
         ok = false;
     }
-    if (ok && checkHash && !computedHex.empty() && computedHex != asset.sha256) {
+    if (ok && checkHash && (computedHex.empty() || computedHex != asset.sha256)) {
         error = L"SHA-256 verification failed. The download was discarded.";
         ok = false;
     }

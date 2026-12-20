@@ -296,20 +296,12 @@ bool EnsureReleaseRadar() {
 void ShowReleaseRadar() {
     if (w.hwnd) {
         ShowWindow(w.hwnd, SW_RESTORE);
-        SetForegroundWindow(w.hwnd);
+        FocusPlayerView(w.hwnd);
         return;
     }
     if (!EnsureReleaseRadar()) return;
     RegisterAppClass(kRadarClass, RadarProc);
-    RECT r{0, 0, S(680), S(460)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    const int width = r.right - r.left, height = r.bottom - r.top;
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kRadarClass, L"New releases",
-                    WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX & ~WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
-                    owner.left + (owner.right - owner.left - width) / 2, owner.top + S(80), width, height, g.hwnd,
-                    nullptr, g.inst, nullptr);
+    OpenPlayerView(kRadarClass, L"New releases", 680, 460);
     if (!w.hwnd) return;
     ShowWindow(w.hwnd, SW_SHOW);
     StartCheck();

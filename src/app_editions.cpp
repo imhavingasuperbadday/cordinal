@@ -2,6 +2,7 @@
 // commands and the debounced automatic grouping pass. Files and tracks are never touched here;
 // every action edits album_editions.* and then asks the library view to rebuild.
 #include "app.h"
+#include "app_editions.h"
 
 #include "musicbrainz.h"
 
@@ -501,37 +502,21 @@ LRESULT CALLBACK CompareProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-void CenterOnOwner(HWND hwnd, int width, int height) {
-    RECT owner{};
-    GetWindowRect(g.hwnd, &owner);
-    int x = owner.left + (owner.right - owner.left - width) / 2;
-    int y = owner.top + (owner.bottom - owner.top - height) / 2;
-    SetWindowPos(hwnd, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
-}
-
 }  // namespace
 
 void ShowAlbumEditionsDialog(uint32_t groupId) {
     if (!FindAlbumGroupConst(groupId)) return;
     if (g_edition.hwnd) {
         if (g_edition.group == groupId) {
-            SetForegroundWindow(g_edition.hwnd);
+            FocusPlayerView(g_edition.hwnd);
             return;
         }
         DestroyWindow(g_edition.hwnd);
     }
     RegisterAppClass(kEditionClass, EditionProc, CS_DBLCLKS);
-    RECT r{0, 0, S(620), S(490)};
-    AdjustWindowRectExForDpi(&r, WS_CAPTION | WS_SYSMENU | WS_THICKFRAME, FALSE, WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
-                             g.dpi);
     g_edition.group = groupId;
-    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kEditionClass, L"Album editions",
-                                WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_POPUP | WS_CLIPCHILDREN, 0, 0,
-                                r.right - r.left, r.bottom - r.top, g.hwnd, nullptr, g.inst, nullptr);
+    HWND hwnd = OpenPlayerView(kEditionClass, L"Album editions", 620, 490);
     if (!hwnd) { g_edition = EditionWindow{}; return; }
-    CenterOnOwner(hwnd, r.right - r.left, r.bottom - r.top);
-    ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
     SetFocus(g_edition.list);
 }
 
@@ -549,20 +534,12 @@ void ShowEditionComparisonDialog(uint32_t groupId, TrackId focusTrack, uint32_t 
     }
     if (!b) return;
     RegisterAppClass(kCompareClass, CompareProc, CS_DBLCLKS);
-    RECT r{0, 0, S(780), S(460)};
-    AdjustWindowRectExForDpi(&r, WS_CAPTION | WS_SYSMENU | WS_THICKFRAME, FALSE, WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
-                             g.dpi);
     g_compare.group = groupId;
     g_compare.a = a;
     g_compare.b = b;
     g_compare.focus = focusTrack;
-    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kCompareClass, L"Compare editions",
-                                WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_POPUP | WS_CLIPCHILDREN, 0, 0,
-                                r.right - r.left, r.bottom - r.top, g.hwnd, nullptr, g.inst, nullptr);
+    HWND hwnd = OpenPlayerView(kCompareClass, L"Compare editions", 780, 460);
     if (!hwnd) { g_compare = CompareWindow{}; return; }
-    CenterOnOwner(hwnd, r.right - r.left, r.bottom - r.top);
-    ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
     SetFocus(g_compare.list);
 }
 

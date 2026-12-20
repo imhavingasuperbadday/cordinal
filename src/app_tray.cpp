@@ -8,6 +8,8 @@
 // The icon is owned by this process, so it is on the taskbar while cordinal runs. "Start with
 // Windows" (View menu, or the icon's own menu) is how it is there without opening the player.
 #include "app.h"
+#include "app_keys.h"
+#include "app_packs.h"
 
 namespace app {
 

@@ -2,6 +2,7 @@
 // and a temp-file rewrite of one that atomically replaces the original on Commit. All I/O uses a
 // fixed 64 KiB buffer so a song is never held whole in memory.
 #include "streamfile.h"
+#include "backup.h"
 
 #include <algorithm>
 #include <atomic>
@@ -19,8 +20,8 @@ std::wstring LastErrorText(const wchar_t* what) {
 }  // namespace
 
 FileSource::FileSource(const std::wstring& path) {
-    handle_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                          FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    handle_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     LARGE_INTEGER size{};
     if (Valid() && GetFileSizeEx(handle_, &size) && size.QuadPart >= 0) size_ = (uint64_t)size.QuadPart;
     else Close();
@@ -134,3 +135,62 @@ bool FileRewrite::Zeros(uint64_t bytes) {
     return true;
 }
 
+// Lite also reads small files and publishes Now Playing, without the backup and restore UI.
+namespace backup {
+bool ReadBytes(const std::wstring& file, std::string& bytes, uint64_t max) {
+    FileSource input(file);
+    return input.Valid() && input.Size() <= max && input.Read(0, (size_t)input.Size(), bytes);
+}
+bool TransientLock(DWORD code) { return code == ERROR_SHARING_VIOLATION || code == ERROR_ACCESS_DENIED; }
+
+template <class Op>
+bool RetryTransient(Op&& op, bool allowRetry = true) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (op()) return true;
+        if (!allowRetry || attempt == 2 || !TransientLock(GetLastError())) return false;
+        Sleep(25);
+    }
+    return false;
+}
+
+bool WriteBytes(const std::wstring& file, std::string_view bytes) {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    if (!RetryTransient([&] {
+            h = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            return h != INVALID_HANDLE_VALUE;
+        }))
+        return false;
+    bool ok = true;
+    for (size_t at = 0; at < bytes.size() && ok;) {
+        DWORD n = (DWORD)std::min<size_t>(65536, bytes.size() - at), written = 0;
+        ok = WriteFile(h, bytes.data() + at, n, &written, nullptr) && written == n;
+        at += written;
+    }
+    ok = ok && FlushFileBuffers(h);
+    const DWORD err = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok) {
+        DeleteFileW(file.c_str());
+        SetLastError(err);
+    }
+    return ok;
+}
+
+bool WriteAtomic(const std::wstring& file, std::string_view bytes) {
+    static std::atomic<unsigned> serial{0};
+    const std::wstring temp = file + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." +
+                              std::to_wstring(++serial);
+    if (!WriteBytes(temp, bytes)) return false;
+    const DWORD attrs = GetFileAttributesW(file.c_str());
+    const bool allowRetry = attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_READONLY) == 0;
+    const bool ok = RetryTransient([&] {
+        return MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    }, allowRetry);
+    if (!ok) {
+        const DWORD err = GetLastError();
+        DeleteFileW(temp.c_str());
+        SetLastError(err);
+    }
+    return ok;
+}
+}  // namespace backup

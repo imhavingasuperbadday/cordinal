@@ -2,6 +2,7 @@
 // and window placement load/save. settings.ini goes through the Win32 profile API as
 // UTF-16, so InitDataPaths() must run before any other function here.
 #include "app.h"
+#include "app_packs.h"
 #include "native_audio.h"
 #include "backup.h"
 #include "coverupload.h"

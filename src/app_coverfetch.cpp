@@ -14,6 +14,7 @@
 // (metadata_fetch.cpp); results arrive as WM_APP_COVERFETCH and are dropped when what they were
 // asked for is no longer on screen.
 #include "app.h"
+#include "app_shelf.h"
 
 #include "backup.h"
 #include "coverfetch.h"
@@ -1236,17 +1237,8 @@ void ShowReview(coverfetch::BatchResult&& result) {
     BuildLines();
     RegisterAppClass(kRowsClass, RowsProc, CS_DBLCLKS, false);
     RegisterAppClass(kReviewClass, ReviewProc);
-    RECT r{0, 0, S(680), S(560)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    const int width = r.right - r.left, height = r.bottom - r.top;
-    // The review opens when the search ends, so it appears without taking the keyboard.
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kReviewClass, L"Review fetched covers",
-                    WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX & ~WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
-                    owner.left + (owner.right - owner.left - width) / 2, owner.top + S(60), width, height, g.hwnd,
-                    nullptr, g.inst, &summary);
-    if (rv.hwnd) ShowWindow(rv.hwnd, SW_SHOWNOACTIVATE);
+    // Batch completion must not steal the keyboard.
+    OpenPlayerView(kReviewClass, L"Review fetched covers", 680, 560, false, &summary);
 }
 
 void OnBatchDone(std::unique_ptr<BatchDone> done) {
@@ -1273,7 +1265,6 @@ void ShowCoverSearch(const std::vector<TrackId>& ids, std::function<void(const s
         ShowMessage(L"Select an album or some of its tracks to find a cover for.");
         return;
     }
-    HWND owner = pick ? GetActiveWindow() : g.hwnd;
     if (pk.hwnd) DestroyWindow(pk.hwnd);  // one picker at a time
     // Dropping and OLE's clipboard need OLE on the UI thread, already in COM's apartment.
     static const bool ole = SUCCEEDED(OleInitialize(nullptr));
@@ -1282,21 +1273,11 @@ void ShowCoverSearch(const std::vector<TrackId>& ids, std::function<void(const s
     pk.pick = std::move(pick);
     RegisterAppClass(kGridClass, GridProc, CS_DBLCLKS, false);
     RegisterAppClass(kPickerClass, PickerProc);
-    RECT r{0, 0, S(760), S(580)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT box;
-    GetWindowRect(owner ? owner : g.hwnd, &box);
-    const int width = r.right - r.left, height = r.bottom - r.top;
     std::wstring what = pk.targets[0].Label();
     if (pk.targets.size() == 1 && pk.targets[0].tracks.size() == 1 && g_lib.Contains(pk.targets[0].tracks[0]))
         if (std::wstring title = g_lib.Str(g_lib[pk.targets[0].tracks[0]].title); !title.empty()) what = title;
     std::wstring title = L"Change cover \x2013 " + what;
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kPickerClass, title.c_str(),
-                    WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX & ~WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
-                    box.left + (box.right - box.left - width) / 2, box.top + S(40), width, height, owner, nullptr,
-                    g.inst, nullptr);
-    if (!pk.hwnd) return;
-    ShowWindow(pk.hwnd, SW_SHOW);
+    if (!OpenPlayerView(kPickerClass, title.c_str(), 760, 580)) return;
     // With every source off nothing is asked until Search; the user's own image needs none.
     if (online::AnyCoverSource()) StartSearch();
     else Status(L"Choose From file, Paste or Google Images, or Search to find covers online.");
@@ -1498,7 +1479,7 @@ void FetchMissingCovers() {
     }
     if (rv.hwnd) {
         ShowWindow(rv.hwnd, SW_RESTORE);
-        SetForegroundWindow(rv.hwnd);
+        FocusPlayerView(rv.hwnd);
         return;
     }
     if (!EnsureCoverSources(g.hwnd)) return;

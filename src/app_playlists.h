@@ -183,6 +183,7 @@ void UpdateSearchCue();
 void SortByColumn(int column);
 void RefreshTabs();
 HWND FolderPane(bool create = false);
+HWND LibraryPlaylistsPane(bool create = false);
 int BuildFolderLines();
 bool DrawFolderLine(HDC dc, int row, RECT bounds);
 bool FolderMouse(UINT msg, WPARAM wp, LPARAM lp);

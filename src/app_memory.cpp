@@ -11,6 +11,12 @@
 // doesn't fault its pages back in mid-gesture. Pages still in use come straight back from the
 // standby list, so playback and the window don't notice.
 #include "app.h"
+#include "app_apollo.h"
+#include "app_web.h"
+#include "app_helpers.h"
+#include "app_discover.h"
+#include "app_search_online.h"
+#include "app_spotify.h"
 #include "memory_report.h"
 #include "packed_image.h"
 #include "playlog.h"
@@ -153,6 +159,7 @@ void CompactLibrary() {
     for (const auto& [token, info] : g.tokens) { mark(info.id); mark(info.anchor); }
     for (TrackId id : g.history) mark(id);
     for (TrackId id : g.queue) mark(id);
+    for (TrackId id : g.altQueue) mark(id);
     for (const auto& event : PlayLog()) mark(event.id);
     for (const auto& event : PointsRecent()) mark(event.id);
     for (TrackId id : {g.playing, g.resumeTrack, g.statTrack, g.artFor}) mark(id);
@@ -185,8 +192,11 @@ void CompactLibrary() {
     for (auto& [token, info] : g.tokens) { remap(info.id); remap(info.anchor); }
     for (auto& id : g.history) remap(id);
     for (auto& id : g.queue) remap(id);
+    for (auto& id : g.altQueue) remap(id);
     for (TrackId* id : {&g.playing, &g.resumeTrack, &g.statTrack, &g.artFor, &g.spotLeft}) remap(*id);
     DiscoverRemap(mapping);
+    SpotifyRemapTracks(mapping);
+    OnlineSearchRemapTracks(mapping);
     for (auto& spot : g.spots) remap(spot.first);
     std::erase_if(g.spots, [](const auto& spot) { return spot.first == kNone; });
     ForgetAlbumDynamics(true);  // Compact remapped the measurements; discard only the derived cache

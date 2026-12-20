@@ -5,6 +5,11 @@
 // header's native resizing and drag-reordering are not used: column_layout.h decides the widths,
 // divider drags, moves and sorts, the same way the Linux port does.
 #include "app.h"
+#include "app_apollo.h"
+#include "app_packs.h"
+#include "app_discover.h"
+#include "app_foobar.h"
+#include "app_spotify.h"
 #include "sort.h"
 #include "column_layout.h"
 #include "column_menu.h"

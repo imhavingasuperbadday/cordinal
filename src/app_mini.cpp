@@ -479,10 +479,12 @@ void ToggleMiniPlayer() {
     if (!m.hwnd) return;
     ShowWindow(g.hwnd, SW_HIDE);
     UpdateViewMemory();
+    TrimMemory();
     EnsureVisibleArt();
     MiniPlayerTick();  // a layered window shows nothing until it's given its picture
     ShowWindow(m.hwnd, SW_SHOW);
     SetForegroundWindow(m.hwnd);
+    GiveMemoryBackSoon();
     LightweightMiniChanged();
 }
 

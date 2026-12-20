@@ -150,11 +150,7 @@ void SaveCache() {
         }
     }
     if (cachePath.empty()) return;
-    std::wstring temp = cachePath + L".tmp";
-    DeleteFileW(temp.c_str());
-    if (!backup::WriteBytes(temp, bytes)) return;
-    if (!MoveFileExW(temp.c_str(), cachePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        DeleteFileW(temp.c_str());
+    backup::WriteAtomic(cachePath, bytes);
 }
 
 void LoadCache() {
@@ -212,7 +208,7 @@ std::string Fetch(const Candidate& candidate, bool& offline) {
     std::string query = "releasegroup:\"" + cleanLucene(candidate.title) + "\" AND artist:\"" +
                         cleanLucene(candidate.artist) + "\"";
     std::string url = "https://musicbrainz.org/ws/2/release-group?query=" + Encode(query) + "&fmt=json&limit=25";
-    std::string headers = "User-Agent: cordinal/0.1.23 (https://github.com/imhavingasuperbadday/cordinal)\r\n"
+    std::string headers = "User-Agent: cordinal/0.1.24 (https://github.com/imhavingasuperbadday/cordinal)\r\n"
                           "Accept: application/json\r\n";
 #ifdef _WIN32
     void* session = nullptr;
@@ -356,7 +352,10 @@ void Stop() {
 }
 
 void SetEnabled(bool enabled) {
-    s.enabled = enabled;
+    {
+        std::lock_guard lock(s.mutex);
+        s.enabled = enabled;
+    }
     s.wake.notify_all();
 }
 

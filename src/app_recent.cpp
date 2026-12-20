@@ -148,15 +148,11 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 void ShowRecentAdditions() {
     if (w.hwnd) {
-        SetForegroundWindow(w.hwnd);
+        FocusPlayerView(w.hwnd);
         return;
     }
     RegisterAppClass(L"CordinalRecentAdditions", Proc);
-    RECT r{0, 0, S(680), S(420)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"CordinalRecentAdditions",
-                    L"Remove recent additions", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
-                    r.right - r.left, r.bottom - r.top, g.hwnd, nullptr, g.inst, nullptr);
+    OpenPlayerView(L"CordinalRecentAdditions", L"Remove recent additions", 680, 420);
     ShowWindow(w.hwnd, SW_SHOW);
 }
 

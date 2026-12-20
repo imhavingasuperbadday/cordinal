@@ -287,6 +287,7 @@ enum : int {
     IDM_NEW_FOLDER, IDM_PIN_FOLDER, IDM_DELETE_FOLDER, IDM_COLOR_FOLDER, IDM_FILL_FOLDER, IDM_FILL_PL,
     IDM_SHOW_FAVORITES,
     IDM_GAME_GROVE,
+    IDM_LEAN_BACK,  // View > Lean back (app_review.cpp)
     IDM_DEST_BASE = 10000,  // + static playlist index, row popup only
     IDM_DEST_END = 60000,
 };
@@ -557,6 +558,7 @@ struct App {
     uint32_t albumSortSeed = 1;
     bool quickFilters = false;     // optional one-click quick filter pills row in Library
     int activeQuickFilter = 0;     // index into ui::kQuickFilters
+    bool showLibraryPlaylists = false;  // opt-in horizontal playlists strip inside Library in normal themes
     bool sideVerticalWave = false; // side-docked player runs the waveform vertically down the column
     bool sideDetails = true;       // horizontal side-docked player shows format / mix / chapters / up next
     bool primaryPlay = true;       // highlight Play/Pause as a filled accent circle in larger views
@@ -588,6 +590,11 @@ struct App {
     std::vector<TrackId> history;
     std::vector<uint32_t> shuffleQueue;  // playlist positions; duplicate tracks remain distinct
     std::deque<TrackId> queue;  // "Play next" / "Add to queue": played before the playlist continues
+    // Separate queue space for the Spotify theme vs normal themes (Light, Dark, etc.) so switching
+    // themes while a song plays never mixes or clobbers the other theme's queue.
+    bool spotifyQueueActive = false;
+    std::deque<TrackId> altQueue;
+    size_t altQueuePicks = 0;
     // Choose by taste's picks are the queue's last `queuePicks` entries, after what you queued
     // yourself; they were drawn from playlist `picksPl` by track shuffle (1) or Keep playing like
     // this (2) in `picksMode` (app_playback.cpp, EnsureTastePicks).

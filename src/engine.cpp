@@ -1161,9 +1161,12 @@ struct Engine::Impl {
                     return stream1;
                 }
                 if (t == DsdTransport::Dop) {  // the driver took DoP: two DSD bytes a frame instead
-                    transport = t;
-                    dsdRate = native;
-                    if ((d = stream(2, hz))) return d;
+                    if ((d = stream(2, hz))) {
+                        transport = t;
+                        dsdRate = native;
+                        return d;
+                    }
+                    out.RequestRate(rate);  // revert driver from DSD/DoP before falling back to PCM
                     return OpenItem(item, rate, loopCount, loopFade, error);
                 }
                 return OpenItem(item, rate, loopCount, loopFade, error);  // plays as PCM

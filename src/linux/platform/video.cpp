@@ -125,6 +125,7 @@ public:
     void SetBordered(bool) override {}
     void SetAlwaysOnTop(bool) override {}
     bool SetShape(int, int, const uint8_t*) override { return true; }
+    void Fullscreen(bool) override {}
     void Maximize() override {}
     void Restore() override {}
     void Raise() override {}
@@ -731,6 +732,12 @@ bool SDL_SetWindowShape(SDL_Window* w, SDL_Surface* shape) {
             alpha[(size_t)y * shape->w + x] = shape->format == SDL_PIXELFORMAT_XRGB8888 ? 255 : (uint8_t)(p >> 24);
         }
     if (!w->native->SetShape(shape->w, shape->h, alpha.data())) return SDL_SetError("Window shapes need a transparent window");
+    return true;
+}
+
+bool SDL_SetWindowFullscreen(SDL_Window* w, bool fullscreen) {
+    if (!w || !w->native) return false;
+    w->native->Fullscreen(fullscreen);
     return true;
 }
 

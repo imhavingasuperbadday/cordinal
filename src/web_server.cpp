@@ -114,6 +114,9 @@ struct Connection {
     std::string encrypted;  // received TLS bytes not decrypted yet
 };
 bool Ready(Socket socket, bool write, unsigned ms) {
+#ifndef _WIN32
+    if (socket < 0 || socket >= FD_SETSIZE) return false;
+#endif
     fd_set fds; FD_ZERO(&fds); FD_SET(socket, &fds);
     timeval time{(long)(ms / 1000), (long)(ms % 1000) * 1000};
     return select((int)(socket + 1), write ? nullptr : &fds, write ? &fds : nullptr, nullptr, &time) > 0;
@@ -739,7 +742,13 @@ struct Server::Impl {
             // (a browser's speculative one) stays here instead of holding a worker.
             fd_set ready; FD_ZERO(&ready);
             Socket top = 0;
-            auto watch = [&](Socket s) { FD_SET(s, &ready); top = std::max(top, s); };
+            auto watch = [&](Socket s) {
+#ifndef _WIN32
+                if (s < 0 || s >= FD_SETSIZE) return;
+#endif
+                FD_SET(s, &ready);
+                top = std::max(top, s);
+            };
             for (const auto& l : listeners) watch(l.socket);
             {
                 std::lock_guard lock(mutex);

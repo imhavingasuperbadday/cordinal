@@ -2,6 +2,7 @@
 // mappings and import counts before any live state changes. Profile replacement waits for shutdown.
 #include "app.h"
 #include "backup.h"
+#include "playlog.h"
 #include <set>
 
 namespace app {
@@ -14,6 +15,7 @@ struct Result {
     std::string settings;
     std::vector<migration::Statistics> statistics;
     std::vector<migration::ImportedPlaylist> playlists;
+    std::vector<migration::ImportedPlay> plays;
     std::vector<migration::PathMap> maps;
     size_t unlocated = 0, missing = 0;
 };
@@ -31,6 +33,8 @@ struct MigrationUndo {
     std::wstring description;
     std::vector<TrackStatBackup> tracks;
     std::vector<CreatedPlaylistBackup> createdPlaylists;
+    bool hadPlayLog = false;
+    std::vector<PlayEvent> playLog;
 } migrationUndo;
 std::thread worker;
 std::atomic<bool> cancel{false};
@@ -165,6 +169,7 @@ std::wstring Summary(const Result& r) {
                L"and pair browser devices again.";
     const auto plan = migration::PlanStatistics(g_lib, r.statistics, r.maps);
     const auto plPlans = migration::PlanPlaylists(g_lib, r.playlists, r.maps);
+    const auto playPlan = migration::PlanPlayLog(g_lib, r.plays, r.maps);
     size_t plCount = 0, plTracks = 0;
     for (const auto& p : plPlans) {
         if (!p.tracks.empty()) {
@@ -177,8 +182,12 @@ std::wstring Summary(const Result& r) {
                      std::to_wstring(plan.conflicts) + L" rating conflicts or duplicate records.";
     if (!r.playlists.empty())
         s += L" " + std::to_wstring(plCount) + L" playlists (" + std::to_wstring(plTracks) + L" tracks found).";
-    s += L"\r\nKeep higher counts, earliest first-play dates and existing ratings. No listening events are "
-         L"invented. A backup of the current profile is saved first, and you can undo with Ctrl+Z.";
+    if (!r.plays.empty())
+        s += L" " + std::to_wstring(playPlan.events.size()) + L" listening events matched.";
+    s += L"\r\nKeep higher counts, earliest first-play dates and existing ratings. ";
+    s += r.plays.empty() ? L"No listening events are invented. "
+                         : L"Timestamped listens are merged without duplicates. ";
+    s += L"A backup of the current profile is saved first, and you can undo with Ctrl+Z.";
     return s;
 }
 
@@ -228,10 +237,11 @@ void Apply() {
     if (b.result->operation == Operation::Statistics) {
         auto plan = migration::PlanStatistics(g_lib, b.result->statistics, b.result->maps);
         auto plPlans = migration::PlanPlaylists(g_lib, b.result->playlists, b.result->maps);
+        auto playPlan = migration::PlanPlayLog(g_lib, b.result->plays, b.result->maps);
         bool anyPlaylist = false;
         for (const auto& p : plPlans)
             if (!p.tracks.empty()) anyPlaylist = true;
-        if (plan.matched.empty() && !anyPlaylist) {
+        if (plan.matched.empty() && !anyPlaylist && playPlan.events.empty()) {
             ShowMessage(L"No songs matched. Add the music to your library and check the folder locations.");
             return;
         }
@@ -253,6 +263,7 @@ void Apply() {
                 out->sourceLabel = r->sourceLabel;
                 out->statistics = std::move(r->statistics);
                 out->playlists = std::move(r->playlists);
+                out->plays = std::move(r->plays);
                 out->maps = std::move(r->maps);
             }
             return out;
@@ -373,13 +384,8 @@ void Open(std::unique_ptr<Result> result) {
     b.result = std::move(result);
     b.reviewed = false;
     RegisterAppClass(L"CordinalBackup", Proc);
-    RECT r{0, 0, S(680), S(390)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"CordinalBackup",
-                    b.result->operation == Operation::Statistics ? L"Import playback statistics"
-                                                                 : L"Restore backup",
-                    WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left,
-                    r.bottom - r.top, g.hwnd, nullptr, g.inst, nullptr);
+    OpenPlayerView(L"CordinalBackup", b.result->operation == Operation::Statistics ? L"Import playback statistics"
+                                                                 : L"Restore backup", 680, 390);
     ShowWindow(b.hwnd, SW_SHOW);
     SetFocus(b.list);
     if (b.result && b.result->operation == Operation::Statistics && b.result->maps.empty()) Review();
@@ -388,15 +394,15 @@ void Open(std::unique_ptr<Result> result) {
 
 bool BackupDialogMessage(MSG* msg) { return b.hwnd && IsDialogMessageW(b.hwnd, msg); }
 bool CanUndoMigration(std::wstring& description) {
-    if (migrationUndo.tracks.empty() && migrationUndo.createdPlaylists.empty()) return false;
+    if (migrationUndo.tracks.empty() && migrationUndo.createdPlaylists.empty() && !migrationUndo.hadPlayLog) return false;
     description = migrationUndo.description;
     return true;
 }
 uint64_t NewestMigrationTime() {
-    return (migrationUndo.tracks.empty() && migrationUndo.createdPlaylists.empty()) ? 0 : migrationUndo.when;
+    return (migrationUndo.tracks.empty() && migrationUndo.createdPlaylists.empty() && !migrationUndo.hadPlayLog) ? 0 : migrationUndo.when;
 }
 void UndoLastMigration() {
-    if (migrationUndo.tracks.empty() && migrationUndo.createdPlaylists.empty()) return;
+    if (migrationUndo.tracks.empty() && migrationUndo.createdPlaylists.empty() && !migrationUndo.hadPlayLog) return;
     for (const auto& s : migrationUndo.tracks) {
         TrackId id = g_lib.Find(s.path);
         if (id == kInvalidTrack) continue;
@@ -418,6 +424,7 @@ void UndoLastMigration() {
             }
         }
     }
+    if (migrationUndo.hadPlayLog) SetPlayLog(std::move(migrationUndo.playLog));
     if (!migrationUndo.tracks.empty()) g_lib.Touch();
     const std::wstring desc = migrationUndo.description;
     migrationUndo = {};
@@ -494,11 +501,12 @@ void ImportPlaybackStatistics() {
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))))
         return;
     COMDLG_FILTERSPEC filter[] = {
-        {L"All supported exports (*.xml;*.csv;*.tsv;*.txt;*.xspf)", L"*.xml;*.csv;*.tsv;*.txt;*.xspf"},
+        {L"All supported exports (*.xml;*.csv;*.tsv;*.txt;*.xspf;*.json)", L"*.xml;*.csv;*.tsv;*.txt;*.xspf;*.json"},
+        {L"Spotify Streaming History (*.json)", L"*.json"},
         {L"iTunes / Apple Music Library (*.xml)", L"*.xml"},
         {L"foobar2000 Playback Statistics (*.xml)", L"*.xml"},
         {L"MusicBee Library / Playlist (*.xml;*.csv;*.tsv;*.txt;*.xspf)", L"*.xml;*.csv;*.tsv;*.txt;*.xspf"},
-        {L"cordinal Statistics (*.csv)", L"*.csv"},
+        {L"cordinal Statistics & History (*.csv)", L"*.csv"},
     };
     dialog->SetFileTypes((UINT)std::size(filter), filter);
     dialog->SetTitle(L"Import playback statistics & playlists");
@@ -527,6 +535,7 @@ void ImportPlaybackStatistics() {
         if (migration::ReadImportBytes(bytes, ToUtf8(StemOf(file)), bundle, format, r->error)) {
             r->statistics = std::move(bundle.statistics);
             r->playlists = std::move(bundle.playlists);
+            r->plays = std::move(bundle.plays);
             r->unlocated = bundle.unlocated;
         }
         return r;
@@ -543,6 +552,7 @@ void PreviewImportedStatistics(const std::wstring& sourceLabel, migration::Impor
     r->sourceLabel = sourceLabel;
     r->statistics = std::move(bundle.statistics);
     r->playlists = std::move(bundle.playlists);
+    r->plays = std::move(bundle.plays);
     r->unlocated = bundle.unlocated;
     Open(std::move(r));
 }
@@ -578,6 +588,7 @@ void OnBackupMessage(LPARAM lp) {
     } else if (r->operation == Operation::Apply) {
         auto plan = migration::PlanStatistics(g_lib, r->statistics, r->maps);
         auto plPlans = migration::PlanPlaylists(g_lib, r->playlists, r->maps);
+        auto playPlan = migration::PlanPlayLog(g_lib, r->plays, r->maps);
         MigrationUndo undo;
         undo.when = UnixNow();
         undo.tracks.reserve(plan.matched.size());
@@ -586,7 +597,12 @@ void OnBackupMessage(LPARAM lp) {
             const Track& t = g_lib[id];
             undo.tracks.push_back({g_lib.Path(id), t.playCount, t.skipCount, t.added, t.firstPlayed, t.lastPlayed, t.rating});
         }
+        if (!playPlan.events.empty()) {
+            undo.hadPlayLog = true;
+            undo.playLog = PlayLog();
+        }
         migration::ApplyStatistics(g_lib, plan);
+        size_t addedPlays = migration::ApplyPlayLog(playPlan);
         size_t createdPlaylists = 0;
         for (auto& pl : plPlans) {
             if (pl.tracks.empty()) continue;
@@ -597,6 +613,7 @@ void OnBackupMessage(LPARAM lp) {
             ++createdPlaylists;
         }
         undo.description = L"Undo import (" + std::to_wstring(plan.matched.size()) + L" tracks" +
+                           (addedPlays ? L", " + std::to_wstring(addedPlays) + L" listens" : L"") +
                            (createdPlaylists ? L", " + std::to_wstring(createdPlaylists) + L" playlists" : L"") +
                            L")";
         migrationUndo = std::move(undo);
@@ -606,6 +623,7 @@ void OnBackupMessage(LPARAM lp) {
         RefreshTabs();
         RebuildView(true);
         std::wstring msg = L"Imported statistics for " + std::to_wstring(plan.matched.size()) + L" songs";
+        if (addedPlays) msg += L", " + std::to_wstring(addedPlays) + L" listens";
         if (createdPlaylists) msg += L" and " + std::to_wstring(createdPlaylists) + L" playlists";
         msg += L". Press Ctrl+Z to undo. Previous profile: " + r->folder;
         ShowMessage(msg);

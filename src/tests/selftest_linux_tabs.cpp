@@ -319,6 +319,44 @@ int CheckLinuxTabs() {
         SpotifyMouseDown(lx, by, SDL_BUTTON_LEFT, 1);
         DoLayout();
 
+        // Expanded Lyrics fills Spotify's main panel cleanly.
+        g.settings.lyricsPanel = true;
+        if (!LyricsExpanded()) ToggleLyricsExpanded();
+        DoLayout();
+        check(L.lyrics.w > S(300) && L.list.w == 0, "Spotify expands Lyrics into the main panel");
+        if (LyricsExpanded()) ToggleLyricsExpanded();
+        g.settings.lyricsPanel = false;
+
+        // Separate Spotify vs normal theme queues across theme switches.
+        SyncQueueForTheme(true);
+        const auto savedQ = g.queue, savedAltQ = g.altQueue;
+        g.queue = {ids[1]};
+        g.altQueue = {ids[0]};
+        g.settings.theme = ThemeMode::Dark;
+        SyncQueueForTheme(false);
+        const bool normalQ = g.queue.size() == 1 && g.queue.front() == ids[0];
+        g.settings.theme = ThemeMode::Spotify;
+        SyncQueueForTheme(true);
+        const bool spotifyQ = g.queue.size() == 1 && g.queue.front() == ids[1];
+        g.queue = savedQ;
+        g.altQueue = savedAltQ;
+        SyncQueueForTheme(savedTheme == ThemeMode::Spotify);
+        check(normalQ && spotifyQ, "Spotify keeps its queue separate from normal themes");
+
+        // Opt-in Library playlists strip in normal themes.
+        g.settings.theme = ThemeMode::Dark;
+        g.settings.size = ViewSize::Normal;
+        SetActiveTab(0);
+        const bool savedShowPl = g.settings.showLibraryPlaylists;
+        g.settings.showLibraryPlaylists = false;
+        DoLayout();
+        const bool plOff = L.libPlaylists.h == 0;
+        g.settings.showLibraryPlaylists = true;
+        DoLayout();
+        const bool plOn = L.libPlaylists.h > 0;
+        g.settings.showLibraryPlaylists = savedShowPl;
+        check(plOff && plOn, "normal Library playlists strip is hidden by default and shown when enabled");
+
         g.settings.theme = savedTheme;
         g.settings.size = savedSize;
         RebuildRows();

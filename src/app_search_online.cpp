@@ -3,6 +3,10 @@
 // Grid/List browse tab with fullscreen expand, and strict unloading of decoded covers whenever the
 // user is not looking at the tab.
 #include "app.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
+#include "app_discover.h"
+#include "app_spotify.h"
 
 #include "theme_win.h"
 
@@ -2104,8 +2108,15 @@ void OnOnlineSearchMessage(WPARAM wp, LPARAM lp) {
         std::unique_ptr<CoverWorkerResult> res(reinterpret_cast<CoverWorkerResult*>(lp));
         if (!res || !sp) return;
         OnlineSearchState& s = *sp;
-        if (res->slot < kCoverWorkers) s.coverSlots[res->slot].inFlightUrl.clear();
         if (s.shuttingDown || !s_browseOpen || !s.coverGen.Accepts(res->generation)) return;
+        if (res->slot < kCoverWorkers) s.coverSlots[res->slot].inFlightUrl.clear();
+        for (CoverEntry& ce : s.covers) {
+            if (ce.url == res->url) {
+                ce.used = ++s.coverTick;
+                KickNextCoverWorker();
+                return;
+            }
+        }
         if (s.covers.size() >= kMaxCachedCovers) {
             auto oldest = std::min_element(s.covers.begin(), s.covers.end(),
                                            [](const CoverEntry& a, const CoverEntry& b) { return a.used < b.used; });
@@ -2242,6 +2253,18 @@ void StopOnlineSearch() {
     delete sp;
     sp = nullptr;
     online::ClearSearchCache();
+}
+
+void OnlineSearchRemapTracks(const std::vector<TrackId>& mapping) {
+    if (!sp) return;
+    auto remap = [&](TrackId& id) {
+        if (id == kNone) return;
+        id = id < mapping.size() ? mapping[id] : kNone;
+    };
+    for (OnlineRow& r : sp->rows) {
+        remap(r.savedId);
+        remap(r.previewId);
+    }
 }
 
 size_t OnlineSearchRowCount() { return sp ? sp->rows.size() : 0; }

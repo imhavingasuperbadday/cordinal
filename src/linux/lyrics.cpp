@@ -412,7 +412,7 @@ void UpdateControlRects(const Rect& area) {
 
 }  // namespace
 
-bool LyricsShown() { return g.settings.lyricsPanel; }
+bool LyricsShown() { return g.settings.lyricsPanel || LeanLyrics(); }
 bool LyricsExpanded() { return g.settings.lyricsPanel && p.expanded; }
 
 void ToggleLyricsExpanded() {
@@ -423,6 +423,7 @@ void ToggleLyricsExpanded() {
 }
 
 void ToggleLyrics() {
+    if (LeanSide(kLyrics)) return;
     g.settings.lyricsPanel = !g.settings.lyricsPanel;
     if (!g.settings.lyricsPanel) {
         p.expanded = false;

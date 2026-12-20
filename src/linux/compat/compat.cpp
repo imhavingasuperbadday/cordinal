@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -441,6 +442,16 @@ BOOL FindNextFileW(HANDLE h, WIN32_FIND_DATAW* data) {
 
 BOOL FindClose(HANDLE h) { return CloseHandle(h); }
 
+static void SyncParentDir(const std::string& path) {
+    size_t slash = path.find_last_of('/');
+    std::string dir = slash == std::string::npos ? "." : (slash == 0 ? "/" : path.substr(0, slash));
+    int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        fsync(dfd);
+        close(dfd);
+    }
+}
+
 static bool CopyBytes(const std::string& from, const std::string& to, bool failIfExists,
                       const std::function<bool()>& keepGoing = {}) {
     int in = open(from.c_str(), O_RDONLY | O_CLOEXEC);
@@ -468,9 +479,13 @@ static bool CopyBytes(const std::string& from, const std::string& to, bool failI
             break;
         }
     }
+    if (ok && fsync(out) != 0) ok = false;
     int e = errno;
     close(in);
-    if (close(out) != 0) ok = false;
+    if (close(out) != 0 && ok) {
+        ok = false;
+        e = errno;
+    }
     if (!ok) unlink(to.c_str());
     errno = e;
     return ok;
@@ -479,11 +494,29 @@ static bool CopyBytes(const std::string& from, const std::string& to, bool failI
 BOOL MoveFileExW(LPCWSTR from, LPCWSTR to, DWORD flags) {
     std::string a = ToPath(from), b = ToPath(to);
     struct stat st;
-    if (!(flags & MOVEFILE_REPLACE_EXISTING) && lstat(b.c_str(), &st) == 0) return Fail(EEXIST);
-    if (rename(a.c_str(), b.c_str()) == 0) return Ok();
+    const bool exists = lstat(b.c_str(), &st) == 0;
+    if (!(flags & MOVEFILE_REPLACE_EXISTING)) {
+        if (exists) return Fail(EEXIST);
+        if (link(a.c_str(), b.c_str()) == 0) {
+            unlink(a.c_str());
+            if (flags & MOVEFILE_WRITE_THROUGH) SyncParentDir(b);
+            return Ok();
+        }
+        if (errno != EXDEV || !(flags & MOVEFILE_COPY_ALLOWED)) return Fail();
+        if (!CopyBytes(a, b, true)) return Fail();
+        unlink(a.c_str());
+        if (flags & MOVEFILE_WRITE_THROUGH) SyncParentDir(b);
+        return Ok();
+    }
+    if (exists && !S_ISDIR(st.st_mode) && (st.st_mode & 0222) == 0) return Fail(EACCES);
+    if (rename(a.c_str(), b.c_str()) == 0) {
+        if (flags & MOVEFILE_WRITE_THROUGH) SyncParentDir(b);
+        return Ok();
+    }
     if (errno != EXDEV || !(flags & MOVEFILE_COPY_ALLOWED)) return Fail();
     if (!CopyBytes(a, b, false)) return Fail();
     unlink(a.c_str());
+    if (flags & MOVEFILE_WRITE_THROUGH) SyncParentDir(b);
     return Ok();
 }
 
@@ -512,15 +545,33 @@ BOOL DeleteFileW(LPCWSTR path) { return unlink(ToPath(path).c_str()) == 0 ? Ok()
 BOOL ReplaceFileW(LPCWSTR replaced, LPCWSTR replacement, LPCWSTR backup, DWORD, void*, void*) {
     std::string a = ToPath(replaced), b = ToPath(replacement);
     struct stat st;
-    if (stat(a.c_str(), &st) == 0) {
+    bool haveOrig = lstat(a.c_str(), &st) == 0;
+    if (haveOrig && !S_ISDIR(st.st_mode) && (st.st_mode & 0222) == 0) return Fail(EACCES);
+    std::string tmpBackup;
+    std::string c;
+    if (haveOrig) {
         chmod(b.c_str(), st.st_mode & 07777);  // keep the original's permissions
-        if (backup) {  // the original becomes the backup (a hard link, so `replaced` never goes missing)
-            std::string c = ToPath(backup);
-            unlink(c.c_str());
-            if (link(a.c_str(), c.c_str()) != 0 && !CopyBytes(a, c, false)) return Fail();
+        if (backup) {  // prepare backup without destroying the previous one until rename succeeds
+            c = ToPath(backup);
+            static std::atomic<unsigned> serial{0};
+            tmpBackup = c + ".tmp." + std::to_string(getpid()) + "." + std::to_string(++serial);
+            unlink(tmpBackup.c_str());
+            if (link(a.c_str(), tmpBackup.c_str()) != 0 && !CopyBytes(a, tmpBackup, true)) {
+                unlink(tmpBackup.c_str());
+                return Fail();
+            }
         }
     }
-    return rename(b.c_str(), a.c_str()) == 0 ? Ok() : Fail();
+    if (rename(b.c_str(), a.c_str()) != 0) {
+        int e = errno;
+        if (!tmpBackup.empty()) unlink(tmpBackup.c_str());
+        return Fail(e);
+    }
+    if (!tmpBackup.empty()) {
+        if (rename(tmpBackup.c_str(), c.c_str()) != 0) unlink(tmpBackup.c_str());
+    }
+    SyncParentDir(a);
+    return Ok();
 }
 
 BOOL CreateDirectoryW(LPCWSTR path, SECURITY_ATTRIBUTES*) { return mkdir(ToPath(path).c_str(), 0755) == 0 ? Ok() : Fail(); }
@@ -643,6 +694,7 @@ DWORD GetModuleFileNameW(HMODULE, LPWSTR out, DWORD size) {
 }
 
 DWORD GetLastError() { return t_lastError; }
+void SetLastError(DWORD code) { t_lastError = code; }
 
 DWORD FormatMessageW(DWORD flags, const void*, DWORD id, DWORD, LPWSTR buffer, DWORD size, void*) {
     int e = (id & 0x20000000u) ? (int)(id & ~0x20000000u) : id == t_lastError ? t_lastErrno : 0;

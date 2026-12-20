@@ -2,6 +2,9 @@
 // middle-click close, the wheel and keyboard, and owner-draw painting. The tab control is painted
 // from the palette in both themes because the common control has no dark mode.
 #include "app.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
+#include "app_foobar.h"
 
 namespace app {
 

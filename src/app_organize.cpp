@@ -250,15 +250,8 @@ void ShowOrganize(const std::vector<TrackId>& ids) {
     if (o.hwnd) DestroyWindow(o.hwnd);
     RegisterAppClass(kOrganizeClass, OrganizeProc);
     o.ids = ids;
-    RECT r{0, 0, S(900), S(560)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    int w = r.right - r.left, h = r.bottom - r.top;
     std::wstring title = L"Organize " + std::to_wstring(ids.size()) + (ids.size() == 1 ? L" file" : L" files");
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kOrganizeClass, title.c_str(),
-                    WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX | WS_CLIPCHILDREN, owner.left + (owner.right - owner.left - w) / 2,
-                    owner.top + S(60), w, h, g.hwnd, nullptr, g.inst, nullptr);
+    OpenPlayerView(kOrganizeClass, title.c_str(), 900, 560);
     ShowWindow(o.hwnd, SW_SHOW);
 }
 

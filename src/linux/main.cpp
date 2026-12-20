@@ -25,6 +25,7 @@
 
 
 #include <clocale>
+#include <csignal>
 #include <cstring>
 #include <unistd.h>
 
@@ -266,7 +267,8 @@ int Run(int argc, char** argv) {
     }
 
     SplitCodeMappings();
-    SDL_SetAppMetadata("cordinal", "0.1.23", "cordinal");
+    signal(SIGPIPE, SIG_IGN);  // aborted clipboard/socket writes must not kill the player
+    SDL_SetAppMetadata("cordinal", "0.1.24", "cordinal");
     SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_PREFER_LIBDECOR, "1");
     if (parity) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
@@ -459,6 +461,7 @@ int Run(int argc, char** argv) {
             lastTick = now;
             TickAlternate();
             HeadphonesTick();
+            LeanTick();
             PlaybackTick();
             DiscordTick();
             PreferenceTick(LastInputTicks());

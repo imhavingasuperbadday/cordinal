@@ -1,9 +1,189 @@
 // Route native window messages to the application features.
 #include "app.h"
+#include "app_keys.h"
+#include "app_apollo.h"
+#include "app_packs.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
+#include "app_web.h"
+#include "app_editions.h"
+#include "app_helpers.h"
+#include "app_discover.h"
+#include "app_foobar.h"
+#include "app_spotify.h"
 #include "app_mystery.h"
 #include "memory_report.h"
 
 namespace app {
+
+namespace {
+struct PlayerView {
+    HWND frame, content, focus;
+    int minW, minH;
+    bool panel;
+    PlayerView* previous;
+};
+PlayerView* currentView = nullptr;
+
+void SizeView(PlayerView& v) {
+    RECT r{};
+    GetClientRect(g.hwnd, &r);
+    const int w = v.panel ? std::min<int>(r.right, S(v.minW + 20)) : r.right;
+    SetWindowPos(v.frame, nullptr, r.right - w, 0, w, r.bottom, SWP_NOACTIVATE | SWP_NOZORDER);
+    if (!v.content) return;
+    // Keep fixed-size editors reachable in compact windows and at high display scales.
+    int header = S(34);
+    for (int pass = 0; pass < 2; ++pass) {
+        GetClientRect(v.frame, &r);
+        SCROLLINFO si{sizeof(si), SIF_PAGE | SIF_RANGE, 0, S(v.minW) - 1, (UINT)r.right};
+        SetScrollInfo(v.frame, SB_HORZ, &si, TRUE);
+        si.nMax = S(v.minH) - 1;
+        si.nPage = (UINT)std::max<int>(1, r.bottom - header);
+        SetScrollInfo(v.frame, SB_VERT, &si, TRUE);
+    }
+    MoveWindow(v.content, -GetScrollPos(v.frame, SB_HORZ), header - GetScrollPos(v.frame, SB_VERT),
+               std::max<int>(S(v.minW), r.right), std::max<int>(S(v.minH), r.bottom - header), TRUE);
+    MoveWindow(GetDlgItem(v.frame, 1), 0, 0, r.right, header, TRUE);
+}
+
+LRESULT CALLBACK ViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    auto v = reinterpret_cast<PlayerView*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+    if (!v) return DefWindowProcW(h, msg, wp, lp);
+    switch (msg) {
+        case WM_DRAWITEM: {
+            auto di = reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+            RECT r = di->rcItem;
+            FillSolid(di->hDC, r, Ref(di->itemState & ODS_SELECTED ? P().hover : P().surface));
+            FillSolid(di->hDC, {0, r.bottom - 1, r.right, r.bottom}, Ref(P().border));
+            SetBkMode(di->hDC, TRANSPARENT);
+            SetTextColor(di->hDC, Ref(P().accent));
+            auto font = SelectObject(di->hDC, g.font);
+            r.left = S(16);
+            DrawTextW(di->hDC, L"\x2039  Back", -1, &r, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            r.left = S(92);
+            r.right -= S(16);
+            SetTextColor(di->hDC, TextColor());
+            SelectObject(di->hDC, g.fontBold);
+            DrawTextW(di->hDC, WindowText(h).c_str(), -1, &r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(di->hDC, font);
+            return TRUE;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wp) != 1) break;
+            [[fallthrough]];
+        case WM_CLOSE:
+            if (v->content) SendMessageW(v->content, WM_CLOSE, 0, 0);
+            return 0;
+        case WM_HSCROLL:
+        case WM_VSCROLL: {
+            int bar = msg == WM_VSCROLL ? SB_VERT : SB_HORZ;
+            SCROLLINFO si{sizeof(si), SIF_ALL};
+            GetScrollInfo(h, bar, &si);
+            int step = LOWORD(wp) < SB_PAGEUP ? S(28) : (int)si.nPage;
+            if (LOWORD(wp) <= SB_PAGEDOWN) si.nPos += (wp & 1) ? step : -step;
+            else if (LOWORD(wp) == SB_THUMBTRACK) si.nPos = si.nTrackPos;
+            SetScrollPos(h, bar, si.nPos, TRUE);
+            SizeView(*v);
+            return 0;
+        }
+        case WM_PARENTNOTIFY:
+            if (LOWORD(wp) == WM_DESTROY && (HWND)lp == v->content) {
+                v->content = nullptr;
+                ShowWindow(h, SW_HIDE);
+                PostMessageW(h, WM_APP + 1, 0, 0);
+                if (v == currentView && IsWindowVisible(v->focus)) SetFocus(v->focus);
+            }
+            return 0;
+        case WM_APP + 1:
+            DestroyWindow(h);
+            return 0;
+        case WM_NCDESTROY: {
+            for (auto link = &currentView; *link; link = &(*link)->previous) {
+                if (*link != v) continue;
+                *link = v->previous;
+                break;
+            }
+            delete v;
+            break;
+        }
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+}  // namespace
+
+// Existing controls such as the seek bar repaint on timers even while covered.
+void RaisePlayerLayer(HWND layer) {
+    BringWindowToTop(layer);
+    for (HWND h = GetWindow(layer, GW_HWNDNEXT); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE);
+        if (!(style & WS_CLIPSIBLINGS)) SetWindowLongPtrW(h, GWL_STYLE, style | WS_CLIPSIBLINGS);
+    }
+}
+
+void FocusPlayerView(HWND content) {
+    HWND frame = GetParent(content);
+    if (!frame || GetParent(frame) != g.hwnd) return;
+    auto v = reinterpret_cast<PlayerView*>(GetWindowLongPtrW(frame, GWLP_USERDATA));
+    if (!v || v->content != content) return;
+    if (v != currentView) {
+        for (auto link = &currentView; *link; link = &(*link)->previous) {
+            if (*link != v) continue;
+            for (auto above = currentView; above != v; above = above->previous)
+                if (IsChild(frame, above->focus)) above->focus = v->focus;
+            *link = v->previous;
+            v->previous = currentView;
+            currentView = v;
+            v->focus = GetFocus();
+            break;
+        }
+    }
+    RaisePlayerLayer(frame);
+    SetFocus(content);
+}
+
+HWND OpenPlayerView(const wchar_t* cls, const wchar_t* title, int minW, int minH, bool panel, void* summary) {
+    RegisterAppClass(L"CordinalView", ViewProc);
+    HWND frame = CreateWindowExW(0, L"CordinalView", title, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                 0, 0, 0, 0, g.hwnd, nullptr, g.inst, nullptr);
+    if (!frame) return nullptr;
+    auto v = new PlayerView{frame, nullptr, GetFocus(), minW, minH, panel, currentView};
+    currentView = v;
+    SetWindowLongPtrW(frame, GWLP_USERDATA, (LONG_PTR)v);
+    SizeView(*v);
+    HWND back = CreateWindowExW(0, WC_BUTTONW, L"Back", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                0, 0, 0, 0, frame, (HMENU)1, g.inst, nullptr);
+    v->content = CreateWindowExW(WS_EX_CONTROLPARENT, cls, title, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                 0, S(34), S(minW), S(minH), frame, nullptr, g.inst, summary);
+    if (!v->content) { DestroyWindow(frame); return nullptr; }
+    SetWindowPos(back, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SizeView(*v);
+    ShowWindow(frame, SW_SHOWNA);
+    ShowWindow(v->content, SW_SHOWNA);
+    if (summary) RaisePlayerLayer(frame);
+    else FocusPlayerView(v->content);
+    return v->content;
+}
+
+void SizePlayerViews() {
+    for (auto v = currentView; v; v = v->previous)
+        if (v->content) SizeView(*v);
+    SizeLeanPanel();
+}
+
+bool PlayerViewKey(MSG* msg) {
+    if (msg->message != WM_KEYDOWN || msg->wParam != VK_ESCAPE) return false;
+    if ((msg->hwnd == UpNextPanel() || msg->hwnd == GetDlgItem(g.hwnd, IDC_LYRICS)) && !GetCapture())
+        return LeanPanelCommand(IDCANCEL);
+    for (auto v = currentView; v; v = v->previous) {
+        if (v->content && (msg->hwnd == v->content || IsChild(v->frame, msg->hwnd))) {
+            if (SendMessageW(msg->hwnd, WM_GETDLGCODE, VK_ESCAPE, (LPARAM)msg) & DLGC_WANTALLKEYS)
+                return false;
+            SendMessageW(v->frame, WM_CLOSE, 0, 0);
+            return true;
+        }
+    }
+    return false;
+}
 
 // WM_DPICHANGED: rebuild fonts, rescale the stored column widths by the DPI ratio and
 // adopt the rect Windows suggests. Art is reloaded because its pixel size is DPI-based.
@@ -422,7 +602,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (CoverDiscMouse(msg, pt)) return 0;
             if (SpotifyChromeMouse(msg, pt)) return 0;
             if (PtInRect(&g.artRect, pt)) {
-                if (!Resume()) RevealPlayingTrack();
+                if (!Resume()) {
+                    if (SpotifyMode()) SpotifyOpenPlayingAlbum();
+                    else RevealPlayingTrack();
+                }
                 return 0;
             }
             if (PtInRect(&g.sideSplitRect, pt)) {
@@ -607,6 +790,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // tag edit that waited for a playing file. Only then save, so the saved state
             // reflects the settled library and files. A failed save is kept or asked about
             // before the window goes. Credits the listen in progress before the engine stops.
+            if (HWND lean = LeanBackWindow()) DestroyWindow(lean);
             LeaveLightweight(false);  // the size it chose goes back, so it is not saved as the startup size
             CloseMysteryOverlay();
             EndRename(true);

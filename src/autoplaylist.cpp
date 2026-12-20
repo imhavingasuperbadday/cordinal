@@ -72,7 +72,10 @@ public:
     Matcher(const Library& library = g_lib, const std::vector<PlayEvent>& log = PlayLog())
         : library_(library), log_(log), now_(UnixNow()) {}
 
-    bool Match(const RuleGroup& g, TrackId id) {
+    static constexpr size_t kMaxGroupDepth = 32;
+
+    bool Match(const RuleGroup& g, TrackId id, size_t depth = 0) {
+        if (depth > kMaxGroupDepth) return false;
         if (g.rules.empty() && g.groups.empty()) return true;
         for (const Rule& r : g.rules) {
             bool m = Match(r, id);
@@ -80,7 +83,7 @@ public:
             if (!g.all && m) return true;
         }
         for (const RuleGroup& sub : g.groups) {
-            bool m = Match(sub, id);
+            bool m = Match(sub, id, depth + 1);
             if (g.all && !m) return false;
             if (!g.all && m) return true;
         }
@@ -320,12 +323,15 @@ bool NextLine(std::string_view& input, std::string& line) {
     return true;
 }
 
+constexpr size_t kMaxGroupDepth = 32;
+
 // One group and its nested groups, terminated by "end". A rule's value and value2 are tab-separated.
-void WriteGroup(std::string& o, const RuleGroup& g) {
+void WriteGroup(std::string& o, const RuleGroup& g, size_t depth = 0) {
     o += g.all ? "group all\n" : "group any\n";
     for (const Rule& r : g.rules)
         o += std::string("rule ") + kFieldKeys[(int)r.field] + " " + kOpKeys[(int)r.op] + " " + Clean(r.value) + "\t" + Clean(r.value2) + "\n";
-    for (const RuleGroup& sub : g.groups) WriteGroup(o, sub);
+    if (depth < kMaxGroupDepth)
+        for (const RuleGroup& sub : g.groups) WriteGroup(o, sub, depth + 1);
     o += "end\n";
 }
 
@@ -417,6 +423,7 @@ bool ParseAutoPlaylist(const std::string& text, AutoPlaylist& out) {
                 sawRoot = true;
                 g = &out.root;
             } else {
+                if (stack.size() > kMaxGroupDepth) return false;
                 stack.back()->groups.emplace_back();
                 g = &stack.back()->groups.back();
             }

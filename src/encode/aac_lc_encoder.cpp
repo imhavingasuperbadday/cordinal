@@ -171,8 +171,17 @@ struct AacLcEncoder::Impl {
     }
 
     int ChooseBook(const int16_t* q, int start, int end, int& out_cost) const {
-        int peak = 0;
-        for (int i = start; i < end; ++i) peak = std::max(peak, (int)std::abs(q[i]));
+        __m128i peaks = _mm_setzero_si128();
+        int at = start;
+        for (; at + 8 <= end; at += 8) {
+            const __m128i v = _mm_loadu_si128((const __m128i*)(q + at));
+            peaks = _mm_max_epi16(peaks, _mm_max_epi16(v, _mm_sub_epi16(_mm_setzero_si128(), v)));
+        }
+        peaks = _mm_max_epi16(peaks, _mm_srli_si128(peaks, 8));
+        peaks = _mm_max_epi16(peaks, _mm_srli_si128(peaks, 4));
+        peaks = _mm_max_epi16(peaks, _mm_srli_si128(peaks, 2));
+        int peak = _mm_extract_epi16(peaks, 0);
+        for (; at < end; ++at) peak = std::max(peak, (int)std::abs(q[at]));
         if (!peak) { out_cost = 0; return 0; }
         int first = 11;
         if (peak <= 2 && (end - start) % 4 == 0) first = peak == 1 ? 1 : 3;
@@ -308,7 +317,7 @@ struct AacLcEncoder::Impl {
     }
 
     void BuildElements(BitWriter& bits, const float spec[2][kFrameLen], const float mag34[2][kFrameLen],
-                       int max_sfb, int gain, int16_t q[2][kFrameLen], uint8_t books[2][kMaxBands]) const {
+                       int max_sfb, int gain, bool ms, int16_t q[2][kFrameLen], uint8_t books[2][kMaxBands]) const {
         const auto bands = LongBands(sr_index);
         const int line_count = max_sfb ? bands[max_sfb] : 0;
         for (int ch = 0; ch < channels; ++ch) {
@@ -324,7 +333,7 @@ struct AacLcEncoder::Impl {
             bits.Put(0, 4);
             bits.Put(1, 1);          // common_window
             WriteIcs(bits, max_sfb);
-            bits.Put(0, 2);          // ms_mask_present: no M/S
+            bits.Put(ms ? 2 : 0, 2); // Use the same channel basis in every band.
             WriteChannel(bits, gain, q[0], bands, max_sfb, books[0]);
             WriteChannel(bits, gain, q[1], bands, max_sfb, books[1]);
         }
@@ -344,9 +353,36 @@ struct AacLcEncoder::Impl {
         return std::clamp((int)std::ceil(100.0 + 4.0 * std::log2(std::max(step, 1.0e-9))), 0, 255);
     }
 
-    bool EncodeBlock(const float spec[2][kFrameLen], std::vector<uint8_t>& frame,
+    // A common window lets the two channels share a center signal. Keep L/R
+    // for wide mixes and panned sources where the difference is substantial.
+    static bool MidSide(float* left, float* right) {
+        const __m128 sign = _mm_set1_ps(-0.0f);
+        __m128 mid = _mm_setzero_ps(), side = _mm_setzero_ps();
+        for (int i = 0; i < kFrameLen; i += 4) {
+            const __m128 l = _mm_loadu_ps(left + i), r = _mm_loadu_ps(right + i);
+            mid = _mm_add_ps(mid, _mm_andnot_ps(sign, _mm_add_ps(l, r)));
+            side = _mm_add_ps(side, _mm_andnot_ps(sign, _mm_sub_ps(l, r)));
+        }
+        auto sum = [](__m128 v) {
+            float a[4];
+            _mm_storeu_ps(a, v);
+            return a[0] + a[1] + a[2] + a[3];
+        };
+        const float m = sum(mid), s = sum(side);
+        if (std::min(m, s) >= 0.35f * std::max(m, s)) return false;
+        const __m128 half = _mm_set1_ps(0.5f);
+        for (int i = 0; i < kFrameLen; i += 4) {
+            const __m128 l = _mm_loadu_ps(left + i), r = _mm_loadu_ps(right + i);
+            _mm_storeu_ps(left + i, _mm_mul_ps(_mm_add_ps(l, r), half));
+            _mm_storeu_ps(right + i, _mm_mul_ps(_mm_sub_ps(l, r), half));
+        }
+        return true;
+    }
+
+    bool EncodeBlock(float spec[2][kFrameLen], std::vector<uint8_t>& frame,
                      const uint8_t* ext_payload = nullptr, size_t ext_bytes = 0, bool raw_only = false) {
         const auto bands = LongBands(sr_index);
+        const bool ms = channels == 2 && MidSide(spec[0], spec[1]);
         int max_sfb = 0;
         for (int ch = 0; ch < channels; ++ch) max_sfb = std::max(max_sfb, MaxSfb(bands, spec[ch]));
 
@@ -364,7 +400,9 @@ struct AacLcEncoder::Impl {
         for (int ch = 0; ch < channels; ++ch) {
             int i = 0;
             for (; i + 4 <= active; i += 4) {
-                const __m128 x = _mm_min_ps(_mm_mul_ps(_mm_and_ps(_mm_loadu_ps(spec[ch] + i), absMask), gain32k), limit12);
+                const __m128 v = _mm_loadu_ps(spec[ch] + i);
+                const __m128 finite = _mm_cmpeq_ps(v, v);
+                const __m128 x = _mm_min_ps(_mm_mul_ps(_mm_and_ps(_mm_and_ps(v, absMask), finite), gain32k), limit12);
                 _mm_storeu_ps(mag34[ch] + i, _mm_sqrt_ps(_mm_mul_ps(x, _mm_sqrt_ps(x))));
             }
             for (; i < active; ++i)
@@ -395,7 +433,7 @@ struct AacLcEncoder::Impl {
         uint8_t books[2][kMaxBands]{};
         out_bits.Clear();
         out_bits.Reserve((size_t)target_raw + 32);
-        BuildElements(out_bits, spec, mag34, chosen_sfb, chosen_gain, q, books);
+        BuildElements(out_bits, spec, mag34, chosen_sfb, chosen_gain, ms, q, books);
 
         if (ext_payload && ext_bytes > 0) {
             if (ext_bytes > 269) return false;
@@ -413,12 +451,11 @@ struct AacLcEncoder::Impl {
             // Choose the largest fill payload that still leaves the ADTS frame at
             // or below the target size. A fill element is legal before ID_END and
             // keeps the stream close to the requested constant rate.
-            int best_fill = 0;
-            for (int payload = 0; payload <= 269; ++payload) {
-                const int header = payload < 15 ? 7 : 15;
-                const size_t total = out_bits.Bits() + header + (size_t)payload * 8 + 3;
-                if ((int)((total + 7) / 8) <= target_raw) best_fill = payload;
-            }
+            // Reserve the end marker and the short header. Extended fills
+            // spend another byte on length, including at the 15-byte boundary.
+            const int spare = target_raw * 8 - (int)out_bits.Bits() - 3 - 7;
+            const int bytes = std::max(0, spare / 8);
+            const int best_fill = std::min(269, bytes - (bytes >= 15));
             if (best_fill) {
                 out_bits.Put(6, 3);  // ID_FIL
                 if (best_fill < 15) {
@@ -439,7 +476,7 @@ struct AacLcEncoder::Impl {
         }
 
         const size_t total = 7 + raw.size();
-        if (total > (1u << 13)) return false;
+        if (total >= (1u << 13)) return false;
         frame.assign(total, 0);
         frame[0] = 0xFF;
         frame[1] = 0xF1;             // MPEG-4, Layer 0, no CRC

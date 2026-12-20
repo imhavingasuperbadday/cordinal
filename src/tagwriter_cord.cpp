@@ -134,10 +134,17 @@ bool WriteCord(const std::wstring& path, const TagEdit& e, std::wstring& error) 
         return false;
     }
     std::string meta;
-    const auto oldMeta = std::find_if(chunks.begin() + 1, index, [](const Chunk& c) { return c.id == kMeta; });
-    if (oldMeta != index && !input.Read(oldMeta->at + kChunkHeaderBytes, (size_t)oldMeta->bytes, meta)) {
-        error = L"Couldn't read the file's tags.";
-        return false;
+    int metaCount = 0;
+    for (auto c = chunks.begin() + 1; c != index; ++c) {
+        if (c->id != kMeta) continue;
+        if (++metaCount > 1) {
+            error = L"The file has multiple metadata blocks.";
+            return false;
+        }
+        if (!input.Read(c->at + kChunkHeaderBytes, (size_t)c->bytes, meta)) {
+            error = L"Couldn't read the file's tags.";
+            return false;
+        }
     }
     std::string entries;
     if (!EditEntries(meta, e, entries, error)) return false;

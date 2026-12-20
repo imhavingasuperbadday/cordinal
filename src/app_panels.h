@@ -6,6 +6,15 @@
 
 namespace app {
 
+// Player-owned views. The caller still owns the content and its normal WM_CLOSE policy.
+HWND OpenPlayerView(const wchar_t* cls, const wchar_t* title, int minW, int minH, bool panel = false, void* summary = nullptr);
+void FocusPlayerView(HWND content);
+void RaisePlayerLayer(HWND layer);
+void SizePlayerViews();
+bool PlayerViewKey(MSG* msg);
+bool LeanPanelCommand(int id);
+void SizeLeanPanel();
+
 // Mini player (app_mini.cpp): a separate round window the main window hides behind.
 void ToggleMiniPlayer();
 void CloseMiniPlayer(bool showMain = true);
@@ -46,6 +55,10 @@ void StripHoverTick();
 void CreatePanels(HWND parent);
 HWND NowPlayingPanel();
 HWND UpNextPanel();
+TrackId NextInQueue();
+void DrawPlayerBackdrop(HDC dc, RECT rc);
+bool LeanLyrics();
+HWND LeanBackWindow();
 void PanelsTick();
 // The queue editor (Up next): a track drag from the list shows where it would land and drops there.
 bool QueueDragOver(const POINT* screen);

@@ -45,6 +45,7 @@ std::vector<QueueRow> Rows() {
     size_t yours = QueuedByYou();
     for (size_t i = 0; i < g.queue.size(); ++i) {
         if (i == yours) rows.push_back({kNone, -1, kLabelPicks});
+        if (!g_lib.Contains(g.queue[i])) continue;
         rows.push_back({g.queue[i], (int)i, i < yours ? kYours : kPick});
     }
     if (g.queuePicks || g.playing == kNone) return rows;
@@ -413,7 +414,7 @@ bool QueueKey(const SDL_KeyboardEvent& e) {
         auto picked = Selected();
         if (picked.empty()) return true;
         if (e.key == SDLK_UP && picked.front() > 0) MoveSelection(picked.front() - 1);
-        else if (e.key == SDLK_DOWN && picked.back() < n - 1) MoveSelection(picked.front() + 2);
+        else if (e.key == SDLK_DOWN && picked.back() < n - 1) MoveSelection(picked.back() + 2);
         return true;
     }
     int to = -1;
@@ -516,7 +517,13 @@ void QueueEdit(int arg) {
 bool QueueShown() { return L.upNext.w > 0 && L.upNext.h > 0; }
 
 // View > Up next: the side panel, or Big mode's Up next panel; opening it puts the keyboard there.
+void FocusLeanQueue(bool active) {
+    q.focused = active;
+    if (active && q.focus < 0 && !g.queue.empty()) SelectQueued(0);
+}
+
 void ToggleQueue() {
+    if (LeanSide(kQueuePanel)) return;
     if (g.settings.size == ViewSize::Spotlight) {
         q.focused = true;
         return;

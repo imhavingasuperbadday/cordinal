@@ -356,4 +356,52 @@ void TestMigration(const std::wstring& scratch) {
     Check(metaPlan.matched.size() == 1 && metaPlan.matched[0].first == metaId &&
               plPlan.size() == 1 && plPlan[0].tracks.size() == 1 && plPlan[0].tracks[0] == metaId,
           L"PlanStatistics and PlanPlaylists fall back to normalized artist+title when paths differ or are absent");
+
+    const std::string spotifyExt =
+        "[\n"
+        "  {\"ts\":\"2024-03-15T14:22:10Z\",\"ms_played\":185000,\"master_metadata_track_name\":\"One & Only\","
+        "   \"master_metadata_album_artist_name\":\"Bj\\u00f6rk\",\"master_metadata_album_album_name\":\"Debut\",\"skipped\":false},\n"
+        "  {\"ts\":\"2024-03-15T14:25:00Z\",\"ms_played\":12000,\"master_metadata_track_name\":\"One & Only\","
+        "   \"master_metadata_album_artist_name\":\"Bj\\u00f6rk\",\"skipped\":true},\n"
+        "  {\"ts\":\"2024-03-15T15:00:00Z\",\"ms_played\":90000,\"master_metadata_track_name\":null,\"episode_name\":\"Podcast\"}\n"
+        "]\n";
+    migration::ImportBundle spBundle;
+    const bool spOk = migration::ReadImportBytes(spotifyExt, "Streaming_History_Audio_2024", spBundle, fmt, error);
+    const auto spPlan = migration::PlanPlayLog(metaLib, spBundle.plays, {});
+    Check(spOk && fmt == migration::ImportFormat::SpotifyHistoryJson && spBundle.plays.size() == 2 &&
+              spBundle.statistics.size() == 1 && spBundle.statistics[0].count == 1 && spBundle.statistics[0].skips == 1 &&
+              spPlan.events.size() == 2 && spPlan.events[0].id == metaId &&
+              (spPlan.events[0].flags & PlayEvent::kCounted) != 0 && (spPlan.events[1].flags & PlayEvent::kSkip) != 0,
+          L"Spotify Extended Streaming History JSON parses music listens, skips podcasts, aggregates stats, and plans play log: %ls",
+          error.c_str());
+
+    const std::string spotifyClassic =
+        "[{\"endTime\":\"2023-07-04 18:30\",\"artistName\":\"Bj\\u00f6rk\",\"trackName\":\"One & Only\",\"msPlayed\":210000}]";
+    migration::ImportBundle spClassicBundle;
+    const bool spClassicOk = migration::ReadImportBytes(spotifyClassic, "StreamingHistory_music_0", spClassicBundle, fmt, error);
+    Check(spClassicOk && fmt == migration::ImportFormat::SpotifyHistoryJson && spClassicBundle.plays.size() == 1 &&
+              spClassicBundle.plays[0].seconds == 210 && (spClassicBundle.plays[0].flags & PlayEvent::kCounted) != 0,
+          L"Spotify Account Data StreamingHistory JSON parses endTime and msPlayed: %ls", error.c_str());
+
+    const std::string spotifyIsoEdge =
+        "[{\"ts\":\"2024-05-01T12:00:00.123+02:00\",\"ms_played\":180000,"
+        "\"master_metadata_track_name\":\"Bad\\uD800Surrogate\","
+        "\"master_metadata_album_artist_name\":\"Artist\",\"skipped\":false}]";
+    migration::ImportBundle spEdgeBundle;
+    const bool spEdgeOk = migration::ReadImportBytes(spotifyIsoEdge, "Streaming_History_Audio_2024", spEdgeBundle, fmt, error);
+    Check(spEdgeOk && spEdgeBundle.plays.size() == 1 &&
+              spEdgeBundle.plays[0].time == 1714557600u &&
+              spEdgeBundle.plays[0].title.find("\xEF\xBF\xBD") != std::string::npos,
+          L"Spotify JSON handles ISO fractional seconds/timezone offsets and replaces unpaired UTF-16 surrogates: %ls",
+          error.c_str());
+
+    const std::string histCsv =
+        "\xEF\xBB\xBFtrack_id,path,played_at_utc,listened_seconds,counted,skipped\r\n"
+        "0,X:\\Library\\Bjork - One.flac,2024-05-01T12:00:00Z,180,1,0\r\n";
+    migration::ImportBundle histBundle;
+    const bool histOk = migration::ReadImportBytes(histCsv, "history", histBundle, fmt, error);
+    const auto histPlan = migration::PlanPlayLog(metaLib, histBundle.plays, {});
+    Check(histOk && fmt == migration::ImportFormat::CordinalHistoryCsv && histBundle.plays.size() == 1 &&
+              histPlan.events.size() == 1 && histPlan.events[0].id == metaId && histPlan.events[0].seconds == 180,
+          L"cordinal history.csv imports timestamped listening events: %ls", error.c_str());
 }

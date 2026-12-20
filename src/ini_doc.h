@@ -83,10 +83,12 @@ struct Doc {
     };
 
     std::vector<Section> sections;
+    bool sectioned = true;
 
     // Parses text into sections and raw lines. When `withSections` is false (Linux flat key=value),
     // lines starting with '[' are kept as ordinary lines in the preamble rather than headers.
     void Parse(View text, bool withSections = true) {
+        sectioned = withSections;
         sections.assign(1, Section{});
         size_t start = 0;
         while (start < text.size()) {
@@ -199,11 +201,12 @@ struct Doc {
         line.reserve(key.size() + 1 + value.size());
         line.append(key);
         line.push_back(Char('='));
-        line.append(value);
+        for (Char c : value) line.push_back((c == Char('\r') || c == Char('\n')) ? Char(' ') : c);
         if (String* old = FindLine(*s, key)) {
             if (*old == line) return false;
             View k, v;
-            if (detail::SplitLine(View(*old), k, v) && detail::Unquote(v) == detail::Unquote(detail::Trim(value)))
+            if (sectioned && detail::SplitLine(View(*old), k, v) &&
+                detail::Unquote(v) == detail::Unquote(detail::Trim(value)))
                 return false;
             *old = std::move(line);
             return true;

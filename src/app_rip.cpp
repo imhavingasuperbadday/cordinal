@@ -523,18 +523,11 @@ void ShowRipCd() {
         return;
     }
     if (w.hwnd) {
-        SetForegroundWindow(w.hwnd);
+        FocusPlayerView(w.hwnd);
         return;
     }
     RegisterAppClass(kRipClass, RipProc);
-    RECT r{0, 0, S(680), S(600)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    const int width = r.right - r.left, height = r.bottom - r.top;
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kRipClass, L"Rip CD", WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-                    owner.left + (owner.right - owner.left - width) / 2, owner.top + S(40), width, height, g.hwnd, nullptr, g.inst,
-                    nullptr);
+    OpenPlayerView(kRipClass, L"Rip CD", 680, 600);
     if (w.hwnd) ShowWindow(w.hwnd, SW_SHOW);
 }
 

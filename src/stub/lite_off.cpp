@@ -3,6 +3,8 @@
 #ifdef CORDINAL_LITE
 
 #include "app.h"
+#include "app_shelf.h"
+#include "app_spotify.h"
 #include "app_apollo.h"
 #include "app_discover.h"
 #include "app_editions.h"
@@ -28,7 +30,6 @@
 #include "audio_kernels.h"
 #include "backup.h"
 #include "battery.h"
-#include "streamfile.h"
 #include "cord.h"
 #include "cover_fade.h"
 #include "coverupload.h"
@@ -156,10 +157,6 @@ std::wstring TrackEditionLabel(TrackId) { return {}; }
 
 // --- Backup & Migration -----------------------------------------------------------------------------
 namespace backup {
-bool ReadBytes(const std::wstring& file, std::string& bytes, uint64_t max) {
-    FileSource input(file);
-    return input.Valid() && input.Size() <= max && input.Read(0, (size_t)input.Size(), bytes);
-}
 bool Recover(const std::wstring&, std::wstring&) { return true; }
 }  // namespace backup
 
@@ -396,6 +393,8 @@ void SpotifySearchTimer() {}
 bool SpotifyHandleKey(UINT, bool) { return false; }
 void SpotifyOpenPlayingAlbum() {}
 void SpotifyOpenPlayingArtist() {}
+void SpotifyOpenArtist(const std::string&) {}
+void SpotifyOpenAlbum(const std::string&, const std::string&) {}
 void SpotifyTogglePlayingHeart() {}
 bool SpotifyShowCordinalUi() { return false; }
 void SetSpotifyShowCordinalUi(bool) {}
@@ -713,7 +712,13 @@ void ShowPoints() {}
 void CreatePointsChip(HWND) {}
 void AnimatePointsChip() {}
 void AnnouncePoints(const PointsAward&) {}
-void ShowReview() {}
+void ShowReview(bool) {}
+void ToggleLeanBack() {}
+void LeanBackTick() {}
+void SizeLeanPanel() {}
+bool LeanLyrics() { return false; }
+HWND LeanBackWindow() { return nullptr; }
+bool LeanPanelCommand(int) { return false; }
 bool PlayGameSound(Sfx, float) { return false; }
 std::vector<float> LoadGameSound(int, unsigned&) { return {}; }
 bool PlayPackThemeSound(Sfx, float) { return false; }

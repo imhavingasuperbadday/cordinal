@@ -31,7 +31,7 @@ struct RailItem {
 };
 
 struct SpotifyState {
-    Rect topBar, railFrame, mainFrame, bottomBar;
+    Rect topBar, railFrame, mainFrame, bottomBar, upNextFrame, lyricsFrame;
     Rect railBody, railHeader, btnAdd;
     Rect btnBack, btnFwd, btnHome, searchFrame, search, btnBrowse, btnDownloads;
     Rect heart, btnLyrics, btnQueue;
@@ -219,6 +219,37 @@ void DrawFolderGlyph(const Rect& r, uint32_t color) {
     Fill({x, y + S(2), w, h}, color);
 }
 
+void DrawHeartGlyph(const Rect& r, bool filled, uint32_t color) {
+    const float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.48f;
+    const float side = std::min(r.w, r.h);
+    const float sc = std::max(4.5f, side * 0.42f) / 16.0f;
+    constexpr int kN = 24;
+    std::vector<SDL_FPoint> pts;
+    pts.reserve(kN);
+    for (int i = 0; i < kN; ++i) {
+        const float t = (6.2831853f * i) / kN;
+        const float s = std::sin(t);
+        const float x = 16.0f * s * s * s;
+        const float y = 13.0f * std::cos(t) - 5.0f * std::cos(2.0f * t) - 2.0f * std::cos(3.0f * t) - std::cos(4.0f * t);
+        pts.push_back({cx + x * sc, cy - y * sc});
+    }
+    if (filled) {
+        std::vector<SDL_FPoint> fan;
+        fan.reserve(kN + 2);
+        fan.push_back({cx, cy + sc * 2.0f});  // interior point (heart is star-shaped around it)
+        for (const SDL_FPoint& p : pts) fan.push_back(p);
+        fan.push_back(pts[0]);
+        Polygon(fan, color);
+    } else {
+        const float lw = std::max(1.2f, S(1.6f));
+        for (int i = 0; i < kN; ++i) {
+            const SDL_FPoint& a = pts[(size_t)i];
+            const SDL_FPoint& b = pts[(size_t)((i + 1) % kN)];
+            ThickLine(a.x, a.y, b.x, b.y, lw, color);
+        }
+    }
+}
+
 uint32_t TintColor(const Palette& p, int tint) {
     const uint32_t colors[] = {p.accent, p.amber, p.error, p.ok, p.accent2};
     return colors[std::clamp(tint, 0, 4)];
@@ -269,7 +300,7 @@ void SpotifyLayout(float width, float height) {
     L.status = {0, height, 0, 0};
     L.folderPane = {};
     L.folderRows.clear();
-    L.tabs = L.onlineTab = L.shelfTab = L.radioTab = L.viewRow = L.filterRow = L.browser = L.splitter =
+    L.tabs = L.onlineTab = L.shelfTab = L.radioTab = L.viewRow = L.filterRow = L.libPlaylists = L.browser = L.splitter =
         L.online = L.lyrics = L.upNext = L.sideSplit = {};
     L.radioSaved = L.radioDiscover = L.radioGenre = L.radioCountry = L.radioState = L.radioSearch = L.radioGrid = {};
     L.visuals[0] = L.visuals[1] = {};
@@ -320,36 +351,52 @@ void SpotifyLayout(float width, float height) {
     st.railFirst = RevealRename(railRows, st.railScroll, st.railVisible);
     st.railScroll = st.railFirst;
 
-    // Main panel, with optional Lyrics / Up next side panels on the right.
+    // Main panel, with optional Lyrics / Up next side panels on the right (or expanded Lyrics filling mainFrame).
     float mainLeft = st.railFrame.R() + S(8);
     float mainRight = width - S(8);
-    const bool showLyrics = LyricsShown(), showUpNext = g.settings.layout.upNext;
-    const float sideW = (showLyrics || showUpNext) ? std::min(S(280.f), std::max(S(200.f), width / 4.f)) : 0.f;
+    const bool showLyrics = LyricsShown();
+    const bool lyricsFocus = showLyrics && LyricsExpanded();
+    const bool showUpNext = g.settings.layout.upNext && !lyricsFocus;
+    const bool sideLyrics = showLyrics && !lyricsFocus;
+    const float sideMax = S((float)std::clamp(g.settings.layout.sideWidth, 220, 420));
+    const float sideW = (sideLyrics || showUpNext) ? std::min(sideMax, std::max(S(210.f), width / 4.f)) : 0.f;
+    st.upNextFrame = st.lyricsFrame = {};
     if (sideW > 0 && mainRight - sideW - S(8) > mainLeft) {
         const float sx = mainRight - sideW;
-        if (showLyrics && showUpNext) {
+        const float padIn = S(4);
+        if (sideLyrics && showUpNext) {
             const float split = (midTop + midBot) / 2;
-            L.lyrics = {sx, midTop, sideW, std::max(0.f, split - midTop - S(4))};
-            L.upNext = {sx, split + S(4), sideW, std::max(0.f, midBot - split - S(4))};
-        } else if (showLyrics) {
-            L.lyrics = {sx, midTop, sideW, std::max(0.f, midBot - midTop)};
+            st.upNextFrame = {sx, midTop, sideW, std::max(0.f, split - midTop - S(4))};
+            st.lyricsFrame = {sx, split + S(4), sideW, std::max(0.f, midBot - split - S(4))};
+            L.upNext = {st.upNextFrame.x + padIn, st.upNextFrame.y + padIn, std::max(0.f, st.upNextFrame.w - 2 * padIn), std::max(0.f, st.upNextFrame.h - 2 * padIn)};
+            L.lyrics = {st.lyricsFrame.x + padIn, st.lyricsFrame.y + padIn, std::max(0.f, st.lyricsFrame.w - 2 * padIn), std::max(0.f, st.lyricsFrame.h - 2 * padIn)};
+        } else if (sideLyrics) {
+            st.lyricsFrame = {sx, midTop, sideW, std::max(0.f, midBot - midTop)};
+            L.lyrics = {st.lyricsFrame.x + padIn, st.lyricsFrame.y + padIn, std::max(0.f, st.lyricsFrame.w - 2 * padIn), std::max(0.f, st.lyricsFrame.h - 2 * padIn)};
         } else {
-            L.upNext = {sx, midTop, sideW, std::max(0.f, midBot - midTop)};
+            st.upNextFrame = {sx, midTop, sideW, std::max(0.f, midBot - midTop)};
+            L.upNext = {st.upNextFrame.x + padIn, st.upNextFrame.y + padIn, std::max(0.f, st.upNextFrame.w - 2 * padIn), std::max(0.f, st.upNextFrame.h - 2 * padIn)};
         }
         mainRight = sx - S(8);
     }
     st.mainFrame = {mainLeft, midTop, std::max(0.f, mainRight - mainLeft), std::max(0.f, midBot - midTop)};
 
     const float inset = S(4);
-    L.list = {st.mainFrame.x + inset, st.mainFrame.y + inset, std::max(0.f, st.mainFrame.w - 2 * inset),
-              std::max(0.f, st.mainFrame.h - 2 * inset)};
-    L.header = {L.list.x, L.list.y, L.list.w, std::min(S(24), L.list.h)};
-    L.rowH = S(ui::kRow);
-    L.rows = {L.list.x, L.header.B(), L.list.w, std::max(0.f, L.list.h - L.header.h)};
-    const bool scroll = g_lines.size() * L.rowH > L.rows.h;
-    const float sb = S(17);
-    if (scroll) L.rows.w = std::max(0.f, L.rows.w - sb);
-    L.scrollbar = {L.list.R() - sb, L.rows.y, scroll ? sb : 0, L.rows.h};
+    if (lyricsFocus) {
+        L.lyrics = {st.mainFrame.x + inset, st.mainFrame.y + inset, std::max(0.f, st.mainFrame.w - 2 * inset),
+                    std::max(0.f, st.mainFrame.h - 2 * inset)};
+        L.list = L.header = L.rows = L.scrollbar = {};
+    } else {
+        L.list = {st.mainFrame.x + inset, st.mainFrame.y + inset, std::max(0.f, st.mainFrame.w - 2 * inset),
+                  std::max(0.f, st.mainFrame.h - 2 * inset)};
+        L.header = {L.list.x, L.list.y, L.list.w, std::min(S(24), L.list.h)};
+        L.rowH = S(ui::kRow);
+        L.rows = {L.list.x, L.header.B(), L.list.w, std::max(0.f, L.list.h - L.header.h)};
+        const bool scroll = g_lines.size() * L.rowH > L.rows.h;
+        const float sb = S(17);
+        if (scroll) L.rows.w = std::max(0.f, L.rows.w - sb);
+        L.scrollbar = {L.list.R() - sb, L.rows.y, scroll ? sb : 0, L.rows.h};
+    }
 
     // Bottom bar: cover/title/heart | transport + seek | queue/lyrics + volume.
     L.player = st.bottomBar;
@@ -397,6 +444,8 @@ void SpotifyDrawBackdrop(const Palette& p) {
     Fill({0, L.menuBar.B(), L.menuBar.w, std::max(0.f, st.bottomBar.B() - L.menuBar.B())}, p.surface);
     if (st.railFrame.w > 0 && st.railFrame.h > 0) FillRound(st.railFrame, S(12), p.bg);
     if (st.mainFrame.w > 0 && st.mainFrame.h > 0) FillRound(st.mainFrame, S(12), p.bg);
+    if (st.upNextFrame.w > 0 && st.upNextFrame.h > 0) FillRound(st.upNextFrame, S(12), p.bg);
+    if (st.lyricsFrame.w > 0 && st.lyricsFrame.h > 0) FillRound(st.lyricsFrame, S(12), p.bg);
 }
 
 void SpotifyDrawChrome(const Palette& p) {
@@ -503,16 +552,17 @@ void SpotifyDrawChrome(const Palette& p) {
         const bool fav = g_lib.Favorite(g.playing);
         const bool h = hot(st.heart);
         if (h) FillRound(st.heart, st.heart.w / 2, p.hover);
-        DrawText(Font::Bold, fav ? "\xE2\x99\xA5" : "\xE2\x99\xA1", st.heart.x, TextY(st.heart, Font::Bold),
-                 fav ? p.accent : h ? p.text : p.sub, st.heart.w, 1);
+        Rect hr{st.heart.x + S(4), st.heart.y + S(4), std::max(0.f, st.heart.w - S(8)), std::max(0.f, st.heart.h - S(8))};
+        DrawHeartGlyph(hr, fav, fav ? (h ? p.accent2 : p.accent) : h ? p.text : p.sub);
     }
     auto iconButton = [&](const Rect& r, bool on, auto draw) {
         const bool h = hot(r);
         if (h) FillRound(r, S(6), p.hover);
         draw(r, on ? p.accent : h ? p.text : p.sub);
+        if (on) Circle(r.x + r.w / 2, r.B() - S(2), S(1.8f), p.accent);
     };
     iconButton(st.btnLyrics, LyricsShown(), [](const Rect& r, uint32_t c) { DrawNoteGlyph(r, c); });
-    iconButton(st.btnQueue, g.settings.layout.upNext, [](const Rect& r, uint32_t c) { DrawQueueGlyph(r, c); });
+    iconButton(st.btnQueue, g.settings.layout.upNext && !LyricsExpanded(), [](const Rect& r, uint32_t c) { DrawQueueGlyph(r, c); });
 }
 
 bool SpotifyMouseDown(float x, float y, int button, int clicks) {

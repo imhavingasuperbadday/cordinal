@@ -7,6 +7,7 @@
 #include "track_set.h"
 
 #include <algorithm>
+#include <climits>
 #include <ctime>
 #include <unordered_map>
 
@@ -85,6 +86,41 @@ void LogPlay(TrackId id, uint32_t time, double seconds, bool counted, bool skip)
 const std::vector<PlayEvent>& PlayLog() { return g_log; }
 
 void SetPlayLog(std::vector<PlayEvent>&& events) { g_log = std::move(events); modelDirty = true; }
+
+size_t MergePlayEvents(const std::vector<PlayEvent>& incoming) {
+    if (incoming.empty()) return 0;
+    auto keyOf = [](const PlayEvent& e) { return ((uint64_t)e.id << 32) | e.time; };
+    std::vector<uint64_t> existing;
+    existing.reserve(g_log.size());
+    for (const PlayEvent& e : g_log) existing.push_back(keyOf(e));
+    SortRecords(existing.begin(), existing.end());
+    std::vector<PlayEvent> fresh;
+    fresh.reserve(incoming.size());
+    for (const PlayEvent& e : incoming) {
+        if (!e.flags || e.id == UINT32_MAX) continue;
+        if (!std::binary_search(existing.begin(), existing.end(), keyOf(e))) fresh.push_back(e);
+    }
+    if (fresh.empty()) return 0;
+    SortRecords(fresh.begin(), fresh.end(), [](const PlayEvent& a, const PlayEvent& b) {
+        return a.time != b.time ? a.time < b.time : a.id < b.id;
+    });
+    size_t added = 0;
+    uint64_t prevKey = UINT64_MAX;
+    for (const PlayEvent& e : fresh) {
+        uint64_t k = keyOf(e);
+        if (added && k == prevKey) continue;
+        prevKey = k;
+        g_log.push_back(e);
+        ++added;
+    }
+    if (added) {
+        SortRecords(g_log.begin(), g_log.end(), [](const PlayEvent& a, const PlayEvent& b) {
+            return a.time != b.time ? a.time < b.time : a.id < b.id;
+        });
+        modelDirty = true;
+    }
+    return added;
+}
 
 bool Follows(const PlayEvent& prior, const PlayEvent& e) {
     int64_t began = (int64_t)e.time - e.seconds;
@@ -190,6 +226,7 @@ PeriodStats ComputeStats(uint32_t from, uint32_t to, size_t topN) {
     TrackIdMap<Agg> tracks;
     std::unordered_map<uint64_t, uint32_t> daySeconds;
     for (const PlayEvent& e : g_log) {
+        if (e.id >= g_lib.Count()) continue;
         if (e.flags & PlayEvent::kCounted) {
             if (uint32_t* when = firstPlay.find(e.id)) {
                 if (e.time < *when) *when = e.time;
@@ -234,6 +271,58 @@ PeriodStats ComputeStats(uint32_t from, uint32_t to, size_t topN) {
     KeepTop(s.topArtists, topN);
     KeepTop(s.topAlbums, topN);
 
+    // Annotate top winners with all-time discovery year and peak year (at most 3*topN items).
+    struct YearPlays { int year; uint32_t plays; };
+    auto addYear = [](std::vector<YearPlays>& v, int y) {
+        for (auto& yp : v)
+            if (yp.year == y) { ++yp.plays; return; }
+        v.push_back({y, 1});
+    };
+    auto fillYears = [&](std::vector<TopEntry>& list, int kind) {
+        if (list.empty()) return;
+        std::vector<std::vector<YearPlays>> byYear(list.size());
+        std::vector<uint64_t> keys(list.size());
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (kind == 0) keys[i] = list[i].track;
+            else if (kind == 1) keys[i] = list[i].key;
+            else {
+                const Track& t = g_lib[list[i].track];
+                keys[i] = ((uint64_t)t.album << 32) | (t.albumArtist ? t.albumArtist : t.artist);
+            }
+        }
+        for (const PlayEvent& e : g_log) {
+            if (!(e.flags & PlayEvent::kCounted) || e.id >= g_lib.Count()) continue;
+            const Track& t = g_lib[e.id];
+            uint64_t k = kind == 0 ? (uint64_t)e.id
+                       : kind == 1 ? (uint64_t)t.artist
+                                   : (((uint64_t)t.album << 32) | (t.albumArtist ? t.albumArtist : t.artist));
+            for (size_t i = 0; i < keys.size(); ++i) {
+                if (keys[i] == k) {
+                    addYear(byYear[i], LocalFieldsOf(e.time).year);
+                    break;
+                }
+            }
+        }
+        for (size_t i = 0; i < list.size(); ++i) {
+            int firstY = INT_MAX, bestY = 0;
+            uint32_t bestP = 0;
+            for (const auto& yp : byYear[i]) {
+                if (yp.year < firstY) firstY = yp.year;
+                if (yp.plays > bestP || (yp.plays == bestP && yp.year > bestY)) {
+                    bestP = yp.plays;
+                    bestY = yp.year;
+                }
+            }
+            if (firstY != INT_MAX) {
+                list[i].firstYear = (uint16_t)firstY;
+                list[i].peakYear = (uint16_t)bestY;
+            }
+        }
+    };
+    fillYears(s.topTracks, 0);
+    fillYears(s.topArtists, 1);
+    fillYears(s.topAlbums, 2);
+
     // Streaks and the busiest day, over the local days with any listening.
     std::vector<int64_t> days;
     days.reserve(daySeconds.size());
@@ -271,6 +360,200 @@ std::vector<TrackId> PlayedOnThisDay(uint32_t now) {
     out.reserve(ranked.size());
     for (const auto& r : ranked) out.push_back(r.second);
     return out;
+}
+
+std::vector<OnThisDayYear> ComputeOnThisDay(uint32_t now, size_t maxYears) {
+    LocalFields today = LocalFieldsOf(now);
+    struct YearAgg {
+        int year = 0;
+        uint32_t plays = 0;
+        std::unordered_map<uint64_t, uint32_t> artists;
+        TrackIdMap<uint32_t> tracks;
+    };
+    std::vector<YearAgg> byYear;
+    for (const PlayEvent& e : g_log) {
+        if (!(e.flags & PlayEvent::kCounted) || e.time >= now || e.id >= g_lib.Count()) continue;
+        LocalFields f = LocalFieldsOf(e.time);
+        if (f.month != today.month || f.mday != today.mday || f.year >= today.year) continue;
+        YearAgg* agg = nullptr;
+        for (auto& y : byYear)
+            if (y.year == f.year) { agg = &y; break; }
+        if (!agg) {
+            byYear.push_back({f.year, 0, {}, {}});
+            agg = &byYear.back();
+        }
+        ++agg->plays;
+        ++agg->tracks[e.id];
+        const Track& t = g_lib[e.id];
+        StringPool::Handle artist = t.artist ? t.artist : t.albumArtist;
+        if (artist) ++agg->artists[(uint64_t)artist];
+    }
+    SortObjects(byYear.begin(), byYear.end(), [](const YearAgg& a, const YearAgg& b) { return a.year > b.year; });
+    std::vector<OnThisDayYear> out;
+    for (size_t i = 0; i < byYear.size() && out.size() < maxYears; ++i) {
+        const auto& y = byYear[i];
+        OnThisDayYear row;
+        row.year = y.year;
+        row.plays = y.plays;
+        for (const auto& [h, c] : y.artists) {
+            if (c > row.topArtistPlays || (c == row.topArtistPlays && (StringPool::Handle)h < row.topArtist)) {
+                row.topArtist = (StringPool::Handle)h;
+                row.topArtistPlays = c;
+            }
+        }
+        uint32_t bestTrackPlays = 0;
+        for (const auto& entry : y.tracks) {
+            if (entry.value > bestTrackPlays || (entry.value == bestTrackPlays && entry.id < row.topTrack)) {
+                bestTrackPlays = entry.value;
+                row.topTrack = entry.id;
+            }
+        }
+        out.push_back(row);
+    }
+    return out;
+}
+
+HistoryStream ComputeHistoryStream(int year) {
+    HistoryStream stream;
+    std::unordered_map<uint64_t, uint32_t> artistFirstYear;
+    int minYm = INT_MAX, maxYm = INT_MIN;
+    for (const PlayEvent& e : g_log) {
+        if (!(e.flags & PlayEvent::kCounted) || e.id >= g_lib.Count()) continue;
+        LocalFields f = LocalFieldsOf(e.time);
+        const Track& t = g_lib[e.id];
+        uint64_t artist = (uint64_t)(t.artist ? t.artist : t.albumArtist);
+        auto it = artistFirstYear.find(artist);
+        if (it == artistFirstYear.end() || (uint32_t)f.year < it->second) artistFirstYear[artist] = (uint32_t)f.year;
+        int ym = f.year * 12 + (f.month - 1);
+        if (ym < minYm) minYm = ym;
+        if (ym > maxYm) maxYm = ym;
+    }
+    if (minYm > maxYm) return stream;
+
+    if (year == 0) {
+        constexpr size_t kMaxCohorts = 6;
+        constexpr int kMaxMonths = 120;
+        if (maxYm - minYm >= kMaxMonths) minYm = maxYm - kMaxMonths + 1;
+        std::vector<int> years;
+        years.reserve(artistFirstYear.size());
+        for (const auto& [_, y] : artistFirstYear) years.push_back((int)y);
+        SortRecords(years.begin(), years.end());
+        years.erase(std::unique(years.begin(), years.end()), years.end());
+        if (years.size() > kMaxCohorts) {
+            stream.collapsedOldest = true;
+            years.erase(years.begin(), years.begin() + (ptrdiff_t)(years.size() - kMaxCohorts));
+        }
+        stream.cohorts = std::move(years);
+        stream.months.resize((size_t)(maxYm - minYm + 1));
+        for (int ym = minYm; ym <= maxYm; ++ym) {
+            auto& m = stream.months[(size_t)(ym - minYm)];
+            m.year = ym / 12;
+            m.month = (ym % 12) + 1;
+            m.byCohort.assign(stream.cohorts.size(), 0);
+        }
+    } else {
+        stream.cohorts = {0, year};  // 0 = earlier artists, 1 = discovered in `year`
+        stream.months.resize(12);
+        for (int i = 0; i < 12; ++i) {
+            stream.months[(size_t)i].year = year;
+            stream.months[(size_t)i].month = i + 1;
+            stream.months[(size_t)i].byCohort.assign(2, 0);
+        }
+    }
+
+    std::vector<std::unordered_map<uint64_t, uint32_t>> monthArtists(stream.months.size());
+    for (const PlayEvent& e : g_log) {
+        if (!(e.flags & PlayEvent::kCounted) || e.id >= g_lib.Count()) continue;
+        LocalFields f = LocalFieldsOf(e.time);
+        size_t idx = 0;
+        if (year == 0) {
+            int ym = f.year * 12 + (f.month - 1);
+            if (ym < minYm || ym > maxYm) continue;
+            idx = (size_t)(ym - minYm);
+        } else {
+            if (f.year != year) continue;
+            idx = (size_t)(f.month - 1);
+        }
+        const Track& t = g_lib[e.id];
+        StringPool::Handle artist = t.artist ? t.artist : t.albumArtist;
+        int discYear = (int)artistFirstYear[(uint64_t)artist];
+        auto& m = stream.months[idx];
+        ++m.total;
+        if (discYear == m.year) ++m.newArtistPlays;
+        if (year == 0) {
+            size_t c = 0;
+            for (size_t i = 0; i < stream.cohorts.size(); ++i) {
+                if (discYear <= stream.cohorts[i]) { c = i; break; }
+                c = i;
+            }
+            ++m.byCohort[c];
+        } else {
+            ++m.byCohort[discYear == year ? 1 : 0];
+        }
+        if (artist) ++monthArtists[idx][(uint64_t)artist];
+    }
+
+    for (size_t i = 0; i < stream.months.size(); ++i) {
+        auto& m = stream.months[i];
+        if (m.total > stream.maxMonthPlays) stream.maxMonthPlays = m.total;
+        for (const auto& [h, c] : monthArtists[i]) {
+            if (c > m.topArtistPlays || (c == m.topArtistPlays && (StringPool::Handle)h < m.topArtist)) {
+                m.topArtist = (StringPool::Handle)h;
+                m.topArtistPlays = c;
+            }
+        }
+    }
+    return stream;
+}
+
+namespace {
+template <class Pred>
+HistoryFacts ComputeFactsFor(uint32_t now, Pred&& match) {
+    HistoryFacts f;
+    const int currentYear = LocalFieldsOf(now).year;
+    struct YearCount { int year; uint32_t plays; };
+    std::vector<YearCount> byYear;
+    for (const PlayEvent& e : g_log) {
+        if (e.id >= g_lib.Count() || !match(e.id, g_lib[e.id])) continue;
+        f.seconds += e.seconds;
+        if (!(e.flags & PlayEvent::kCounted)) continue;
+        ++f.plays;
+        if (!f.firstPlayed || e.time < f.firstPlayed) f.firstPlayed = e.time;
+        if (e.time > f.lastPlayed) f.lastPlayed = e.time;
+        int y = LocalFieldsOf(e.time).year;
+        if (y == currentYear) ++f.thisYearPlays;
+        bool found = false;
+        for (auto& yc : byYear)
+            if (yc.year == y) { ++yc.plays; found = true; break; }
+        if (!found) byYear.push_back({y, 1});
+    }
+    int firstY = INT_MAX;
+    for (const auto& yc : byYear) {
+        if (yc.year < firstY) firstY = yc.year;
+        if (yc.plays > f.peakYearPlays || (yc.plays == f.peakYearPlays && yc.year > f.peakYear)) {
+            f.peakYearPlays = yc.plays;
+            f.peakYear = yc.year;
+        }
+    }
+    if (firstY != INT_MAX) f.firstYear = firstY;
+    return f;
+}
+}  // namespace
+
+HistoryFacts TrackHistoryFacts(TrackId id, uint32_t now) {
+    return ComputeFactsFor(now, [id](TrackId tid, const Track&) { return tid == id; });
+}
+
+HistoryFacts ArtistHistoryFacts(StringPool::Handle artist, uint32_t now) {
+    return ComputeFactsFor(now, [artist](TrackId, const Track& t) {
+        return (t.artist ? t.artist : t.albumArtist) == artist;
+    });
+}
+
+HistoryFacts AlbumHistoryFacts(StringPool::Handle album, StringPool::Handle albumArtist, uint32_t now) {
+    return ComputeFactsFor(now, [album, albumArtist](TrackId, const Track& t) {
+        return t.album == album && (t.albumArtist ? t.albumArtist : t.artist) == albumArtist;
+    });
 }
 
 // Layout: varint count, then per event: varint saved track index, zigzag delta of the time

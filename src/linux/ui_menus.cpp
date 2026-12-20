@@ -370,6 +370,8 @@ std::vector<MenuItem> FullBarMenu(int m, bool playerMenu) {
             std::vector<MenuItem> view = {Submenu("Theme", std::move(themes)),
                     Submenu("Online music", {Item("Radio", kOpenRadio, "Ctrl+Shift+R"),
                     Item("Online browse", kOpenOnline, "Ctrl+Shift+B")}), Item("Artist info...", kArtistInfo),
+                    Item("Listening history...", kReview, "Ctrl+Shift+H"),
+                    Item("Now playing", kLeanBack, "Ctrl+Shift+F"),
                     Item("Lightweight mode", kLightweight, "Ctrl+Shift+L", g.lightweight),
                     Item("Always on top", kAlwaysOnTop, {}, g.settings.alwaysOnTop),
                     Submenu("Extensions", {Item("Packs...", kPacks), Item("Helpers...", kHelpers)}),
@@ -924,7 +926,7 @@ void RunAction(const MenuItem& item) {
             break;
         case kStopAfter: ToggleStopAfterCurrent(); break;
         case kSpots: OpenComebacks(false); break;
-        case kPlayHistory: OpenComebacks(true); break;
+        case kPlayHistory: OpenReview(true); break;
         case kShared: SetExclusive(false); break;
         case kExclusive: SetExclusive(true); break;
         case kNewFolder:
@@ -1217,6 +1219,7 @@ void RunAction(const MenuItem& item) {
             if (g.queue.empty()) break;
             std::vector<TrackId> tracks(g.queue.begin(), g.queue.end());
             NewPlaylist();
+            EndRename(false);
             Active().name = UniquePlaylistName(g.playlists, L"Up next");
             Active().items = std::move(tracks);
             g.libraryDirty = true;
@@ -1259,7 +1262,8 @@ void RunAction(const MenuItem& item) {
         case kSeekBack: if (g.playing != kNone) SeekTo(g.engine.Position() - 10); break;
         case kSeekForward: if (g.playing != kNone) SeekTo(g.engine.Position() + 10); break;
         case kKeyboard: CloseMenus(); OpenKeyboardShortcuts(); break;
-        case kReview: OpenReview(); break;
+        case kReview: OpenReview(false); break;
+        case kLeanBack: OpenLeanBack(); break;
         case kPlay: {
             if (FolderSelectionActive()) {
                 const int folder = FolderSelectionIndex();

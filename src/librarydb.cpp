@@ -479,13 +479,27 @@ bool DecodeAlbumMeasurements(std::string_view data, uint64_t trackCount, const s
     return true;
 }
 
+bool TransientLock(DWORD code) { return code == ERROR_SHARING_VIOLATION || code == ERROR_ACCESS_DENIED; }
+
+template <class Op>
+bool RetryTransient(Op&& op, bool allowRetry = true) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (op()) return true;
+        if (!allowRetry || attempt == 2 || !TransientLock(GetLastError())) return false;
+        Sleep(25);
+    }
+    return false;
+}
+
 class Writer {
 public:
     Writer(const std::wstring& file, std::wstring& error) : file_(file), error_(error) {
         static std::atomic<unsigned> serial{0};
         temp_ = file + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(++serial);
-        handle_ = CreateFileW(temp_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-        ok_ = handle_ != INVALID_HANDLE_VALUE;
+        ok_ = RetryTransient([&] {
+            handle_ = CreateFileW(temp_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            return handle_ != INVALID_HANDLE_VALUE;
+        });
         if (!ok_) Fail(L"Couldn't create the temporary library file");
     }
     ~Writer() {
@@ -533,19 +547,34 @@ public:
         CloseHandle(handle_);
         handle_ = INVALID_HANDLE_VALUE;
         // A failed replacement must not bypass backup creation.
-        if (GetFileAttributesW(file_.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            ok_ = ReplaceFileW(file_.c_str(), temp_.c_str(), (file_ + L".bak").c_str(), REPLACEFILE_IGNORE_MERGE_ERRORS,
-                               nullptr, nullptr) != FALSE;
+        const DWORD destAttrs = GetFileAttributesW(file_.c_str());
+        DWORD moveError = 0;
+        if (destAttrs != INVALID_FILE_ATTRIBUTES) {
+            ok_ = RetryTransient([&] {
+                if (ReplaceFileW(file_.c_str(), temp_.c_str(), (file_ + L".bak").c_str(),
+                                 REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) != FALSE)
+                    return true;
+                moveError = GetLastError();
+                return false;
+            }, (destAttrs & FILE_ATTRIBUTE_READONLY) == 0);
             // ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: the old file already became the .bak but the new one
             // couldn't take its name. Deleting it below would leave no library.cdb and lose this save.
             if (!ok_ && GetFileAttributesW(file_.c_str()) == INVALID_FILE_ATTRIBUTES &&
                 GetFileAttributesW(temp_.c_str()) != INVALID_FILE_ATTRIBUTES)
-                ok_ = MoveFileExW(temp_.c_str(), file_.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+                ok_ = RetryTransient([&] {
+                    if (MoveFileExW(temp_.c_str(), file_.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE) return true;
+                    moveError = GetLastError();
+                    return false;
+                });
         } else {
-            ok_ = MoveFileExW(temp_.c_str(), file_.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+            ok_ = RetryTransient([&] {
+                if (MoveFileExW(temp_.c_str(), file_.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE) return true;
+                moveError = GetLastError();
+                return false;
+            });
         }
         if (!ok_) {
-            Fail(L"Couldn't replace the library file and its backup");
+            Fail(L"Couldn't replace the library file and its backup", moveError);
             // Keep the temporary when the destination is missing: deleting it would leave no
             // library.cdb and lose this save.
             if (GetFileAttributesW(file_.c_str()) != INVALID_FILE_ATTRIBUTES) DeleteFileW(temp_.c_str());
@@ -554,8 +583,8 @@ public:
     }
 
 private:
-    void Fail(const wchar_t* action) {
-        const DWORD code = GetLastError();
+    void Fail(const wchar_t* action, DWORD code = 0) {
+        if (!code) code = GetLastError();
         wchar_t message[512]{};
         FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code, 0,
                        message, (DWORD)std::size(message), nullptr);
@@ -763,7 +792,13 @@ bool ValidateLibrary(FileSource& input, uint64_t& stringCount, uint64_t& trackCo
     if (r.ok) memcpy(&version, head.data() + 4, 4);
     if (!r.ok || head.substr(0, 4) != "CDLB" || (version != 1 && version != kVersion)) return false;
     stringCount = r.U(r.Remaining());
-    std::vector<uint32_t> pathLengths((size_t)stringCount + 1, UINT32_MAX);
+    if (!r.ok) return false;
+    std::vector<uint32_t> pathLengths;
+    try {
+        pathLengths.assign((size_t)stringCount + 1, UINT32_MAX);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
     pathLengths[0] = 0;
     for (uint64_t i = 0; i < stringCount && r.ok; ++i) {
         auto text = r.Bytes();
@@ -1012,8 +1047,13 @@ bool ReadLibraryArchive(const std::wstring& file, LibraryArchive& out) {
     Reader r(input);
     r.Raw(8);
     uint64_t n = r.U();
-    pending.Reserve((size_t)n, (size_t)trackCount);
-    std::vector<StringPool::Handle> strings((size_t)n + 1, 0);
+    std::vector<StringPool::Handle> strings;
+    try {
+        pending.Reserve((size_t)n, (size_t)trackCount);
+        strings.assign((size_t)n + 1, 0);
+    } catch (const std::bad_alloc&) {
+        return reject();
+    }
     for (uint64_t i = 0; i < n; ++i) strings[(size_t)i + 1] = pending.Intern(r.Bytes());
     auto str = [&]() -> StringPool::Handle { return strings[(size_t)r.U()]; };
     n = r.U();

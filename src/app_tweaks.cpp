@@ -7,6 +7,11 @@
 // never disagree about what a change does; Cancel puts back what the window changed, Apply and OK keep
 // it. Pages also list the windows and actions that hold the rest of their area's settings.
 #include "app.h"
+#include "app_apollo.h"
+#include "app_search_online.h"
+#include "app_web.h"
+#include "app_foobar.h"
+#include "app_spotify.h"
 #include "app_pong.h"
 #include "sort.h"
 #include <commdlg.h>
@@ -731,6 +736,10 @@ const Tweak kTweaks[] = {
      L"Adds one-click filter pills (Favorites, Unplayed, Recently added, Lossless, 4+ stars) above the library.",
      TweakType::Bool, 0, 1, 0, [] { return (double)g.quickFilters; },
      [](double v) { g.quickFilters = v != 0; }, IDM_QUICK_FILTER_TOGGLE},
+    {"library.show_playlists", L"Library", L"ShowPlaylists", L"Show playlists in Library",
+     L"Shows a compact horizontal playlists bar inside the Library view in normal themes (Light, Dark, etc.), including playlists saved from the Spotify theme.",
+     TweakType::Bool, 0, 1, 0, [] { return (double)g.showLibraryPlaylists; },
+     [](double v) { g.showLibraryPlaylists = v != 0; }, 0, [] { if (g.hwnd) Layout(); }},
     {"library.cover_gap", L"Library", L"CoverGap", L"Album cover spacing",
      L"The least space between covers in the Albums and Artists views, in pixels. A row spreads out to fill the "
      L"width, up to twice this.", TweakType::Float, 4, 48, 16, [] { return (double)g.coverGap; },
@@ -1814,7 +1823,7 @@ void OpenOn(const Tweak* wanted) {
     }
     Rebuild(keep);
     ShowWindow(w.hwnd, SW_SHOW);
-    SetForegroundWindow(w.hwnd);
+    FocusPlayerView(w.hwnd);
     SetFocus(wanted && SelectedTweak() == keep ? w.tree : w.pageTree);
 }
 
@@ -2366,15 +2375,7 @@ std::vector<PreferenceLink> PreferenceLinks() {
 void ShowPreferences(const char* key) {
     if (!w.hwnd) {
         RegisterAppClass(L"CordinalPreferences", PreferencesProc);
-        RECT r{0, 0, S(760), S(560)};
-        AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-        RECT owner;
-        GetWindowRect(g.hwnd, &owner);
-        int width = r.right - r.left, height = r.bottom - r.top;
-        CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"CordinalPreferences", L"Preferences",
-                        WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-                        owner.left + (owner.right - owner.left - width) / 2, owner.top + S(60), width, height, g.hwnd,
-                        nullptr, g.inst, nullptr);
+        OpenPlayerView(L"CordinalPreferences", L"Preferences", 760, 560);
         if (!w.hwnd) return;
     }
     OpenOn(key ? FindTweak(key) : nullptr);

@@ -41,6 +41,10 @@ int CheckLayout() {
                ui::kLayoutHeight + ui::kMenuBarHeight, ui::kMenuBarHeight);
         ++off;
     }
+    if (L.barItems.size() != std::size(ui::kMenuBar)) {
+        printf("FAIL menu bar: %zu headings, expected %zu\n", L.barItems.size(), std::size(ui::kMenuBar));
+        ++off;
+    }
     for (const ui::LayoutRect& want : ui::kLayout) {
         const Rect* got = nullptr;
         for (auto& p : parts)

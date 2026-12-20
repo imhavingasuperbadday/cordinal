@@ -7,6 +7,7 @@
 // with a modifier are RegisterHotKey's, held while cordinal runs; the numpad's bare keys are Lightweight
 // mode's remote (app_lightweight.cpp), whose hook asks NumpadKeysBound which keys to take.
 #include "app.h"
+#include "app_keys.h"
 
 #include <cwctype>
 
@@ -679,22 +680,11 @@ LRESULT CALLBACK EditorProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 void ShowKeyboardShortcuts() {
     if (e.hwnd) {
-        SetForegroundWindow(e.hwnd);
+        FocusPlayerView(e.hwnd);
         return;
     }
     RegisterAppClass(L"CordinalKeys", EditorProc);
-    HWND owner = g.hwnd;
-    RECT parent{};
-    GetWindowRect(owner, &parent);
-    MONITORINFO mi{sizeof(mi)};
-    GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mi);
-    const int w = std::min(S(760), (int)(mi.rcWork.right - mi.rcWork.left)),
-              h = std::min(S(560), (int)(mi.rcWork.bottom - mi.rcWork.top));
-    int x = std::clamp((int)(parent.left + parent.right - w) / 2, (int)mi.rcWork.left, (int)mi.rcWork.right - w);
-    int y = std::clamp((int)(parent.top + parent.bottom - h) / 2, (int)mi.rcWork.top, (int)mi.rcWork.bottom - h);
-    HWND window = CreateWindowExW(WS_EX_CONTROLPARENT, L"CordinalKeys", L"cordinal \x00B7 Keyboard shortcuts",
-                                  WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX | WS_CLIPCHILDREN, x, y, w, h, owner, nullptr,
-                                  g.inst, nullptr);
+    HWND window = OpenPlayerView(L"CordinalKeys", L"Keyboard shortcuts", 760, 560);
     if (!window) return;
     ShowWindow(window, SW_SHOW);
     SetFocus(e.search);

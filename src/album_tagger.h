@@ -72,6 +72,17 @@ struct Change {
 std::vector<std::pair<TrackId, TagEdit>> Propose(const std::vector<LocalTrack>& local, const Release& release,
                                                  const Match& match, std::vector<Change>* changes = nullptr);
 
+// CD table of contents read from a .cue sheet or EAC/XLD rip .log beside an album, for exact
+// MusicBrainz disc-id lookups before falling back to title/artist search.
+struct DiscLayout {
+    std::string discId, tocParam;
+    size_t tracks = 0;
+    bool Empty() const { return discId.empty(); }
+};
+bool ParseRipLogLayout(std::string_view text, DiscLayout& out);
+bool ParseCueLayout(std::string_view text, const std::vector<double>& trackDurations, DiscLayout& out);
+bool FindFolderDiscLayout(const std::wstring& folder, const std::vector<double>& trackDurations, DiscLayout& out);
+
 struct Candidate {
     Release release;
     Match match;
@@ -80,12 +91,15 @@ struct SearchResult {
     std::vector<Candidate> candidates;  // best first
     bool offline = false;               // MusicBrainz couldn't be reached
     bool confident = false;             // candidates[0] is the answer
+    bool byDiscId = false;              // matched from a .cue or rip .log disc layout
 };
-// Worker thread: searches by the album's artist and title, looks up the few best releases with
-// their tracks, and ranks them by how well the local tracks match. Returns early when cancelled.
+// Worker thread: tries an exact disc-id lookup first when `layout` is given, then searches by the
+// album's artist and title, looks up the few best releases with their tracks, and ranks them by how
+// well the local tracks match. Returns early when cancelled.
 // `fetch` stands in for the network in the self-tests; by default online::Get asks MusicBrainz.
 using Fetch = std::function<online::Reply(const std::string& url)>;
-SearchResult Search(const std::vector<LocalTrack>& local, online::Cancel& cancel, const Fetch& fetch = nullptr);
+SearchResult Search(const std::vector<LocalTrack>& local, online::Cancel& cancel, const Fetch& fetch = nullptr,
+                    const DiscLayout* layout = nullptr);
 // Ranking alone, for the self-test: sorts by confidence and decides `confident`.
 void Rank(SearchResult& result);
 

@@ -45,21 +45,32 @@ struct ImportedPlaylist {
     std::string name;
     std::vector<Statistics> tracks;
 };
+struct ImportedPlay {
+    std::wstring path;
+    std::string artist, title, album;
+    uint32_t time = 0;
+    uint16_t seconds = 0;
+    uint8_t flags = 0;  // PlayEvent::kCounted | PlayEvent::kSkip
+};
 struct ImportBundle {
     std::vector<Statistics> statistics;
     std::vector<ImportedPlaylist> playlists;
+    std::vector<ImportedPlay> plays;
     size_t unlocated = 0;
 };
-enum class ImportFormat { Unknown, FoobarXml, ItunesXml, MusicBeeCsv, CordinalCsv, Xspf };
+enum class ImportFormat { Unknown, FoobarXml, ItunesXml, MusicBeeCsv, CordinalCsv, Xspf, SpotifyHistoryJson, CordinalHistoryCsv };
 // A track's rating and play count as file tags, so they travel with the music. Fields cordinal has
 // no value for are left as the file has them.
 TagEdit StatisticsTags(const Track& t);
 bool ReadStatisticsCsv(std::string_view bytes, std::vector<Statistics>& out, std::wstring& error);
-// Portable importers for iTunes/Apple Music Library.xml, MusicBee CSV/TSV exports, and XSPF playlists.
+// Portable importers for iTunes/Apple Music Library.xml, MusicBee CSV/TSV exports, XSPF playlists,
+// Spotify Streaming History JSON, and cordinal history.csv.
 bool ReadItunesLibrary(std::string_view xml, ImportBundle& out, std::wstring& error);
 bool ReadMusicBeeCsv(std::string_view text, ImportBundle& out, std::wstring& error);
 bool ReadXspfPlaylist(std::string_view xml, const std::string& fallbackName, ImportedPlaylist& out,
                       std::wstring& error);
+bool ReadSpotifyHistoryJson(std::string_view json, ImportBundle& out, std::wstring& error);
+bool ReadHistoryCsv(std::string_view csv, ImportBundle& out, std::wstring& error);
 bool ReadImportBytes(std::string_view bytes, const std::string& fallbackName, ImportBundle& out,
                      ImportFormat& format, std::wstring& error);
 // The XML reader is Windows' XmlLite; no external entities or network access are allowed.
@@ -79,6 +90,14 @@ struct PlaylistPlan {
 std::vector<PlaylistPlan> PlanPlaylists(const Library& library,
                                         const std::vector<ImportedPlaylist>& playlists,
                                         const std::vector<PathMap>& maps);
+struct PlayLogPlan {
+    std::vector<PlayEvent> events;
+    size_t unmatched = 0;
+};
+PlayLogPlan PlanPlayLog(const Library& library, const std::vector<ImportedPlay>& plays,
+                        const std::vector<PathMap>& maps);
+// Merges planned listening events chronologically into PlayLog(), skipping duplicates of (id, time).
+size_t ApplyPlayLog(const PlayLogPlan& plan);
 // Counts merge by maximum, dates by earliest/latest, ratings only fill an unrated track.
 // Applying the same import twice is harmless; no listening events are invented.
 void ApplyStatistics(Library& library, const StatisticsPlan& plan);

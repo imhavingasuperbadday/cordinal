@@ -8,6 +8,9 @@
 //   - the status bar: "Playback stopped." or the playing file's format and time
 // It applies only in the normal window size; the other sizes keep Cordinal's own arrangement.
 #include "app.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
+#include "app_foobar.h"
 
 #ifdef CORDINAL_EXTRA_THEMES
 #include <d2d1.h>

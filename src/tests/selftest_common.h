@@ -5,6 +5,13 @@
 #pragma once
 
 #include "app.h"
+
+inline HWND PlayerContent(const wchar_t* name) {
+    for (HWND frame = nullptr; (frame = FindWindowExW(app::g.hwnd, frame, L"CordinalView", nullptr));)
+        if (HWND content = FindWindowExW(frame, nullptr, name, nullptr)) return content;
+    return nullptr;
+}
+
 #include "crashdump.h"
 #include "audio_output.h"
 #include "autoplaylist.h"

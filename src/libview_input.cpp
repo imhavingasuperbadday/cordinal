@@ -1,6 +1,7 @@
 // The Library tab's visual views' input (libview_internal.h): hit testing, selection, smooth scrolling,
 // clicks, keys, the edition picker and the view's window procedure.
 #include "libview_internal.h"
+#include "app_editions.h"
 
 namespace app::lv {
 

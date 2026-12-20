@@ -9,8 +9,9 @@ No installer, no runtime, no codec packs, no telemetry. Just drop it anywhere an
 
 <div align="center">
 
-Current release: **0.1.23** · `cordinal.exe`, 2,423,808 bytes<br>
+Current release: **0.1.24** · `cordinal.exe`, 2,423,808 bytes<br>
 **[Download](https://github.com/imhavingasuperbadday/cordinal/releases/latest)** ·
+[Sponsor](https://github.com/sponsors/imhavingasuperbadday) ·
 [Quick start](#quick-start) · [Guide](#guide) · [Linux](#linux-preview) · [Building](#building) ·
 [Issues](https://github.com/imhavingasuperbadday/cordinal/issues)
 
@@ -20,6 +21,26 @@ Current release: **0.1.23** · `cordinal.exe`, 2,423,808 bytes<br>
 preview. It's written in C++20 straight against Win32 — no framework, no web view, no bundled DLLs. It
 opens instantly, plays pretty much any audio format you throw at it using its own built-in decoders, and
 leaves your music right where you keep it.
+
+Coming from **foobar2000** or **MusicBee** and want one self-contained `.exe` with 30+ built-in codecs,
+atomic tag writes, and zero plugin hunting? Drop your folders in — it can also import existing XML and
+CSV/TSV libraries, plus XSPF playlists and account exports.
+
+## Screenshots
+
+| Dark mode | Spotify theme |
+|---|---|
+| ![cordinal main window in dark mode](docs/screenshots/dark.png) | ![cordinal Spotify theme](docs/screenshots/spotify.png) |
+
+| 3D Shelf | Mini player |
+|---|---|
+| ![cordinal 3D Shelf view](docs/screenshots/shelf.png) | ![cordinal mini player](docs/screenshots/mini.png) |
+
+## Support cordinal
+
+If cordinal saves you time or replaced a pile of plugins, you can support development via
+**[GitHub Sponsors](https://github.com/sponsors/imhavingasuperbadday)**. Starring the repo, reporting
+reproducible bugs, and sharing samples for tricky audio formats help just as much.
 
 ## Why cordinal?
 
@@ -67,9 +88,25 @@ leaves your music right where you keep it.
   already sync, with no server or account.
 - **Make it yours:** Light and Dark themes with optional album-cover colour tinting. Layouts from Big
   mode down to a mini player or tray-only Lightweight mode. Waveform and moodbar seek bars. Shareable
-  `.cordpack` customization packs, external visualizer helpers, and a command palette (`Ctrl+Shift+P`)
-  for every command and setting. Want shorter menus? **Preferences ▸ View ▸ Menus ▸ Essentials** keeps
-  the everyday commands in the menu bar and leaves the rest to the palette and their shortcuts.
+  `.cordpack` customization packs and external visualizer helpers.
+
+## Using the player menu
+
+The top bar has **File**, **Edit**, **Playback**, **Playlist**, **Library**, **View**, **Layout**
+and **Help**. Use Alt or F10 to browse it with the keyboard. In **Preferences ▸ View ▸ Menus**,
+choose **Essentials** for shorter menus.
+
+Press `Ctrl+Shift+P` to search all commands and settings, including ones hidden by Essentials.
+The first rows give quick access to Lean back, Up next, Listening history, Equalizer, Lyrics and
+Preferences. Esc goes back one level.
+
+**Lean back** (`Ctrl+Shift+F`) uses the player window. The controls hide after a few seconds.
+Move the pointer or use the keyboard to bring them back. Open **Up next** (`Ctrl+Shift+Q`)
+to reorder songs or **Lyrics** (`Ctrl+L`) to follow along. Press Esc to put the panel away.
+Opening either panel here leaves your usual library layout alone.
+
+**Listening history** (`Ctrl+Shift+H`) opens in the same window. Use Back or Esc to return
+to the song. In Lean back, use the up and down arrows to cycle through listening facts.
 
 ## Quick start
 
@@ -84,6 +121,10 @@ leaves your music right where you keep it.
 
 **Updating:** just replace `cordinal.exe` with the new download. Your library, playlists, ratings, and
 settings carry over automatically. Moving to another PC? Use **File ▸ Back up library and settings**.
+
+`cordinal.exe` is unsigned, so Windows SmartScreen may warn on first run. Verify the download against
+`cordinal.exe.sha256` with `Get-FileHash .\cordinal.exe -Algorithm SHA256`, then choose **More info ▸
+Run anyway**.
 
 Runs on 64-bit Windows 10 and 11. On Linux, see [Linux (preview)](#linux-preview).
 
@@ -121,6 +162,8 @@ and sends rounded coordinates to Open-Meteo. Manual time and weather work offlin
 | `Ctrl+D` | Favorite selected tracks (or clear hearts) |
 | `Ctrl+E` | Equalizer |
 | `Ctrl+L` | Lyrics panel |
+| `Ctrl+Shift+H` | Listening history (overview, stream, on this day, recent plays) |
+| `Ctrl+Shift+F` | Lean back (full-window Now Playing with listening facts) |
 | `Ctrl+Shift+M` | Mini player |
 | `Ctrl+Shift+L` | Lightweight mode |
 | `Win+Alt+Space` | Song picker from any app (in Lightweight mode) |
@@ -291,7 +334,8 @@ Playlists always point at exact files, and `%edition%` works in title formats.
   autocomplete for artists/albums/genres and filename guessing for untagged tracks. Atomic writes with
   10-step `Ctrl+Z` undo. Also in the **Edit** / right-click menus: **Edit album tags...**, **Organize
   files** (rename/move from tags with preview &amp; undo), **Make album...**, **Tag album from
-  MusicBrainz...** (preview before applying), and **Library ▸ Find missing information** (or search
+  MusicBrainz...** (uses `.cue` or EAC/XLD rip `.log` disc layouts when present, with preview before
+  applying), and **Library ▸ Find missing information** (or search
   `missing:year`, `missing:genre`, `missing:any`).
 - **Lint (`Library ▸ Lint my library...`):** One review screen for albums split in two, near-duplicate
   artist names, garbled or legacy-encoded tags, and cover-art problems. Every fix is previewed, only
@@ -347,9 +391,10 @@ Playlists always point at exact files, and `%edition%` works in title formats.
   Linux). Offline plays queue up and submit later. Tracks count after half their length or 4 minutes
   (plus >30s for Last.fm/Libre.fm). **Import history...** pulls your past ListenBrainz or Last.fm
   listens into play counts and last-played dates.
-- **Bringing your stats along (`File ▸ Import playback statistics...`):** Reads an iTunes/Apple Music
-  `Library.xml`, MusicBee CSV/TSV exports and XSPF playlists, shows what matched before anything
-  changes, and **Edit ▸ Undo** takes the import back.
+- **Bringing your stats along (`File ▸ Import playback statistics...`):** Reads iTunes/Apple Music
+  `Library.xml`, MusicBee CSV/TSV exports, XSPF playlists, Spotify streaming history JSON
+  (`Streaming_History_Audio_*.json` / `StreamingHistory_music_*.json`), and cordinal `history.csv`,
+  shows what matched before anything changes, and **Edit ▸ Undo** takes the import back.
 - **Discord status (`Preferences ▸ Scrobbling`, off by default):** Shows the playing song or album via
   the local Discord client (hidden when paused). Discord only shows covers that live on the web, so
   covers picked from online results work automatically. For embedded covers, cover files, and albums

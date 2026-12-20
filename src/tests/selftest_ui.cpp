@@ -2,6 +2,15 @@
 // window, covering the tabs, playback strip and background jobs, and ending with the recovered
 // tab/playback behaviour checks in port_regressions.cpp. No player instance or user state is used.
 #include "selftest_common.h"
+#include "app_apollo.h"
+#include "app_discover.h"
+#include "app_foobar.h"
+#include "app_helpers.h"
+#include "app_keys.h"
+#include "app_packs.h"
+#include "app_search_online.h"
+#include "app_shelf.h"
+#include "app_spotify.h"
 #include "column_layout.h"
 #include "column_menu.h"
 #include "cover_fade.h"
@@ -1009,6 +1018,7 @@ void TestQueueEditor(const std::wstring& scratch) {
     g.radio = false;
     g.shuffle = kShuffleOff;
     g.queue = {ids[1], ids[2], ids[3], ids[4]};
+    Check(NextInQueue() == ids[1], L"Lean back reads the first queued track");
     g.layout.upNext = true;
     if (!UpNextPanel()) CreatePanels(g.hwnd);  // the test window builds only the main controls
     Layout();
@@ -1025,6 +1035,20 @@ void TestQueueEditor(const std::wstring& scratch) {
     SendMessageW(panel, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(S(60), rowY(1)));
     SendMessageW(panel, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(S(60), rowY(0) - S(10)));
     SendMessageW(panel, WM_LBUTTONUP, 0, MAKELPARAM(S(60), rowY(0) - S(10)));
+    const bool pinnedQueue = g.layout.upNext;
+    ToggleLeanBack();
+    HWND lean = FindWindowExW(g.hwnd, nullptr, L"CordinalLeanBack", nullptr);
+    OnCommand(IDM_QUEUE_SHOW, 0, nullptr);
+    SendMessageW(lean, WM_KEYDOWN, VK_ESCAPE, 0);
+    Check(lean && IsWindow(lean) && pinnedQueue == g.layout.upNext && NextInQueue() == ids[4],
+          L"Lean back: Esc dismisses the queue without changing the saved layout or playback order");
+    ShowReview();
+    HWND history = PlayerContent(L"CordinalReview");
+    SendMessageW(history, WM_CLOSE, 0, 0);
+    Check(history && !IsWindow(history) && IsWindow(lean), L"History returns to the same Lean back view");
+    SendMessageW(lean, WM_KEYDOWN, VK_ESCAPE, 0);
+    Check(!IsWindow(lean) && g.layout.upNext == pinnedQueue, L"Lean back returns to the library");
+    Check(NextInQueue() == ids[4], L"Lean back follows a reorder without waiting for a track change");
     Check(client.bottom > rowY(3) && g.queue == std::deque<TrackId>{ids[4], ids[2], ids[3]},
           L"queue: dragging the last queued track to the top moves it there");
     HMENU menu = BuildMenu();
@@ -1293,7 +1317,7 @@ void TestKeyboardShortcuts() {
 
     batch.Next(L"keys: the window lists every command with its keys, and Reset all brings cordinal's back");
     ShowKeyboardShortcuts();
-    HWND window = FindWindowW(L"CordinalKeys", nullptr);
+    HWND window = PlayerContent(L"CordinalKeys");
     HWND list = window ? FindWindowExW(window, nullptr, WC_LISTBOXW, nullptr) : nullptr;
     const int rows = list ? (int)SendMessageW(list, LB_GETCOUNT, 0, 0) : 0;
     HWND search = window ? FindWindowExW(window, nullptr, WC_EDITW, nullptr) : nullptr;
@@ -1397,8 +1421,8 @@ void TestLayoutMenu() {
     layout = GetSubMenu(bar, ui::kLayoutMenu);
     IniWrite(L"Layout", L"Saved1", saved);
     const bool before = holds(layout, IDM_LAYOUT_SAVED_BASE);  // built before the save
-    HMENU attached = GetMenu(g.hwnd);
-    SetMenu(g.hwnd, bar);
+    HMENU attached = MainMenuBar();
+    ReplaceMenuBar(bar);
     WndProc(g.hwnd, WM_INITMENUPOPUP, (WPARAM)layout, 0);
     const bool listed = holds(layout, IDM_LAYOUT_SAVED_BASE) && holds(layout, IDM_LAYOUT_FORGET_BASE) &&
                         checked(layout, IDM_LAYOUT_SAVED_BASE) && grayed(layout, IDM_LAYOUT_SAVE) &&
@@ -1407,7 +1431,7 @@ void TestLayoutMenu() {
     WndProc(g.hwnd, WM_INITMENUPOPUP, (WPARAM)layout, 0);
     const bool blankChecked = checked(layout, IDM_LAYOUT_BLANK) && grayed(layout, IDM_LAYOUT_SAVE) &&
                               !checked(layout, IDM_LAYOUT_SAVED_BASE);
-    SetMenu(g.hwnd, attached);
+    ReplaceMenuBar(attached);
     DestroyMenu(bar);
     Check(!before && listed && blankChecked,
           L"layout menu: the Layout menu lists a saved layout as soon as it opens and checks the start the window still is");
@@ -1675,6 +1699,51 @@ void TestEssentialMenus() {
     RebuildMenuBar();
     Check(GetMenuState(MainMenuBar(), IDM_CONVERT, MF_BYCOMMAND) == (UINT)-1,
           L"menus: Essentials leaves Convert out of the live bar");
+    // Check the native menu attached to the player, not just the command tree used by search.
+    const auto priorSize = g.size;
+    const bool priorBar = g.layout.menuBar;
+    g.size = ViewSize::Normal;
+    g.layout.menuBar = true;
+    SyncMenuBar();
+    auto hasAllMenus = [] {
+        HMENU attached = GetMenu(g.hwnd);
+        if (!attached || GetMenuItemCount(attached) != (int)std::size(ui::kMenuBar)) return false;
+        for (int i = 0; i < (int)std::size(ui::kMenuBar); ++i) {
+            wchar_t label[64]{};
+            GetMenuStringW(attached, i, label, (int)std::size(label), MF_BYPOSITION);
+            if (!GetSubMenu(attached, i) || wcscmp(label, ui::kMenuBar[i])) return false;
+        }
+        return true;
+    };
+    Check(hasAllMenus(), L"player: every top-level menu is attached and opens a submenu");
+    ToggleLeanBack();
+    SendMessageW(LeanBackWindow(), WM_KEYDOWN, VK_ESCAPE, 0);
+    Check(hasAllMenus(), L"player: leaving Lean back restores all menu headings");
+    g.layout.menuBar = false;
+    SyncMenuBar();
+    Check(!GetMenu(g.hwnd), L"player: a layout can still hide the menu bar");
+    g.size = priorSize;
+    g.layout.menuBar = priorBar;
+    SyncMenuBar();
+    ShowCommandPalette();
+    auto home = QuickPickRows();
+    HWND menu = FindWindowExW(g.hwnd, nullptr, L"CordinalPalette", nullptr);
+    HWND input = menu ? FindWindowExW(menu, nullptr, WC_EDITW, nullptr) : nullptr;
+    bool beginsWithLean = !home.empty() && home.front().starts_with(L"Now playing |");
+    if (home.size() == 14) {
+        for (int i = 0; i < 6; ++i) SendMessageW(input, WM_KEYDOWN, VK_DOWN, 0);
+        SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
+        auto file = QuickPickRows();
+        SendMessageW(input, WM_KEYDOWN, VK_ESCAPE, 0);
+        Check(file.size() > 1 && file.front().find(L"File") != std::wstring::npos && QuickPickRows() == home,
+              L"menu: browse File and return with Esc in the same view");
+    }
+    SetWindowTextW(input, L"convert");
+    auto matches = QuickPickRows();
+    ClosePalette();
+    Check(input && beginsWithLean && std::any_of(matches.begin(), matches.end(),
+              [](const auto& row) { return row.starts_with(L"Convert... |"); }),
+          L"menu: the player hosts Essentials and search includes commands outside Essentials");
     const auto commands = AllMenuCommands();
     Check(std::any_of(commands.begin(), commands.end(), [](const MenuCommandInfo& c) { return c.command == IDM_CONVERT; }) &&
               CommandName(IDM_CONVERT) == L"Library > Convert...",
@@ -1990,7 +2059,7 @@ void TestUiControls(const std::wstring& scratch) {
         // The tag editor offers values already in the library; this is the field wiring, while the
         // shared matching rule is covered by the "tags" suite (tag_suggest_checks.h).
         ShowTagEditor({0});
-        HWND tag = FindWindowW(L"CordinalTagEditor", nullptr);
+        HWND tag = PlayerContent(L"CordinalTagEditor");
         HWND artist = tag ? GetDlgItem(tag, 101) : nullptr;  // 100 + Artist
         HWND list = tag ? FindWindowExW(tag, nullptr, WC_LISTBOXW, nullptr) : nullptr;
         const bool opened = tag && artist && list;
@@ -2018,7 +2087,7 @@ void TestUiControls(const std::wstring& scratch) {
         // row is only for copies. Nothing is converted here (the cord-conversion suite runs it).
         TrackId song = g_lib.Add(L"C:\\UiChecks\\Convert\\song.flac");
         ShowConvert({song});
-        HWND window = FindWindowW(L"CordinalConvert", nullptr);
+        HWND window = PlayerContent(L"CordinalConvert");
         HWND format = window ? GetDlgItem(window, 100) : nullptr, replace = window ? GetDlgItem(window, 102) : nullptr;
         HWND folder = window ? GetDlgItem(window, 104) : nullptr, summary = window ? GetDlgItem(window, 107) : nullptr;
         HWND go = window ? GetDlgItem(window, IDOK) : nullptr;
@@ -2050,7 +2119,7 @@ void TestUiControls(const std::wstring& scratch) {
         // Library > Rip CD...: both lossless formats, a folder to start from, and Rip and Look up
         // waiting for a disc to be read, with or without a drive (the cd-rip suite rips).
         ShowRipCd();
-        HWND window = FindWindowW(L"CordinalRipCd", nullptr);
+        HWND window = PlayerContent(L"CordinalRipCd");
         HWND format = window ? GetDlgItem(window, 107) : nullptr, path = window ? GetDlgItem(window, 108) : nullptr;
         HWND status = window ? GetDlgItem(window, 111) : nullptr, go = window ? GetDlgItem(window, IDOK) : nullptr;
         HWND lookUp = window ? GetDlgItem(window, 110) : nullptr;
@@ -2067,7 +2136,7 @@ void TestUiControls(const std::wstring& scratch) {
         // empty fields' hints, and turning the box off takes the hints away (nothing is saved here).
         TrackId bare = g_lib.Add(L"C:\\UiChecks\\07 - Name Band - Name Song.flac");
         ShowTagEditor({bare});
-        HWND tag = FindWindowW(L"CordinalTagEditor", nullptr);
+        HWND tag = PlayerContent(L"CordinalTagEditor");
         HWND fill = tag ? GetDlgItem(tag, 204) : nullptr;
         auto cue = [&](int field) {
             wchar_t text[128]{};
@@ -3032,15 +3101,58 @@ void TestUiControls(const std::wstring& scratch) {
             SetSpotifyShowCordinalUi(true);
             const bool cordUiStatusShown = !g.layout.status || (GetWindowLongPtrW(g.status, GWL_STYLE) & WS_VISIBLE);
             SetSpotifyShowCordinalUi(savedCordUi);
+
+            // Lyrics expanded fills the Spotify main panel cleanly.
+            const bool savedLyrics = LyricsPanelShown();
+            if (!savedLyrics) ToggleLyricsPanel();
+            if (!LyricsExpanded()) ToggleLyricsExpanded();
+            RECT lyricsRc{};
+            GetWindowRect(GetDlgItem(g.hwnd, IDC_LYRICS), &lyricsRc);
+            const bool lyricsFull = LyricsExpanded() && (lyricsRc.right - lyricsRc.left) >= S(360);
+            if (LyricsExpanded()) ToggleLyricsExpanded();
+            if (!savedLyrics && LyricsPanelShown()) ToggleLyricsPanel();
+
+            // Separate queue space: Spotify theme's queue stays separate from Dark/normal theme's queue.
+            const auto savedQ = g.queue, savedAltQ = g.altQueue;
+            const size_t savedPicks = g.queuePicks, savedAltPicks = g.altQueuePicks;
+            g.queue.clear();
+            g.queuePicks = 0;
+            g.altQueue.clear();
+            g.altQueuePicks = 0;
+            if (g_lib.Count() >= 2) g.queue.push_back(1);
+            OnCommand(IDM_THEME_BASE + (int)ThemeMode::Dark, 0, nullptr);
+            const bool darkQueueSeparate = g.queue.empty();
+            if (g_lib.Count() >= 2) g.queue.push_back(0);
+            OnCommand(IDM_THEME_BASE + (int)ThemeMode::Spotify, 0, nullptr);
+            const bool spotifyQueueRestored = g_lib.Count() < 2 || (g.queue.size() == 1 && g.queue.front() == 1);
+            OnCommand(IDM_THEME_BASE + (int)ThemeMode::Dark, 0, nullptr);
+            const bool darkQueueRestored = g_lib.Count() < 2 || (g.queue.size() == 1 && g.queue.front() == 0);
+
+            // Opt-in Library playlists strip in normal themes (off by default, shown only when enabled).
+            const bool savedShowLibPl = g.showLibraryPlaylists;
+            ActivatePlaylist(0);
+            g.showLibraryPlaylists = false;
+            Layout();
+            const bool libPlHiddenOff = !LibraryPlaylistsPane() || !(GetWindowLongPtrW(LibraryPlaylistsPane(), GWL_STYLE) & WS_VISIBLE);
+            g.showLibraryPlaylists = true;
+            Layout();
+            const bool libPlShownOn = LibraryPlaylistsPane() && (GetWindowLongPtrW(LibraryPlaylistsPane(), GWL_STYLE) & WS_VISIBLE);
+            g.showLibraryPlaylists = savedShowLibPl;
+            Layout();
+
             OnCommand(IDM_THEME_BASE + (int)original, 0, nullptr);
+            g.queue = savedQ; g.altQueue = savedAltQ;
+            g.queuePicks = savedPicks; g.altQueuePicks = savedAltPicks;
             g.startupTheme = savedStartup;
             const bool exited = !SpotifyMode() && SpotifyCoverCacheSize() == 0 &&
                                 (GetWindowLongPtrW(g.tabs, GWL_STYLE) & WS_VISIBLE);
-            batch.Next(L"UI: Spotify theme opens Home, navigates Album/Artist history, toggles cordinal UI details, and unloads covers on leave");
+            batch.Next(L"UI: Spotify theme opens Home, navigates Album/Artist history, separates queue, supports expanded lyrics, and normal Library playlists strip is opt-in");
             Check(entered && onAlbum && onArtist && wentBack && wentFwd && cached && trimmed && pureStatusHidden &&
-                      cordUiStatusShown && exited,
-                  L"UI: Spotify theme (%d/%d/%d/%d/%d/%d/%d/%d/%d/%d)", entered, onAlbum, onArtist, wentBack, wentFwd,
-                  cached, trimmed, pureStatusHidden, cordUiStatusShown, exited);
+                      cordUiStatusShown && lyricsFull && darkQueueSeparate && spotifyQueueRestored && darkQueueRestored &&
+                      libPlHiddenOff && libPlShownOn && exited,
+                  L"UI: Spotify theme (%d/%d/%d/%d/%d/%d/%d/%d/%d/%d/%d/%d/%d/%d/%d/%d)", entered, onAlbum, onArtist,
+                  wentBack, wentFwd, cached, trimmed, pureStatusHidden, cordUiStatusShown, lyricsFull, darkQueueSeparate,
+                  spotifyQueueRestored, darkQueueRestored, libPlHiddenOff, libPlShownOn, exited);
         }
 #endif
     }
@@ -3080,12 +3192,7 @@ void TestUiControls(const std::wstring& scratch) {
         std::vector<TrackId> all;
         for (TrackId id = 0; id < (TrackId)g_lib.Count(); ++id) all.push_back(id);
         ShowCoverSearch(all);
-        HWND picker = nullptr;
-        for (HWND w = nullptr; (w = FindWindowExW(nullptr, w, L"CordinalCoverSearch", nullptr));) {
-            DWORD process = 0;
-            GetWindowThreadProcessId(w, &process);
-            if (process == GetCurrentProcessId()) picker = w;
-        }
+        HWND picker = PlayerContent(L"CordinalCoverSearch");
         if (Ready(picker != nullptr, L"the cover picker opens for a library album")) {
             std::vector<HWND> radios, pushes;
             for (HWND c = GetWindow(picker, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {

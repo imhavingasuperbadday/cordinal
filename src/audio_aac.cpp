@@ -468,7 +468,9 @@ private:
         const Ics& info=c.info; unsigned window=0, size=info.sequence==2?128:1024;
         for (unsigned g=0;g<info.groups;window+=info.group[g++]) for (unsigned s=0;s<info.max;++s) {
             if (info.book[g][s]!=13) continue;
-            float scale=Scale(info.sf[g][s]-100)*(1.0f/32768);
+            // Noise factors already describe band energy. Subtracting the
+            // spectral codebooks' 100-step offset would attenuate it by 150 dB.
+            const float scale=Scale(info.sf[g][s])*(1.0f/32768);
             for (unsigned w=0;w<info.group[g];++w) {
                 float* dst=c.spectrum.data()+(window+w)*size;
                 double energy=0;

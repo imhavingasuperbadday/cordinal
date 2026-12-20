@@ -501,7 +501,7 @@ void ShowIpod() {
     }
     if (w.hwnd) {
         ShowWindow(w.hwnd, SW_RESTORE);
-        SetForegroundWindow(w.hwnd);
+        FocusPlayerView(w.hwnd);
         return;
     }
     // One selection snapshot per opening. The playlist is the fallback when nothing is selected,
@@ -509,15 +509,7 @@ void ShowIpod() {
     g_ids = SelectedTracks();
     if (g_ids.empty()) g_ids = Active().items;
     RegisterAppClass(kIpodClass, IpodProc);
-    RECT r{0, 0, S(620), S(250)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    const int width = r.right - r.left, height = r.bottom - r.top;
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kIpodClass, L"Sync to iPod",
-                    WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX & ~WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
-                    owner.left + (owner.right - owner.left - width) / 2, owner.top + S(80), width, height,
-                    g.hwnd, nullptr, g.inst, nullptr);
+    OpenPlayerView(kIpodClass, L"Sync to iPod", 620, 250);
     ShowWindow(w.hwnd, SW_SHOW);
 }
 

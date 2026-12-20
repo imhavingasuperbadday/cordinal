@@ -4,6 +4,7 @@
 // smooth scrolling, word-by-word sweep, active line progress, instrumental break dots, live timing
 // adjustment, and click-to-seek. Plain lyrics scroll with the wheel.
 #include "app.h"
+#include "app_search_online.h"
 
 #include "lyrics.h"
 #include "metadata_fetch.h"
@@ -251,7 +252,7 @@ void Load(TrackId id, std::wstring path, HWND notify, uint64_t generation, onlin
 }
 
 void StartLoad(Panel& p) {
-    if (p.loading || p.stopping || !p.shown || p.requested == kNone || p.requested >= g_lib.Count()) return;
+    if (p.loading || p.stopping || (!p.shown && !LeanLyrics()) || p.requested == kNone || p.requested >= g_lib.Count()) return;
     p.loading = true;
     const Track& t = g_lib[p.requested];
     online::LyricsQuery query{ToUtf8(g_lib.Str(t.artist ? t.artist : t.albumArtist)), ToUtf8(g_lib.Str(t.album)),
@@ -915,7 +916,7 @@ LRESULT CALLBACK LyricsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             std::unique_ptr<Loaded> r(reinterpret_cast<Loaded*>(lp));
             if (p.worker.joinable()) p.worker.join();
             p.loading = false;
-            if (p.stopping || !p.shown || r->generation != p.generation || r->id != p.requested) {
+            if (p.stopping || (!p.shown && !LeanLyrics()) || r->generation != p.generation || r->id != p.requested) {
                 StartLoad(p);
                 return 0;
             }
@@ -977,7 +978,7 @@ int LyricsPanelWidth() {
 }
 
 void ToggleLyricsExpanded() {
-    if (!LyricsPanelShown()) return;
+    if (!LyricsPanelShown() && !LeanLyrics()) return;
     Panel& p = Pnl();
     p.expanded = !p.expanded;
     p.layoutWidth = -1;
@@ -1006,7 +1007,7 @@ void LyricsLibraryChanged() {
 }
 
 void LyricsSourcesChanged() {
-    if (!LyricsPanelShown()) return;
+    if (!LyricsPanelShown() && !LeanLyrics()) return;
     Panel& p = Pnl();
     if (!p.doc.Empty() && p.doc.synced && p.fetched.empty()) return;
     p.requested = kNone;
@@ -1014,7 +1015,7 @@ void LyricsSourcesChanged() {
 }
 
 void LyricsTrackChanged() {
-    if (!LyricsPanelShown()) return;
+    if (!LyricsPanelShown() && !LeanLyrics()) return;
     Panel& p = Pnl();
     if (g.playing == p.requested) return;
     p.requested = p.loadedFor = g.playing;
@@ -1050,7 +1051,7 @@ bool LyricsReadyFor(TrackId id, const std::wstring& line) {
 }
 
 void LyricsTick() {
-    if (!LyricsPanelShown()) return;
+    if (!LyricsPanelShown() && !LeanLyrics()) return;
     LyricsTrackChanged();
     Panel& p = Pnl();
     if (!p.doc.synced || p.visual.empty() || p.loadedFor != g.playing) {

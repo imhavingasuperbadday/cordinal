@@ -121,7 +121,9 @@ void ShowFound(Found& found) {
     for (const auto& c : t.result.candidates) SendMessageW(t.releases, LB_ADDSTRING, 0, (LPARAM)ReleaseRow(c).c_str());
     std::wstring status;
     if (t.result.offline) status = L"MusicBrainz couldn't be reached. Check the connection and try again.";
-    else if (t.result.candidates.empty()) status = L"MusicBrainz has no release by this name and artist.";
+    else if (t.result.candidates.empty()) status = L"MusicBrainz has no matching release (check the album name or .cue/.log sidecar).";
+    else if (t.result.byDiscId && t.result.confident) status = L"Matched from the disc layout (.cue or rip log) on MusicBrainz.";
+    else if (t.result.byDiscId) status = L"Found releases matching the disc layout (.cue or rip log). Choose one, or cancel.";
     else if (t.result.confident) status = L"The first release matches these tracks' titles and lengths.";
     else status = L"No release matches clearly. Choose one, or cancel.";
     SetWindowTextW(t.status, status.c_str());
@@ -268,10 +270,13 @@ void ShowAlbumTagger(const std::vector<TrackId>& selection) {
         items.push_back({std::move(l), g_lib.Path(id)});
         if (album.empty() && track.album) album = g_lib.Str(track.album);
     }
+    if (items.empty()) return;
     if (album.empty()) {
-        MessageBoxW(g.hwnd, L"These tracks have no album name to look up. Give them one with Edit album tags first.",
-                    kAppName, MB_OK | MB_ICONINFORMATION);
-        return;
+        std::wstring real;
+        int sub = 0;
+        const std::wstring dir = DirectoryOf(SplitSubtrack(items[0].path, real, sub) ? real : items[0].path);
+        album = FileNameOf(dir);
+        if (album.empty()) album = L"this folder";
     }
     // The lookup may run while it is off, but only after the user agrees to what it sends. The
     // self-test's canned replies send nothing.
@@ -287,14 +292,7 @@ void ShowAlbumTagger(const std::vector<TrackId>& selection) {
         if (!online::Config().albumTags) return;
     }
     RegisterAppClass(kTaggerClass, AlbumTaggerProc);
-    RECT r{0, 0, S(760), S(600)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    const int w = r.right - r.left, h = r.bottom - r.top;
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kTaggerClass, L"Tag album from MusicBrainz",
-                    WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX | WS_CLIPCHILDREN, owner.left + (owner.right - owner.left - w) / 2,
-                    owner.top + S(40), w, h, g.hwnd, nullptr, g.inst, nullptr);
+    OpenPlayerView(kTaggerClass, L"Tag album from MusicBrainz", 760, 600);
     if (!t.hwnd) return;
     SetWindowTextW(t.status, (L"Asking MusicBrainz about \x201C" + album + L"\x201D\x2026").c_str());
     ShowWindow(t.hwnd, SW_SHOW);
@@ -325,7 +323,17 @@ void ShowAlbumTagger(const std::vector<TrackId>& selection) {
             l.discTotal = d.discTotal;
             found->local.push_back(std::move(l));
         }
-        found->result = albumtag::Search(found->local, *stop, fetch);
+        std::vector<double> durations;
+        durations.reserve(found->local.size());
+        for (const auto& l : found->local) durations.push_back(l.seconds);
+        albumtag::DiscLayout layout;
+        if (!items.empty()) {
+            std::wstring real;
+            int sub = 0;
+            const std::wstring dir = DirectoryOf(SplitSubtrack(items[0].path, real, sub) ? real : items[0].path);
+            albumtag::FindFolderDiscLayout(dir, durations, layout);
+        }
+        found->result = albumtag::Search(found->local, *stop, fetch, layout.Empty() ? nullptr : &layout);
         if (stop->Stopped()) return;
         {
             std::lock_guard lock(slot->mutex);

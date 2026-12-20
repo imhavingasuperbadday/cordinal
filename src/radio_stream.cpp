@@ -200,7 +200,13 @@ size_t Stream::Read(uint8_t* out, size_t bytes) {
     lock.unlock(); state_->changed.notify_all();
     return n;
 }
-void Stream::Abort() { state_->cancel = true; state_->changed.notify_all(); }
+void Stream::Abort() {
+    {
+        std::lock_guard lock(state_->mutex);
+        state_->cancel = true;
+    }
+    state_->changed.notify_all();
+}
 std::wstring Stream::Problem() const { std::lock_guard lock(state_->mutex); return state_->problem; }
 std::string Stream::Title() const { std::lock_guard lock(state_->mutex); return state_->title; }
 bool Stream::Connected() const { std::lock_guard lock(state_->mutex); return state_->connected; }
@@ -218,7 +224,7 @@ bool HttpStream(const std::string& url, const std::atomic<bool>& cancel,
     std::wstring target = std::wstring(parts.lpszUrlPath ? parts.lpszUrlPath : L"", parts.dwUrlPathLength) +
                           std::wstring(parts.lpszExtraInfo ? parts.lpszExtraInfo : L"", parts.dwExtraInfoLength);
     if (target.empty()) target = L"/";
-    HINTERNET session = WinHttpOpen(L"cordinal/0.1.23", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    HINTERNET session = WinHttpOpen(L"cordinal/0.1.24", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     HINTERNET connection = session ? WinHttpConnect(session, host.c_str(), parts.nPort, 0) : nullptr;
     HINTERNET request = connection ? WinHttpOpenRequest(connection, L"GET", target.c_str(), nullptr,

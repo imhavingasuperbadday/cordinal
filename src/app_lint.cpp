@@ -375,19 +375,11 @@ void StopLint() { StopWorker(); }
 
 void ShowLint() {
     if (w.hwnd) {
-        SetForegroundWindow(w.hwnd);
+        FocusPlayerView(w.hwnd);
         return;
     }
     RegisterAppClass(kLintClass, LintProc);
-    RECT r{0, 0, S(920), S(580)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    const int width = r.right - r.left, height = r.bottom - r.top;
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kLintClass, L"Lint my library",
-                    WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-                    owner.left + (owner.right - owner.left - width) / 2, owner.top + S(40), width, height, g.hwnd,
-                    nullptr, g.inst, nullptr);
+    OpenPlayerView(kLintClass, L"Lint my library", 920, 580);
     if (!w.hwnd) return;
     ShowWindow(w.hwnd, SW_SHOW);
     SetFocus(w.list);

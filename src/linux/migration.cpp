@@ -2,6 +2,7 @@
 // dialogs review each root; workers do the disk work and return owned snapshots to the event loop.
 #include "app.h"
 #include "backup.h"
+#include "playlog.h"
 #include "ui_internal.h"
 #include <algorithm>
 #include <set>
@@ -19,6 +20,7 @@ struct Job {
     std::string settings;
     std::vector<migration::Statistics> statistics;
     std::vector<migration::ImportedPlaylist> playlists;
+    std::vector<migration::ImportedPlay> plays;
     std::vector<migration::PathMap> maps;
     size_t unlocated = 0;
 };
@@ -36,6 +38,8 @@ struct MigrationUndo {
     std::wstring description;
     std::vector<TrackStatBackup> tracks;
     std::vector<CreatedPlaylistBackup> createdPlaylists;
+    bool hadPlayLog = false;
+    std::vector<PlayEvent> playLog;
 } migrationUndo;
 std::shared_ptr<Job> pending;
 std::thread worker;
@@ -98,7 +102,10 @@ void Roots() {
             for (TrackId id = 0; id < job.data.library.Count(); ++id)
                 roots.insert(DirectoryOf(job.data.library.Path(id)));
     } else
-        for (const auto& row : job.statistics) roots.insert(DirectoryOf(row.path));
+        for (const auto& row : job.statistics) {
+            std::wstring dir = DirectoryOf(row.path);
+            if (!dir.empty()) roots.insert(std::move(dir));
+        }
     for (const auto& root : roots) job.maps.push_back({root, root});
     nextRoot = 0;
 }
@@ -144,6 +151,7 @@ void Review() {
     } else {
         auto plan = migration::PlanStatistics(g_lib, job->statistics, job->maps);
         auto plPlans = migration::PlanPlaylists(g_lib, job->playlists, job->maps);
+        auto playPlan = migration::PlanPlayLog(g_lib, job->plays, job->maps);
         size_t plCount = 0, plTracks = 0;
         for (const auto& p : plPlans) {
             if (!p.tracks.empty()) {
@@ -155,8 +163,12 @@ void Review() {
                                std::to_wstring(plan.unmatched + job->unlocated) + L" unmatched.";
         if (!job->playlists.empty())
             summary += L" " + std::to_wstring(plCount) + L" playlists (" + std::to_wstring(plTracks) + L" tracks found).";
-        summary += L" Counts keep the higher value, existing ratings stay, "
-                   L"and listening events are not invented. A backup is saved first, and Ctrl+Z can undo.";
+        if (!job->plays.empty())
+            summary += L" " + std::to_wstring(playPlan.events.size()) + L" listening events matched.";
+        summary += L" Counts keep the higher value, existing ratings stay, ";
+        summary += job->plays.empty() ? L"and listening events are not invented. "
+                                      : L"and timestamped listens merge without duplicates. ";
+        summary += L"A backup is saved first, and Ctrl+Z can undo.";
         if (!Ask("Import playback statistics", summary, "Import", "Cancel")) {
             pending.reset();
             return;
@@ -186,7 +198,7 @@ void ChooseMigration(int kind) {
         return;
     }
     if (kind == Statistics) {
-        static const SDL_DialogFileFilter filter{"Playback statistics & playlists", "xml;csv;tsv;txt;xspf"};
+        static const SDL_DialogFileFilter filter{"Playback statistics, history & playlists", "xml;csv;tsv;txt;xspf;json"};
         SDL_ShowOpenFileDialog(Chosen, (void*)(intptr_t)kind, g.window, &filter, 1, nullptr, false);
     } else
         SDL_ShowOpenFolderDialog(Chosen, (void*)(intptr_t)kind, g.window, nullptr, false);
@@ -241,6 +253,7 @@ void OnMigration(WPARAM kind, LPARAM value) {
                         if (migration::ReadImportBytes(bytes, ToUtf8(StemOf(j.folder)), bundle, format, j.error)) {
                             j.statistics = std::move(bundle.statistics);
                             j.playlists = std::move(bundle.playlists);
+                            j.plays = std::move(bundle.plays);
                             j.unlocated = bundle.unlocated;
                         }
                     }
@@ -272,6 +285,7 @@ void OnMigration(WPARAM kind, LPARAM value) {
     } else if (job->kind == Applied) {
         auto plan = migration::PlanStatistics(g_lib, job->statistics, job->maps);
         auto plPlans = migration::PlanPlaylists(g_lib, job->playlists, job->maps);
+        auto playPlan = migration::PlanPlayLog(g_lib, job->plays, job->maps);
         MigrationUndo undo;
         undo.when = UnixNow();
         undo.tracks.reserve(plan.matched.size());
@@ -280,7 +294,12 @@ void OnMigration(WPARAM kind, LPARAM value) {
             const Track& t = g_lib[id];
             undo.tracks.push_back({g_lib.Path(id), t.playCount, t.skipCount, t.added, t.firstPlayed, t.lastPlayed, t.rating});
         }
+        if (!playPlan.events.empty()) {
+            undo.hadPlayLog = true;
+            undo.playLog = PlayLog();
+        }
         migration::ApplyStatistics(g_lib, plan);
+        size_t addedPlays = migration::ApplyPlayLog(playPlan);
         size_t createdPlaylists = 0;
         for (auto& pl : plPlans) {
             if (pl.tracks.empty()) continue;
@@ -292,6 +311,7 @@ void OnMigration(WPARAM kind, LPARAM value) {
             ++createdPlaylists;
         }
         undo.description = L"Undo import (" + std::to_wstring(plan.matched.size()) + L" tracks" +
+                           (addedPlays ? L", " + std::to_wstring(addedPlays) + L" listens" : L"") +
                            (createdPlaylists ? L", " + std::to_wstring(createdPlaylists) + L" playlists" : L"") +
                            L")";
         migrationUndo = std::move(undo);
@@ -308,15 +328,15 @@ void OnMigration(WPARAM kind, LPARAM value) {
 }
 
 bool CanUndoMigration(std::wstring& description) {
-    if (migrationUndo.tracks.empty() && migrationUndo.createdPlaylists.empty()) return false;
+    if (migrationUndo.tracks.empty() && migrationUndo.createdPlaylists.empty() && !migrationUndo.hadPlayLog) return false;
     description = migrationUndo.description;
     return true;
 }
 uint64_t NewestMigrationTime() {
-    return (migrationUndo.tracks.empty() && migrationUndo.createdPlaylists.empty()) ? 0 : migrationUndo.when;
+    return (migrationUndo.tracks.empty() && migrationUndo.createdPlaylists.empty() && !migrationUndo.hadPlayLog) ? 0 : migrationUndo.when;
 }
 void UndoLastMigration() {
-    if (migrationUndo.tracks.empty() && migrationUndo.createdPlaylists.empty()) return;
+    if (migrationUndo.tracks.empty() && migrationUndo.createdPlaylists.empty() && !migrationUndo.hadPlayLog) return;
     for (const auto& s : migrationUndo.tracks) {
         TrackId id = g_lib.Find(s.path);
         if (id == kInvalidTrack) continue;
@@ -338,6 +358,7 @@ void UndoLastMigration() {
             }
         }
     }
+    if (migrationUndo.hadPlayLog) SetPlayLog(std::move(migrationUndo.playLog));
     if (!migrationUndo.tracks.empty()) g_lib.Touch();
     const std::wstring desc = migrationUndo.description;
     migrationUndo = {};

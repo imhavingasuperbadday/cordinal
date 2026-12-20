@@ -9,7 +9,7 @@
 # D-Bus is spoken by its own client (src/linux/dbus.cpp), and sound goes to PipeWire or PulseAudio
 # through their native protocols (src/linux/pw_native.cpp, pulse_native.cpp), not a library.
 cmake_minimum_required(VERSION 3.20)
-project(cordinal VERSION 0.1.23 LANGUAGES C CXX)
+project(cordinal VERSION 0.1.24 LANGUAGES C CXX)
 
 if(WIN32)
     message(FATAL_ERROR "On Windows, build with build.bat")

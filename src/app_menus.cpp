@@ -3,6 +3,13 @@
 // toggles changed while a song plays; settings live in Preferences (app_tweaks.cpp). Command
 // ids share IDM_*_BASE ranges so a whole group can be checked or enabled in one call.
 #include "app.h"
+#include "app_keys.h"
+#include "app_packs.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
+#include "app_editions.h"
+#include "app_helpers.h"
+#include "app_discover.h"
 #include "playlog.h"
 
 namespace app {
@@ -320,6 +327,10 @@ HMENU BuildMenu(bool full) {
     AppendMenuW(view, MF_STRING, IDM_QUICK_FILTER_TOGGLE, L"&Quick filter bar");
     AppendMenuW(view, MF_STRING, IDM_ARTIST_INFO, L"Artist &info...");
     // The panels, the window's sizes, Big mode's panels and the mini player are in the Layout menu.
+#ifndef CORDINAL_LITE
+    AppendMenuW(view, MF_STRING, IDM_REVIEW, L"Listening &history...\tCtrl+Shift+H");
+    AppendMenuW(view, MF_STRING, IDM_LEAN_BACK, L"&Now playing\tCtrl+Shift+F");
+#endif
     AppendMenuW(view, MF_STRING, IDM_LIGHTWEIGHT, L"Light&weight mode\tCtrl+Shift+L");
     AppendMenuW(view, MF_STRING, IDM_ALWAYS_ON_TOP, L"&Always on top");
     AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
@@ -390,6 +401,8 @@ std::vector<ACCEL> BuiltInAccelerators() {
         {FCONTROL | FVIRTKEY, 'E', IDM_EQUALIZER},
         {FCONTROL | FVIRTKEY, 'M', IDM_MUTE},
         {FCONTROL | FSHIFT | FVIRTKEY, 'M', IDM_MINI_PLAYER},
+        {FCONTROL | FSHIFT | FVIRTKEY, 'H', IDM_REVIEW},
+        {FCONTROL | FSHIFT | FVIRTKEY, 'F', IDM_LEAN_BACK},
         {FCONTROL | FSHIFT | FVIRTKEY, 'L', IDM_LIGHTWEIGHT},
         {FCONTROL | FVIRTKEY, VK_OEM_MINUS, IDM_SMALLER},
         {FCONTROL | FVIRTKEY, VK_SUBTRACT, IDM_SMALLER},

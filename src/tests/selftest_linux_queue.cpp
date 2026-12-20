@@ -128,6 +128,18 @@ int CheckLinuxQueue() {
     follow.clear();
     AppendFollowUpItems(follow, SelectedTracks());
     check(follow.empty(), "queue: no Always play after items while the preference is off");
+    const bool pinned = g.settings.layout.upNext;
+    OpenLeanBack();
+    ToggleQueue();
+    SDL_KeyboardEvent escape{};
+    escape.key = SDLK_ESCAPE;
+    PanelKey(escape);
+    check(PanelOpen() && g.settings.layout.upNext == pinned, "Lean back: Esc closes only the temporary queue");
+    OpenReview(false);
+    PanelKey(escape);
+    check(PanelOpen(), "Lean back: leaving history returns to playback");
+    PanelKey(escape);
+    check(!PanelOpen() && g.settings.layout.upNext == pinned, "Lean back leaves the library layout alone");
     g.rows = savedRows;
     g.selected = savedSelected;
     g.libraryDirty = savedDirty;

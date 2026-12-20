@@ -107,6 +107,11 @@ public:
             aac_.Flush(tail);
             for (const auto& frame : tail)
                 if (cancel || (!frame.empty() && !send((const char*)frame.data(), frame.size()))) return false;
+        } else if (mp3_.Ready()) {
+            std::vector<std::vector<uint8_t>> tail;
+            mp3_.Flush(tail);
+            for (const auto& frame : tail)
+                if (cancel || (!frame.empty() && !send((const char*)frame.data(), frame.size()))) return false;
         }
         finished_ = true;
         return !cancel;

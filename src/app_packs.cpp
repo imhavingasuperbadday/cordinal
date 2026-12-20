@@ -10,6 +10,7 @@
 // opened with cordinal) is installed after the user has seen what it holds, and View > Packs >
 // Make a pack writes the current setup out as a pack to edit.
 #include "app.h"
+#include "app_packs.h"
 #include "sort.h"
 #include "native_audio.h"
 #include "app_packfiles.h"

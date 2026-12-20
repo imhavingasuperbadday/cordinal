@@ -90,7 +90,7 @@ New-Item -ItemType Directory -Force -Path $objDir, $outDir, $publishDir | Out-Nu
 $manifestPath = Join-Path $objDir 'build.json'
 # The packed player's size budget in decimal bytes (PRINCIPLES.md: fast and small are features). A
 # release build over it fails: a change that needs more raises this number and says why in docs\size.md.
-$SizeBudget = if ($Lite) { 1500000 } else { 2500000 }
+$SizeBudget = if ($Lite) { 1500000 } else { 2520000 }
 
 function Write-Step([string]$Text) { Write-Host "==> $Text" }
 function Fail([string]$Message) { throw $Message }
@@ -425,12 +425,12 @@ $noUnwindNames = @(
     'app_search_online', 'app_send', 'app_settings', 'app_shelf', 'app_sizes', 'app_spotify', 'app_spots', 'app_sync', 'app_tabs', 'app_tabstrip', 'app_tageditor', 'app_tagparse',
     'app_taskbar', 'app_toast', 'app_tray', 'app_tweaks', 'app_ui', 'app_ui_controls', 'app_ui_menu',
     'app_ui_trackbar', 'app_waveform', 'app_web', 'app_webfetch', 'app_window', 'app_workers', 'art',
-    'asio_output', 'atmosphere', 'audio_kernels', 'audio_output', 'battery', 'battery_win', 'cdrip', 'chapters_online', 'chapters_user', 'column_layout', 'convert', 'cord_export', 'cover_fade',
+    'asio_output', 'atmosphere', 'audio_output', 'battery', 'battery_win', 'cdrip', 'chapters_online', 'chapters_user', 'column_layout', 'convert', 'cord_export', 'cover_fade',
     'coverupload', 'crashdump', 'delayload', 'devicecopy', 'discart',
     'discord', 'duplicates', 'ebml', 'eq_profile', 'headsets', 'inflate', 'keymap', 'library_lint', 'libview', 'libview_draw', 'libview_input', 'lyrics', 'md5',
     'memory_report', 'mp4_remux', 'musicbrainz', 'mystery_door', 'online_search', 'packed_image', 'packs', 'playlist_files', 'playlist_import', 'pong', 'qr',
     'recycle', 'rediscover', 'release_radar', 'replaygain', 'send_phone', 'sfx', 'sfx_output', 'shelf', 'shelf_render', 'smtc',
-    'soft_canvas', 'soundcloud', 'speakers', 'spotifylink', 'status_line', 'streamfile', 'syncfolder', 'tag_parse', 'tag_suggest', 'tagundo', 'tagwriter', 'tagwriter_cord',
+    'soft_canvas', 'soundcloud', 'speakers', 'spotifylink', 'status_line', 'syncfolder', 'tag_parse', 'tag_suggest', 'tagundo', 'tagwriter', 'tagwriter_cord',
     'tagwriter_flacogg', 'tagwriter_matroska', 'tagwriter_mp3mp4', 'tempo', 'theme_palette', 'theme_win', 'thumbs',
     'upmix', 'web_library', 'web_remote', 'webfetch', 'ytaudio', 'audio_live', 'coverfetch', 'discovery',
     'dsp', 'search_query', 'titleformat', 'trimwatch')
@@ -451,8 +451,8 @@ Add-Group 'chiptune' 'chiptune' ($(if ($Lite) { $noEhCommon } else { $common }) 
 Add-Group 'app' '' ($common + $size + $unicode + @('/Ob0', '/GL', '/MP')) $plainApp
 # C4530/C4577: the standard headers note that unwinding is off; that is the point of this group.
 Add-Group 'ui' '' ($noEhCommon + $size + $unicode + @('/Ob0', '/GL', '/MP')) $noUnwind
-# Original built-in encoders (MP3, AAC-LC, FLAC, Opus): source-only, baseline SSE2, one worker supplied by the caller.
-Add-Group 'encode' 'encode' ($common + $size + @('/Ob2', '/GL', '/MP', '/D_USE_MATH_DEFINES')) `
+# Original built-in encoders (MP3, AAC-LC, FLAC, Opus): offline Convert/Export only, so /Ob0 favours size.
+Add-Group 'encode' 'encode' ($common + $size + @('/Ob0', '/GL', '/MP', '/D_USE_MATH_DEFINES')) `
     @(Get-ChildItem -LiteralPath 'src\encode' -Filter *.cpp -File | Where-Object { Test-LiteIncluded $_ })
 # Classic iPod sync: cordinal's adapter plus the size-trimmed pure C++ libgpod subset. The
 # vendored headers are internal; the adapter in src\ipod.h is the only interface the UI uses.
@@ -462,16 +462,20 @@ Add-Group 'ipod' 'ipod' ($common + $size + $unicode + @('/Ob0', '/GL', '/MP', '/
     @($ipodSources | Where-Object { Test-LiteIncluded $_ })
 # Fold shared codec helpers at link time to stay under the native image budget. Keep /Ob2 for
 # automatic inlining in the decode loops. Lite continues to use /Ob0.
-Add-Group 'slow' '' ($(if ($Lite) { $noEhCommon } else { $common }) + $size + $unicode + @($(if ($Lite) { '/Ob0' } else { '/Ob2' }), '/GL', '/MP')) `
-    @($appSources | Where-Object { $slowCodecs -contains $_.BaseName })
+$slowNoEhNames = @('engine', 'cord_encode')
+$slowEhSources = @($appSources | Where-Object { $slowCodecs -contains $_.BaseName -and ($env:CORDINAL_UNWIND_ALL -or $slowNoEhNames -notcontains $_.BaseName) })
+$slowNoEhSources = @($appSources | Where-Object { !$env:CORDINAL_UNWIND_ALL -and $slowNoEhNames -contains $_.BaseName })
+Add-Group 'slow' '' ($(if ($Lite) { $noEhCommon } else { $common }) + $size + $unicode + @($(if ($Lite) { '/Ob0' } else { '/Ob2' }), '/GL', '/MP')) $slowEhSources
+Add-Group 'slow_noeh' '' ($noEhCommon + $size + $unicode + @($(if ($Lite) { '/Ob0' } else { '/Ob2' }), '/GL', '/MP')) $slowNoEhSources
 Add-Group 'hot' '' ($(if ($Lite) { $noEhCommon } else { $common }) + $(if ($Lite) { $size + @('/Ob0', '/GL') } else { $hot }) + $unicode + @('/MP')) `
     @($appSources | Where-Object { $hotCodecs -contains $_.BaseName })
 # Shared MDCT/FFT code follows the hot codecs.
-Add-Group 'mdct' '' ($(if ($Lite) { $noEhCommon } else { $common }) + $(if ($Lite) { $size + @('/Ob0', '/GL') } else { $hot })) `
+Add-Group 'mdct' '' ($(if ($env:CORDINAL_UNWIND_ALL) { $common } else { $noEhCommon }) + $(if ($Lite) { $size + @('/Ob0', '/GL') } else { $hot })) `
     @($appSources | Where-Object { $_.BaseName -eq 'audio_mdct' })
 # Only this translation unit contains AVX2 instructions; SSE2 remains the baseline (omitted in lite).
-Add-Group 'avx' '' (@('/nologo', '/std:c++20', '/O2', '/Ob2', '/arch:AVX2', '/Gy', '/Gw', '/W4',
-        '/EHsc', '/GR-', '/MT', '/utf-8', '/DNOMINMAX', '/D_USE_STD_VECTOR_ALGORITHMS=0')) `
+Add-Group 'avx' '' (@('/nologo', '/std:c++20', '/O2', '/Ob2', '/arch:AVX2', '/Gy', '/Gw', '/W4') +
+        $(if ($env:CORDINAL_UNWIND_ALL) { @('/EHsc') } else { @('/wd4530', '/wd4577') }) +
+        @('/GR-', '/MT', '/utf-8', '/DNOMINMAX', '/D_USE_STD_VECTOR_ALGORITHMS=0')) `
     @(if (!$Lite) { $appSources | Where-Object { $_.BaseName -eq 'audio_avx' } })
 # Test code and the shipping forwarder get their own object folders; /I src resolves "app.h".
 Add-Group 'tests' 'tests' ($common + $size + $unicode + @('/Ob0', '/GL', '/MP', '/I', 'src', '/I', 'src\ipod\gpod\include')) `
@@ -486,8 +490,14 @@ Add-Group 'lite_stub' 'stub' ($noEhCommon + $size + $unicode + @('/Ob0', '/GL', 
     @(if ($Lite) { $allStubs | Where-Object { $_.BaseName -eq 'lite_off' } })
 
 # Emit build/compile_commands.json from $groups so editors and tools see each TU's exact flags.
-function Write-CompileCommands {
-    $ccPath = Join-Path $root 'build\compile_commands.json'
+# Skip rewriting when the source set, build script, and mode match the last emitted file.
+$ccPath = Join-Path $root 'build\compile_commands.json'
+$ccStampPath = Join-Path $root 'build\.compile-commands-stamp'
+function Write-CompileCommands([string]$Stamp) {
+    if ((Test-Path -LiteralPath $ccPath) -and (Test-Path -LiteralPath $ccStampPath) -and
+        ((Get-Content -LiteralPath $ccStampPath -Raw).Trim() -eq $Stamp)) {
+        return
+    }
     $entries = [Collections.Generic.List[object]]::new()
     foreach ($name in $groups.Keys) {
         $group = $groups[$name]
@@ -509,14 +519,15 @@ function Write-CompileCommands {
     $json = ConvertTo-Json -InputObject $entries.ToArray() -Depth 3
     $utf8NoBom = New-Object Text.UTF8Encoding($false)
     [IO.File]::WriteAllText($ccPath, $json + "`n", $utf8NoBom)
+    [IO.File]::WriteAllText($ccStampPath, $Stamp + "`n", $utf8NoBom)
 }
-Write-CompileCommands
 
 # A deleted or renamed source leaves the old object out of the link, but nothing else would ask for a
 # relink. Fingerprint the set of compiled sources so removals relink too.
 $sourceSetHash = Get-SetHash @($groups.Keys | ForEach-Object {
     $groups[$_].Sources | ForEach-Object { Get-Relative $_.FullName }
 })
+Write-CompileCommands "$scriptHash|$mode|$Themes|$Lite|$sourceSetHash"
 $sourceSetChanged = $sourceSetHash -ne $(if ($old) { $old.sources } else { '' })
 # A compile checkpoint can be newer than either executable, especially after test-only or a
 # stopped build. Carry each pending link across checkpoints until that target is published.
@@ -660,7 +671,7 @@ $tLinkStart = $tCompileEnd
 # --- link --------------------------------------------------------------------------------------
 
 $appObjects = @()
-foreach ($name in @('app', 'ipod', 'encode', 'slow', 'hot', 'mdct', 'avx', 'ui', 'lite_stub')) {
+foreach ($name in @('app', 'ipod', 'encode', 'slow', 'hot', 'mdct', 'avx', 'slow_noeh', 'ui', 'lite_stub')) {
     $appObjects += Get-Objects $groups[$name].ObjDir $groups[$name].Sources
 }
 $chipObjects = Get-Objects $groups['chiptune'].ObjDir $groups['chiptune'].Sources

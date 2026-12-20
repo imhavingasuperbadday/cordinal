@@ -304,7 +304,7 @@ void DoLayout() {
     if (!shelfOpen) ShelfUnloadVisuals();
     const bool lyricsFocus = !presentation && normal && !InternetRadio().active && !onlineBrowse && !shelfOpen && LyricsShown() && LyricsExpanded();
     if (shelfOpen) {
-        L.lyrics = L.upNext = L.sideSplit = L.viewRow = L.filterRow = L.browser = L.splitter = L.online = L.header = L.rows =
+        L.lyrics = L.upNext = L.sideSplit = L.viewRow = L.filterRow = L.libPlaylists = L.browser = L.splitter = L.online = L.header = L.rows =
             L.scrollbar = {};
         L.list = {content.x, y, content.w, sideH};
         ApplyAlternateLayout();
@@ -312,13 +312,13 @@ void DoLayout() {
     }
     if (lyricsFocus) {
         L.lyrics = {content.x, y, content.w, sideH};
-        L.upNext = L.sideSplit = L.viewRow = L.filterRow = L.browser = L.splitter = L.online = L.list = L.header = L.rows =
+        L.upNext = L.sideSplit = L.viewRow = L.filterRow = L.libPlaylists = L.browser = L.splitter = L.online = L.list = L.header = L.rows =
             L.scrollbar = {};
         ApplyAlternateLayout();
         return;
     }
     if (onlineFocus) {
-        L.lyrics = L.upNext = L.sideSplit = L.viewRow = L.filterRow = L.browser = L.splitter = L.online = L.header = L.rows =
+        L.lyrics = L.upNext = L.sideSplit = L.viewRow = L.filterRow = L.libPlaylists = L.browser = L.splitter = L.online = L.header = L.rows =
             L.scrollbar = {};
         L.list = {content.x, y, content.w, sideH};
         ApplyAlternateLayout();
@@ -362,6 +362,7 @@ void DoLayout() {
         y += h + S(5);
     }
     L.online = {};
+    L.libPlaylists = {};
     float listH = std::max(0.f, content.B() - y);
     if (!InternetRadio().active && !onlineBrowse) {
         float onlineH = OnlineSearchWantedHeight(listH);
@@ -369,6 +370,16 @@ void DoLayout() {
             listH = std::max(0.f, listH - onlineH);
             L.online = {content.x, y + listH, content.w, onlineH};
         }
+    }
+    const bool showLibPlaylists = normal && !InternetRadio().active && !onlineBrowse && !shelfOpen &&
+                                  !g.playlists.empty() && Active().kind == PlaylistKind::Library &&
+                                  g.settings.showLibraryPlaylists && g.settings.theme != ThemeMode::Spotify &&
+                                  g.settings.theme != ThemeMode::Foobar && g.settings.theme != ThemeMode::Apollo &&
+                                  content.w >= S(200) && listH >= S(72);
+    if (showLibPlaylists) {
+        L.libPlaylists = {content.x, y, content.w, S(36)};
+        y += L.libPlaylists.h;
+        listH -= L.libPlaylists.h;
     }
     L.folderRows = FolderRows(g.playlists);
     if (CanvasActive() && !L.folderRows.empty() && listH >= S(2 * kFolderRowHeight)) {

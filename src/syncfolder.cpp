@@ -428,13 +428,7 @@ bool Append(const std::wstring& path, const std::string& header, const std::stri
 }
 
 bool WriteAtomically(const std::wstring& path, const std::string& bytes) {
-    std::wstring temp = path + L".tmp";
-    DeleteFileW(temp.c_str());
-    if (backup::WriteBytes(temp, bytes) &&
-        MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return true;
-    DeleteFileW(temp.c_str());
-    return false;
+    return backup::WriteAtomic(path, bytes);
 }
 
 std::wstring InFolder(const std::wstring& folder, const std::wstring& name) {

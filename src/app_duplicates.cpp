@@ -300,18 +300,11 @@ void DuplicatesMeasured() {
 
 void ShowDuplicates() {
     if (w.hwnd) {
-        SetForegroundWindow(w.hwnd);
+        FocusPlayerView(w.hwnd);
         return;
     }
     RegisterAppClass(kDuplicatesClass, DuplicatesProc);
-    RECT r{0, 0, S(860), S(560)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    const int width = r.right - r.left, height = r.bottom - r.top;
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kDuplicatesClass, L"Find duplicates",
-                    WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX | WS_CLIPCHILDREN, owner.left + (owner.right - owner.left - width) / 2,
-                    owner.top + S(40), width, height, g.hwnd, nullptr, g.inst, nullptr);
+    OpenPlayerView(kDuplicatesClass, L"Find duplicates", 860, 560);
     if (!w.hwnd) return;
     Populate();
     ShowWindow(w.hwnd, SW_SHOW);

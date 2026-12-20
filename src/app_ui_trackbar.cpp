@@ -1,6 +1,9 @@
 // The player's seek and volume bars: their custom drawing, the upright seek column and the
 // channel drag that replaces the stock bar's paging.
 #include "app_ui_internal.h"
+#include "app_apollo.h"
+#include "app_foobar.h"
+#include "app_spotify.h"
 
 namespace app {
 

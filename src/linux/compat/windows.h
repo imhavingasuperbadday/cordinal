@@ -229,6 +229,7 @@ int StrCmpLogicalW(LPCWSTR a, LPCWSTR b);  // natural order: "2" before "10", ig
 HRESULT PathCreateFromUrlW(LPCWSTR url, LPWSTR out, DWORD* size, DWORD flags);
 DWORD GetModuleFileNameW(HMODULE module, LPWSTR out, DWORD size);
 DWORD GetLastError();
+void SetLastError(DWORD code);
 #define FORMAT_MESSAGE_ALLOCATE_BUFFER 0x100u
 #define FORMAT_MESSAGE_IGNORE_INSERTS 0x200u
 #define FORMAT_MESSAGE_FROM_SYSTEM 0x1000u

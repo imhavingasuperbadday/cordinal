@@ -756,7 +756,7 @@ void AuditCoverTracks(const std::vector<CoverTrackInfo>& inLib, const CoverReenc
                 out.push_back(std::move(f));
             }
             int maxDim = std::max(tc.w, tc.h);
-            if (tc.w > 0 && tc.h > 0 && std::abs(tc.w - tc.h) * 10 > maxDim && AddUniqueHash(flaggedNonSquare, tc.hash)) {
+            if (tc.w > 0 && tc.h > 0 && std::llabs((int64_t)tc.w - (int64_t)tc.h) * 10 > (int64_t)maxDim && AddUniqueHash(flaggedNonSquare, tc.hash)) {
                 LintFinding f;
                 f.kind = LintKind::CoverArt;
                 f.coverIssue = CoverIssue::NonSquare;

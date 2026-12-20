@@ -49,7 +49,7 @@ if ($useResearch) {
     $version = $Matches[1]
     $packingMode = 'experimental'
     $researchOptions = Join-Path $PSScriptRoot 'research-packing.ps1'
-    if (!(Test-Path -LiteralPath $researchOptions)) { throw 'The experimental modes need toolsesearch-packing.ps1.' }
+    if (!(Test-Path -LiteralPath $researchOptions)) { throw 'The experimental modes need tools\research-packing.ps1.' }
     . $researchOptions
     if ($ExperimentalAddresses) {
         $packingMode = 'experimental-addresses'
@@ -198,6 +198,7 @@ function Fill-ProtectionTable($Pe) {
 
 $stage = (New-Item -ItemType Directory -Path (Join-Path $BuildDir ('pack-' + [Guid]::NewGuid().ToString('N')))).FullName
 $reports = @()
+try {
 foreach ($name in @('cordinal.exe', 'cordinal-test.exe')) {
     if ($useResearch) {
         $codecOptions = Get-ResearchCodecOptions $name ([bool]$ExperimentalAddresses)
@@ -299,8 +300,7 @@ foreach ($report in $reports) {
     Copy-Item -LiteralPath (Join-Path $stage $report.Executable) -Destination (Join-Path $BuildDir $report.Executable) -Force
 }
 $reports | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $BuildDir 'packing.json') -Encoding UTF8
-foreach ($name in @('cordinal.exe', 'cordinal-test.exe')) {
-    foreach ($suffix in @('', '.native', '.restored')) { Remove-Item -LiteralPath (Join-Path $stage ($name + $suffix)) }
+} finally {
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
 }
-Remove-Item -LiteralPath $stage
 & (Join-Path $PSScriptRoot 'check-size.ps1') -Exe (Join-Path $BuildDir 'cordinal.exe') -UnpackedExe (Join-Path $BuildDir 'unpacked\cordinal.exe')

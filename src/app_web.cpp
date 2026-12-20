@@ -1,6 +1,7 @@
 // Windows server controls, UI-thread snapshot capture and browser listening commits, and the
 // away-from-home switch with its consent, status and the QR code that pairs a phone in one scan.
 #include "app.h"
+#include "app_packs.h"
 #include "app_web.h"
 #include "qr.h"
 #include "web_library.h"
@@ -426,14 +427,9 @@ void InvalidateWebLibrary() { builder.Reset(); }
 bool WebDialogMessage(MSG* message) { return window.hwnd && IsDialogMessageW(window.hwnd, message); }
 void ShowWebServer() {
     if (!initialized) InitWebServer();
-    if (window.hwnd) { SetForegroundWindow(window.hwnd); return; }
+    if (window.hwnd) { FocusPlayerView(window.hwnd); return; }
     RegisterAppClass(L"CordinalWebServer", Procedure);
-    RECT r{0, 0, S(760), S(596)};
-    AdjustWindowRectExForDpi(&r, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner; GetWindowRect(g.hwnd, &owner);
-    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"CordinalWebServer", L"Web server",
-        WS_CAPTION | WS_SYSMENU, owner.left + S(30), owner.top + S(40), r.right - r.left, r.bottom - r.top,
-        g.hwnd, nullptr, g.inst, nullptr);
+    HWND h = OpenPlayerView(L"CordinalWebServer", L"Web server", 760, 596);
     ShowWindow(h, SW_SHOW); SetFocus(window.toggle);
 }
 bool WebStartsWithCordinal() { return automatic; }

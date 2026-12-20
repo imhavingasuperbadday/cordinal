@@ -22,10 +22,11 @@ public:
     bool Open(int sample_rate, int channels, int bitrate);
     int SamplesPerFrame() const { return 1152; }
 
-    // Encodes exactly SamplesPerFrame() interleaved-float samples per channel.
-    // channel_data[0] is left (or mono), channel_data[1] is right.
-    // Appends one complete MP3 frame to `frame`.
+    // Encodes one 1152-sample frame (planar float per channel). May leave
+    // `frame` empty while filling the lookahead/bit-reservoir buffer.
     bool Encode(const float* const* channel_data, std::vector<uint8_t>& frame);
+    bool Ready() const { return ready_; }
+    void Flush(std::vector<std::vector<uint8_t>>& tail);
 
 private:
     struct Impl;

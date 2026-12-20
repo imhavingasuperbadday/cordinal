@@ -18,12 +18,15 @@
 #include "points.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fcntl.h>
 #include <map>
+#include <unistd.h>
 
 namespace lx {
 
@@ -56,16 +59,22 @@ struct SettingsStore {
     std::map<std::string, std::string> baseline;
 } g_iniStore;
 
-std::string ReadAllBytes(const std::wstring& path) {
-    std::string bytes;
-    if (path.empty()) return bytes;
-    FILE* f = fopen(compat::Narrow(path.c_str()).c_str(), "rb");
-    if (!f) return bytes;
+enum class IniReadStatus { Missing, Ok, Error };
+
+std::wstring g_unreadLibrary;  // set when library.cdb exists, couldn't be read, and couldn't be moved aside
+
+IniReadStatus ReadAllBytes(const std::wstring& path, std::string& bytes) {
+    bytes.clear();
+    if (path.empty()) return IniReadStatus::Missing;
+    const std::string narrow = compat::Narrow(path.c_str());
+    FILE* f = fopen(narrow.c_str(), "rb");
+    if (!f) return errno == ENOENT || errno == ENOTDIR ? IniReadStatus::Missing : IniReadStatus::Error;
     char buf[8192];
     size_t n = 0;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) bytes.append(buf, n);
+    const bool err = ferror(f) != 0;
     fclose(f);
-    return bytes;
+    return err ? IniReadStatus::Error : IniReadStatus::Ok;
 }
 
 std::map<std::string, std::string> ParseKeyMap(std::string_view text) {
@@ -85,9 +94,10 @@ std::map<std::string, std::string> ParseKeyMap(std::string_view text) {
 }
 
 std::map<std::string, std::string> ReadIni(const std::wstring& path) {
-    const std::string bytes = ReadAllBytes(path);
+    std::string bytes;
+    const IniReadStatus status = ReadAllBytes(path, bytes);
     g_iniStore.path = path;
-    g_iniStore.loaded = true;
+    g_iniStore.loaded = status != IniReadStatus::Error;
     g_iniStore.fingerprint = ini::Fingerprint(bytes);
     g_iniStore.doc.Parse(bytes, false);
     return ParseKeyMap(bytes);
@@ -271,6 +281,7 @@ void LoadSettings() {
     if (auto it = v.find("quick_bar_items"); it != v.end()) s.quickBarItems = it->second;
     s.albumSort = (ui::AlbumSort)std::clamp(ToInt(v, "album_sort", 0), 0, (int)ui::AlbumSort::Count - 1);
     s.quickFilters = ToInt(v, "quick_filters", 0) != 0;
+    s.showLibraryPlaylists = ToInt(v, "show_library_playlists", 0) != 0;
     s.sideVerticalWave = ToInt(v, "side_vertical_wave", 0) != 0;
     s.sideDetails = ToInt(v, "side_details", 1) != 0;
     s.primaryPlay = ToInt(v, "primary_play", 1) != 0;
@@ -680,6 +691,7 @@ std::string SerializeKnownSettings() {
     if (!s.quickBarItems.empty()) text += "quick_bar_items=" + s.quickBarItems + "\n";
     text += "album_sort=" + std::to_string((int)s.albumSort) + "\n";
     text += "quick_filters=" + std::to_string(s.quickFilters) + "\n";
+    text += "show_library_playlists=" + std::to_string(s.showLibraryPlaylists) + "\n";
     text += "side_vertical_wave=" + std::to_string(s.sideVerticalWave) + "\n";
     text += "side_details=" + std::to_string(s.sideDetails) + "\n";
     text += "primary_play=" + std::to_string(s.primaryPlay) + "\n";
@@ -806,7 +818,8 @@ void SaveSettings() {
     auto current = ParseKeyMap(SerializeKnownSettings());
     const bool sameProfile = g_iniStore.loaded && g_iniStore.path == g.settingsPath;
     if (!sameProfile) {
-        const std::string diskBytes = ReadAllBytes(g.settingsPath);
+        std::string diskBytes;
+        if (ReadAllBytes(g.settingsPath, diskBytes) == IniReadStatus::Error) return;
         g_iniStore.path = g.settingsPath;
         g_iniStore.loaded = true;
         g_iniStore.fingerprint = ini::Fingerprint(diskBytes);
@@ -827,8 +840,10 @@ void SaveSettings() {
         }
     }
 
-    const std::string diskBytes = ReadAllBytes(g.settingsPath);
-    const bool fileExists = !diskBytes.empty();
+    std::string diskBytes;
+    const IniReadStatus readStatus = ReadAllBytes(g.settingsPath, diskBytes);
+    if (readStatus == IniReadStatus::Error) return;
+    const bool fileExists = readStatus == IniReadStatus::Ok;
     if (patch.Empty() && fileExists) return;
     if (!fileExists && patch.Empty()) {
         // Brand-new profile with no changes yet: write the current settings so the file exists.
@@ -843,11 +858,20 @@ void SaveSettings() {
     patch.Apply(g_iniStore.doc);
 
     const std::string text = g_iniStore.doc.Serialize("\n");
-    std::string path = compat::Narrow(g.settingsPath.c_str()), temp = path + ".tmp";
+    static std::atomic<unsigned> serial{0};
+    std::string path = compat::Narrow(g.settingsPath.c_str());
+    std::string temp = path + ".tmp." + std::to_string(getpid()) + "." + std::to_string(++serial);
     if (FILE* f = fopen(temp.c_str(), "wb")) {
         bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
+        ok = ok && fflush(f) == 0 && fsync(fileno(f)) == 0;
         ok = fclose(f) == 0 && ok;
         if (ok && rename(temp.c_str(), path.c_str()) == 0) {
+            size_t slash = path.find_last_of('/');
+            std::string dir = slash == std::string::npos ? "." : (slash == 0 ? "/" : path.substr(0, slash));
+            if (int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dfd >= 0) {
+                fsync(dfd);
+                close(dfd);
+            }
             g_iniStore.fingerprint = ini::Fingerprint(text);
             g_iniStore.baseline = std::move(current);
         } else {
@@ -857,6 +881,7 @@ void SaveSettings() {
 }
 
 void LoadLibraryFile() {
+    g_unreadLibrary.clear();
     const bool hadOriginal = GetFileAttributesW(g.libraryPath.c_str()) != INVALID_FILE_ATTRIBUTES;
     std::wstring preserved;
     bool loaded = LoadLibrary(g.libraryPath, g.playlists, &preserved);
@@ -878,6 +903,11 @@ void LoadLibraryFile() {
         fromSnapshot = LoadNewestSnapshot(g.libraryPath, g.playlists);
         loaded = !fromSnapshot.empty();
         if (loaded) g.libraryDirty = true;  // write it back as library.cdb
+    }
+    if (hadOriginal && !loaded && preserved.empty() &&
+        GetFileAttributesW(g.libraryPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        // Never overwrite an unreadable library.cdb that couldn't be moved aside.
+        g_unreadLibrary = g.libraryPath;
     }
     if (hadOriginal && (!loaded || fromBackup || !fromSnapshot.empty())) {
         // The unreadable file is kept beside itself by LoadLibrary; say where it went instead of
@@ -926,6 +956,12 @@ void LoadLibraryFile() {
 
 void SaveLibraryFile(bool force) {
     if (!force && !g.libraryDirty) return;
+    if (!g_unreadLibrary.empty() && g_unreadLibrary == g.libraryPath &&
+        GetFileAttributesW(g_unreadLibrary.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        g.lastSave = SDL_GetTicks();
+        return;
+    }
+    g_unreadLibrary.clear();
     if (SaveLibrary(g.libraryPath, g.playlists)) {
         g.libraryDirty = false;
         KeepLibrarySnapshot(g.libraryPath);  // once a day; a failed copy only skips that day

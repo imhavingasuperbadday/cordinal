@@ -176,6 +176,10 @@ bool WriteFlac(const std::wstring& path, const TagEdit& e, std::wstring& error) 
     std::vector<Block> blocks;
     size_t p = 4;
     for (bool last = false; !last;) {
+        if (blocks.size() >= 4096) {
+            error = L"The FLAC metadata is damaged.";
+            return false;
+        }
         if (!input.Read(p, 4, file)) {
             error = L"The FLAC metadata is damaged.";
             return false;

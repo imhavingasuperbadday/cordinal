@@ -11,6 +11,7 @@
 #include "native_audio.h"
 #include "encode/flac_encoder.h"
 #include "encode/mp3_encoder.h"
+#include "encode/aac_lc_encoder.h"
 
 #include <limits>
 #include <tuple>
@@ -730,7 +731,13 @@ void TestCordConversion(const std::wstring& root, const std::wstring& scratch) {
         for (unsigned i = 0; i < 8 && ok; ++i) {
             frame.clear();
             ok = mono.Encode(&channel, frame);
-            if (ok) stream.append((const char*)frame.data(), frame.size());
+            if (ok && !frame.empty()) stream.append((const char*)frame.data(), frame.size());
+        }
+        if (ok) {
+            std::vector<std::vector<uint8_t>> tail;
+            mono.Flush(tail);
+            for (const auto& f : tail)
+                if (!f.empty()) stream.append((const char*)f.data(), f.size());
         }
         const auto monoPath = dir + L"\\mono.mp3";
         WriteTestBytes(monoPath, stream);
@@ -739,6 +746,188 @@ void TestCordConversion(const std::wstring& root, const std::wstring& scratch) {
         Check(ok && rate == 48000 && decoded.size() == tone.size() * 8 * 2 &&
                   *std::max_element(decoded.begin(), decoded.end()) > 0.01f,
               L"mono MP3 side information places both granules correctly");
+    }
+
+    // Mono 320 kbps is valid in MPEG-1 Layer III (and at 32 kHz slot_bytes exceeds 1024 bytes, so
+    // target_bits clamping must not invert min_spend and max_frame_bits). Stereo must reject a null
+    // right channel pointer instead of dereferencing it.
+    {
+        cordinal::encode::Mp3Encoder mono320;
+        const size_t spf = (size_t)mono320.SamplesPerFrame();
+        std::vector<float> tone(spf);
+        for (size_t i = 0; i < spf; ++i) tone[i] = (float)(0.5 * std::sin(2 * 3.14159265358979 * i / 32));
+        const float* channel = tone.data();
+        std::string stream;
+        std::vector<uint8_t> frame;
+        bool ok = mono320.Open(32000, 1, 320);
+        for (unsigned i = 0; i < 6 && ok; ++i) {
+            frame.clear();
+            ok = mono320.Encode(&channel, frame);
+            if (ok && !frame.empty()) stream.append((const char*)frame.data(), frame.size());
+        }
+        if (ok) {
+            std::vector<std::vector<uint8_t>> tail;
+            mono320.Flush(tail);
+            for (const auto& f : tail)
+                if (!f.empty()) stream.append((const char*)f.data(), f.size());
+        }
+        const auto mono320Path = dir + L"\\mono-320.mp3";
+        WriteTestBytes(mono320Path, stream);
+        unsigned rate = 0;
+        const auto decoded = DecodeAll(mono320Path, rate);
+        Check(ok && rate == 32000 && decoded.size() == spf * 6 * 2 &&
+                  *std::max_element(decoded.begin(), decoded.end()) > 0.01f,
+              L"mono MP3 encoder supports 320 kbps at 32 kHz without clamp inversion");
+
+        cordinal::encode::Mp3Encoder stereo;
+        const float* missingRight[2] = {tone.data(), nullptr};
+        frame.clear();
+        Check(stereo.Open(44100, 2, 192) && !stereo.Encode(missingRight, frame),
+              L"stereo MP3 Encode rejects a null right channel pointer");
+    }
+
+    auto encodeStereo = [](auto& enc, int hz, int kbps,
+                           const std::vector<float>& left, const std::vector<float>& right, std::string& stream) {
+        const size_t spf = (size_t)enc.SamplesPerFrame();
+        const size_t nframes = left.size() / spf;
+        std::vector<uint8_t> frame;
+        bool ok = enc.Open(hz, 2, kbps);
+        for (size_t f = 0; f < nframes && ok; ++f) {
+            const float* chs[2]{left.data() + f * spf, right.data() + f * spf};
+            frame.clear();
+            ok = enc.Encode(chs, frame);
+            if (ok && !frame.empty()) stream.append((const char*)frame.data(), frame.size());
+        }
+        if (ok) {
+            std::vector<std::vector<uint8_t>> tail;
+            enc.Flush(tail);
+            for (const auto& f : tail)
+                if (!f.empty()) stream.append((const char*)f.data(), f.size());
+        }
+        return ok;
+    };
+
+    // Odd-subband high-frequency tone (7.88 kHz) catches MDCT sign-inversion and
+    // quantization regressions. Also exercise the last band above 20.4 kHz,
+    // where the only control over the tone is the granule's global gain.
+    for (unsigned hz : {7880u, 21000u}) {
+        cordinal::encode::Mp3Encoder enc;
+        const size_t spf = (size_t)enc.SamplesPerFrame();
+        const unsigned nframes = 40;
+        std::vector<float> left(spf * nframes), right(spf * nframes);
+        for (size_t i = 0; i < left.size(); ++i) {
+            const float s = (float)(0.5 * std::sin(2.0 * 3.14159265358979323846 * hz * (double)i / 44100.0));
+            left[i] = s;
+            right[i] = s;
+        }
+        std::string stream;
+        const bool ok = encodeStereo(enc, 44100, 320, left, right, stream);
+        const auto hiPath = dir + L"\\hf-tone.mp3";
+        WriteTestBytes(hiPath, stream);
+        unsigned rate = 0;
+        const auto decoded = DecodeAll(hiPath, rate);
+        double sig = 0.0, err = 0.0;
+        const size_t off = 1057;
+        if (decoded.size() >= (off + spf * 20) * 2) {
+            for (size_t i = spf * 4; i < spf * 20; ++i) {
+                const double refS = left[i];
+                const double decS = decoded[(i + off) * 2];
+                sig += refS * refS;
+                err += (refS - decS) * (refS - decS);
+            }
+        }
+        const double snr = err > 0.0 ? 10.0 * std::log10(sig / err) : 0.0;
+        Check(ok && rate == 44100 && decoded.size() == left.size() * 2 && snr > 40.0,
+              L"320 kbps MP3 preserves the %u Hz tone above 40 dB SNR", hz);
+    }
+
+    // Identical and opposite channels should each need one coded spectrum.
+    // With one channel silent the same transform would waste bits on two.
+    {
+        cordinal::encode::AacLcEncoder enc;
+        const size_t spf = (size_t)enc.SamplesPerFrame();
+        std::vector<float> left(spf * 40), right(left.size());
+        for (size_t i = 0; i < left.size(); ++i) {
+            const double t = 2.0 * 3.14159265358979323846 * (double)i / 48000.0;
+            left[i] = (float)(0.4 * std::sin(7880 * t) + 0.1 * std::sin(2394 * t));
+            right[i] = i < 14 * spf ? left[i] : i < 28 * spf ? -left[i] : 0.0f;
+        }
+        std::string stream;
+        bool ok = encodeStereo(enc, 48000, 128, left, right, stream);
+        size_t frames = 0;
+        for (size_t at = 0; ok && at < stream.size(); ++frames) {
+            if (stream.size() - at < 10) { ok = false; break; }
+            const auto* p = (const uint8_t*)stream.data() + at;
+            const size_t bytes = ((p[3] & 3) << 11) | (p[4] << 3) | (p[5] >> 5);
+            const unsigned mask = (p[9] >> 3) & 3;
+            if (frames == 8 || frames == 22) ok = mask == 2;
+            if (frames == 36) ok = mask == 0;
+            ok = ok && bytes >= 10 && bytes <= 342 && bytes <= stream.size() - at;
+            at += bytes;
+        }
+        const auto path = dir + L"\\stereo-basis.aac";
+        unsigned rate = 0;
+        ok = ok && frames == 43 && WriteTestBytes(path, stream);
+        const auto decoded = DecodeAll(path, rate);
+        ok = ok && rate == 48000 && decoded.size() == 2 * frames * spf;
+        double power = 0, squaredError = 0;
+        for (size_t i = 4 * spf; ok && i < 36 * spf; ++i) {
+            const size_t j = (i + 3 * spf) * 2;
+            const double dl = left[i] - decoded[j], dr = right[i] - decoded[j+1];
+            power += left[i] * left[i] + right[i] * right[i];
+            squaredError += dl * dl + dr * dr;
+        }
+        Check(ok && power > 10000 * squaredError, L"AAC-LC switches stereo coding without losing level, polarity or separation");
+    }
+
+    // Start hard left, then switch to correlated stereo with a quiet side
+    // signal. Repeated treble attacks exercise the three short windows.
+    {
+        cordinal::encode::Mp3Encoder enc;
+        const size_t spf = (size_t)enc.SamplesPerFrame();
+        constexpr size_t nframes = 72, frameBytes = 384;  // 128 kbps at 48 kHz
+        std::vector<float> left(spf * nframes), right(left.size());
+        for (size_t i = 0; i < left.size(); ++i) {
+            const double t = 2.0 * 3.14159265358979323846 * (double)i / 48000.0;
+            const double mid = 0.38 * std::sin(301 * t) + 0.12 * std::sin(937 * t) +
+                               0.06 * std::sin(1759 * t) + 0.04 * std::sin(2019 * t);
+            const double side = 0.086 * std::sin(1421 * t) + 0.031 * std::sin(2311 * t);
+            const double envelope = std::max(0.0, 1.0 - (double)(i % (6 * spf)) / 900.0);
+            const double burst = envelope * (0.11 * std::sin(11731 * t) + 0.093 * std::sin(8371 * t) +
+                                             0.08 * std::sin(14723 * t));
+            left[i] = (float)(mid + side + burst);
+            right[i] = i < spf ? 0.0f : (float)(mid - side + burst);
+        }
+        std::string stream;
+        bool ok = encodeStereo(enc, 48000, 128, left, right, stream) && stream.size() == nframes * frameBytes;
+        bool lr = false, ms = false, shortBlock = false;
+        for (size_t pos = 0; ok && pos < stream.size(); pos += frameBytes) {
+            const auto* p = (const uint8_t*)stream.data() + pos;
+            ok = p[0] == 0xff && p[1] == 0xfb && (p[3] >> 6) == 1;
+            lr |= (p[3] & 0x30) == 0;
+            ms |= (p[3] & 0x30) == 0x20;
+            // Window switching flag and block type for channel 0 of either granule.
+            shortBlock |= (p[10] & 7) == 6 || ((p[25] >> 2) & 7) == 6;
+        }
+        Check(ok && lr && ms && shortBlock,
+              L"MP3 switches L/R and M/S without changing header mode and uses short blocks on attacks");
+        const auto path = dir + L"\\stereo-attacks.mp3";
+        WriteTestBytes(path, stream);
+        unsigned rate = 0;
+        const auto decoded = DecodeAll(path, rate);
+        double power = 0.0, noise = 0.0, sidePower = 0.0, sideNoise = 0.0;
+        const bool complete = rate == 48000 && decoded.size() == left.size() * 2;
+        for (size_t i = 3 * spf; complete && i + 3 * spf < left.size(); ++i) {
+            const size_t j = (i + 1057) * 2;
+            const double dl = left[i] - decoded[j], dr = right[i] - decoded[j + 1];
+            const double side = left[i] - right[i];
+            power += left[i] * left[i] + right[i] * right[i];
+            noise += dl * dl + dr * dr;
+            sidePower += side * side;
+            sideNoise += (dl - dr) * (dl - dr);
+        }
+        Check(complete && power > 10000 * noise && sidePower > 2000 * sideNoise,
+              L"128 kbps stereo MP3 preserves the mixture above 40 dB SNR and stereo difference above 33 dB");
     }
 
     testlog::Cases copies;

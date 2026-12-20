@@ -968,16 +968,10 @@ LRESULT CALLBACK GamesProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 void ShowGames(int which) {
     if (!q.hwnd) {
         RegisterAppClass(kGamesClass, GamesProc);
-        RECT r{0, 0, S(560), S(600)};
-        AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, g.dpi);
-        RECT owner;
-        GetWindowRect(g.hwnd, &owner);
-        int w = r.right - r.left, hgt = r.bottom - r.top;
-        CreateWindowExW(0, kGamesClass, L"Games", WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
-                        owner.left + (owner.right - owner.left - w) / 2, owner.top + S(40), w, hgt, g.hwnd, nullptr, g.inst, nullptr);
+        OpenPlayerView(kGamesClass, L"Games", 560, 600);
         ShowWindow(q.hwnd, SW_SHOW);
     }
-    SetForegroundWindow(q.hwnd);
+    FocusPlayerView(q.hwnd);
     SetTab(which == 0 ? Tab::NameThatTrack : Tab::WhichCameFirst);
 }
 

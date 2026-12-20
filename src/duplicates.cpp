@@ -224,7 +224,10 @@ Cleanup Merge(Library& library, std::vector<Playlist>& playlists, const std::vec
             const TrackId keep = last(id);
             // Now Playing keeps every place, so what plays next is unchanged; a static playlist that
             // already lists the kept copy doesn't list it twice.
-            if (pl.kind == PlaylistKind::NowPlaying || !present.contains(keep)) after.push_back(keep);
+            if (pl.kind == PlaylistKind::NowPlaying || !present.contains(keep)) {
+                if (pl.kind != PlaylistKind::NowPlaying) present.insert(keep);
+                after.push_back(keep);
+            }
         }
         if (!changed) continue;
         std::vector<TrackId> before = std::move(pl.items);

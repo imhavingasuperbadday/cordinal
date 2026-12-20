@@ -150,6 +150,7 @@ public:
     void SetBordered(bool on) override;
     void SetAlwaysOnTop(bool on) override;
     bool SetShape(int w, int h, const uint8_t* alpha) override;
+    void Fullscreen(bool on) override;
     void Maximize() override;
     void Restore() override;
     void Raise() override;
@@ -1071,6 +1072,11 @@ bool X11Window::SetShape(int w, int h, const uint8_t* alpha) {
     x_.Send(r.Done());
     x_.FlushOut();
     return true;
+}
+
+void X11Window::Fullscreen(bool on) {
+    x_.NetState(*this, on, "_NET_WM_STATE_FULLSCREEN");
+    x_.FlushOut();
 }
 
 void X11Window::Maximize() {

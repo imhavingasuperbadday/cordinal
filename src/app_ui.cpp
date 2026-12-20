@@ -2,6 +2,12 @@
 // menu bar, the player bars and the control subclasses live in app_ui_menu.cpp,
 // app_ui_trackbar.cpp and app_ui_controls.cpp.
 #include "app.h"
+#include "app_apollo.h"
+#include "app_packs.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
+#include "app_foobar.h"
+#include "app_spotify.h"
 #include "app_pong.h"
 #include "app_ui_internal.h"
 
@@ -333,6 +339,7 @@ void ApplyTheme() {
     SendMessageW(g.status, SB_SETBKCOLOR, 0, (LPARAM)SurfaceColor());
     ApolloTheme();
     ShelfThemeChanged();
+    SyncQueueForTheme(g.themeMode == ThemeMode::Spotify);
     SpotifyTheme();
     // Player arrangements can change even when both themes use the system font; an album's colour
     // changes neither the arrangement nor the frame.
@@ -458,6 +465,12 @@ bool TranslateMainKey(MSG* msg) {
     bool main = msg->hwnd == g.hwnd || IsChild(g.hwnd, msg->hwnd);
     if (main && msg->message == WM_SYSKEYDOWN && SpotifyHandleKey((UINT)msg->wParam, true)) return true;
     if (main && msg->message == WM_KEYDOWN) {
+        if (msg->hwnd == LeanBackWindow() &&
+            GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0) {
+            if (msg->wParam == VK_TAB) { ShowCommandPalette(); return true; }
+            if (msg->wParam == VK_SPACE && (msg->lParam & (1LL << 30))) return true;
+            return false;
+        }
         bool ctrl = GetKeyState(VK_CONTROL) < 0, alt = GetKeyState(VK_MENU) < 0;
         bool shift = GetKeyState(VK_SHIFT) < 0;
         wchar_t cls[32]{};

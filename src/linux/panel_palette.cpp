@@ -49,6 +49,7 @@ struct PickerOnlineState {
     uint64_t debounceUntil = 0;
 } po;
 struct PalettePanel {
+    std::string category;
     TextField query;
     std::vector<PaletteEntry> entries;
     std::vector<int> shown;  // entries matching the query, best first
@@ -179,6 +180,32 @@ void StartPickerOnline() {
 }
 
 void PaletteFilter(bool keepSelection = false) {
+    if (!g_palette.songs) {
+        auto& a = g_palette;
+        a.entries.resize(a.fixed);
+        if (a.query.text.empty()) {
+            a.first = a.selected = 0;
+            a.shown.clear();
+            auto link = [&](std::string name, int kind) {
+                a.shown.push_back((int)a.entries.size());
+                auto& e = a.entries.emplace_back();
+                e.command.label = std::move(name);
+                e.menu = kind;
+                e.command.shortcut = kind == -2 ? "\xE2\x80\xBA" : "Esc";
+            };
+            if (a.category.empty()) {
+                for (int action : {kLeanBack, kQueuePanel, kReview, kEqualizer, kLyrics, kPreferences})
+                    for (int i = 0; i < (int)a.fixed; ++i)
+                        if (a.entries[i].command.action == action) { a.shown.push_back(i); break; }
+                for (int m : BarMenus()) link(Plain(ui::kMenuBar[m]), -2);
+            } else {
+                link("\xE2\x80\xB9  " + a.category, -3);
+                for (int i = 0; i < (int)a.fixed; ++i)
+                    if (a.entries[i].command.listed && a.entries[i].command.path.starts_with(a.category)) a.shown.push_back(i);
+            }
+            return;
+        }
+    }
     const int prevSel = keepSelection ? g_palette.selected : 0;
     const int prevFirst = keepSelection ? g_palette.first : 0;
     if (g_palette.songs) {
@@ -279,6 +306,10 @@ bool RunTransport(Pick pick) {
 void PaletteRun(int row, bool next = false) {
     if (row < 0 || row >= (int)g_palette.shown.size()) return;
     const PaletteEntry e = g_palette.entries[g_palette.shown[row]];
+    if (e.menu < -1) {
+        g_palette.category = e.menu == -2 ? e.command.label : "";
+        return PaletteFilter();
+    }
     if (!e.command.enabled) return;
     if (RunTransport(e.pick)) return;
     ClosePanel();
@@ -295,8 +326,8 @@ void PaletteRun(int row, bool next = false) {
 
 void DrawPalette(const Palette& p) {
     const bool songs = g_palette.songs;
-    Rect panel = g_palette.panel = DrawFrame(p, S(640), S(470), songs ? "Play a song" : "Command palette");
-    const float pad = S(16), x0 = panel.x + pad, w = panel.w - 2 * pad, rowH = S(30);
+    Rect panel = g_palette.panel = DrawFrame(p, S(640), S(470), songs ? "Play a song" : "Menu");
+    const float pad = S(16), x0 = panel.x + pad, w = panel.w - 2 * pad, rowH = S(ui::kMenuRowHeight);
     g_palette.field = {x0, panel.y + S(48), w, S(30)};
     DrawLineField(g_palette.query, g_palette.field, true, true,
                   songs ? "Type a song, album or artist (Space pauses)" : "Type a command or a setting", p);
@@ -312,9 +343,9 @@ void DrawPalette(const Palette& p) {
         const uint32_t sub = !e.command.enabled ? p.faint : selected ? p.selectText : p.sub;
         std::string label = (e.command.checked ? "\xE2\x9C\x93 " : "") + e.command.label;
         const float shortcutW = e.command.shortcut.empty() ? 0 : TextWidth(Font::Normal, e.command.shortcut) + S(12);
-        const float pathW = std::min(TextWidth(Font::Small, e.command.path) + S(12), r.w * 0.4f);
+        const float pathW = !songs && g_palette.category.empty() && g_palette.query.text.empty() ? 0 : std::min(TextWidth(Font::Small, e.command.path) + S(12), r.w * 0.4f);
         DrawText(Font::Normal, label, r.x + S(8), TextY(r), main, r.w - shortcutW - pathW - S(16));
-        DrawText(Font::Small, e.command.path, r.R() - shortcutW - pathW, TextY(r, Font::Small), sub, pathW - S(8), 2);
+        if (pathW > 0) DrawText(Font::Small, e.command.path, r.R() - shortcutW - pathW, TextY(r, Font::Small), sub, pathW - S(8), 2);
         if (shortcutW > 0) DrawText(Font::Normal, e.command.shortcut, r.R() - shortcutW, TextY(r), sub, shortcutW - S(8), 2);
     }
     if (g_palette.shown.empty()) DrawText(Font::Normal, "Nothing matches.", g_palette.list.x + S(8), g_palette.list.y + S(6), p.sub);
@@ -322,7 +353,7 @@ void DrawPalette(const Palette& p) {
 
 void PaletteMouseDown(float x, float y) {
     if (!g_palette.panel.In(x, y)) return ClosePanel();
-    if (g_palette.list.In(x, y)) PaletteRun(g_palette.first + (int)((y - g_palette.list.y) / S(30)));
+    if (g_palette.list.In(x, y)) PaletteRun(g_palette.first + (int)((y - g_palette.list.y) / S(ui::kMenuRowHeight)));
 }
 
 void PaletteKey(const SDL_KeyboardEvent& e) {
@@ -342,7 +373,10 @@ void PaletteKey(const SDL_KeyboardEvent& e) {
         }
     }
     switch (e.key) {
-        case SDLK_ESCAPE: return ClosePanel();
+        case SDLK_ESCAPE:
+            if (g_palette.category.empty() || !g_palette.query.text.empty()) return ClosePanel();
+            g_palette.category.clear();
+            return PaletteFilter();
         case SDLK_RETURN: case SDLK_KP_ENTER: return PaletteRun(g_palette.selected, (e.mod & SDL_KMOD_SHIFT) != 0);
         case SDLK_UP: return move(g_palette.selected - 1);
         case SDLK_DOWN: return move(g_palette.selected + 1);
@@ -402,6 +436,7 @@ void OpenPalette() {
         g_palette.entries.push_back(std::move(e));
     }
     for (PaletteEntry& e : g_palette.entries) e.label = textcase::Fold(compat::Widen(e.command.label.c_str()));
+    g_palette.fixed = g_palette.entries.size();
     PaletteFilter();
     g_kind = Kind::Palette;
     SDL_StartTextInput(g.window);

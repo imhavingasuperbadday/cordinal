@@ -3,6 +3,7 @@
 // a track's verification costs 8 bytes a sector and the audio is held only one read at a time.
 #include "cdrip.h"
 
+#include "backup.h"
 #include "convert.h"
 #include "cord.h"
 #include "cord_codec.h"
@@ -618,17 +619,7 @@ std::string ArLine(const AccurateRipTrackResult& ar, size_t pressings) {
 }
 
 bool WriteTextAtomic(const std::wstring& path, std::string_view utf8) {
-    const std::wstring tmp = path + L".tmp";
-    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    const bool ok = utf8.empty() || (WriteFile(h, utf8.data(), (DWORD)utf8.size(), &written, nullptr) && written == utf8.size());
-    CloseHandle(h);
-    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tmp.c_str());
-        return false;
-    }
-    return true;
+    return backup::WriteAtomic(path, utf8);
 }
 
 std::wstring WriteRipLog(const Job& job, const Result& result, const std::wstring& dir) {

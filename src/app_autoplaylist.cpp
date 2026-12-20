@@ -1,6 +1,8 @@
 // The auto-playlist editor: name, rules (ALL/ANY, one level of nested groups), limit and pick
 // order, with a live count of matching tracks.
 #include "app.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
 #include "search_query.h"
 
 namespace app {
@@ -377,14 +379,7 @@ void ShowAutoPlaylistEditor(int playlist) {
     e.model = AutoPlaylist{};
     if (playlist >= 0 && !ParseAutoPlaylist(g.playlists[playlist].rules, e.model)) e.model = AutoPlaylist{};
     if (playlist < 0) e.model.root.rules.push_back({RuleField::Artist, RuleOp::Contains, "", ""});
-    RECT r{0, 0, S(720), S(330)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    int w = r.right - r.left, h = r.bottom - r.top;
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kAutoClass,
-                    playlist < 0 ? L"New auto-playlist" : L"Edit auto-playlist", WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-                    owner.left + (owner.right - owner.left - w) / 2, owner.top + S(80), w, h, g.hwnd, nullptr, g.inst, nullptr);
+    OpenPlayerView(kAutoClass, playlist < 0 ? L"New auto-playlist" : L"Edit auto-playlist", 720, 330);
     ShowWindow(e.hwnd, SW_SHOW);
     SetFocus(e.name);
     SendMessageW(e.name, EM_SETSEL, 0, -1);

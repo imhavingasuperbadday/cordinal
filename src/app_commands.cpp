@@ -1,6 +1,15 @@
 // Playback button state (shuffle/repeat) and dispatch for every main-window command.
 // OnCommand decodes the id ranges declared in app_state.h and runs the matching action.
 #include "app.h"
+#include "app_keys.h"
+#include "app_packs.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
+#include "app_web.h"
+#include "app_editions.h"
+#include "app_helpers.h"
+#include "app_discover.h"
+#include "app_spotify.h"
 #include "app_mystery.h"
 #include "app_pong.h"
 #include "grove_path.h"
@@ -87,6 +96,7 @@ void SetRepeat(Repeat repeat) {
 // first (debounced through kSearchTimer), then the id ranges are decoded arithmetically,
 // then the table of stateless commands, then the stateful switch.
 void OnCommand(int id, int code, HWND ctl) {
+    if (!ctl && LeanPanelCommand(id)) return;
     if (ctl == g.search && code == EN_CHANGE) {
         if (SpotifyMode()) { if (!g.restoringView && !g.closing) SpotifySearchChanged(); return; }
         if (RadioActive()) { if (!g.restoringView) RadioSearchChanged(); return; }
@@ -376,7 +386,7 @@ void OnCommand(int id, int code, HWND ctl) {
         {IDC_NEXT, Next},
         {IDM_NEXT, Next},
         {IDM_SPOTS, [] { ShowSpots(); }},
-        {IDM_PLAY_HISTORY, [] { ShowPlayHistory(); }},
+        {IDM_PLAY_HISTORY, [] { ShowReview(true); }},
         {IDM_STOP_AFTER, [] { g.stopAfterCurrent = !g.stopAfterCurrent; RefreshNext(); UpdateStatus(); }},
         {IDM_ADD_FILES, [] { AddPaths(PickPaths(false), false); }},
         {IDM_ADD_FOLDER, [] { AddPaths(PickPaths(true), false); }},
@@ -464,7 +474,8 @@ void OnCommand(int id, int code, HWND ctl) {
         {IDM_SHELF_CLEAR, [] { ShelfAssignTracksToShelf(SelectedTracks(), L""); }},
         {IDM_GAME_NAME_THAT_TRACK, [] { ShowGames(0); }},
         {IDM_POINTS, ShowPoints},
-        {IDM_REVIEW, ShowReview},
+        {IDM_REVIEW, [] { ShowReview(false); }},
+        {IDM_LEAN_BACK, ToggleLeanBack},
         {IDM_LISTENBRAINZ, ShowListenBrainz},
         {IDM_STEAM, AddSteamSoundtracks},
         {IDM_FIND_COVER, [] { ShowCoverSearch(SelectedTracks()); }},

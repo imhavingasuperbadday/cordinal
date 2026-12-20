@@ -1,26 +1,21 @@
 // Preferences use an isolated profile and real controls. Reload through the startup readers,
 // without SaveState: changes must already be on disk before the application exits.
 #include "selftest_common.h"
+#include "app_apollo.h"
+#include "app_packs.h"
+#include "app_web.h"
 
 #include "app_mystery.h"
 #include "app_pong.h"
 #include "app_ui.h"
 #include "atmosphere.h"
+#include "backup.h"
 #include "battery.h"
 #include "metadata_fetch.h"
 #include "mystery_door.h"
 #include "pong.h"
 
 namespace {
-HWND ProcessWindow(const wchar_t* className) {
-    for (HWND window = nullptr; (window = FindWindowExW(nullptr, window, className, nullptr));) {
-        DWORD process = 0;
-        GetWindowThreadProcessId(window, &process);
-        if (process == GetCurrentProcessId()) return window;
-    }
-    return nullptr;
-}
-
 // The Preferences window (app_tweaks.cpp) is two trees, a dozen windows however many settings it lists.
 // Changes apply at once; Cancel puts back what the window changed and Apply keeps it.
 void TestPreferencesWindow(testlog::Batch& batch, const std::wstring& scratch) {
@@ -31,7 +26,7 @@ void TestPreferencesWindow(testlog::Batch& batch, const std::wstring& scratch) {
     HWND window = nullptr, pageTree = nullptr, tree = nullptr, apply = nullptr;
     auto open = [&](const char* key) {
         ShowPreferences(key);
-        window = ProcessWindow(L"CordinalPreferences");
+        window = PlayerContent(L"CordinalPreferences");
         pageTree = window ? GetDlgItem(window, 103) : nullptr;
         tree = window ? GetDlgItem(window, 104) : nullptr;
         apply = window ? GetDlgItem(window, 109) : nullptr;
@@ -95,7 +90,7 @@ void TestPreferencesWindow(testlog::Batch& batch, const std::wstring& scratch) {
     if (tree) SendMessageW(tree, WM_KEYDOWN, VK_DELETE, 0);
     const bool reset = g.nightMode == (nightMode->def != 0);
     if (window) SendMessageW(window, WM_COMMAND, IDCANCEL, 0);
-    Check(flipped && reset && !ProcessWindow(L"CordinalPreferences") && g.nightMode == nightBefore,
+    Check(flipped && reset && !PlayerContent(L"CordinalPreferences") && g.nightMode == nightBefore,
           L"Space flips a check box at once, Delete resets it, and Cancel closes the window and puts it back");
 
     open("replaygain.preamp");
@@ -116,7 +111,7 @@ void TestPreferencesWindow(testlog::Batch& batch, const std::wstring& scratch) {
     if (apply) SendMessageW(apply, BM_CLICK, 0, 0);
     const bool applied = apply && !IsWindowEnabled(apply);
     if (window) SendMessageW(window, WM_COMMAND, IDCANCEL, 0);
-    Check(typed && applied && !ProcessWindow(L"CordinalPreferences") && g.rgPreamp == 3.5f,
+    Check(typed && applied && !PlayerContent(L"CordinalPreferences") && g.rgPreamp == 3.5f,
           L"a number is typed in place and shows as \"Label : value\", its help shows the range and default, "
           L"and Apply keeps it through Cancel");
     SetTweak(*preamp, preampBefore);
@@ -254,7 +249,7 @@ void TestPreferencesWindow(testlog::Batch& batch, const std::wstring& scratch) {
     const bool best = text(tree, TreeView_GetSelection(tree)).rfind(L"Seek bar : ", 0) == 0;
     if (filter) SetFocus(filter);
     if (filter) SendMessageW(filter, WM_KEYDOWN, VK_ESCAPE, 0);
-    const bool escaped = filter && GetWindowTextLengthW(filter) == 0 && ProcessWindow(L"CordinalPreferences");
+    const bool escaped = filter && GetWindowTextLengthW(filter) == 0 && PlayerContent(L"CordinalPreferences");
     if (filter) SetWindowTextW(filter, L"");
     sound = pageTree ? TreeView_GetRoot(pageTree) : nullptr;  // this window's own item
     if (sound) TreeView_SelectItem(pageTree, sound);
@@ -301,7 +296,7 @@ void TestPreferencesWindow(testlog::Batch& batch, const std::wstring& scratch) {
     if (window) SendMessageW(window, WM_COMMAND, IDOK, 0);
     keys[VK_CONTROL] = control;
     SetKeyboardState(keys);
-    Check(changedView && stays && !TweakChanged(*nightMode) && !ProcessWindow(L"CordinalPreferences"),
+    Check(changedView && stays && !TweakChanged(*nightMode) && !PlayerContent(L"CordinalPreferences"),
           L"Changed settings lists the %d settings that differ from their defaults, one reset there stays listed, "
           L"no longer bold, and Ctrl+Enter (OK) keeps it", differ);
     SetTweak(*nightMode, nightOn);
@@ -340,7 +335,7 @@ void TestPreferencesWindow(testlog::Batch& batch, const std::wstring& scratch) {
         enter(cancel);
         const bool cancelled = posted(IDM_RG_CANCEL);
         Pump(10000, [] { return !g.rgRunning; });
-        Check(!again && cancelled && !g.rgRunning && !g.rgWorker.joinable() && ProcessWindow(L"CordinalPreferences"),
+        Check(!again && cancelled && !g.rgRunning && !g.rgWorker.joinable() && PlayerContent(L"CordinalPreferences"),
               L"a running scan can't be started twice, and Cancel scan finishes it without closing Preferences");
         if (window) DestroyWindow(window);
     }
@@ -1097,6 +1092,22 @@ void TestPreferenceSavingModes(const std::wstring& scratch) {
     Check(refused && g.message.empty(), L"a failed settings write is reported once, not once per key");
     SetFileAttributesW(profile.c_str(), FILE_ATTRIBUTE_NORMAL);
     Check(IniFlush() && IniWrite(L"Player", L"Volume", L"13"), L"settings writes succeed again once the file is writable");
+    g.iniPath = scratch + L"\\missing-dir\\settings.ini";
+    g.message.clear();
+    IniWrite(L"Player", L"Volume", L"14");
+    Check(!IniFlush() && g.message.find(L"Couldn't save settings") != std::wstring::npos &&
+              g.message.find(L"read-only") == std::wstring::npos,
+          L"non-readonly settings save failures report the system error instead of guessing read-only");
+    const std::wstring atomicTarget = scratch + L"\\atomic-helper.txt";
+    Check(backup::WriteAtomic(atomicTarget, "first") && backup::WriteAtomic(atomicTarget, "second") &&
+              ReadTestBytes(atomicTarget) == "second",
+          L"backup::WriteAtomic creates and replaces files");
+    SetFileAttributesW(atomicTarget.c_str(), FILE_ATTRIBUTE_READONLY);
+    Check(!backup::WriteAtomic(atomicTarget, "blocked") && ReadTestBytes(atomicTarget) == "second",
+          L"backup::WriteAtomic preserves a read-only original on failure");
+    SetFileAttributesW(atomicTarget.c_str(), FILE_ATTRIBUTE_NORMAL);
+    Check(backup::WriteAtomic(atomicTarget, "third") && ReadTestBytes(atomicTarget) == "third",
+          L"backup::WriteAtomic succeeds again once the file is writable");
     SetViewSize(originalSize);
     g.iniPath = original;
     reload();
@@ -1770,8 +1781,11 @@ void TestTweaks(const std::wstring& scratch) {
               L"Scrobbling pause and now-playing choices persist on their own Preferences page");
         SetTweak(*pauseScrobbling, 0); SetTweak(*nowPlaying, 1);
     }
+    // Native tree label editing and visibility checks need a visible parent, now the test player.
+    const bool wasVisible = IsWindowVisible(g.hwnd) != FALSE;
+    if (!wasVisible) ShowWindow(g.hwnd, SW_SHOWNOACTIVATE);
     ShowListenBrainz();
-    HWND scrobbling = FindWindowW(L"CordinalListenBrainz", nullptr);
+    HWND scrobbling = PlayerContent(L"CordinalListenBrainz");
     HWND services = GetDlgItem(scrobbling, 102);
     bool serviceUi = services && SendMessageW(services, CB_GETCOUNT, 0, 0) == 3 &&
         IsWindowVisible(GetDlgItem(scrobbling, 100)) && !IsWindowVisible(GetDlgItem(scrobbling, 103));
@@ -1786,6 +1800,7 @@ void TestTweaks(const std::wstring& scratch) {
     if (scrobbling) DestroyWindow(scrobbling);
 
     TestPreferencesWindow(batch, scratch);
+    if (!wasVisible) ShowWindow(g.hwnd, SW_HIDE);
 
     std::vector<std::wstring> texts = {L"Display mode", L"Play / Pause Playback", L"Repeat playlist Playback",
                                        L"Remove Edit"};
@@ -1799,19 +1814,19 @@ void TestTweaks(const std::wstring& scratch) {
     HMENU bar = MainMenuBar() ? nullptr : BuildMenu();  // the test window is created without one
     if (bar) SetMenu(g.hwnd, bar);
     ShowCommandPalette();
-    HWND palette = FindWindowW(L"CordinalPalette", nullptr);
+    HWND palette = FindWindowExW(g.hwnd, nullptr, L"CordinalPalette", nullptr);
     HWND edit = palette ? FindWindowExW(palette, nullptr, WC_EDITW, nullptr) : nullptr;
     HWND items = palette ? FindWindowExW(palette, nullptr, WC_LISTBOXW, nullptr) : nullptr;
     const int all = items ? (int)SendMessageW(items, LB_GETCOUNT, 0, 0) : 0;
     if (edit) SetWindowTextW(edit, L"group tracks by album");
-    Check(all > 80 && items && SendMessageW(items, LB_GETCOUNT, 0, 0) == 1,
-          L"the palette lists the menu bar's commands and finds one by its words (%d listed)", all);
+    Check(all == 14 && AllMenuCommands().size() > 80 && items && SendMessageW(items, LB_GETCOUNT, 0, 0) == 1,
+          L"menu opens on Essentials and categories and searches every command (%d rows)", all);
     if (edit) SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
     Pump(200, [] { return g.groupAlbums; });
-    Check(!FindWindowW(L"CordinalPalette", nullptr) && g.groupAlbums, L"Enter closes the palette and runs the command");
-    if (FindWindowW(L"CordinalPalette", nullptr)) DestroyWindow(FindWindowW(L"CordinalPalette", nullptr));
+    Check(!FindWindowExW(g.hwnd, nullptr, L"CordinalPalette", nullptr) && g.groupAlbums, L"Enter closes the palette and runs the command");
+    if (FindWindowExW(g.hwnd, nullptr, L"CordinalPalette", nullptr)) DestroyWindow(FindWindowExW(g.hwnd, nullptr, L"CordinalPalette", nullptr));
     ShowCommandPalette();
-    palette = FindWindowW(L"CordinalPalette", nullptr);
+    palette = FindWindowExW(g.hwnd, nullptr, L"CordinalPalette", nullptr);
     edit = palette ? FindWindowExW(palette, nullptr, WC_EDITW, nullptr) : nullptr;
     items = palette ? FindWindowExW(palette, nullptr, WC_LISTBOXW, nullptr) : nullptr;
     auto listed = [&](const wchar_t* words) {
@@ -2352,9 +2367,9 @@ void TestThemes() {
         bool pongWinOk = true;
         if (g.hwnd && g.size == ViewSize::Normal) {
             ShowCirclePong();
-            pongWinOk = CirclePongOpen() && ProcessWindow(L"CordinalPong") != nullptr;
+            pongWinOk = CirclePongOpen() && PlayerContent(L"CordinalPong") != nullptr;
             CloseCirclePong();
-            pongWinOk = pongWinOk && !CirclePongOpen() && ProcessWindow(L"CordinalPong") == nullptr;
+            pongWinOk = pongWinOk && !CirclePongOpen() && PlayerContent(L"CordinalPong") == nullptr;
         }
 
         mystery::SetFunForTest(savedFun);
@@ -3071,10 +3086,10 @@ void TestWebPreferences(const std::wstring& scratch) {
     const std::wstring original = g.iniPath, profile = scratch + L"\\web-preferences.ini";
     WriteTestBytes(profile, "\xFF\xFE"); g.iniPath = profile; LoadPreferences();
     StopWebServer(); InitWebServer(); ShowWebServer();
-    HWND dialog = GetWindow(g.hwnd, GW_ENABLEDPOPUP);
+    HWND dialog = PlayerContent(L"CordinalWebServer");
     wchar_t name[64]{}; GetClassNameW(dialog, name, 64);
     if (wcscmp(name, L"CordinalWebServer") != 0) {
-        Check(false, L"server settings open as an owned native window"); g.iniPath = original; LoadPreferences(); return;
+        Check(false, L"server settings open inside the player"); g.iniPath = original; LoadPreferences(); return;
     }
     auto text = [&](int id) { wchar_t value[128]{}; GetDlgItemTextW(dialog, id, value, 128); return std::wstring(value); };
     auto click = [&](int id) { SendDlgItemMessageW(dialog, id, BM_CLICK, 0, 0); };
@@ -3121,11 +3136,11 @@ void TestWebPreferences(const std::wstring& scratch) {
           L"invalid ports do not start a listener or change the edited value");
     DestroyWindow(dialog);
     IniWrite(L"Web", L"Port", L"0"); InitWebServer(); ShowWebServer();
-    dialog = GetWindow(g.hwnd, GW_ENABLEDPOPUP); GetDlgItemTextW(dialog, 101, port, 16);
+    dialog = PlayerContent(L"CordinalWebServer"); GetDlgItemTextW(dialog, 101, port, 16);
     Check(wcscmp(port, L"8787") == 0, L"invalid stored ports fall back to the documented default");
     DestroyWindow(dialog);
     IniWrite(L"Web", L"Code", L"12ab56"); InitWebServer(); ShowWebServer();
-    dialog = GetWindow(g.hwnd, GW_ENABLEDPOPUP);
+    dialog = PlayerContent(L"CordinalWebServer");
     Check(text(112).empty(), L"a hand-edited fixed code that fails the check is not used");
     DestroyWindow(dialog); StopWebServer();
     TrackId id = g_lib.Add(scratch + L"\\browser-listen.wav");

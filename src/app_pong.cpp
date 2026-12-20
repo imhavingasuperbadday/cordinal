@@ -721,36 +721,12 @@ LRESULT CALLBACK PongProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 void ShowCirclePong() {
     if (s_pong && s_pong->hwnd) {
         if (IsIconic(s_pong->hwnd)) ShowWindow(s_pong->hwnd, SW_RESTORE);
-        SetForegroundWindow(s_pong->hwnd);
+        FocusPlayerView(s_pong->hwnd);
         return;
     }
     RegisterAppClass(kPongClass, PongProc);
     s_pong = std::make_unique<PongWin>();
-    RECT r{0, 0, S(780), S(860)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, g.dpi);
-    int w = r.right - r.left, h = r.bottom - r.top;
-
-    // Fit cleanly inside the monitor's work area on smaller or high-DPI screens.
-    RECT work{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    MONITORINFO mi{sizeof(mi)};
-    if (HMONITOR mon = MonitorFromWindow(g.hwnd ? g.hwnd : GetDesktopWindow(), MONITOR_DEFAULTTONEAREST);
-        mon && GetMonitorInfoW(mon, &mi)) {
-        work = mi.rcWork;
-    }
-    const int maxW = std::max(S(480), (int)((work.right - work.left) * 92 / 100));
-    const int maxH = std::max(S(560), (int)((work.bottom - work.top) * 92 / 100));
-    w = std::min(w, maxW);
-    h = std::min(h, maxH);
-
-    RECT owner{};
-    if (g.hwnd) GetWindowRect(g.hwnd, &owner);
-    int x = owner.left + (owner.right - owner.left - w) / 2;
-    int y = owner.top + (owner.bottom - owner.top - h) / 2;
-    x = std::clamp(x, (int)work.left, std::max((int)work.left, (int)work.right - w));
-    y = std::clamp(y, (int)work.top, std::max((int)work.top, (int)work.bottom - h));
-
-    HWND hwnd = CreateWindowExW(0, kPongClass, L"Circle Pong", WS_OVERLAPPEDWINDOW, x, y, w, h,
-                                g.hwnd, nullptr, g.inst, nullptr);
+    HWND hwnd = OpenPlayerView(kPongClass, L"Circle Pong", 480, 480);
     if (!hwnd) {
         s_pong.reset();
         return;

@@ -2,6 +2,7 @@
 // each with a live preview. Changes show in the main window as you type; Cancel puts them back. A
 // pattern that a pack sets while it is on is shown read-only, and the user's own stays saved.
 #include "app.h"
+#include "app_packs.h"
 
 namespace app {
 
@@ -212,18 +213,11 @@ bool FormatDialogMessage(MSG* msg) { return f.hwnd && IsDialogMessageW(f.hwnd, m
 
 void ShowFormatWindow() {
     if (f.hwnd) {
-        SetForegroundWindow(f.hwnd);
+        FocusPlayerView(f.hwnd);
         return;
     }
     RegisterAppClass(L"CordinalFormat", FormatProc);
-    RECT r{0, 0, S(640), S(500)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    int w = r.right - r.left, hgt = r.bottom - r.top;
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"CordinalFormat", L"Title formatting",
-                    WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX | WS_CLIPCHILDREN, owner.left + (owner.right - owner.left - w) / 2,
-                    owner.top + S(60), w, hgt, g.hwnd, nullptr, g.inst, nullptr);
+    OpenPlayerView(L"CordinalFormat", L"Title formatting", 640, 500);
     ShowWindow(f.hwnd, SW_SHOW);
     SetFocus(f.edits[0]);
 }

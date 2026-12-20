@@ -2,6 +2,8 @@
 // Library folders window. Everything here runs on the UI thread; the scanner only posts
 // WM_APP_SCAN batches, which arrive here as ScanResult owners.
 #include "app.h"
+#include "app_editions.h"
+#include "app_foobar.h"
 #include "migration.h"
 #include "steam.h"
 
@@ -618,19 +620,11 @@ LRESULT CALLBACK FoldersProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 void ShowLibraryFolders() {
     if (g.foldersWnd) {
-        SetForegroundWindow(g.foldersWnd);
+        FocusPlayerView(g.foldersWnd);
         return;
     }
     RegisterAppClass(kFoldersClass, FoldersProc);
-    RECT r{0, 0, S(560), S(300)};
-    AdjustWindowRectExForDpi(&r, WS_CAPTION | WS_SYSMENU | WS_THICKFRAME, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    int w = r.right - r.left, hgt = r.bottom - r.top;
-    g.foldersWnd = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kFoldersClass, L"Library folders",
-                                   WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_POPUP | WS_CLIPCHILDREN,
-                                   owner.left + (owner.right - owner.left - w) / 2, owner.top + S(100), w, hgt, g.hwnd,
-                                   nullptr, g.inst, nullptr);
+    g.foldersWnd = OpenPlayerView(kFoldersClass, L"Library folders", 560, 300);
     ShowWindow(g.foldersWnd, SW_SHOW);
 }
 
@@ -844,20 +838,11 @@ LRESULT CALLBACK RelocateProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 void ShowRelocateFolder() {
 #ifndef CORDINAL_NO_COLLECTIONS
     if (g.relocateWnd) {
-        SetForegroundWindow(g.relocateWnd);
+        FocusPlayerView(g.relocateWnd);
         return;
     }
     RegisterAppClass(kRelocateClass, RelocateProc);
-    RECT r{0, 0, S(540), S(230)};
-    AdjustWindowRectExForDpi(&r, WS_CAPTION | WS_SYSMENU | WS_THICKFRAME, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    int w = r.right - r.left, hgt = r.bottom - r.top;
-    g.relocateWnd = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kRelocateClass,
-                                    L"Relocate missing folder",
-                                    WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_POPUP | WS_CLIPCHILDREN,
-                                    owner.left + (owner.right - owner.left - w) / 2, owner.top + S(100), w, hgt,
-                                    g.hwnd, nullptr, g.inst, nullptr);
+    g.relocateWnd = OpenPlayerView(kRelocateClass, L"Relocate missing folder", 540, 230);
     ShowWindow(g.relocateWnd, SW_SHOW);
 #endif
 }

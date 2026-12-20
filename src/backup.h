@@ -16,5 +16,6 @@ bool Commit(const std::wstring& profile, const std::wstring& stage, std::wstring
 bool Recover(const std::wstring& profile, std::wstring& error);
 bool ReadBytes(const std::wstring& file, std::string& bytes, uint64_t max = 256 * 1024 * 1024);
 bool WriteBytes(const std::wstring& file, std::string_view bytes);
+bool WriteAtomic(const std::wstring& file, std::string_view bytes);
 std::string RemapSettings(const std::string& bytes, const std::vector<migration::PathMap>& maps);
 } // namespace backup

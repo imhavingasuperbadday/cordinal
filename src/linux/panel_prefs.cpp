@@ -605,6 +605,10 @@ const Pref kPrefs[] = {
      "Adds one-click filter pills (Favorites, Unplayed, Recently added, Lossless, 4+ stars) above the library.",
      PrefType::Bool, 0, 1, 0, 1, [] { return (double)Cfg().quickFilters; },
      [](double v) { Cfg().quickFilters = v != 0; g.redraw = true; Saved(); }},
+    {"show_library_playlists", "Library", "Show playlists in Library",
+     "Shows a compact horizontal playlists bar inside the Library view in normal themes (Light, Dark, etc.).",
+     PrefType::Bool, 0, 1, 0, 1, [] { return (double)Cfg().showLibraryPlaylists; },
+     [](double v) { Cfg().showLibraryPlaylists = v != 0; g.redraw = true; Saved(); }},
     {"web_start", "Library", "Start the web server with cordinal",
      "Turns on the web server whenever cordinal starts, so a paired phone or browser can play your library.", PrefType::Bool,
      0, 1, 0, 1, [] { return (double)Cfg().webStart; }, [](double v) { Cfg().webStart = v != 0; Saved(); }},
@@ -1321,12 +1325,10 @@ void DrawPrefs(const Palette& p) {
     // A value put back by hand, here or from a menu, leaves Cancel nothing to undo and Apply nothing to keep.
     std::erase_if(g_tree.before, [](const std::pair<int, double>& b) { return std::fabs(kPrefs[b.first].get() - b.second) < 1e-9; });
     if (g_tree.focus >= 2 && !TreeButtonEnabled(g_tree.focus - 2)) g_tree.focus = 0;
-    // A window over the player, as the Windows build's window: a caption, then a 760 by 560 client
-    // area laid out as TreeLayout lays it out.
     const Rect out = OutputRect();
     Fill(out, p.bg, 190);
     const float captionH = S(31);
-    const float cw = std::min(out.w - S(16) - 2, S(760)), ch = std::min(out.h - S(16) - captionH - 2, S(560));
+    const float cw = out.w - 2, ch = out.h - captionH - 2;
     Rect& panel = g_prefs.panel = {std::round(out.x + (out.w - cw - 2) / 2), std::round(out.y + (out.h - ch - captionH - 2) / 2), cw + 2, ch + captionH + 2};
     Fill(panel, p.surface);
     Frame(panel, p.dark ? 0x505050 : 0xA0A0A0);

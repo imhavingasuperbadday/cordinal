@@ -18,10 +18,12 @@
 
 namespace lx::panel {
 
-enum class Kind { None, Eq, Headphones, Tags, Prefs, Rules, Organize, Copy, Send, ListenBrainz, Format, Device, Points, Review,
+enum class Kind { None, Eq, Headphones, Tags, Prefs, Rules, Organize, Copy, Send, ListenBrainz, Format, Device, Points, Review, LeanBack,
                   Palette, Layout, Packs, Helpers, Games, Pong, Editions, Covers, Artist, Export, Album, Keys, Comeback, AlbumTag, Duplicates, Lint, Convert, Rip, WebFetch,
                   ReleaseRadar, Count };
 extern Kind g_kind;
+extern bool leanActive;
+void ReleaseLeanCover();
 extern float g_mx, g_my;  // the mouse, for hover states
 
 // One panel's handlers. Any may be null; mouseDown gets only the left button.
@@ -40,7 +42,7 @@ struct Ops {
     bool typing = false;        // takes text input, which ClosePanel stops
 };
 extern const Ops kEqOps, kTagsOps, kPrefsOps, kRulesOps, kOrganizeOps, kCopyOps, kSendOps, kListenBrainzOps, kFormatOps,
-    kDeviceOps, kPointsOps, kReviewOps, kPaletteOps, kLayoutOps, kPacksOps, kHelpersOps, kPongOps, kAlbumOps, kKeysOps, kComebackOps, kAlbumTagOps, kDuplicatesOps, kLintOps, kConvertOps, kRipOps, kWebFetchOps,
+    kDeviceOps, kPointsOps, kReviewOps, kLeanBackOps, kPaletteOps, kLayoutOps, kPacksOps, kHelpersOps, kPongOps, kAlbumOps, kKeysOps, kComebackOps, kAlbumTagOps, kDuplicatesOps, kLintOps, kConvertOps, kRipOps, kWebFetchOps,
     kRadarOps;
 bool ConvertPanelDirty();  // the Convert panel's count waits to be redone once typing pauses
 

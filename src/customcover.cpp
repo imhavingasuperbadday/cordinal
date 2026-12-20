@@ -55,13 +55,7 @@ bool Usable(const std::wstring& path) {
 }
 
 bool WriteAtomically(const std::wstring& file, const std::string& bytes) {
-    std::wstring temp = file + L".tmp";
-    DeleteFileW(temp.c_str());
-    if (backup::WriteBytes(temp, bytes) &&
-        MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return true;
-    DeleteFileW(temp.c_str());
-    return false;
+    return backup::WriteAtomic(file, bytes);
 }
 
 bool SaveLocked() {

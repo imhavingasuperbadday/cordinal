@@ -4,6 +4,7 @@
 // preview lands in the data folder, never the library, and is deleted when nothing references it.
 // Turning radio or the preference off stops new looks; a queued preview still plays like any song.
 #include "app.h"
+#include "app_discover.h"
 
 #include "discovery.h"
 #include "release_radar.h"
@@ -53,6 +54,8 @@ Preview* ById(TrackId id) {
 bool Referenced(const Preview& p) {
     if (p.id == kNone || g.playing == p.id) return true;
     for (TrackId id : g.queue)
+        if (id == p.id) return true;
+    for (TrackId id : g.altQueue)
         if (id == p.id) return true;
     for (const auto& [token, info] : g.tokens)
         if (info.id == p.id || info.anchor == p.id) return true;

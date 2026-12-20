@@ -3,6 +3,12 @@
 // procedure itself is in app_window.cpp. Startup orders theme and common-control
 // setup before any window so nothing ever paints with default colors.
 #include "app.h"
+#include "app_keys.h"
+#include "app_packs.h"
+#include "app_shelf.h"
+#include "app_web.h"
+#include "app_editions.h"
+#include "app_helpers.h"
 #include "command_line.h"
 #include "packed_image.h"
 
@@ -149,6 +155,7 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
     // The bar above was built before WM_CREATE loaded the preferences; RebuildMenuBar builds the keys too.
     if (g.essentialMenus) RebuildMenuBar();
     else g.accel = BuildAccelerators();
+    SyncMenuBar();
     if (g.safeMode) ShowWindow(hwnd, showCmd);
     else RestoreWindowPlacement(showCmd);
     UpdateWindow(hwnd);
@@ -167,6 +174,7 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
     ULONGLONG lastFrameCheck = 0;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (PaletteDialogMessage(&msg)) continue;
+        if (PlayerViewKey(&msg)) continue;
         if (KeyboardShortcutsDialogMessage(&msg)) continue;
         if (EditionDialogMessage(&msg)) continue;
         if (PreferencesDialogMessage(&msg)) continue;

@@ -4,6 +4,8 @@
 // Each pane lists the values of its field among the tracks the panes to its left let through,
 // with a count, and "All" on top. Multi-value tags ("A; B") count under each value.
 #include "app.h"
+#include "app_apollo.h"
+#include "app_foobar.h"
 #include "tag_values.h"
 
 namespace app {

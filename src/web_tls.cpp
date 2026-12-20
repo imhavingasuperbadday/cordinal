@@ -125,7 +125,7 @@ std::vector<std::string> AltNames(PCCERT_CONTEXT cert) {
     for (DWORD i = 0; i < info->cAltEntry; ++i) {
         const auto& entry = info->rgAltEntry[i];
         char text[INET6_ADDRSTRLEN]{};
-        if (entry.dwAltNameChoice == CERT_ALT_NAME_DNS_NAME) names.push_back(ToUtf8(entry.pwszDNSName));
+        if (entry.dwAltNameChoice == CERT_ALT_NAME_DNS_NAME && entry.pwszDNSName) names.push_back(ToUtf8(entry.pwszDNSName));
         else if (entry.dwAltNameChoice == CERT_ALT_NAME_IP_ADDRESS && (entry.IPAddress.cbData == 4 || entry.IPAddress.cbData == 16) &&
                  InetNtopA(entry.IPAddress.cbData == 4 ? AF_INET : AF_INET6, entry.IPAddress.pbData, text, sizeof(text)))
             names.push_back(text);
@@ -151,7 +151,11 @@ bool DeleteTlsKey(const std::wstring& name) {
     NCRYPT_PROV_HANDLE provider = 0;
     if (!api || api->openProvider(&provider, MS_KEY_STORAGE_PROVIDER, 0) != ERROR_SUCCESS) return false;
     NCRYPT_KEY_HANDLE key = 0;
-    bool ok = api->openKey(provider, &key, name.c_str(), 0, 0) == ERROR_SUCCESS && api->remove(key, 0) == ERROR_SUCCESS;
+    bool ok = false;
+    if (api->openKey(provider, &key, name.c_str(), 0, 0) == ERROR_SUCCESS) {
+        ok = api->remove(key, 0) == ERROR_SUCCESS;
+        if (!ok) api->release(key);  // NCryptDeleteKey frees the handle only on success
+    }
     api->release(provider);
     return ok;
 }
@@ -352,7 +356,11 @@ int TlsSession::Handshake(std::string& input, std::string& output) {
 int TlsSession::Decrypt(std::string& input, std::string& plain, std::string& output) {
     PSecurityFunctionTableW sspi = Sspi();
     while (!input.empty()) {
-        if (!established_) return Handshake(input, output) < 0 ? -1 : 1;
+        if (!established_) {
+            if (Handshake(input, output) < 0) return -1;
+            if (!established_) return 1;
+            continue;
+        }
         SecBuffer b[4]{{(ULONG)input.size(), SECBUFFER_DATA, input.data()}, {0, SECBUFFER_EMPTY, nullptr},
                        {0, SECBUFFER_EMPTY, nullptr}, {0, SECBUFFER_EMPTY, nullptr}};
         SecBufferDesc desc{SECBUFFER_VERSION, 4, b};
@@ -524,7 +532,11 @@ int TlsClientSession::Decrypt(std::string& input, std::string& plain, std::strin
     PSecurityFunctionTableW sspi = Sspi();
     if (!sspi || !hasContext_) return -1;
     while (!input.empty()) {
-        if (!established_) return Handshake(input, output) < 0 ? -1 : 1;
+        if (!established_) {
+            if (Handshake(input, output) < 0) return -1;
+            if (!established_) return 1;
+            continue;
+        }
         SecBuffer b[4]{{(ULONG)input.size(), SECBUFFER_DATA, input.data()}, {0, SECBUFFER_EMPTY, nullptr},
                        {0, SECBUFFER_EMPTY, nullptr}, {0, SECBUFFER_EMPTY, nullptr}};
         SecBufferDesc desc{SECBUFFER_VERSION, 4, b};

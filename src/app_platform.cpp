@@ -4,6 +4,7 @@
 // scrobbling and its window, the Discord status, crash reports, Steam soundtrack folders and the game-music loop
 // setting.
 #include "app.h"
+#include "app_web.h"
 #include "album_editions.h"
 #include "backup.h"
 #include "crashdump.h"
@@ -98,16 +99,6 @@ std::string CoverBytes(TrackId id) {
     return {};
 }
 
-void WriteFileReplacing(const std::wstring& path, const std::string& bytes) {
-    std::wstring temp = path + L".tmp";
-    HANDLE f = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return;
-    DWORD written = 0;
-    bool ok = WriteFile(f, bytes.data(), (DWORD)bytes.size(), &written, nullptr) && written == bytes.size();
-    CloseHandle(f);
-    if (!ok || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(temp.c_str());
-}
-
 std::string OneLine(std::string s) {
     std::replace(s.begin(), s.end(), '\n', ' ');
     std::replace(s.begin(), s.end(), '\r', ' ');
@@ -133,7 +124,7 @@ void WriteNowPlaying() {
         if (g.playing != g_nowPlayingTrack) {
             std::string cover = CoverBytes(g.playing);
             if (cover.empty()) DeleteFileW((g_nowPlayingFile + L".cover").c_str());
-            else WriteFileReplacing(g_nowPlayingFile + L".cover", cover);
+            else backup::WriteAtomic(g_nowPlayingFile + L".cover", cover);
             g_nowPlayingTrack = g.playing;
         }
         text = std::string("status=") + (playing ? "Playing" : "Paused") + "\nid=" + std::to_string(g.playing) +
@@ -147,7 +138,7 @@ void WriteNowPlaying() {
     g_nowPlaying = text;
     g_nowPlayingPosition = position;
     g_nowPlayingAt = now;
-    WriteFileReplacing(g_nowPlayingFile, text + "position=" + std::to_string(position) + "\n");
+    backup::WriteAtomic(g_nowPlayingFile, text + "position=" + std::to_string(position) + "\n");
 }
 
 listenbrainz::Listen MakeListen(TrackId id) {
@@ -455,18 +446,11 @@ bool ListenBrainzDialogMessage(MSG* msg) { return lb.hwnd && IsDialogMessageW(lb
 
 void ShowListenBrainz() {
     if (lb.hwnd) {
-        SetForegroundWindow(lb.hwnd);
+        FocusPlayerView(lb.hwnd);
         return;
     }
     RegisterAppClass(L"CordinalListenBrainz", LbProc);
-    RECT r{0, 0, S(480), S(352)};
-    AdjustWindowRectExForDpi(&r, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    int w = r.right - r.left, hgt = r.bottom - r.top;
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"CordinalListenBrainz", L"Scrobbling",
-                    WS_CAPTION | WS_SYSMENU, owner.left + (owner.right - owner.left - w) / 2, owner.top + S(100), w, hgt, g.hwnd,
-                    nullptr, g.inst, nullptr);
+    OpenPlayerView(L"CordinalListenBrainz", L"Scrobbling", 480, 352);
     ShowWindow(lb.hwnd, SW_SHOW);
     SetFocus(lb.token);
 }
@@ -1173,19 +1157,11 @@ LRESULT CALLBACK DataCachesProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 void ShowDataCaches() {
     if (g.dataCachesWnd) {
-        SetForegroundWindow(g.dataCachesWnd);
+        FocusPlayerView(g.dataCachesWnd);
         return;
     }
     RegisterAppClass(kDataCachesClass, DataCachesProc);
-    RECT r{0, 0, S(560), S(320)};
-    AdjustWindowRectExForDpi(&r, WS_CAPTION | WS_SYSMENU | WS_THICKFRAME, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    int w = r.right - r.left, hgt = r.bottom - r.top;
-    g.dataCachesWnd = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kDataCachesClass, L"Data and caches",
-                                      WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_POPUP | WS_CLIPCHILDREN,
-                                      owner.left + (owner.right - owner.left - w) / 2, owner.top + S(100), w, hgt,
-                                      g.hwnd, nullptr, g.inst, nullptr);
+    g.dataCachesWnd = OpenPlayerView(kDataCachesClass, L"Data and caches", 560, 320);
     ShowWindow(g.dataCachesWnd, SW_SHOW);
 }
 #else

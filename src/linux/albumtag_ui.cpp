@@ -103,7 +103,9 @@ void DrawTagger(const Palette& p) {
     std::string status;
     if (t.searching) status = "Asking MusicBrainz about \xE2\x80\x9C" + Utf8(t.album) + "\xE2\x80\x9D\xE2\x80\xA6";
     else if (t.result.offline) status = "MusicBrainz couldn't be reached. Check the connection and try again.";
-    else if (t.result.candidates.empty()) status = "MusicBrainz has no release by this name and artist.";
+    else if (t.result.candidates.empty()) status = "MusicBrainz has no matching release (check the album name or .cue/.log sidecar).";
+    else if (t.result.byDiscId && t.result.confident) status = "Matched from the disc layout (.cue or rip log) on MusicBrainz.";
+    else if (t.result.byDiscId) status = "Found releases matching the disc layout (.cue or rip log). Choose one, or cancel.";
     else if (t.result.confident) status = "The first release matches these tracks' titles and lengths.";
     else status = "No release matches clearly. Choose one, or cancel.";
     DrawText(Font::Normal, status, x0, y, p.text, w);
@@ -236,9 +238,13 @@ void OpenAlbumTagger(const std::vector<TrackId>& selection) {
         items.push_back({std::move(l), g_lib.Path(id)});
         if (album.empty() && track.album) album = g_lib.Str(track.album);
     }
+    if (items.empty()) return;
     if (album.empty()) {
-        ShowMessage(L"These tracks have no album name to look up. Give them one with Edit album tags first.");
-        return;
+        std::wstring real;
+        int sub = 0;
+        const std::wstring dir = DirectoryOf(SplitSubtrack(items[0].path, real, sub) ? real : items[0].path);
+        album = FileNameOf(dir);
+        if (album.empty()) album = L"this folder";
     }
     // The lookup may run while it is off, but only after the user agrees to what it sends.
     if (!online::Config().albumTags) {
@@ -279,7 +285,17 @@ void OpenAlbumTagger(const std::vector<TrackId>& selection) {
             }
             found->local.push_back(std::move(l));
         }
-        found->result = albumtag::Search(found->local, *stop);
+        std::vector<double> durations;
+        durations.reserve(found->local.size());
+        for (const auto& l : found->local) durations.push_back(l.seconds);
+        albumtag::DiscLayout layout;
+        if (!items.empty()) {
+            std::wstring real;
+            int sub = 0;
+            const std::wstring dir = DirectoryOf(SplitSubtrack(items[0].path, real, sub) ? real : items[0].path);
+            albumtag::FindFolderDiscLayout(dir, durations, layout);
+        }
+        found->result = albumtag::Search(found->local, *stop, nullptr, layout.Empty() ? nullptr : &layout);
         if (stop->Stopped()) return;
         PostMessageW(nullptr, WM_APP_ALBUMTAG, 0, (LPARAM)found.release());
     });

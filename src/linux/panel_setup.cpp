@@ -1336,6 +1336,7 @@ bool QuickTokenActiveLx(const std::string& token) {
     if (token == "stop_after") return g.stopAfterCurrent;
     if (token == "layout_bar") return g.settings.layoutBar;
     if (token == "mini") return MiniActive();
+    if (token == "lean_back") return LeanBackOpen();
     if (token == "shelf") return ShelfActive();
     return false;
 }

@@ -12,6 +12,13 @@
 // keeps up to eight of your own (settings.ini [Layout] Saved1 to Saved8). Drag the player's handle (the dots at its start) to an edge to dock it
 // there; click it for this menu.
 #include "app.h"
+#include "app_keys.h"
+#include "app_apollo.h"
+#include "app_packs.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
+#include "app_foobar.h"
+#include "app_spotify.h"
 #include <commdlg.h>
 
 namespace app {
@@ -960,6 +967,7 @@ bool QuickTokenActive(const std::string& token) {
     if (token == "stop_after") return g.stopAfterCurrent;
     if (token == "layout_bar") return g.layoutBar;
     if (token == "mini") return MiniPlayerWindow() != nullptr;
+    if (token == "lean_back") return LeanBackWindow() != nullptr;
     return false;
 }
 

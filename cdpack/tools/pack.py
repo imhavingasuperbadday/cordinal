@@ -575,7 +575,7 @@ def is_dll(pe):
     return bool(u16(pe.data, pe.pe + 22) & 0x2000)
 
 
-def profile_code(pe, map_text, profile_text):
+def profile_code(pe, map_text, profile_text, encoder=None, map_path=None, profile_path=None):
     """RVA ranges the profile marks hot, found through the linker map of exactly this image, and
     how many of the profile's lines the map still has, of how many. A line lists a function by the
     hash of its object and name, or (starting with '=') of its name alone (name_key). One the map
@@ -585,6 +585,16 @@ def profile_code(pe, map_text, profile_text):
     require(stamp and int(stamp.group(1), 16) == u32(pe.data, pe.pe + 8), "the map does not belong to this image")
     code = pe.sections[0]  # the map's section 0001
     require(code["flags"] & 0x20000000, "the map's first section is not code")
+    if encoder is not None and map_path is not None and profile_path is not None and Path(encoder).is_file():
+        res = subprocess.run([str(encoder), "--profile-ranges", str(map_path), str(profile_path),
+                              str(code["rva"]), str(code["virtual"])],
+                             capture_output=True, text=True)
+        if res.returncode == 0:
+            lines = res.stdout.splitlines()
+            if lines and lines[0].startswith("FOUND "):
+                _, found_s, total_s = lines[0].split()
+                ranges = [tuple(map(int, ln.split())) for ln in lines[1:] if ln]
+                return ranges, int(found_s), int(total_s)
     listed, by_name = {}, set()
     for line in profile_text.splitlines():
         if line.startswith("="):
@@ -610,7 +620,9 @@ def profile_code(pe, map_text, profile_text):
         named.update(keys)
         spans = listed[known[0]] or [(0, end - offset)] if known else [(0, end - offset)]
         for low, high in spans:
-            ranges.append((code["rva"] + offset + low, code["rva"] + offset + min(high, end - offset)))
+            hi = min(high, end - offset)
+            if low < hi:
+                ranges.append((code["rva"] + offset + low, code["rva"] + offset + hi))
     return ranges, len(found) + len(named), len(listed) + len(by_name)
 
 
@@ -627,7 +639,7 @@ def find_hook(pe, memory):
 
 
 def pack_image(native, loader, chunks=None, cold=None, profile=None, detach=False, lazy_block=LAZY_BLOCK,
-               cold_cap=0):
+               cold_cap=0, profile_paths=None):
     """`detach` restores the native image into private memory even without cold code, which cold
     code always implies. `cold_cap` limits how many cold chunks stay committed at once (0: no limit)."""
     pe = Pe(native)
@@ -637,9 +649,11 @@ def pack_image(native, loader, chunks=None, cold=None, profile=None, detach=Fals
     memory = pe.memory()
     resources, copies, leaves = resource_image(pe, memory)
     first = min(s["rva"] for s in pe.sections)
+    encoder = Path(loader).resolve().parent / "encode.exe"
     if profile is not None:
         require(cold is None, "cold pages or a profile, not both")
-        hot, found, total = profile_code(pe, *profile)
+        mp, pp = profile_paths if profile_paths else (None, None)
+        hot, found, total = profile_code(pe, *profile, encoder=encoder, map_path=mp, profile_path=pp)
         require(found, f"none of the profile's {total} functions is in this image")
         profile_report = dict(ProfileLines=total, ProfileMatched=found)
         # A DLL unloads the code its fault handler still points at, so it stays eager.
@@ -662,7 +676,6 @@ def pack_image(native, loader, chunks=None, cold=None, profile=None, detach=Fals
             extents.append((rva - first, size, index))
     extents.sort()
     require(1 <= len(extents) <= MAX_EXTENTS, "extent count")
-    encoder = Path(loader).resolve().parent / "encode.exe"
     require(encoder.is_file(), f"missing CDX encoder: {encoder}")
     compressed, table = bytearray(), []
     with tempfile.TemporaryDirectory(prefix="cdx-enc-", dir=Path(loader).resolve().parent) as temp:
@@ -963,6 +976,8 @@ def atomic_write(path, data):
     try:
         with os.fdopen(descriptor, "wb") as file:
             file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
@@ -993,12 +1008,14 @@ def main():
     source = args.input.read_bytes()
     if args.mode == "pack":
         require(args.output is not None, "pack needs an output path")
-        profile = None
+        profile, profile_paths = None, None
         if args.profile:
             profile = (args.map.read_text(errors="replace"), args.profile.read_text())
+            profile_paths = (args.map, args.profile)
         start = time.perf_counter()
         packed, expanded, report = pack_image(source, tools / "loader.exe", profile=profile, detach=args.detach,
-                                              lazy_block=args.lazy_block * 1024, cold_cap=args.cold_cap)
+                                              lazy_block=args.lazy_block * 1024, cold_cap=args.cold_cap,
+                                              profile_paths=profile_paths)
         elapsed = (time.perf_counter() - start) * 1000
         restored = unpack_image(packed, tools / "decode.exe", tools)
         require(restored == source, "independent full-file round trip")

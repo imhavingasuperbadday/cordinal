@@ -364,7 +364,7 @@ void TestPortedUi(const std::wstring& directory) {
 #ifndef CORDINAL_NO_LIBEXTRAS
             // Edit > Make album opens with the tracks listed in album order, and Cancel writes nothing.
             ShowAlbumMaker({np[3], np[0], np[3]});
-            HWND maker = FindWindowW(L"CordinalAlbumMaker", nullptr);
+            HWND maker = PlayerContent(L"CordinalAlbumMaker");
             HWND list = maker ? GetDlgItem(maker, 300) : nullptr;
             wchar_t title[64] = {};
             if (maker) GetDlgItemTextW(maker, 100, title, (int)std::size(title));
@@ -393,7 +393,7 @@ void TestPortedUi(const std::wstring& directory) {
                 return reply;
             });
             ShowAlbumTagger({np[1]});
-            HWND tagger = FindWindowW(L"CordinalAlbumTagger", nullptr);
+            HWND tagger = PlayerContent(L"CordinalAlbumTagger");
             HWND releases = tagger ? GetDlgItem(tagger, 100) : nullptr, changes = tagger ? GetDlgItem(tagger, 101) : nullptr;
             HWND apply = tagger ? GetDlgItem(tagger, IDOK) : nullptr;
             Pump(5000, [&] { return releases && SendMessageW(releases, LB_GETCOUNT, 0, 0) > 0; });
@@ -406,7 +406,7 @@ void TestPortedUi(const std::wstring& directory) {
             const bool shown = changes && SendMessageW(changes, LB_GETCOUNT, 0, 0) > 0 && IsWindowEnabled(apply);
             if (tagger) SendMessageW(tagger, WM_COMMAND, IDCANCEL, 0);
             SetAlbumTaggerFetch({});
-            Check(undecided && shown && !FindWindowW(L"CordinalAlbumTagger", nullptr) && !TagWriteBusy() &&
+            Check(undecided && shown && !PlayerContent(L"CordinalAlbumTagger") && !TagWriteBusy() &&
                       asked.size() == 2 && asked[0].find("Pickaxe") != std::string::npos &&
                       asked[1].find("/release/55555555-5555-4555-8555-555555555555?") != std::string::npos,
                   L"Tag album from MusicBrainz leaves an unclear match unchosen, shows a chosen release's changes, "

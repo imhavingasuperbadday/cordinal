@@ -194,9 +194,17 @@ bool ShiftCues(sv cuesBody, int64_t delta, std::string& out) {
             while (r < cv.size()) {
                 if (!NextChild(cv, r, tid, tv, s2)) return false;
                 if (tid == 0xF1 && tv.size() <= 8) {
-                    const int64_t pos = (int64_t)ReadUInt(tv) + delta;
-                    if (pos < 0) return false;
-                    ebml::UInt(tpOut, 0xF1, (uint64_t)pos);
+                    uint64_t raw = ReadUInt(tv);
+                    if (delta < 0) {
+                        const uint64_t sub = (uint64_t)(-(delta + 1)) + 1;
+                        if (sub > raw) return false;
+                        raw -= sub;
+                    } else if (delta > 0) {
+                        const uint64_t add = (uint64_t)delta;
+                        if (raw > UINT64_MAX - add) return false;
+                        raw += add;
+                    }
+                    ebml::UInt(tpOut, 0xF1, raw);
                 } else {
                     tpOut.append(cv.data() + s2, r - s2);
                 }
@@ -300,8 +308,16 @@ bool WriteTagsMatroska(const std::wstring& path, const TagEdit& edit, std::wstri
         } else if (id == 0x1254C367) {
             std::string chunk;
             if (!ReadBounded(src, pAt, payloadSize, 16u << 20, chunk, error)) return false;
+            if (chunk.size() > (32u << 20) - std::min<size_t>(tagsBody.size(), 32u << 20)) {
+                error = L"The file's tags are too large to rewrite.";
+                return false;
+            }
             tagsBody += chunk;
         } else if (id == 0x1941A469) {
+            if (!attachmentsRaw.empty()) {
+                error = L"The file has multiple attachment blocks.";
+                return false;
+            }
             if (!ReadBounded(src, at, elemSize, 64u << 20, attachmentsRaw, error)) return false;
             attachmentsBody.assign(attachmentsRaw.data() + (pAt - at), (size_t)payloadSize);
         } else if (id == 0x1043A770 && chaptersRaw.empty()) {

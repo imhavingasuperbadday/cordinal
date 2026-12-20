@@ -604,20 +604,12 @@ LRESULT CALLBACK WebFetchProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 void ShowWebFetch() {
     if (w.hwnd) {
         ShowWindow(w.hwnd, SW_RESTORE);
-        SetForegroundWindow(w.hwnd);
+        FocusPlayerView(w.hwnd);
         SetFocus(w.paste);
         return;
     }
     RegisterAppClass(kWebFetchClass, WebFetchProc);
-    RECT r{0, 0, S(640), S(480)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    const int width = r.right - r.left, height = r.bottom - r.top;
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kWebFetchClass, L"Save music from the web",
-                    WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX & ~WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
-                    owner.left + (owner.right - owner.left - width) / 2, owner.top + S(80), width, height, g.hwnd,
-                    nullptr, g.inst, nullptr);
+    OpenPlayerView(kWebFetchClass, L"Save music from the web", 640, 480);
     if (!w.hwnd) return;
     ShowWindow(w.hwnd, SW_SHOW);
     SetFocus(w.paste);

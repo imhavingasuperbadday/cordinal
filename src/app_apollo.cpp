@@ -15,6 +15,9 @@
 // button and every other menu off the options button. It applies only in the normal window size;
 // the other sizes keep Cordinal's own arrangement in Apollo's colors.
 #include "app.h"
+#include "app_apollo.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
 #include "track_set.h"
 
 #include <wincodec.h>

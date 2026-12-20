@@ -894,6 +894,30 @@ std::vector<PlaylistPlan> PlanPlaylists(const Library& library,
     return out;
 }
 
+PlayLogPlan PlanPlayLog(const Library& library, const std::vector<ImportedPlay>& plays,
+                        const std::vector<PathMap>& maps) {
+    PlayLogPlan plan;
+    MetaIndex meta;
+    plan.events.reserve(plays.size());
+    for (const auto& p : plays) {
+        if (!p.flags || !p.time) continue;
+        Statistics key;
+        key.path = p.path;
+        key.artist = p.artist;
+        key.title = p.title;
+        key.album = p.album;
+        TrackId id = ResolveTrack(library, key, maps, meta);
+        if (id == kInvalidTrack) {
+            ++plan.unmatched;
+            continue;
+        }
+        plan.events.push_back({id, p.time, p.seconds, p.flags});
+    }
+    return plan;
+}
+
+size_t ApplyPlayLog(const PlayLogPlan& plan) { return MergePlayEvents(plan.events); }
+
 void ApplyStatistics(Library& library, const StatisticsPlan& plan) {
     for (const auto& [id, s] : plan.matched)
         if (library.Contains(id)) {

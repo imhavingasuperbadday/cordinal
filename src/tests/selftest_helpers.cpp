@@ -4,6 +4,7 @@
 // helper would, so no third-party program is needed. The suite copies the companion into a helper
 // folder, as a user would copy a program there.
 #include "selftest_common.h"
+#include "app_helpers.h"
 
 #include "helpers.h"
 

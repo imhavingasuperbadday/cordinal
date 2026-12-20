@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <mutex>
+#include <thread>
 
 namespace online {
 namespace {
@@ -68,6 +69,7 @@ const char kGenreMoodWords[] =
 const char* const kJunkWords[] = {
     "karaoke", "tribute", "lullaby", "lullabies", "ringtone", "8-bit", "8bit", "cover band",
     "originally performed", "sped up", "slowed", "nightcore", "8d audio", "commentary",
+    "piano collections", "guitar collections", "music box", "instrumental cover",
 };
 
 const char* const kSeasonalWords[] = {
@@ -671,7 +673,7 @@ WebTrack SearchTrack::ToWebTrack() const {
 std::string SearchTrack::ThumbnailUrl() const {
     if (!artworkUrl.starts_with("https://")) return {};
     std::string out = artworkUrl;
-    if (source == "deezer") {
+    if (source == "deezer" || out.find("dzcdn.net") != std::string::npos) {
         for (const char* big : {"1000x1000", "500x500"}) {
             const size_t pos = out.rfind(big);
             if (pos != std::string::npos) {
@@ -679,7 +681,7 @@ std::string SearchTrack::ThumbnailUrl() const {
                 return out;
             }
         }
-    } else if (source == "itunes") {
+    } else if (source == "itunes" || out.find("mzstatic.com") != std::string::npos) {
         const size_t pos = out.rfind("600x600");
         if (pos != std::string::npos) {
             out.replace(pos, 7, "200x200");
@@ -1766,116 +1768,325 @@ bool FetchOnlinePlaylist(uint64_t playlistId, Cancel& cancel, PlaylistDetail& ou
     return true;
 }
 
-bool FetchHomeFeed(const std::vector<std::string>& seedArtists, const import::OwnedIndex& owned, Cancel& cancel,
+bool FetchHomeFeed(const HomeTaste& taste, const import::OwnedIndex& owned, Cancel& cancel,
                    HomeFeed& out, const SearchFetchFn& fetch) {
     out = {};
     auto doGet = [&](const std::string& url) { return SearchGet(fetch, cancel, url); };
-    bool anyAnswered = false;
 
-    // 1. Charts (tracks, albums, curated playlists) — one call returns all three.
-    {
-        const Reply r = doGet("https://api.deezer.com/chart/0?limit=12");
-        if (cancel.Stopped()) { out.error = "cancelled"; return false; }
-        if (r.status == 200) {
-            anyAnswered = true;
-            web::JsonValue root;
-            if (web::ParseJson(r.body, root) && root.kind == web::JsonValue::Kind::Object) {
-                if (root["tracks"]["data"].kind == web::JsonValue::Kind::Array)
-                    for (const auto& item : root["tracks"]["data"].items) ParseDeezerTrackObj(item, out.chartTracks);
-                if (root["albums"]["data"].kind == web::JsonValue::Kind::Array) {
-                    for (const auto& item : root["albums"]["data"].items) {
-                        const uint64_t aid = ParseAlbumId(TrimUtf8(item.String("id")));
-                        PushParsedAlbum(out.chartAlbums, "deezer", aid, item.String("title"),
-                                        item["artist"].String("name"), DeezerCoverUrl(item),
-                                        ParseUInt(item.String("nb_tracks")),
-                                        ParseYear4(TrimUtf8(item.String("release_date"))));
-                    }
-                }
-                if (root["playlists"]["data"].kind == web::JsonValue::Kind::Array) {
-                    for (const auto& item : root["playlists"]["data"].items) {
-                        const uint64_t pid = ParseAlbumId(TrimUtf8(item.String("id")));
-                        std::string title = TrimUtf8(item.String("title"));
-                        if (!pid || title.empty()) continue;
-                        out.chartPlaylists.push_back({pid, std::move(title), TrimUtf8(item["user"].String("name")),
-                                                      DeezerPictureUrl(item), ParseUInt(item.String("nb_tracks"))});
-                    }
-                }
-            }
-        }
+    // Build up to 4 deduplicated seed artists: interleave recent listening with top all-time artists
+    // so the Home feed feels responsive to what the user is playing right now as well as favorites.
+    std::vector<std::string> seeds;
+    auto pushSeed = [&](const std::string& raw) {
+        const std::string clean = TrimUtf8(raw);
+        if (clean.size() < 2) return;
+        const std::string low = LowerAscii(clean);
+        if (low == "various artists" || low == "unknown artist" || low == "various") return;
+        for (const std::string& ex : seeds)
+            if (SameLoose(ex, clean)) return;
+        seeds.push_back(clean);
+    };
+    const size_t maxSeeds = 4;
+    size_t ri = 0, ti = 0;
+    while (seeds.size() < maxSeeds && (ri < taste.recentArtists.size() || ti < taste.topArtists.size())) {
+        if (ti < taste.topArtists.size() && seeds.size() < maxSeeds) pushSeed(taste.topArtists[ti++]);
+        if (ri < taste.recentArtists.size() && seeds.size() < maxSeeds) pushSeed(taste.recentArtists[ri++]);
     }
 
-    // 2. Personalized shelves from top library artists: New releases, Because you listen to [Artist],
-    //    and Discover Weekly (unowned tracks from related artists).
-    const size_t maxSeeds = std::min<size_t>(seedArtists.size(), 3);
-    for (size_t s = 0; s < maxSeeds && !cancel.Stopped(); ++s) {
-        const std::string seed = TrimUtf8(seedArtists[s]);
-        if (seed.empty()) continue;
-        const Reply ar = doGet("https://api.deezer.com/search/artist?limit=3&q=" + UrlEncode(seed));
-        if (cancel.Stopped()) { out.error = "cancelled"; return false; }
-        if (ar.status != 200) continue;
-        anyAnswered = true;
-        std::vector<SearchArtist> matches = ParseDeezerSearchArtists(ar.body);
+    struct SeedResult {
+        bool answered = false;
         SearchArtist artist;
-        for (const SearchArtist& m : matches)
-            if (SameLoose(m.name, seed)) { artist = m; break; }
-        if (!artist.id && !matches.empty()) artist = matches[0];
-        if (!artist.id) continue;
+        std::vector<SearchTrack> albums;
+        std::vector<SearchArtist> related;
+        std::vector<SearchTrack> radioTracks;
+        std::vector<SearchTrack> topTracks;
+    };
 
-        // Newest albums by this favorite artist -> "New releases for you".
-        const Reply al = doGet("https://api.deezer.com/artist/" + std::to_string(artist.id) + "/albums?limit=6");
-        if (cancel.Stopped()) { out.error = "cancelled"; return false; }
-        if (al.status == 200) {
-            std::vector<SearchTrack> albums = ParseDeezerSearchAlbums(al.body);
-            // Put the newest release first without pulling in std::sort.
-            for (size_t i = 1; i < albums.size(); ++i)
-                for (size_t j = i; j > 0 && albums[j - 1].year < albums[j].year; --j)
-                    std::swap(albums[j - 1], albums[j]);
-            for (size_t i = 0; i < albums.size() && i < 3; ++i) {
-                if (albums[i].artist.empty()) albums[i].artist = artist.name;
-                out.newReleases.push_back(std::move(albums[i]));
+    struct ChartResult {
+        bool answered = false;
+        std::vector<SearchTrack> tracks;
+        std::vector<SearchTrack> albums;
+        std::vector<SearchPlaylist> playlists;
+    };
+
+    ChartResult chartRes;
+    SeedResult seedRes[4];
+
+    auto runChart = [&]() {
+        const Reply r = doGet("https://api.deezer.com/chart/0?limit=16");
+        if (cancel.Stopped() || r.status != 200) return;
+        chartRes.answered = true;
+        web::JsonValue root;
+        if (!web::ParseJson(r.body, root) || root.kind != web::JsonValue::Kind::Object) return;
+        if (root["tracks"]["data"].kind == web::JsonValue::Kind::Array)
+            for (const auto& item : root["tracks"]["data"].items) ParseDeezerTrackObj(item, chartRes.tracks);
+        if (root["albums"]["data"].kind == web::JsonValue::Kind::Array) {
+            for (const auto& item : root["albums"]["data"].items) {
+                const uint64_t aid = ParseAlbumId(TrimUtf8(item.String("id")));
+                PushParsedAlbum(chartRes.albums, "deezer", aid, item.String("title"),
+                                item["artist"].String("name"), DeezerCoverUrl(item),
+                                ParseUInt(item.String("nb_tracks")),
+                                ParseYear4(TrimUtf8(item.String("release_date"))));
             }
         }
+        if (root["playlists"]["data"].kind == web::JsonValue::Kind::Array) {
+            for (const auto& item : root["playlists"]["data"].items) {
+                const uint64_t pid = ParseAlbumId(TrimUtf8(item.String("id")));
+                std::string title = TrimUtf8(item.String("title"));
+                if (!pid || title.empty()) continue;
+                chartRes.playlists.push_back({pid, std::move(title), TrimUtf8(item["user"].String("name")),
+                                              DeezerPictureUrl(item), ParseUInt(item.String("nb_tracks"))});
+            }
+        }
+    };
 
-        // Related artists -> "Because you listen to [Artist]" + Discover Weekly picks.
-        if (out.becauseShelves.size() < 2) {
-            const Reply rel = doGet("https://api.deezer.com/artist/" + std::to_string(artist.id) + "/related?limit=8");
-            if (cancel.Stopped()) { out.error = "cancelled"; return false; }
-            if (rel.status == 200) {
-                std::vector<SearchArtist> related = ParseDeezerSearchArtists(rel.body);
-                if (!related.empty()) {
-                    HomeShelf shelf;
-                    shelf.title = "Because you listen to " + artist.name;
-                    shelf.seedArtist = artist.name;
-                    shelf.artists = related;
-                    // Pull top tracks from the first 2 related artists for Discover Weekly.
-                    for (size_t ri = 0; ri < related.size() && ri < 2 && !cancel.Stopped(); ++ri) {
-                        const Reply rt = doGet("https://api.deezer.com/artist/" + std::to_string(related[ri].id) +
-                                               "/top?limit=5");
-                        if (cancel.Stopped()) { out.error = "cancelled"; return false; }
-                        if (rt.status == 200) {
-                            std::vector<SearchTrack> tracks = ParseDeezerSearchTracks(rt.body);
-                            for (size_t ti = 0; ti < tracks.size() && ti < 3; ++ti)
-                                out.discoverWeekly.push_back(std::move(tracks[ti]));
-                        }
-                    }
-                    out.becauseShelves.push_back(std::move(shelf));
+    auto runSeed = [&](size_t idx) {
+        SeedResult& res = seedRes[idx];
+        const std::string& seed = seeds[idx];
+        const Reply ar = doGet("https://api.deezer.com/search/artist?limit=4&q=" + UrlEncode(seed));
+        if (cancel.Stopped() || ar.status != 200) return;
+        res.answered = true;
+        std::vector<SearchArtist> matches = ParseDeezerSearchArtists(ar.body);
+        for (const SearchArtist& m : matches)
+            if (SameLoose(m.name, seed)) { res.artist = m; break; }
+        if (!res.artist.id && !matches.empty()) res.artist = matches[0];
+        if (!res.artist.id) return;
+
+        const std::string base = "https://api.deezer.com/artist/" + std::to_string(res.artist.id);
+        const Reply al = doGet(base + "/albums?limit=12");
+        if (!cancel.Stopped() && al.status == 200) {
+            res.albums = ParseDeezerSearchAlbums(al.body);
+            for (SearchTrack& a : res.albums)
+                if (a.artist.empty()) a.artist = res.artist.name;
+        }
+        const Reply rel = doGet(base + "/related?limit=10");
+        if (!cancel.Stopped() && rel.status == 200) {
+            res.related = ParseDeezerSearchArtists(rel.body);
+        }
+        const Reply rad = doGet(base + "/radio?limit=25");
+        if (!cancel.Stopped() && rad.status == 200) {
+            res.radioTracks = ParseDeezerSearchTracks(rad.body);
+        }
+        // Fallback when /radio is unavailable (e.g. sparse catalog or mock responses): pull top tracks
+        // from the first 2 related artists.
+        if (res.radioTracks.empty() && !res.related.empty() && !cancel.Stopped()) {
+            for (size_t k = 0; k < res.related.size() && k < 2 && !cancel.Stopped(); ++k) {
+                const Reply rt = doGet("https://api.deezer.com/artist/" + std::to_string(res.related[k].id) + "/top?limit=6");
+                if (!cancel.Stopped() && rt.status == 200) {
+                    for (SearchTrack& t : ParseDeezerSearchTracks(rt.body))
+                        res.radioTracks.push_back(std::move(t));
                 }
             }
         }
+        if (idx < 2 && !cancel.Stopped()) {
+            const Reply top = doGet(base + "/top?limit=8");
+            if (!cancel.Stopped() && top.status == 200) res.topTracks = ParseDeezerSearchTracks(top.body);
+        }
+    };
+
+    // Run live network fetches in parallel using a single uniform worker entry (avoids extra std::thread
+    // / vector<thread> template instantiations); keep deterministic sequential execution for mock fetchers.
+    if (!fetch && !seeds.empty()) {
+        std::thread workers[5];
+        auto runSlot = [&](int slot) {
+            if (slot < 0) runChart();
+            else runSeed((size_t)slot);
+        };
+        workers[0] = std::thread(runSlot, -1);
+        for (size_t s = 0; s < seeds.size(); ++s) workers[1 + s] = std::thread(runSlot, (int)s);
+        for (size_t i = 0; i <= seeds.size(); ++i) if (workers[i].joinable()) workers[i].join();
+    } else {
+        runChart();
+        for (size_t s = 0; s < seeds.size() && !cancel.Stopped(); ++s) runSeed(s);
+    }
+    if (cancel.Stopped()) { out.error = "cancelled"; return false; }
+
+    bool anyAnswered = chartRes.answered;
+    for (size_t s = 0; s < seeds.size(); ++s) anyAnswered = anyAnswered || seedRes[s].answered;
+
+    // Filter seasonal/junk items out of charts so trending shelves stay clean.
+    if (!chartRes.tracks.empty()) {
+        std::vector<int> scores;
+        scores.reserve(chartRes.tracks.size());
+        for (size_t i = 0; i < chartRes.tracks.size(); ++i) {
+            scores.push_back(120 + std::max(0, 20 - (int)i) + TrackQualityDelta(chartRes.tracks[i], "", true));
+        }
+        StableSortByScore(chartRes.tracks, scores);
+        out.chartTracks = std::move(chartRes.tracks);
+    }
+    for (SearchTrack& a : chartRes.albums) {
+        if (!HasJunkTerm(a.title, "")) out.chartAlbums.push_back(std::move(a));
+    }
+    out.chartPlaylists = std::move(chartRes.playlists);
+
+    // Count cross-seed affinity for related artists: artists suggested by 2+ of your favorites are
+    // the strongest taste matches.
+    auto isSeedArtist = [&](std::string_view name) {
+        for (const std::string& s : seeds) if (SameLoose(s, name)) return true;
+        for (size_t s = 0; s < seeds.size(); ++s) if (!seedRes[s].artist.name.empty() && SameLoose(seedRes[s].artist.name, name)) return true;
+        return false;
+    };
+
+    std::vector<std::string> relNames;
+    std::vector<int> relCounts;
+    for (size_t s = 0; s < seeds.size(); ++s) {
+        for (const SearchArtist& ra : seedRes[s].related) {
+            if (isSeedArtist(ra.name)) continue;
+            bool found = false;
+            for (size_t i = 0; i < relNames.size(); ++i) {
+                if (SameLoose(relNames[i], ra.name)) { ++relCounts[i]; found = true; break; }
+            }
+            if (!found) { relNames.push_back(ra.name); relCounts.push_back(1); }
+        }
+    }
+    auto artistAffinity = [&](std::string_view name) {
+        for (size_t i = 0; i < relNames.size(); ++i)
+            if (SameLoose(relNames[i], name)) return relCounts[i];
+        return 0;
+    };
+
+    // 1. "Because you listen to [Artist]" shelves (deduped against seeds, multi-seed overlaps first)
+    for (size_t s = 0; s < seeds.size() && out.becauseShelves.size() < 2; ++s) {
+        const SeedResult& sr = seedRes[s];
+        if (!sr.artist.id || sr.related.empty()) continue;
+        std::vector<SearchArtist> filtered;
+        std::vector<int> scores;
+        for (size_t i = 0; i < sr.related.size(); ++i) {
+            const SearchArtist& ra = sr.related[i];
+            if (isSeedArtist(ra.name)) continue;
+            filtered.push_back(ra);
+            scores.push_back(artistAffinity(ra.name) * 60 + std::max(0, 20 - (int)i));
+        }
+        if (filtered.empty()) continue;
+        StableSortByScore(filtered, scores);
+        HomeShelf shelf;
+        shelf.title = "Because you listen to " + sr.artist.name;
+        shelf.seedArtist = sr.artist.name;
+        shelf.artists = std::move(filtered);
+        out.becauseShelves.push_back(std::move(shelf));
     }
 
-    for (size_t i = 1; i < out.newReleases.size(); ++i)
-        for (size_t j = i; j > 0 && out.newReleases[j - 1].year < out.newReleases[j].year; --j)
-            std::swap(out.newReleases[j - 1], out.newReleases[j]);
+    // 2. "New releases for you" — verify artist match, drop tribute/karaoke/fan-cover albums,
+    //    and score strongly by recency so genuinely new releases lead.
+    std::vector<SearchTrack> relAlbums;
+    std::vector<int> relAlbumScores;
+    for (size_t s = 0; s < seeds.size(); ++s) {
+        const SeedResult& sr = seedRes[s];
+        if (!sr.artist.id) continue;
+        const std::vector<std::string> seedWords = LooseWords(sr.artist.name);
+        int takenForSeed = 0;
+        std::vector<SearchTrack> cand = sr.albums;
+        for (size_t i = 1; i < cand.size(); ++i)
+            for (size_t j = i; j > 0 && cand[j - 1].year < cand[j].year; --j)
+                std::swap(cand[j - 1], cand[j]);
+        for (SearchTrack& a : cand) {
+            if (takenForSeed >= 3) break;
+            if (HasJunkTerm(a.title, "") || HasSeasonalTerm(a.title, "")) continue;
+            if (!a.artist.empty() && !SameLoose(a.artist, sr.artist.name) &&
+                !ContainsAllWords(seedWords, LooseWords(a.artist)))
+                continue;
+            int sc = (int)a.year * 25 + (a.year >= 2024 ? 120 : a.year >= 2020 ? 50 : 0) + (s < 2 ? 25 : 0);
+            if (a.trackCount >= 5) sc += 18;  // prefer full albums/EPs over 1-track promos
+            relAlbums.push_back(std::move(a));
+            relAlbumScores.push_back(sc);
+            ++takenForSeed;
+        }
+    }
+    StableSortByScore(relAlbums, relAlbumScores);
+    out.newReleases = std::move(relAlbums);
+
+    // 3. Discover Weekly (unowned hidden gems & similar artists with overlap + quality + diversity)
+    //    and Daily Mix (blending favorite artists with top discovered tracks).
+    std::vector<std::string> dwKeys;
+    std::vector<SearchTrack> dwPool;
+    std::vector<int> dwScores;
+    std::vector<SearchTrack> mixPool;
+    std::vector<int> mixScores;
+
+    auto pushCandidate = [&](std::vector<std::string>& keys, std::vector<SearchTrack>& pool,
+                             std::vector<int>& scores, const SearchTrack& t, int sc) {
+        if (t.title.empty() || t.artist.empty()) return;
+        std::string a = LooseTitle(t.artist), ti = LooseTitle(t.title);
+        if (a.empty()) a = LowerAscii(t.artist);
+        if (ti.empty()) ti = LowerAscii(t.title);
+        std::string k = a + "\x1f" + ti;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (keys[i] == k) {
+                scores[i] += 95;  // multi-seed overlap bonus!
+                if (MetadataScore(t) > MetadataScore(pool[i]) || t.rank > pool[i].rank) pool[i] = t;
+                return;
+            }
+        }
+        keys.push_back(std::move(k));
+        pool.push_back(t);
+        scores.push_back(sc);
+    };
+
+    std::vector<std::string> mixKeys;
+    for (size_t s = 0; s < seeds.size(); ++s) {
+        const SeedResult& sr = seedRes[s];
+        for (size_t i = 0; i < sr.radioTracks.size(); ++i) {
+            const SearchTrack& t = sr.radioTracks[i];
+            const int qual = TrackQualityDelta(t, "", true);
+            if (qual <= -90) continue;  // hard-drop karaoke/tribute/unrequested seasonal junk
+            const int rankBonus = (int)std::min<uint32_t>(55, t.rank / 18000);
+            const int affBonus = artistAffinity(t.artist) * 45;
+            const bool ownSeed = isSeedArtist(t.artist);
+            const int dwSc = 100 + std::max(0, 20 - (int)i) + rankBonus + affBonus + qual + (ownSeed ? -75 : 25);
+            pushCandidate(dwKeys, dwPool, dwScores, t, dwSc);
+            const int mixSc = 110 + std::max(0, 18 - (int)i) + rankBonus + affBonus + qual + (ownSeed ? 20 : 10);
+            pushCandidate(mixKeys, mixPool, mixScores, t, mixSc);
+        }
+        for (size_t i = 0; i < sr.topTracks.size(); ++i) {
+            const SearchTrack& t = sr.topTracks[i];
+            const int qual = TrackQualityDelta(t, "", true);
+            if (qual <= -90) continue;
+            const int mixSc = 135 + std::max(0, 15 - (int)i) + (int)std::min<uint32_t>(50, t.rank / 18000) + qual;
+            pushCandidate(mixKeys, mixPool, mixScores, t, mixSc);
+        }
+    }
+
+    StableSortByScore(dwPool, dwScores);
+    FilterUnownedTracks(dwPool, owned);
+    DedupeDiscoveryTitles(dwPool);
+    DiversifyDiscovery(dwPool, 16, 2, 28);
+    out.discoverWeekly = std::move(dwPool);
+
+    StableSortByScore(mixPool, mixScores);
+    DedupeDiscoveryTitles(mixPool);
+    DiversifyDiscovery(mixPool, 14, 2, 24);
+    out.dailyMix = std::move(mixPool);
+
+    // Build Daily Mix subtitle ("Artist A, Artist B, Artist C and more")
+    if (!out.dailyMix.empty()) {
+        std::vector<std::string> names;
+        for (const SearchTrack& t : out.dailyMix) {
+            if (t.artist.empty()) continue;
+            bool dup = false;
+            for (const std::string& n : names) if (SameLoose(n, t.artist)) { dup = true; break; }
+            if (!dup) names.push_back(t.artist);
+            if (names.size() >= 3) break;
+        }
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (i) out.dailyMixSubtitle += ", ";
+            out.dailyMixSubtitle += names[i];
+        }
+        if (names.size() >= 2) out.dailyMixSubtitle += " and more";
+    }
+
     DedupeSearchTracks(out.newReleases, 12);
-    DedupeSearchTracks(out.discoverWeekly, 20);
-    FilterUnownedTracks(out.discoverWeekly, owned);
     DedupeSearchTracks(out.chartTracks, 12);
     DedupeSearchTracks(out.chartAlbums, 12);
 
     out.ok = anyAnswered;
     if (!anyAnswered) out.error = "Couldn't reach Deezer for Home recommendations.";
     return out.ok;
+}
+
+bool FetchHomeFeed(const std::vector<std::string>& seedArtists, const import::OwnedIndex& owned, Cancel& cancel,
+                   HomeFeed& out, const SearchFetchFn& fetch) {
+    HomeTaste taste;
+    taste.topArtists = seedArtists;
+    return FetchHomeFeed(taste, owned, cancel, out, fetch);
 }
 
 }  // namespace online

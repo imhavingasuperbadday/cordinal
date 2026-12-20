@@ -232,8 +232,16 @@ def main():
     parser.add_argument("--order", default="build/obj/code-order.txt")
     parser.add_argument("--write-order", action="store_true",
                         help="only write --order from --out (the profile) and --map; tools/build.ps1 does this")
+    parser.add_argument("--encoder", help="optional path to cdpack encode.exe for fast native --write-order")
     args = parser.parse_args()
     if args.write_order:
+        encoder = Path(args.encoder) if args.encoder else (ROOT / "build/tools/cdpack/encode.exe")
+        if encoder.is_file():
+            res = subprocess.run([str(encoder), "--write-order", str(ROOT / args.map),
+                                  str(ROOT / args.out), str(ROOT / args.order)],
+                                 capture_output=True, text=True)
+            if res.returncode == 0:
+                return
         write_order(ROOT / args.map, ROOT / args.out, ROOT / args.order)
         return
     exe = (ROOT / "build/unpacked/cordinal.exe").resolve()

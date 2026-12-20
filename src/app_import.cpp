@@ -3,6 +3,7 @@
 // remembered by identity, so a batch still lands correctly if the user switches tabs while the
 // scan runs, and only a couple of batches are ever in flight so the message queue can't flood.
 #include "app.h"
+#include "app_packs.h"
 
 namespace app {
 

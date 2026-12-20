@@ -437,14 +437,7 @@ void ShowAlbumMaker(const std::vector<TrackId>& ids) {
     if (m.hwnd) DestroyWindow(m.hwnd);
     RegisterAppClass(kAlbumClass, AlbumMakerProc);
     m.draft = DraftAlbum(g_lib, ids);
-    RECT r{0, 0, S(680), S(660)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    int w = r.right - r.left, h = r.bottom - r.top;
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kAlbumClass, L"Make album",
-                    WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX | WS_CLIPCHILDREN, owner.left + (owner.right - owner.left - w) / 2,
-                    owner.top + S(40), w, h, g.hwnd, nullptr, g.inst, nullptr);
+    OpenPlayerView(kAlbumClass, L"Make album", 680, 660);
     Fill();
     ShowWindow(m.hwnd, SW_SHOW);
     SetFocus(m.edits[0]);

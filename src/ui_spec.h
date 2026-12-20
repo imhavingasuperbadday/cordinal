@@ -10,6 +10,30 @@
 
 namespace ui {
 
+constexpr int kMenuRowHeight = 30;
+constexpr int kLeanIdleMs = 3200;
+constexpr int kPanelWidth = 326;
+
+// Logical pixels. Reserve the controls even when idle so the cover stays still.
+struct LeanLayout {
+    int x, y, side, center, textWidth, titleY;
+    bool compact;
+};
+
+constexpr LeanLayout ListeningLayout(int w, int h) {
+    const bool wide = w >= 800 && w * 3 >= h * 4;
+    const bool compact = h < 470 || w < 420;
+    const int pad = compact ? 12 : 32;
+    int side = wide ? w * 44 / 100 : w - 2 * pad;
+    const int room = h - (wide ? 104 : compact ? 304 : 340);
+    if (side > room) side = room;
+    if (side < 52) side = 0;
+    const int x = wide ? (w / 2 - side) / 2 : (w - side) / 2;
+    const int y = wide ? (h - side) / 2 : 44 + (room - side > 0 ? (room - side) / 2 : 0);
+    return {x, y, side, wide ? w * 3 / 4 : w / 2, (wide ? w / 2 : w) - 2 * pad,
+            wide ? (h - 248) / 2 : y + side + (compact ? 6 : 18), compact};
+}
+
 // A track list column. `align` uses the list view's values (LVCFMT_LEFT / LVCFMT_RIGHT).
 struct Column {
     const wchar_t* name;
@@ -243,13 +267,14 @@ inline constexpr QuickBarWidget kQuickBarWidgets[] = {
     {"stop_after", "Stop after",            "Playback > Stop after current"},
     {"theme",      "Theme",                 ""},
     {"mini",       "Mini",                  "Layout > Mini player"},
+    {"lean_back",  "Now playing",           "View > Now playing"},
     {"palette",    "Commands",              "View > Command palette..."},
     {"search",     "Search",                "Edit > Search"},
     {"layout_bar", "Customize",             "Layout > Customize layout bar"},
     {"shelf",      "Shelf",                 "Library > Shelf (3D library)..."},
 };
 inline constexpr const char* kDefaultQuickBarItems =
-    "favorite,equalizer,replaygain,|,lyrics,up_next,browser,|,theme,palette,layout_bar";
+    "favorite,equalizer,replaygain,|,lyrics,up_next,browser,lean_back,|,theme,palette,layout_bar";
 inline constexpr const char* kEmptyQuickBar = "-";
 
 inline constexpr const QuickBarWidget* FindQuickBarWidget(const char* id, size_t len) {

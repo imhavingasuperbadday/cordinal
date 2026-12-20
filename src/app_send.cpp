@@ -566,13 +566,7 @@ void ShowSendToPhone(const std::vector<TrackId>& ids) {
     sw.localSend->StartDiscovery([notify] { PostMessageW(notify, WM_APP_SEND, kMsgRefresh, 0); });
 
     RegisterAppClass(kSendClass, SendProc);
-    RECT r{0, 0, S(760), S(466)};
-    AdjustWindowRectExForDpi(&r, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner{};
-    GetWindowRect(g.hwnd, &owner);
-    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kSendClass, L"Send to phone",
-        WS_CAPTION | WS_SYSMENU, owner.left + S(36), owner.top + S(44),
-        r.right - r.left, r.bottom - r.top, g.hwnd, nullptr, g.inst, nullptr);
+    HWND h = OpenPlayerView(kSendClass, L"Send to phone", 760, 466);
     ShowWindow(h, SW_SHOW);
     SetFocus(sw.peers);
 }

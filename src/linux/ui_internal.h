@@ -55,7 +55,7 @@ struct Layout {
     std::vector<int> folderRows;
     int folderScroll = 0;
     uint64_t expandedFolder = 0;
-    Rect tabs, onlineTab, shelfTab, radioTab, search, viewRow, filterRow, browser, splitter, sideSplit, list, header, rows, scrollbar, online, status, visuals[2];
+    Rect tabs, onlineTab, shelfTab, radioTab, search, viewRow, filterRow, libPlaylists, browser, splitter, sideSplit, list, header, rows, scrollbar, online, status, visuals[2];
     Rect radioSaved, radioDiscover, radioGenre, radioCountry, radioState, radioSearch, radioGrid;
     std::vector<Rect> tabRects, barItems;
     std::vector<int> tabSlots;  // the playlist each of tabRects shows (TabSlots): auto-playlists can share one
@@ -180,7 +180,7 @@ enum Action {
     kFolders, kRelocateFolder, kRescan, kAcceptInbox, kAcceptAllInbox, kExcludeLibrary, kDuplicateAudio, kLintLibrary,
     kSteam, kCancelSteam, kWebServer, kConvert, kConvertUndo, kCancelConvert, kOrganize, kOrganizeUndo, kWebFetch, kCopyTo, kCancelCopy, kSendPhone, kCancelSendPhone,
     kIpodSync, kCancelIpodSync,
-    kTheme, kOpenRadio, kOpenOnline, kGroupAlbums, kAlwaysOnTop, kStartOnLogin, kNameThatTrack, kWhichCameFirst, kCirclePong, kPoints, kReview, kPalette, kLyrics, kLayout, kViewSize, kBigPanel, kBigReset, kMini, kLightweight, kPickSong, kVolumeUp, kVolumeDown, kSeekBack, kSeekForward, kKeyboard, kPacks, kPackPlaylist, kHelpers, kHelperTool, kHelperCancel,
+    kTheme, kOpenRadio, kOpenOnline, kGroupAlbums, kAlwaysOnTop, kStartOnLogin, kNameThatTrack, kWhichCameFirst, kCirclePong, kPoints, kReview, kLeanBack, kPalette, kLyrics, kLayout, kViewSize, kBigPanel, kBigReset, kMini, kLightweight, kPickSong, kVolumeUp, kVolumeDown, kSeekBack, kSeekForward, kKeyboard, kPacks, kPackPlaylist, kHelpers, kHelperTool, kHelperCancel,
     kAbout, kDataCaches,
     kPlay, kPlayNext, kAddToQueue, kClearQueue, kAddToNowPlaying, kAddToPlaylist, kRemoveFromNowPlaying, kOpenFolder, kColumnToggle, kPackColumnSet,
     kFolderItemUp, kFolderItemDown, kFolderRemove,
@@ -468,6 +468,9 @@ void OpenFolderHeaderMenu(float x, float y, int folderIdx);
 void OpenFolderItemMenu(float x, float y, int folderIdx);
 // The queue editor, the Up next panel (queue_ui.cpp).
 void DrawUpNext(const Palette& p);
+bool LeanLyrics();
+bool LeanSide(int action);
+void FocusLeanQueue(bool active);
 bool QueueFocused();
 bool QueueMouseDown(float x, float y, int button, int clicks, SDL_Keymod mod);
 bool QueueMouseMove(float x, float y);

@@ -749,6 +749,57 @@ inline Group AlbumTagger() {
               changed(2, "Title", "Last One (Live)") && changed(2, "Track", "2") && changed(0, "Album artist", "Ann") &&
               std::none_of(edits.begin(), edits.end(), [](const auto& e) { return e.first == 4 || e.first == 5; }),
           "proposals change only what differs, keep a date already in the release's year, and skip unmatched tracks");
+
+    // Sidecar EAC/XLD rip log and CUE sheet disc-id parsing, plus exact disc-id Search on untagged tracks.
+    const std::string eacLog =
+        "Exact Audio Copy V1.6\r\n"
+        "TOC of the extracted CD\r\n"
+        "     Track |   Start  |  Length  | Start sector | End sector \r\n"
+        "    ---------------------------------------------------------\r\n"
+        "        1  |  0:00.00 |  3:20.00 |         0    |    14999   \r\n"
+        "        2  |  3:20.00 |  3:00.00 |     15000    |    28499   \r\n"
+        "        3  |  9:00.00 |  2:00.00 |     40500    |    49499   \r\n";  // Enhanced CD data track after session gap
+    DiscLayout logLayout;
+    const bool logOk = ParseRipLogLayout(eacLog, logLayout);
+    // Same TOC as UTF-16 LE with BOM (EAC default on Windows).
+    std::string utf16Log = "\xFF\xFE";
+    for (char ch : eacLog) { utf16Log += ch; utf16Log += '\0'; }
+    DiscLayout utf16Layout;
+    const bool utf16Ok = ParseRipLogLayout(utf16Log, utf16Layout);
+    const std::string cueSingle =
+        "FILE \"album.flac\" WAVE\r\n"
+        "  TRACK 01 AUDIO\r\n"
+        "    INDEX 01 00:00:00\r\n"
+        "  TRACK 02 AUDIO\r\n"
+        "    INDEX 01 03:20:00\r\n";
+    DiscLayout cueLayout;
+    const bool cueOk = ParseCueLayout(cueSingle, {200.0, 180.0}, cueLayout);
+    g.Add(logOk && utf16Ok && cueOk && logLayout.tracks == 2 && logLayout.discId == utf16Layout.discId &&
+              logLayout.discId == cueLayout.discId && logLayout.tocParam == "1+2+28650+150+15150",
+          "EAC/XLD rip logs (UTF-8 and UTF-16 LE, ignoring Enhanced CD data session) and CUE sheets produce the exact MusicBrainz disc id");
+
+    std::vector<LocalTrack> untagged(2);
+    untagged[0] = {10, "", "", "", "", "", "", "", "", 1, 0, 0, 0, 200.0};
+    untagged[1] = {11, "", "", "", "", "", "", "", "", 2, 0, 0, 0, 180.0};
+    online::Cancel cancel;
+    std::string hitUrl;
+    const std::string discReply =
+        "{\"releases\":[{\"id\":\"aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa\",\"title\":\"Exact Pressing\",\"date\":\"2005\","
+        "\"artist-credit\":[{\"name\":\"Ann\"}],\"media\":[{\"position\":1,\"track-count\":2,\"discs\":[{\"id\":\"" +
+        logLayout.discId +
+        "\"}],\"tracks\":[{\"position\":1,\"title\":\"Opening\",\"length\":200000},"
+        "{\"position\":2,\"title\":\"Second\",\"length\":180000}]}]}]}";
+    const SearchResult byDisc = Search(
+        untagged, cancel,
+        [&](const std::string& url) -> online::Reply {
+            hitUrl = url;
+            return {200, discReply};
+        },
+        &logLayout);
+    g.Add(byDisc.byDiscId && byDisc.candidates.size() == 1 &&
+              byDisc.candidates[0].release.title == "Exact Pressing" &&
+              hitUrl.find("/ws/2/discid/" + logLayout.discId + "?toc=" + logLayout.tocParam) != std::string::npos,
+          "Search uses the sidecar disc id before title/artist search and matches even untagged rips");
     return g;
 }
 
@@ -1326,8 +1377,50 @@ inline Group OnlineSearch() {
     g.Add(homeOk && !hf.chartTracks.empty() && !hf.chartAlbums.empty() && !hf.chartPlaylists.empty() &&
               !hf.newReleases.empty() && hf.newReleases[0].year == 2013 &&
               hf.becauseShelves.size() == 1 && hf.becauseShelves[0].seedArtist == "Daft Punk" &&
-              hf.discoverWeekly.size() == 1 && hf.discoverWeekly[0].title == "D.A.N.C.E.",
-          "FetchHomeFeed populates charts, newest releases, Because you listen to shelves, and unowned Discover Weekly");
+              hf.discoverWeekly.size() == 1 && hf.discoverWeekly[0].title == "D.A.N.C.E." && !hf.dailyMix.empty(),
+          "FetchHomeFeed populates charts, newest releases, Because you listen to shelves, Daily Mix, and unowned Discover Weekly");
+
+    // Upgraded taste-based HomeFeed filters fan-cover/karaoke junk from releases and Discover Weekly,
+    // and boosts multi-seed overlap recommendations.
+    auto mockTasteFetch = [](const std::string& url) {
+        online::Reply r;
+        r.status = 200;
+        if (url.find("/search/artist") != std::string::npos && url.find("Daft") != std::string::npos) {
+            r.body = R"({"data":[{"id":27,"name":"Daft Punk"}]})";
+        } else if (url.find("/search/artist") != std::string::npos && url.find("Kavinsky") != std::string::npos) {
+            r.body = R"({"data":[{"id":99,"name":"Kavinsky"}]})";
+        } else if (url.find("/artist/27/albums") != std::string::npos) {
+            r.body = R"({"data":[{"id":1,"title":"Daft Punk Piano Collections","release_date":"2025-01-01","nb_tracks":10,"artist":{"name":"Daft Punk"}},{"id":2,"title":"Discovery","release_date":"2001-03-12","nb_tracks":14,"artist":{"name":"Daft Punk"}}]})";
+        } else if (url.find("/artist/99/albums") != std::string::npos) {
+            r.body = R"({"data":[{"id":3,"title":"Reborn","release_date":"2022-03-25","nb_tracks":12,"artist":{"name":"Kavinsky"}}]})";
+        } else if (url.find("/artist/27/related") != std::string::npos) {
+            r.body = R"({"data":[{"id":88,"name":"Justice"},{"id":99,"name":"Kavinsky"}]})";
+        } else if (url.find("/artist/99/related") != std::string::npos) {
+            r.body = R"({"data":[{"id":88,"name":"Justice"}]})";
+        } else if (url.find("/artist/27/radio") != std::string::npos) {
+            r.body = R"({"data":[{"id":701,"title":"Karaoke Hit","duration":200,"rank":990000,"artist":{"name":"Karaoke Co"},"album":{"id":7,"title":"K"}},{"id":702,"title":"Genesis","duration":234,"rank":850000,"artist":{"name":"Justice"},"album":{"id":8,"title":"Cross"}}]})";
+        } else if (url.find("/artist/99/radio") != std::string::npos) {
+            r.body = R"({"data":[{"id":702,"title":"Genesis","duration":234,"rank":850000,"artist":{"name":"Justice"},"album":{"id":8,"title":"Cross"}},{"id":703,"title":"Midnight City","duration":243,"rank":880000,"artist":{"name":"M83"},"album":{"id":9,"title":"Hurry Up"}}]})";
+        } else {
+            r.body = R"({"data":[]})";
+        }
+        return r;
+    };
+    online::HomeTaste taste;
+    taste.topArtists = {"Daft Punk"};
+    taste.recentArtists = {"Kavinsky"};
+    online::HomeFeed hfTaste;
+    const bool tasteOk = online::FetchHomeFeed(taste, owned, albumCancel, hfTaste, mockTasteFetch);
+    const bool noPianoJunk = std::none_of(hfTaste.newReleases.begin(), hfTaste.newReleases.end(),
+                                          [](const auto& a) { return a.title.find("Piano Collections") != std::string::npos; });
+    const bool noKaraokeDw = std::none_of(hfTaste.discoverWeekly.begin(), hfTaste.discoverWeekly.end(),
+                                          [](const auto& t) { return t.title.find("Karaoke") != std::string::npos; });
+    const bool overlapLeads = !hfTaste.discoverWeekly.empty() && hfTaste.discoverWeekly[0].title == "Genesis";
+    const bool seedExcluded = !hfTaste.becauseShelves.empty() &&
+                              std::none_of(hfTaste.becauseShelves[0].artists.begin(), hfTaste.becauseShelves[0].artists.end(),
+                                           [](const auto& a) { return a.name == "Kavinsky"; });
+    g.Add(tasteOk && noPianoJunk && noKaraokeDw && overlapLeads && seedExcluded && !hfTaste.dailyMixSubtitle.empty(),
+          "FetchHomeFeed filters junk covers/karaoke, excludes seed artists from related shelves, and ranks multi-seed overlaps first");
     return g;
 }
 

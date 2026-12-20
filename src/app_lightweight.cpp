@@ -13,6 +13,7 @@
 // The hook is only installed while the mode is on, so no other program loses a key the rest of the
 // time. The picker's own key (Win+Alt+Space unless changed) is an ordinary key from any program.
 #include "app.h"
+#include "app_keys.h"
 
 namespace app {
 

@@ -3,6 +3,11 @@
 // and lyrics panel. Positioning is done in one deferred (BeginDeferWindowPos) pass per layout to
 // avoid flicker.
 #include "app.h"
+#include "app_apollo.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
+#include "app_foobar.h"
+#include "app_spotify.h"
 
 namespace app {
 
@@ -68,6 +73,10 @@ void LayoutLibrary(HDWP& dwp, RECT r, bool show) {
     if (OnlineSearchWindow()) ShowWindow(OnlineSearchWindow(), onlineSearch ? SW_SHOWNA : SW_HIDE);
     if (HWND pane = FolderPane()) {
         if (!show || radio || onlineBrowse || shelf || lyricsFocus) ShowWindow(pane, SW_HIDE);
+    }
+    if (HWND plPane = LibraryPlaylistsPane()) {
+        if (!show || !normal || radio || onlineBrowse || shelf || lyricsFocus || !LibraryActive() || !g.showLibraryPlaylists)
+            ShowWindow(plPane, SW_HIDE);
     }
     if (!show || canvas) ReleaseGroupArt();
     if (!onlineBrowse) OnlineBrowseUnloadVisuals();
@@ -160,6 +169,17 @@ void LayoutLibrary(HDWP& dwp, RECT r, bool show) {
         yL += h + S(5);
     }
     const int onlineH = onlineSearch ? OnlineSearchWantedHeight(bottom - yL) : 0;
+    const bool showLibPlaylists = normal && LibraryActive() && g.showLibraryPlaylists &&
+                                  !FoobarMode() && !ApolloMode() && !SpotifyMode() &&
+                                  W >= S(200) && bottom - yL - onlineH >= S(72);
+    if (HWND plPane = LibraryPlaylistsPane(showLibPlaylists)) {
+        ShowWindow(plPane, showLibPlaylists ? SW_SHOWNA : SW_HIDE);
+        if (showLibPlaylists) {
+            const int ph = S(36);
+            place(plPane, x0, yL, W, ph);
+            yL += ph;
+        }
+    }
     bool folders = canvas && W >= S(240) && bottom - yL - onlineH >= S(2 * kFolderRowHeight) &&
                    std::any_of(g.playlists.begin(), g.playlists.end(), [](const Playlist& pl) { return pl.Folder(); });
     if (HWND pane = FolderPane(folders)) {
@@ -249,6 +269,7 @@ void Layout(bool splitterMove) {
     }
     layoutNeeded = false;
     if (FolderPane() && (FoobarMode() || ApolloMode() || SpotifyMode())) ShowWindow(FolderPane(), SW_HIDE);
+    if (LibraryPlaylistsPane() && (FoobarMode() || ApolloMode() || SpotifyMode())) ShowWindow(LibraryPlaylistsPane(), SW_HIDE);
     FoobarSync();
     ApolloSync();
     SpotifySync();
@@ -337,6 +358,7 @@ void Layout(bool splitterMove) {
         }
     }
     EndDeferWindowPos(dwp);
+    SizePlayerViews();
     ApolloTick();  // the Title column fills the list's new width
     // Browser panes: the value column takes whatever the count column and scrollbar leave.
     for (auto& pane : g.panes) {

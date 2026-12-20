@@ -2,6 +2,7 @@
 // playback keeps as songs are left or played to their end, the songs and albums gone quiet for longer
 // than their play history suggests (rediscover.h), and Play history. One small popup shows them.
 #include "app.h"
+#include "app_discover.h"
 #include "playlog.h"
 #include "rediscover.h"
 

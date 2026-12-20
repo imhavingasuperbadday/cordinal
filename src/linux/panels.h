@@ -12,6 +12,8 @@ namespace lx {
 struct PaletteCommand {
     std::string label, path, shortcut;  // the menu path, e.g. "Playback \xE2\x80\xBA Repeat"
     bool enabled = true, checked = false;
+    int action = 0;
+    bool listed = true;
 };
 std::vector<PaletteCommand> MenuCommands();  // ui.cpp: every item of the menu bar as it would show now
 void RunMenuCommand(size_t index);           // ui.cpp: runs the index-th item of the last MenuCommands()
@@ -52,7 +54,10 @@ void OpenRules(int playlist);  // -1: a new auto-playlist; else that auto-playli
 void OpenOutputDevice();  // choose the PipeWire sink or network speaker to play on (Preferences > Output)
 void OnSpeakersFound(LPARAM lp);  // WM_APP_SPEAKERS: the network speakers a search found
 void OpenPoints();  // cordinal points (View > Games and stats, or the chip)
-void OpenReview();  // Your year in music
+void OpenReview(bool recentTab = false);  // Listening history (Overview + Recent plays)
+void LeanTick();
+void OpenLeanBack();                      // View > Lean back (Ctrl+Shift+F)
+bool LeanBackOpen();
 // games.cpp: Name That Track (0) and Which Came First (1), View > Games and stats. The panel is one with two
 // tabs; OpenGames shows it on the game asked for.
 void OpenGames(int which);

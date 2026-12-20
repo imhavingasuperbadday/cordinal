@@ -55,6 +55,8 @@ bool Referenced(const Preview& p) {
     if (p.id == kNone || g.playing == p.id) return true;
     for (TrackId id : g.queue)
         if (id == p.id) return true;
+    for (TrackId id : g.altQueue)
+        if (id == p.id) return true;
     return EngineHoldsTrack(p.id);
 }
 

@@ -6,6 +6,8 @@
 // shows its tracklist (from the library when owned, or MusicBrainz when missing) with Play album,
 // Save album to library, and Show in library actions.
 #include "app.h"
+#include "app_discover.h"
+#include "app_spotify.h"
 
 #include "metadata_fetch.h"
 #include "release_radar.h"
@@ -427,7 +429,7 @@ void ShowCurrentInLibrary() {
             SetFocus(g.list);
         }
     }
-    SetForegroundWindow(g.hwnd);
+    FocusPlayerView(g.hwnd);
 }
 
 void PlayMissingAlbum(int startRow) {
@@ -817,21 +819,13 @@ void ShowArtistInfoFor(const std::string& artist) {
     Window& w = State();
     if (w.hwnd && w.artist == artist) {
         ShowWindow(w.hwnd, SW_RESTORE);
-        SetForegroundWindow(w.hwnd);
+        FocusPlayerView(w.hwnd);
         return;
     }
     if (w.hwnd) DestroyWindow(w.hwnd);
     w.artist = artist;
     RegisterAppClass(kArtistClass, ArtistProc);
-    RECT r{0, 0, S(660), S(680)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_DLGMODALFRAME, g.dpi);
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    const int width = r.right - r.left, height = r.bottom - r.top;
-    CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kArtistClass, L"Artist info",
-                    WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX & ~WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
-                    owner.left + (owner.right - owner.left - width) / 2, owner.top + S(60), width, height, g.hwnd,
-                    nullptr, g.inst, nullptr);
+    OpenPlayerView(kArtistClass, L"Artist info", 660, 680);
     if (!w.hwnd) return;
     ShowWindow(w.hwnd, SW_SHOW);
     StartLookup();
@@ -848,6 +842,10 @@ void ShowArtistInfo() {
     std::string artist = ToUtf8(g_lib.Str(t.artist ? t.artist : t.albumArtist));
     if (artist.empty()) {
         ShowMessage(L"This track has no artist in its tags.");
+        return;
+    }
+    if (SpotifyMode()) {
+        SpotifyOpenArtist(artist);
         return;
     }
     ShowArtistInfoFor(artist);

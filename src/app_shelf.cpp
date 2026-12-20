@@ -2,6 +2,7 @@
 // Pure Win32 + true 3D perspective software rendering (shelf_render.h), theme-aware via Palette,
 // atomic & undoable via SubmitTagWrites, and zero idle memory when closed.
 #include "app.h"
+#include "app_search_online.h"
 #include "app_shelf.h"
 #include "shelf.h"
 #include "shelf_render.h"

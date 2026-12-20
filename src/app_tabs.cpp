@@ -3,6 +3,11 @@
 // Every stored index into g.playlists (active, playing, shuffle, resume, token lookups) is kept
 // consistent here whenever the vector changes.
 #include "app.h"
+#include "app_apollo.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
+#include "app_foobar.h"
+#include "app_spotify.h"
 #include "app_mystery.h"
 
 namespace app {
@@ -883,6 +888,252 @@ bool FolderMouse(UINT msg, WPARAM wp, LPARAM lp) {
     return true;
 }
 
+namespace {
+HWND libPlPane = nullptr;
+int libPlScroll = 0, libPlContentW = 0, libPlHot = -1;
+bool libPlHotPlay = false;
+
+struct LibPlChip {
+    RECT rc{}, playRc{};
+    int playlistIndex = -1;  // -1 = "+ New"
+};
+std::vector<LibPlChip> libPlChips;
+
+std::vector<int> LibraryPlaylistIndices() {
+    std::vector<int> out;
+    for (int i = 1; i < (int)g.playlists.size(); ++i) {
+        const Playlist& pl = g.playlists[i];
+        if (pl.kind == PlaylistKind::Library || pl.kind == PlaylistKind::Inbox ||
+            pl.kind == PlaylistKind::NowPlaying || pl.Folder())
+            continue;
+        out.push_back(i);
+    }
+    return out;
+}
+
+void PlayLibraryPlaylist(int plIdx, bool shuffle) {
+    if (plIdx < 0 || plIdx >= (int)g.playlists.size()) return;
+    const Playlist& pl = g.playlists[plIdx];
+    std::vector<TrackId> items = pl.items;
+    if (pl.kind == PlaylistKind::Auto && !pl.rules.empty()) {
+        AutoPlaylist ap;
+        if (ParseAutoPlaylist(pl.rules, ap)) EvaluateAutoPlaylist(ap, items, 1);
+    }
+    if (items.empty()) {
+        ActivatePlaylist(plIdx);
+        return;
+    }
+    if (shuffle && items.size() > 1) {
+        for (size_t i = items.size() - 1; i > 0; --i)
+            std::swap(items[i], items[g.rng() % (i + 1)]);
+    }
+    PlayList(items, 0);
+}
+
+void PaintLibraryPlaylists(HDC dc, RECT rc) {
+    const auto& p = P();
+    FillSolid(dc, rc, Ref(p.surface));
+    FillSolid(dc, {rc.left, rc.bottom - 1, rc.right, rc.bottom}, Ref(p.border));
+    SetBkMode(dc, TRANSPARENT);
+    libPlChips.clear();
+
+    const int pad = S(8), h = rc.bottom - rc.top;
+    const int chipH = std::max(S(22), h - S(10));
+    const int chipY = (h - chipH) / 2;
+    HGDIOBJ oldF = SelectObject(dc, g.fontBold ? g.fontBold : g.font);
+    const wchar_t* heading = L"Playlists";
+    SIZE hsz{};
+    GetTextExtentPoint32W(dc, heading, (int)wcslen(heading), &hsz);
+    RECT hr{pad, 0, pad + hsz.cx + S(4), h};
+    SetTextColor(dc, Ref(p.sub));
+    DrawTextW(dc, heading, -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, g.font);
+
+    const int startX = hr.right + S(8);
+    const int saved = SaveDC(dc);
+    IntersectClipRect(dc, startX, 0, rc.right - S(4), h);
+
+    int x = startX - libPlScroll;
+    const auto indices = LibraryPlaylistIndices();
+    for (int idx : indices) {
+        const Playlist& pl = g.playlists[idx];
+        size_t count = pl.items.size();
+        if (pl.kind == PlaylistKind::Auto && count == 0 && !pl.rules.empty()) {
+            AutoPlaylist ap;
+            std::vector<TrackId> tmp;
+            if (ParseAutoPlaylist(pl.rules, ap)) { EvaluateAutoPlaylist(ap, tmp, 1); count = tmp.size(); }
+        }
+        std::wstring label = (pl.name == L"Favorites" ? L"\x2665 " : pl.kind == PlaylistKind::Auto ? L"\x25C7 " : L"") +
+                             pl.name;
+        if (count > 0) label += L" \x00B7 " + std::to_wstring(count);
+        SIZE tsz{};
+        GetTextExtentPoint32W(dc, label.c_str(), (int)label.size(), &tsz);
+        const int chipIdx = (int)libPlChips.size();
+        const bool hot = chipIdx == libPlHot;
+        const int playW = S(18);
+        const int chipW = std::min(S(240), (int)tsz.cx + S(20) + (hot ? playW : 0));
+        RECT cr{x, chipY, x + chipW, chipY + chipH};
+        RECT pr{cr.right - playW - S(4), chipY + S(2), cr.right - S(4), chipY + chipH - S(2)};
+        if (cr.right >= startX && cr.left <= rc.right) {
+            const bool active = idx == g.active;
+            const Rgb bg = active ? p.select : hot ? p.hover : p.surface2;
+            SetDCBrushColor(dc, Ref(bg));
+            SetDCPenColor(dc, Ref(active ? p.accent : p.border));
+            HGDIOBJ ob = SelectObject(dc, GetStockObject(DC_BRUSH)), op = SelectObject(dc, GetStockObject(DC_PEN));
+            RoundRect(dc, cr.left, cr.top, cr.right, cr.bottom, chipH, chipH);
+            SelectObject(dc, ob); SelectObject(dc, op);
+
+            RECT tr{cr.left + S(10), cr.top, (hot ? pr.left : cr.right) - S(6), cr.bottom};
+            SetTextColor(dc, Ref(active ? p.selectText : p.text));
+            DrawTextW(dc, label.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (hot) {
+                SetTextColor(dc, Ref(libPlHotPlay ? p.accent : p.sub));
+                DrawTextW(dc, L"\x25B6", 1, &pr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+        }
+        libPlChips.push_back({cr, hot ? pr : RECT{}, idx});
+        x += chipW + S(6);
+    }
+
+    // "+ New" button at the end of the strip
+    {
+        const int chipIdx = (int)libPlChips.size();
+        const bool hot = chipIdx == libPlHot;
+        const int addW = S(28);
+        RECT cr{x, chipY, x + addW, chipY + chipH};
+        if (cr.right >= startX && cr.left <= rc.right) {
+            SetDCBrushColor(dc, Ref(hot ? p.hover : p.surface2));
+            SetDCPenColor(dc, Ref(p.border));
+            HGDIOBJ ob = SelectObject(dc, GetStockObject(DC_BRUSH)), op = SelectObject(dc, GetStockObject(DC_PEN));
+            RoundRect(dc, cr.left, cr.top, cr.right, cr.bottom, chipH, chipH);
+            SelectObject(dc, ob); SelectObject(dc, op);
+            SetTextColor(dc, Ref(hot ? p.text : p.sub));
+            DrawTextW(dc, L"+", 1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        libPlChips.push_back({cr, {}, -1});
+        x += addW + S(8);
+    }
+
+    RestoreDC(dc, saved);
+    SelectObject(dc, oldF);
+    libPlContentW = std::max(0, (x + libPlScroll) - startX);
+    const int availW = std::max(1, (int)rc.right - startX - S(4));
+    libPlScroll = std::clamp(libPlScroll, 0, std::max(0, libPlContentW - availW));
+}
+
+LRESULT CALLBACK LibPlProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    switch (msg) {
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: DoubleBufferedPaint(h, PaintLibraryPlaylists); return 0;
+        case WM_MOUSEMOVE: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            int hit = -1;
+            bool onPlay = false;
+            for (int i = 0; i < (int)libPlChips.size(); ++i) {
+                if (PtInRect(&libPlChips[i].rc, pt)) {
+                    hit = i;
+                    onPlay = !IsRectEmpty(&libPlChips[i].playRc) && PtInRect(&libPlChips[i].playRc, pt) != FALSE;
+                    break;
+                }
+            }
+            if (hit != libPlHot || onPlay != libPlHotPlay) {
+                libPlHot = hit;
+                libPlHotPlay = onPlay;
+                InvalidateRect(h, nullptr, FALSE);
+            }
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, h, 0};
+            TrackMouseEvent(&tme);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (libPlHot != -1 || libPlHotPlay) {
+                libPlHot = -1;
+                libPlHotPlay = false;
+                InvalidateRect(h, nullptr, FALSE);
+            }
+            return 0;
+        case WM_MOUSEWHEEL: {
+            RECT rc{};
+            GetClientRect(h, &rc);
+            int maxS = std::max(0, libPlContentW - std::max(1, (int)rc.right - S(80)));
+            libPlScroll = std::clamp(libPlScroll - GET_WHEEL_DELTA_WPARAM(wp) / 2, 0, maxS);
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT && libPlHot >= 0) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            break;
+        case WM_LBUTTONUP: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            for (const auto& ch : libPlChips) {
+                if (!PtInRect(&ch.rc, pt)) continue;
+                if (ch.playlistIndex < 0) {
+                    OnCommand(IDM_NEW_PL, 0, nullptr);
+                } else if (!IsRectEmpty(&ch.playRc) && PtInRect(&ch.playRc, pt)) {
+                    PlayLibraryPlaylist(ch.playlistIndex, false);
+                } else {
+                    ActivatePlaylist(ch.playlistIndex);
+                }
+                return 0;
+            }
+            return 0;
+        }
+        case WM_RBUTTONUP: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            for (const auto& ch : libPlChips) {
+                if (ch.playlistIndex < 0 || !PtInRect(&ch.rc, pt)) continue;
+                const int idx = ch.playlistIndex;
+                const uint64_t identity = g.playlists[idx].identity;
+                enum { kPlay = 1, kShuffle, kQueue, kOpen, kRename };
+                HMENU m = CreatePopupMenu();
+                AppendMenuW(m, MF_STRING, kPlay, L"&Play");
+                AppendMenuW(m, MF_STRING, kShuffle, L"&Shuffle play");
+                AppendMenuW(m, MF_STRING, kQueue, L"Add to &queue");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(m, MF_STRING, kOpen, L"&Open playlist");
+                if (g.playlists[idx].kind == PlaylistKind::Static)
+                    AppendMenuW(m, MF_STRING, kRename, L"&Rename");
+                ClientToScreen(h, &pt);
+                int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
+                DestroyMenu(m);
+                if (!cmd || idx >= (int)g.playlists.size() || g.playlists[idx].identity != identity) return 0;
+                if (cmd == kPlay) PlayLibraryPlaylist(idx, false);
+                else if (cmd == kShuffle) PlayLibraryPlaylist(idx, true);
+                else if (cmd == kQueue) {
+                    std::vector<TrackId> items = g.playlists[idx].items;
+                    if (g.playlists[idx].kind == PlaylistKind::Auto && !g.playlists[idx].rules.empty()) {
+                        AutoPlaylist ap;
+                        if (ParseAutoPlaylist(g.playlists[idx].rules, ap)) EvaluateAutoPlaylist(ap, items, 1);
+                    }
+                    QueueTracks(items, false);
+                } else if (cmd == kOpen) ActivatePlaylist(idx);
+                else if (cmd == kRename) { ActivatePlaylist(idx); BeginRename(idx); }
+                return 0;
+            }
+            return 0;
+        }
+        case WM_NCDESTROY:
+            libPlPane = nullptr;
+            libPlChips.clear();
+            RemoveWindowSubclass(h, LibPlProc, 0);
+            break;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+}  // namespace
+
+HWND LibraryPlaylistsPane(bool create) {
+    if (!libPlPane && create) {
+        libPlPane = CreateWindowExW(0, L"STATIC", nullptr, WS_CHILD | SS_NOTIFY, 0, 0, 0, 0,
+                                    g.hwnd, nullptr, g.inst, nullptr);
+        SetWindowSubclass(libPlPane, LibPlProc, 0, 0);
+    }
+    return libPlPane;
+}
+
 HWND FolderPane(bool create) {
     if (!folderPane && create) {
         folderPane = CreateWindowExW(0, L"STATIC", nullptr, WS_CHILD | SS_NOTIFY, 0, 0, 0, 0,
@@ -996,6 +1247,7 @@ void RefreshTabs() {
         folderScroll = std::min(folderScroll, std::max(0, (int)folderRows.size() - FolderPage()));
         InvalidateRect(folderPane, nullptr, FALSE);
     }
+    if (libPlPane) InvalidateRect(libPlPane, nullptr, FALSE);
     g.tabSlots = TabSlots(g.playlists, g.groupAutoTabs, ShownAuto());
     if (!g.tabs) return;
     SendMessageW(g.tabs, WM_SETREDRAW, FALSE, 0);

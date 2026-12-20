@@ -151,9 +151,12 @@ std::map<std::pair<std::string, int>, SDL_Texture*> g_radioArt;  // radio icons 
 namespace {
 std::vector<MenuItem> g_paletteItems;  // the items MenuCommands listed, for RunMenuCommand
 
-void FlattenMenu(const std::vector<MenuItem>& items, const std::string& path, std::vector<PaletteCommand>& out) {
+void FlattenMenu(const std::vector<MenuItem>& items, const std::string& path, std::vector<PaletteCommand>& out,
+                 bool trim = false, bool listed = true) {
     for (const MenuItem& item : items) {
         if (item.separator) continue;
+        const bool show = listed && (!trim || item.action == kUndo || item.action == kRedo ||
+                          item.label.starts_with("Cancel ") || ui::EssentialMenuItem(item.label.c_str()));
         if (!item.sub.empty()) {
             // These groups shorten the menus. Keep saved shortcuts, pins and packs on their original paths.
             bool group = (path == "Edit" && (item.label == "Clean up playlist" ||
@@ -170,9 +173,9 @@ void FlattenMenu(const std::vector<MenuItem>& items, const std::string& path, st
                          (path == "Library" && (item.label == "Online music" ||
                                  item.label == "File tools" ||
                                  item.label == "Copy and sync"));
-            FlattenMenu(item.sub, group ? path : path.empty() ? item.label : path + " \xE2\x80\xBA " + item.label, out);
+            FlattenMenu(item.sub, group ? path : path.empty() ? item.label : path + " \xE2\x80\xBA " + item.label, out, false, show);
         } else if (item.action != kNoAction && item.action != kPalette) {
-            out.push_back({item.label, path, item.shortcut, item.enabled, item.checked});
+            out.push_back({item.label, path, item.shortcut, item.enabled, item.checked, item.action, show});
             g_paletteItems.push_back(item);
         }
     }
@@ -183,7 +186,8 @@ std::vector<PaletteCommand> MenuCommands() {
     std::vector<PaletteCommand> out;
     g_paletteItems.clear();
     // Every command, whatever Essentials menus leave in the bar.
-    for (int m : BarMenus()) FlattenMenu(FullBarMenu(m), Plain(ui::kMenuBar[m]), out);
+    for (int m : BarMenus())
+        FlattenMenu(FullBarMenu(m), Plain(ui::kMenuBar[m]), out, g.settings.essentialMenus && m != ui::kLayoutMenu);
     // The commands only keys and the palette reach, under the menu they belong to, as on Windows
     // (app_keys.cpp, ExtraCommands).
     std::vector<MenuItem> extras(5);
@@ -279,6 +283,7 @@ const Palette& CurrentPalette() {
 
 void ApplyTheme() {
     InitText(g.renderer, g.scale, ThemeInfo(g.settings.theme));
+    SyncQueueForTheme(g.settings.theme == ThemeMode::Spotify);
     AlternateThemeChanged();
     g.engine.SetScope(false);
     g_visuals = {};

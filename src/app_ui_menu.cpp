@@ -1,5 +1,6 @@
 // The dark menu bar: the undocumented UAH messages Windows uses to draw the bar and its items.
 #include "app_ui_internal.h"
+#include "app_foobar.h"
 
 namespace app {
 

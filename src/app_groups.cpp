@@ -8,6 +8,9 @@
 // List rows are g.view positions with each group's two header rows in front of its first track.
 // Nothing is stored per track: a row is mapped through the (sorted) groups by binary search.
 #include "app.h"
+#include "app_apollo.h"
+#include "app_packs.h"
+#include "app_foobar.h"
 #include "thumbs.h"
 
 namespace app {

@@ -2184,6 +2184,40 @@ void Draw() {
             px += bw + S(5);
         }
     }
+    if (L.libPlaylists.h > 0) {
+        Fill(L.libPlaylists, p.surface);
+        Fill({L.libPlaylists.x, L.libPlaylists.B() - S(1), L.libPlaylists.w, S(1)}, p.border);
+        const float bh = S(24), by = L.libPlaylists.y + (L.libPlaylists.h - bh) / 2;
+        float px = L.libPlaylists.x + S(8);
+        const std::string heading = "Playlists";
+        DrawText(Font::Bold, heading, px, TextY(L.libPlaylists, Font::Bold), p.sub, S(80));
+        px += TextWidth(Font::Bold, heading) + S(10);
+        for (int i = 1; i < (int)g.playlists.size(); ++i) {
+            const Playlist& pl = g.playlists[i];
+            if (pl.kind == PlaylistKind::Library || pl.kind == PlaylistKind::Inbox ||
+                pl.kind == PlaylistKind::NowPlaying || pl.Folder())
+                continue;
+            std::string lbl = Utf8(pl.name);
+            if (!pl.items.empty()) lbl += " · " + std::to_string(pl.items.size());
+            float bw = std::min(S(210), TextWidth(Font::Normal, lbl) + S(18));
+            if (px + bw + S(34) > L.libPlaylists.R() - S(6)) break;
+            Rect r{px, by, bw, bh};
+            bool active = i == g.active;
+            bool hot = g_popups.empty() && r.In(g_mouseX, g_mouseY);
+            uint32_t fill = active ? p.select : hot ? p.hover : p.surface2;
+            FillRound(r, bh * 0.5f, fill);
+            FrameRound(r, bh * 0.5f, active ? p.accent : p.border);
+            DrawText(Font::Normal, lbl, r.x + S(8), TextY(r, Font::Normal), active ? p.selectText : p.text, std::max(0.f, r.w - S(16)));
+            px += bw + S(6);
+        }
+        Rect addR{px, by, S(26), bh};
+        if (addR.R() <= L.libPlaylists.R() - S(4)) {
+            bool hot = g_popups.empty() && addR.In(g_mouseX, g_mouseY);
+            FillRound(addR, bh * 0.5f, hot ? p.hover : p.surface2);
+            FrameRound(addR, bh * 0.5f, p.border);
+            DrawText(Font::Bold, "+", addR.x, TextY(addR, Font::Bold), hot ? p.text : p.sub, addR.w, 1);
+        }
+    }
     if (L.lyrics.w > 0) DrawLyrics(L.lyrics, p, g_popups.empty() ? g_mouseX : -1, g_popups.empty() ? g_mouseY : -1);
     if (L.folderPane.w > 0) {
         Rect r = L.folderPane;

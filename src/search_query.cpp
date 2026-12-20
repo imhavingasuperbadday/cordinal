@@ -246,7 +246,7 @@ bool ParseDays(std::wstring_view s, int& days) {
     else if (u == L'y' || u == L'Y') { mult = 365; s.remove_suffix(1); }
     else return false;
     double n = 0;
-    if (!ParseNum(s, n) || n < 0) return false;
+    if (!ParseNum(s, n) || n < 0 || !std::isfinite(n * mult) || n * mult > 1e6) return false;
     days = (int)std::lround(n * mult);
     return true;
 }
@@ -275,12 +275,14 @@ bool AddDateRule(RuleField f, std::wstring_view expr, bool allowNever, std::vect
         return !lo.empty() || !hi.empty();
     }
     if (expr.starts_with(L">=") || expr.starts_with(L">")) {
-        size_t skip = expr[1] == L'=' ? 2 : 1;
+        size_t skip = expr.size() >= 2 && expr[1] == L'=' ? 2 : 1;
+        if (skip >= expr.size()) return false;
         rules.push_back({f, RuleOp::OnOrAfter, ToUtf8(expr.substr(skip)), ""});
         return true;
     }
     if (expr.starts_with(L"<=") || expr.starts_with(L"<")) {
-        size_t skip = expr[1] == L'=' ? 2 : 1;
+        size_t skip = expr.size() >= 2 && expr[1] == L'=' ? 2 : 1;
+        if (skip >= expr.size()) return false;
         rules.push_back({f, RuleOp::Before, ToUtf8(expr.substr(skip)), ""});
         return true;
     }

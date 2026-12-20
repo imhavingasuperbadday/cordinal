@@ -11,10 +11,13 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -272,7 +275,7 @@ struct MatchFinder {
             const uint32_t want4 = rd32(buf + pos);
             while (cur >= 0 && depth < max_depth) {
                 ++depth;
-                if (rd32(buf + cur) == want4) {
+                if (buf[cur + best_len] == buf[pos + best_len] && rd32(buf + cur) == want4) {
                     uint32_t ml = 4;
                     while (ml + 8 <= max_len && rd64(buf + cur + ml) == rd64(buf + pos + ml))
                         ml += 8;
@@ -299,7 +302,8 @@ struct MatchCache {
         const size_t n = bend - bstart;
         off.resize(n + 1);
         items.clear();
-        items.reserve(n * 3);
+        if (items.capacity() < n * 8)
+            items.reserve(n * 8);
         MatchFinder::Match tmp[128];
         for (size_t i = 0; i < n; ++i) {
             off[i] = uint32_t(items.size());
@@ -340,36 +344,6 @@ struct CostModel {
         for (int i = 0; i < 16; ++i)
             al_cost[i] = 4.0f;
     }
-
-    inline float match_cost(uint32_t ll, uint32_t ml, uint32_t dist, uint8_t rep_idx) const {
-        const uint32_t ll_c = ll < 3 ? ll : 3;
-        const uint32_t base_ml = rep_idx == 0 ? 1u : 2u;
-        const uint32_t ml_off = ml - base_ml;
-        const uint32_t ml_c = ml_off < 7 ? ml_off : 7;
-        uint32_t sl = 0, ot = rep_idx;
-        if (rep_idx == 4) {
-            sl = dist_to_slot(dist);
-            ot = sl < 28 ? 4u : 5u;
-        }
-        float c = tok_cost[ll_c | (ml_c << 2) | (ot << 5)];
-        if (ll >= 3) {
-            const uint32_t ec = ex_to_code(ll - 3);
-            c += ex_cost[ec] + cdp::kExBits[ec];
-        }
-        if (ml_off >= 7) {
-            const uint32_t ec = ex_to_code(ml_off - 7);
-            c += ex_cost[ec] + cdp::kExBits[ec];
-        }
-        if (rep_idx == 4) {
-            c += sl < 28 ? ofs_cost[sl] : ofl_cost[sl - 28];
-            const uint32_t eb = cdp::slot_extra_bits(sl);
-            if (eb >= 4)
-                c += float(eb - 4) + al_cost[(dist - cdp::slot_base(sl)) & 15];
-            else
-                c += float(eb);
-        }
-        return c;
-    }
 };
 
 struct DPNode {
@@ -380,11 +354,23 @@ struct DPNode {
     uint8_t rep_idx;
 };
 
+struct DPStep {
+    uint32_t pos, len, dist;
+    uint8_t rep_idx;
+};
+
+struct DPScratch {
+    std::vector<DPNode> dp;
+    std::vector<DPStep> steps;
+};
+
 void parse_block_dp(const uint8_t *buf, size_t bstart, size_t bend, const MatchCache &mc,
                     const CostModel &cm, std::vector<Seq> &seqs, std::vector<LitSym> &lits,
-                    uint32_t init_rep[4]) {
+                    uint32_t init_rep[4], DPScratch &scratch) {
     const size_t n = bend - bstart;
-    std::vector<DPNode> dp(n + 1);
+    auto &dp = scratch.dp;
+    if (dp.size() < n + 1)
+        dp.resize(n + 1);
     for (size_t i = 0; i <= n; ++i)
         dp[i].cost = 1e30f;
     dp[0].cost = 0.0f;
@@ -393,6 +379,11 @@ void parse_block_dp(const uint8_t *buf, size_t bstart, size_t bend, const MatchC
     for (int k = 0; k < 4; ++k)
         dp[0].rep[k] = init_rep[k];
 
+    struct RepMemo {
+        uint32_t d = 0, p0 = 0, end = 0;
+        bool capped = false;
+    } memo[64];
+
     for (size_t i = 0; i < n; ++i) {
         const DPNode &cur = dp[i];
         if (cur.cost >= 1e29f)
@@ -400,6 +391,11 @@ void parse_block_dp(const uint8_t *buf, size_t bstart, size_t bend, const MatchC
         const size_t pos = bstart + i;
         const bool after_match = (cur.lit_run == 0 && i > 0);
         const uint8_t prev_b = pos ? buf[pos - 1] : 0;
+        const uint32_t ll_c = cur.lit_run < 3 ? cur.lit_run : 3;
+        const float ll_ex_cost = (cur.lit_run >= 3)
+                                     ? (cm.ex_cost[ex_to_code(cur.lit_run - 3)] +
+                                        cdp::kExBits[ex_to_code(cur.lit_run - 3)])
+                                     : 0.0f;
 
         {
             uint8_t b = buf[pos];
@@ -416,23 +412,65 @@ void parse_block_dp(const uint8_t *buf, size_t bstart, size_t bend, const MatchC
                     dp[i + 1].rep[k] = cur.rep[k];
             }
         }
+        const size_t max_l = std::min<size_t>(bend - pos, 65535);
         for (int r = 0; r < 4; ++r) {
             const uint32_t d = cur.rep[r];
             if (!d || pos < d)
                 continue;
-            const size_t max_l = std::min<size_t>(bend - pos, 65535);
-            uint32_t ml = 0;
-            while (ml + 8 <= max_l && rd64(buf + pos - d + ml) == rd64(buf + pos + ml))
-                ml += 8;
-            while (ml < max_l && buf[pos - d + ml] == buf[pos + ml])
-                ++ml;
             const uint32_t min_l = r == 0 ? 1u : 2u;
-            if (ml < min_l)
+            if (max_l < min_l)
                 continue;
+            const uint8_t *mp = buf + pos - d;
+            const uint8_t *pp = buf + pos;
+            uint32_t ml = 0;
+            // Memoize match end per distance to avoid O(N^2) re-scanning across long repeating runs.
+            RepMemo &rm = memo[(d ^ (d >> 4) ^ (d >> 10)) & 63];
+            if (rm.d == d && pos >= rm.p0 && pos <= rm.end) {
+                const size_t avail = std::min<size_t>(rm.end - pos, max_l);
+                ml = uint32_t(avail);
+                if (rm.capped) {
+                    while (ml + 8 <= max_l && rd64(mp + ml) == rd64(pp + ml))
+                        ml += 8;
+                    while (ml < max_l && mp[ml] == pp[ml])
+                        ++ml;
+                    if (pos + ml >= rm.end) {
+                        rm.p0 = uint32_t(pos);
+                        rm.end = uint32_t(pos + ml);
+                        rm.capped = (ml == 65535 && pos + ml < bend);
+                    }
+                }
+                if (ml < min_l)
+                    continue;
+            } else {
+                if (min_l == 1) {
+                    if (*mp != *pp)
+                        continue;
+                } else {
+                    if (rd16(mp) != rd16(pp))
+                        continue;
+                }
+                ml = min_l;
+                while (ml + 8 <= max_l && rd64(mp + ml) == rd64(pp + ml))
+                    ml += 8;
+                while (ml < max_l && mp[ml] == pp[ml])
+                    ++ml;
+                rm.d = d;
+                rm.p0 = uint32_t(pos);
+                rm.end = uint32_t(pos + ml);
+                rm.capped = (ml == 65535 && pos + ml < bend);
+            }
+            const uint32_t tok_base = ll_c | (uint32_t(r) << 5);
             for (uint32_t l = min_l; l <= ml; ++l) {
                 if (l > 12 && l < ml)
                     l = ml;
-                const float nc = cur.cost + cm.match_cost(cur.lit_run, l, d, uint8_t(r));
+                const uint32_t ml_off = l - min_l;
+                const uint32_t ml_c = ml_off < 7 ? ml_off : 7;
+                float c = cm.tok_cost[tok_base | (ml_c << 2)] + ll_ex_cost;
+                if (ml_off >= 7) {
+                    const uint32_t ec = ex_to_code(ml_off - 7);
+                    c += cm.ex_cost[ec] + cdp::kExBits[ec];
+                }
+                const float nc = cur.cost + c;
                 if (nc < dp[i + l].cost) {
                     DPNode &nxt = dp[i + l];
                     nxt.cost = nc;
@@ -453,10 +491,29 @@ void parse_block_dp(const uint8_t *buf, size_t bstart, size_t bend, const MatchC
             const uint32_t min_l = d <= 1024 ? 2u : 3u;
             if (ml < min_l)
                 continue;
+            const uint32_t sl = dist_to_slot(d);
+            const uint32_t ot = sl < 28 ? 4u : 5u;
+            const uint32_t tok_base = ll_c | (ot << 5);
+            const float ofs_c = sl < 28 ? cm.ofs_cost[sl] : cm.ofl_cost[sl - 28];
+            const uint32_t eb = cdp::slot_extra_bits(sl);
+            const float eb_c = (eb >= 4)
+                                   ? (float(eb - 4) + cm.al_cost[(d - cdp::slot_base(sl)) & 15])
+                                   : float(eb);
             for (uint32_t l = min_l; l <= ml; ++l) {
                 if (l > 12 && l < ml)
                     l = ml;
-                const float nc = cur.cost + cm.match_cost(cur.lit_run, l, d, 4);
+                const uint32_t ml_off = l - 2u;
+                const uint32_t ml_c = ml_off < 7 ? ml_off : 7;
+                float c = cm.tok_cost[tok_base | (ml_c << 2)];
+                if (cur.lit_run >= 3)
+                    c += ll_ex_cost;
+                if (ml_off >= 7) {
+                    const uint32_t ec = ex_to_code(ml_off - 7);
+                    c += cm.ex_cost[ec] + cdp::kExBits[ec];
+                }
+                c += ofs_c;
+                c += eb_c;
+                const float nc = cur.cost + c;
                 if (nc < dp[i + l].cost) {
                     DPNode &nxt = dp[i + l];
                     nxt.cost = nc;
@@ -473,11 +530,8 @@ void parse_block_dp(const uint8_t *buf, size_t bstart, size_t bend, const MatchC
         }
     }
 
-    struct Step {
-        uint32_t pos, len, dist;
-        uint8_t rep_idx;
-    };
-    std::vector<Step> steps;
+    auto &steps = scratch.steps;
+    steps.clear();
     uint32_t at = uint32_t(n);
     while (at > 0) {
         const DPNode &nd = dp[at];
@@ -852,6 +906,8 @@ std::vector<uint8_t> encode_cdx_stream(const uint8_t *buf, size_t len, int strea
         return out;
     uint32_t rep[4] = {1, 4, 8, 16};
     MatchFinder mf(buf, len);
+    DPScratch scratch;
+    MatchCache mc;
     size_t mf_pos = 0;
 
     for (size_t bstart = 0; bstart < len; bstart += block_size) {
@@ -859,7 +915,6 @@ std::vector<uint8_t> encode_cdx_stream(const uint8_t *buf, size_t len, int strea
         const size_t blen = bend - bstart;
         while (mf_pos < bstart)
             mf.insert(mf_pos++);
-        MatchCache mc;
         mc.build(bstart, bend, mf);
         mf_pos = bend;
 
@@ -888,32 +943,32 @@ std::vector<uint8_t> encode_cdx_stream(const uint8_t *buf, size_t len, int strea
         CostModel best_cm;
         std::vector<Seq> best_seqs;
         std::vector<LitSym> best_lits;
+        std::vector<Seq> seqs;
+        std::vector<LitSym> lits;
         for (int mi = 0; mi < nmodes; ++mi) {
             const uint8_t lm = modes[mi];
             CostModel cm;
             cm.init_default(lm);
-            std::vector<Seq> seqs;
-            std::vector<LitSym> lits;
             uint32_t r1[4];
             std::memcpy(r1, rep, 16);
-            parse_block_dp(buf, bstart, bend, mc, cm, seqs, lits, r1);
+            parse_block_dp(buf, bstart, bend, mc, cm, seqs, lits, r1, scratch);
             auto blk = serialize_block(blen, lm, seqs, lits);
             if (blk.size() < best_est) {
                 best_est = blk.size();
                 best_lm = lm;
                 best_cm = cm;
-                best_seqs = std::move(seqs);
-                best_lits = std::move(lits);
+                best_seqs.swap(seqs);
+                best_lits.swap(lits);
             }
         }
         update_costs(best_cm, best_seqs, best_lits);
         uint32_t r2[4];
         std::memcpy(r2, rep, 16);
-        parse_block_dp(buf, bstart, bend, mc, best_cm, best_seqs, best_lits, r2);
+        parse_block_dp(buf, bstart, bend, mc, best_cm, best_seqs, best_lits, r2, scratch);
         update_costs(best_cm, best_seqs, best_lits);
         uint32_t r3[4];
         std::memcpy(r3, rep, 16);
-        parse_block_dp(buf, bstart, bend, mc, best_cm, best_seqs, best_lits, r3);
+        parse_block_dp(buf, bstart, bend, mc, best_cm, best_seqs, best_lits, r3, scratch);
 
         auto blk = serialize_block(blen, best_lm, best_seqs, best_lits);
         if (blen <= 32768 || blk.size() > blen * 65 / 100) {
@@ -980,17 +1035,41 @@ struct ChunkJob {
     int index = 0;
     std::string raw_path, out_path;
     std::vector<ExtentDesc> extents;
+    std::vector<uint8_t> raw;
+    bool has_code = false;
+    bool has_pdata = false;
+    bool use_pdata = false;
+    bool use_jmp_var = false;
+    std::vector<uint8_t> streams[5]; // 0=body, 1=call, 2=jmp, 3=rip, 4=other
+    std::vector<uint8_t> encoded[5];
     size_t comp_bytes = 0;
     uint32_t tr_adler = 0;
     bool ok = false;
     std::string err;
 };
 
+struct StreamTask {
+    size_t job_idx = 0;
+    int sidx = 0;
+    int stream_kind = 0;
+    size_t block_size = 0;
+    size_t bytes = 0;
+};
+
 std::vector<uint8_t> read_file(const std::string &path) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f)
         throw std::string("cannot read ") + path;
-    return {std::istreambuf_iterator<char>(f), {}};
+    const std::streampos end = f.tellg();
+    if (end < 0)
+        throw std::string("cannot stat ") + path;
+    std::vector<uint8_t> buf(static_cast<size_t>(end));
+    if (!buf.empty()) {
+        f.seekg(0, std::ios::beg);
+        if (!f.read(reinterpret_cast<char *>(buf.data()), std::streamsize(buf.size())))
+            throw std::string("read failed ") + path;
+    }
+    return buf;
 }
 
 void write_file(const std::string &path, const std::vector<uint8_t> &data) {
@@ -1003,21 +1082,34 @@ void write_file(const std::string &path, const std::vector<uint8_t> &data) {
         throw std::string("write failed ") + path;
 }
 
-void run_chunk_job(ChunkJob &job) try {
-    const auto raw = read_file(job.raw_path);
+void prep_chunk_job(ChunkJob &job) try {
+    job.raw = read_file(job.raw_path);
+    const auto &raw = job.raw;
     bool has_code = false, has_pdata = false;
+    size_t code_bytes = 0, other_bytes = 0;
     for (const auto &ex : job.extents) {
-        if (ex.offset + ex.size > raw.size()) {
+        if (uint64_t(ex.offset) + ex.size > raw.size()) {
             job.err = "extent out of range";
             return;
         }
-        if (ex.kind == 1)
+        if (ex.kind == 1) {
             has_code = true;
-        else if (ex.kind == 2)
-            has_pdata = true;
+            code_bytes += ex.size;
+        } else {
+            if (ex.kind == 2)
+                has_pdata = true;
+            other_bytes += ex.size;
+        }
     }
 
     std::vector<uint8_t> body, call, jmp_raw, jmp_var, rip, other_delta, other_raw;
+    body.reserve(code_bytes);
+    call.reserve(code_bytes / 12 + 16);
+    jmp_raw.reserve(code_bytes / 16 + 16);
+    jmp_var.reserve(code_bytes / 16 + 16);
+    rip.reserve(code_bytes / 16 + 16);
+    other_raw.reserve(other_bytes);
+    other_delta.reserve(other_bytes);
     bool pdata_fits = has_pdata;
     for (const auto &ex : job.extents) {
         const uint8_t *p = raw.data() + ex.offset;
@@ -1065,10 +1157,30 @@ void run_chunk_job(ChunkJob &job) try {
         }
     }
 
-    const bool use_pdata = has_pdata && pdata_fits;
-    const auto &other = use_pdata ? other_delta : other_raw;
-    const bool use_jmp_var = has_code && !jmp_raw.empty() && jmp_var.size() <= jmp_raw.size();
-    const auto &jmp = use_jmp_var ? jmp_var : jmp_raw;
+    job.has_code = has_code;
+    job.has_pdata = has_pdata;
+    job.use_pdata = has_pdata && pdata_fits;
+    job.use_jmp_var = has_code && !jmp_raw.empty() && jmp_var.size() <= jmp_raw.size();
+    job.streams[0] = std::move(body);
+    job.streams[1] = std::move(call);
+    job.streams[2] = job.use_jmp_var ? std::move(jmp_var) : std::move(jmp_raw);
+    job.streams[3] = std::move(rip);
+    job.streams[4] = job.use_pdata ? std::move(other_delta) : std::move(other_raw);
+    job.ok = true;
+} catch (const std::string &e) {
+    job.err = e;
+} catch (const std::exception &e) {
+    job.err = e.what();
+}
+
+void finalize_chunk_job(ChunkJob &job) try {
+    if (!job.ok)
+        return;
+    job.ok = false;
+    const auto &raw = job.raw;
+    const bool has_code = job.has_code;
+    const bool use_pdata = job.use_pdata;
+    const bool use_jmp_var = job.use_jmp_var;
 
     uint8_t cflags = 0;
     if (has_code)
@@ -1083,35 +1195,38 @@ void run_chunk_job(ChunkJob &job) try {
 
     std::vector<uint8_t> tr_concat;
     if (has_code) {
-        auto cb = encode_cdx_stream(body.data(), body.size(), 0, 262144);
-        auto cc = encode_cdx_stream(call.data(), call.size(), 1, 262144);
-        auto cj = encode_cdx_stream(jmp.data(), jmp.size(), use_jmp_var ? 2 : 1, 262144);
-        auto cr = encode_cdx_stream(rip.data(), rip.size(), 1, 262144);
-        auto co = encode_cdx_stream(other.data(), other.size(), 2, 131072);
-        const uint32_t lens[10] = {uint32_t(body.size()), uint32_t(call.size()), uint32_t(jmp.size()),
-                                   uint32_t(rip.size()),  uint32_t(other.size()), uint32_t(cb.size()),
-                                   uint32_t(cc.size()),   uint32_t(cj.size()),    uint32_t(cr.size()),
-                                   uint32_t(co.size())};
+        const uint32_t lens[10] = {
+            uint32_t(job.streams[0].size()), uint32_t(job.streams[1].size()),
+            uint32_t(job.streams[2].size()), uint32_t(job.streams[3].size()),
+            uint32_t(job.streams[4].size()), uint32_t(job.encoded[0].size()),
+            uint32_t(job.encoded[1].size()), uint32_t(job.encoded[2].size()),
+            uint32_t(job.encoded[3].size()), uint32_t(job.encoded[4].size())};
         for (uint32_t v : lens)
             put_varint(out, v);
-        out.insert(out.end(), cb.begin(), cb.end());
-        out.insert(out.end(), cc.begin(), cc.end());
-        out.insert(out.end(), cj.begin(), cj.end());
-        out.insert(out.end(), cr.begin(), cr.end());
-        out.insert(out.end(), co.begin(), co.end());
-
-        tr_concat.reserve(body.size() + call.size() + jmp.size() + rip.size() + other.size());
-        tr_concat.insert(tr_concat.end(), body.begin(), body.end());
-        tr_concat.insert(tr_concat.end(), call.begin(), call.end());
-        tr_concat.insert(tr_concat.end(), jmp.begin(), jmp.end());
-        tr_concat.insert(tr_concat.end(), rip.begin(), rip.end());
-        tr_concat.insert(tr_concat.end(), other.begin(), other.end());
+        size_t enc_tot = 0, raw_tot = 0;
+        for (int i = 0; i < 5; ++i) {
+            enc_tot += job.encoded[i].size();
+            raw_tot += job.streams[i].size();
+        }
+        out.reserve(out.size() + enc_tot);
+        tr_concat.reserve(raw_tot);
+        for (int i = 0; i < 5; ++i) {
+            out.insert(out.end(), job.encoded[i].begin(), job.encoded[i].end());
+            tr_concat.insert(tr_concat.end(), job.streams[i].begin(), job.streams[i].end());
+        }
     } else {
-        auto co = encode_cdx_stream(other.data(), other.size(), 2, 131072);
-        put_varint(out, uint32_t(other.size()));
-        put_varint(out, uint32_t(co.size()));
-        out.insert(out.end(), co.begin(), co.end());
-        tr_concat = other;
+        put_varint(out, uint32_t(job.streams[4].size()));
+        put_varint(out, uint32_t(job.encoded[4].size()));
+        out.insert(out.end(), job.encoded[4].begin(), job.encoded[4].end());
+        tr_concat = job.streams[4];
+    }
+
+    // Free encoding buffers before allocating verify scratch.
+    for (int i = 0; i < 5; ++i) {
+        job.streams[i].clear();
+        job.streams[i].shrink_to_fit();
+        job.encoded[i].clear();
+        job.encoded[i].shrink_to_fit();
     }
 
     // Hard invariant: decoded transformed buffer always fits in chunk.output_bytes!
@@ -1208,15 +1323,373 @@ void run_chunk_job(ChunkJob &job) try {
     write_file(job.out_path, out);
     job.comp_bytes = out.size();
     job.tr_adler = cdp::adler32(tr_concat.data(), tr_concat.size());
+    job.raw.clear();
+    job.raw.shrink_to_fit();
     job.ok = true;
 } catch (const std::string &e) {
     job.err = e;
 } catch (const std::exception &e) {
     job.err = e.what();
 }
+
+// Fast native FNV-1a helpers matching cdpack/tools/pack.py and tools/make-code-profile.py exactly.
+inline uint32_t fnv1a_bytes(const char *data, size_t len, uint32_t value = 2166136261u) {
+    for (size_t i = 0; i < len; ++i)
+        value = (value ^ uint8_t(data[i])) * 16777619u;
+    return value;
+}
+
+inline uint32_t code_profile_hash_str(const std::string &obj, const std::string &name) {
+    uint32_t v = fnv1a_bytes(obj.data(), obj.size());
+    const char sep = '|';
+    v = fnv1a_bytes(&sep, 1, v);
+    return fnv1a_bytes(name.data(), name.size(), v);
+}
+
+inline uint32_t name_key_str(const std::string &name) {
+    uint32_t v = 2166136261u;
+    v = (v ^ uint8_t('|')) * 16777619u;
+    size_t i = 0, n = name.size();
+    static constexpr const char kLam[] = "<lambda_";
+    while (i < n) {
+        if (name[i] == '<' && i + 9 < n && std::memcmp(name.data() + i, kLam, 8) == 0) {
+            size_t j = i + 8;
+            while (j < n && name[j] >= '0' && name[j] <= '9')
+                ++j;
+            if (j > i + 8 && j < n && name[j] == '>') {
+                for (size_t k = 0; k < 8; ++k)
+                    v = (v ^ uint8_t(kLam[k])) * 16777619u;
+                v = (v ^ uint8_t('>')) * 16777619u;
+                i = j + 1;
+                continue;
+            }
+        }
+        v = (v ^ uint8_t(name[i++])) * 16777619u;
+    }
+    return v;
+}
+
+inline bool is_hex8_lower(const char *p) {
+    for (int i = 0; i < 8; ++i) {
+        const char c = p[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            return false;
+    }
+    return true;
+}
+
+inline bool is_hex16_lower(const char *p) {
+    for (int i = 0; i < 16; ++i) {
+        const char c = p[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            return false;
+    }
+    return true;
+}
+
+inline bool is_ws(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+// Exact C++ equivalent of MAP_FUNCTION = r"^\s*0001:([0-9a-f]{8})\s+(\S+)\s+[0-9a-f]{16}\s+f\s.*?(\S+)\s*$"
+bool parse_map_func_line(const char *line, size_t len, uint32_t &out_off, std::string &out_obj,
+                         std::string &out_name) {
+    size_t i = 0;
+    while (i < len && is_ws(line[i]))
+        ++i;
+    if (len - i < 13 || std::memcmp(line + i, "0001:", 5) != 0)
+        return false;
+    i += 5;
+    if (!is_hex8_lower(line + i))
+        return false;
+    uint32_t off = 0;
+    for (int k = 0; k < 8; ++k) {
+        const char c = line[i + k];
+        off = (off << 4) | uint32_t(c <= '9' ? c - '0' : c - 'a' + 10);
+    }
+    i += 8;
+    if (i >= len || !is_ws(line[i]))
+        return false;
+    while (i < len && is_ws(line[i]))
+        ++i;
+    const size_t name_start = i;
+    while (i < len && !is_ws(line[i]))
+        ++i;
+    const size_t name_end = i;
+    if (name_end == name_start || i >= len)
+        return false;
+    while (i < len && is_ws(line[i]))
+        ++i;
+    if (len - i < 18 || !is_hex16_lower(line + i))
+        return false;
+    i += 16;
+    if (!is_ws(line[i]))
+        return false;
+    while (i < len && is_ws(line[i]))
+        ++i;
+    if (len - i < 2 || line[i] != 'f' || !is_ws(line[i + 1]))
+        return false;
+    size_t end = len;
+    while (end > i + 1 && is_ws(line[end - 1]))
+        --end;
+    size_t obj_start = end;
+    while (obj_start > i + 1 && !is_ws(line[obj_start - 1]))
+        --obj_start;
+    if (obj_start == end)
+        return false;
+    size_t colon = end;
+    for (size_t k = end; k > obj_start; --k) {
+        if (line[k - 1] == ':') {
+            colon = k - 1;
+            break;
+        }
+    }
+    const size_t real_obj_start = (colon < end) ? (colon + 1) : obj_start;
+    out_off = off;
+    out_name.assign(line + name_start, name_end - name_start);
+    out_obj.assign(line + real_obj_start, end - real_obj_start);
+    return true;
+}
+
+bool prefer_external_less(const std::string &a, const std::string &b) {
+    auto rank = [](const std::string &n) {
+        return (n.find("?A0x") != std::string::npos || n.find("<lambda_") != std::string::npos ||
+                n.find("@?") != std::string::npos)
+                   ? 1
+                   : 0;
+    };
+    const int ra = rank(a), rb = rank(b);
+    return ra != rb ? ra < rb : a < b;
+}
+
+int cmd_write_order(const char *map_path, const char *profile_path, const char *out_path) {
+    const auto prof_bytes = read_file(profile_path);
+    std::string prof_text(reinterpret_cast<const char *>(prof_bytes.data()), prof_bytes.size());
+    std::unordered_set<uint32_t> wanted, by_name;
+    size_t pos = 0;
+    while (pos < prof_text.size()) {
+        size_t nl = prof_text.find('\n', pos);
+        if (nl == std::string::npos)
+            nl = prof_text.size();
+        size_t end = nl;
+        if (end > pos && prof_text[end - 1] == '\r')
+            --end;
+        if (end > pos) {
+            if (prof_text[pos] == '=') {
+                uint32_t v = uint32_t(std::strtoul(prof_text.c_str() + pos + 1, nullptr, 16));
+                by_name.insert(v);
+            } else {
+                size_t p = pos;
+                while (p < end && is_ws(prof_text[p]))
+                    ++p;
+                if (p < end)
+                    wanted.insert(uint32_t(std::strtoul(prof_text.c_str() + p, nullptr, 16)));
+            }
+        }
+        pos = nl + 1;
+    }
+
+    const auto map_bytes = read_file(map_path);
+    const char *mdata = reinterpret_cast<const char *>(map_bytes.data());
+    const size_t mlen = map_bytes.size();
+    std::map<uint32_t, std::vector<std::pair<std::string, std::string>>> by_addr;
+    size_t lp = 0;
+    std::string obj, name;
+    while (lp < mlen) {
+        const char *nl = static_cast<const char *>(std::memchr(mdata + lp, '\n', mlen - lp));
+        const size_t end = nl ? size_t(nl - mdata) : mlen;
+        uint32_t off = 0;
+        if (parse_map_func_line(mdata + lp, end - lp, off, obj, name))
+            by_addr[off].emplace_back(std::move(obj), std::move(name));
+        lp = nl ? (end + 1) : mlen;
+    }
+
+    std::vector<std::string> hot_names, rest_names;
+    hot_names.reserve(by_addr.size());
+    rest_names.reserve(by_addr.size());
+    for (const auto &kv : by_addr) {
+        const auto &aliases = kv.second;
+        bool has_hot = false;
+        std::string best;
+        for (const auto &al : aliases) {
+            if (wanted.count(code_profile_hash_str(al.first, al.second))) {
+                if (!has_hot || prefer_external_less(al.second, best))
+                    best = al.second;
+                has_hot = true;
+            }
+        }
+        if (!has_hot) {
+            for (const auto &al : aliases) {
+                if (by_name.count(name_key_str(al.second))) {
+                    if (!has_hot || prefer_external_less(al.second, best))
+                        best = al.second;
+                    has_hot = true;
+                }
+            }
+        }
+        if (has_hot) {
+            hot_names.push_back(std::move(best));
+        } else {
+            best = aliases[0].second;
+            for (size_t i = 1; i < aliases.size(); ++i)
+                if (prefer_external_less(aliases[i].second, best))
+                    best = aliases[i].second;
+            rest_names.push_back(std::move(best));
+        }
+    }
+    std::sort(hot_names.begin(), hot_names.end());
+    std::sort(rest_names.begin(), rest_names.end());
+    std::unordered_set<std::string> seen;
+    seen.reserve(hot_names.size() + rest_names.size());
+    std::string out;
+    out.reserve((hot_names.size() + rest_names.size()) * 48);
+    for (const auto &n : hot_names)
+        if (seen.insert(n).second) {
+            out += n;
+            out.push_back('\n');
+        }
+    for (const auto &n : rest_names)
+        if (seen.insert(n).second) {
+            out += n;
+            out.push_back('\n');
+        }
+    std::ifstream existing(out_path, std::ios::binary | std::ios::ate);
+    if (existing && size_t(existing.tellg()) == out.size()) {
+        std::string cur(out.size(), '\0');
+        existing.seekg(0, std::ios::beg);
+        if (existing.read(cur.data(), std::streamsize(cur.size())) && cur == out) {
+            std::printf("unchanged\n");
+            return 0;
+        }
+    }
+    std::ofstream of(out_path, std::ios::binary);
+    if (!of) {
+        std::fprintf(stderr, "cannot write %s\n", out_path);
+        return 1;
+    }
+    of.write(out.data(), std::streamsize(out.size()));
+    std::printf("changed\n");
+    return of ? 0 : 1;
+}
+
+int cmd_profile_ranges(const char *map_path, const char *profile_path, uint32_t code_rva,
+                       uint32_t code_virtual) {
+    const auto prof_bytes = read_file(profile_path);
+    std::string prof_text(reinterpret_cast<const char *>(prof_bytes.data()), prof_bytes.size());
+    std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> listed;
+    std::unordered_set<uint32_t> by_name;
+    size_t pos = 0;
+    while (pos < prof_text.size()) {
+        size_t nl = prof_text.find('\n', pos);
+        if (nl == std::string::npos)
+            nl = prof_text.size();
+        size_t end = nl;
+        if (end > pos && prof_text[end - 1] == '\r')
+            --end;
+        if (end > pos) {
+            if (prof_text[pos] == '=') {
+                by_name.insert(uint32_t(std::strtoul(prof_text.c_str() + pos + 1, nullptr, 16)));
+            } else {
+                size_t p = pos;
+                while (p < end && is_ws(prof_text[p]))
+                    ++p;
+                if (p < end) {
+                    char *sp = nullptr;
+                    uint32_t h = uint32_t(std::strtoul(prof_text.c_str() + p, &sp, 16));
+                    std::vector<std::pair<uint32_t, uint32_t>> spans;
+                    if (sp && size_t(sp - prof_text.c_str()) < end) {
+                        while (size_t(sp - prof_text.c_str()) < end && *sp == ' ')
+                            ++sp;
+                        const char *s = sp;
+                        const char *se = prof_text.c_str() + end;
+                        while (s < se) {
+                            char *col = nullptr;
+                            uint32_t lo = uint32_t(std::strtoul(s, &col, 16));
+                            if (!col || col >= se || *col != ':')
+                                break;
+                            char *nxt = nullptr;
+                            uint32_t hi = uint32_t(std::strtoul(col + 1, &nxt, 16));
+                            spans.emplace_back(lo, hi);
+                            if (!nxt || nxt >= se || *nxt != ',')
+                                break;
+                            s = nxt + 1;
+                        }
+                    }
+                    listed[h] = std::move(spans);
+                }
+            }
+        }
+        pos = nl + 1;
+    }
+
+    const auto map_bytes = read_file(map_path);
+    const char *mdata = reinterpret_cast<const char *>(map_bytes.data());
+    const size_t mlen = map_bytes.size();
+    std::map<uint32_t, std::vector<std::pair<std::string, std::string>>> by_addr;
+    size_t lp = 0;
+    std::string obj, name;
+    while (lp < mlen) {
+        const char *nl = static_cast<const char *>(std::memchr(mdata + lp, '\n', mlen - lp));
+        const size_t end = nl ? size_t(nl - mdata) : mlen;
+        uint32_t off = 0;
+        if (parse_map_func_line(mdata + lp, end - lp, off, obj, name))
+            by_addr[off].emplace_back(std::move(obj), std::move(name));
+        lp = nl ? (end + 1) : mlen;
+    }
+
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;
+    std::unordered_set<uint32_t> found_exact, found_named;
+    for (auto it = by_addr.begin(); it != by_addr.end(); ++it) {
+        const uint32_t offset = it->first;
+        auto nit = std::next(it);
+        const uint32_t next_off = (nit != by_addr.end()) ? nit->first : code_virtual;
+        const uint32_t end_off = (next_off > offset + 1) ? next_off : (offset + 1);
+        const uint32_t fn_len = end_off - offset;
+        bool matched = false;
+        bool has_exact = false;
+        uint32_t first_exact = 0;
+        for (const auto &al : it->second) {
+            const uint32_t h = code_profile_hash_str(al.first, al.second);
+            if (listed.count(h)) {
+                found_exact.insert(h);
+                if (!has_exact) {
+                    first_exact = h;
+                    has_exact = true;
+                }
+                matched = true;
+            }
+            const uint32_t nk = name_key_str(al.second);
+            if (by_name.count(nk)) {
+                found_named.insert(nk);
+                matched = true;
+            }
+        }
+        if (!matched)
+            continue;
+        if (has_exact && !listed[first_exact].empty()) {
+            for (const auto &sp : listed[first_exact]) {
+                const uint32_t hi = sp.second < fn_len ? sp.second : fn_len;
+                if (sp.first >= hi || uint64_t(code_rva) + offset + hi > UINT32_MAX)
+                    continue;
+                ranges.emplace_back(code_rva + offset + sp.first, code_rva + offset + hi);
+            }
+        } else {
+            ranges.emplace_back(code_rva + offset, code_rva + offset + fn_len);
+        }
+    }
+    const size_t found = found_exact.size() + found_named.size();
+    const size_t total = listed.size() + by_name.size();
+    std::printf("FOUND %zu %zu\n", found, total);
+    for (const auto &r : ranges)
+        std::printf("%u %u\n", r.first, r.second);
+    return 0;
+}
 } // namespace
 
 int main(int argc, char **argv) try {
+    if (argc == 5 && std::string(argv[1]) == "--write-order")
+        return cmd_write_order(argv[2], argv[3], argv[4]);
+    if (argc == 6 && std::string(argv[1]) == "--profile-ranges")
+        return cmd_profile_ranges(argv[2], argv[3], uint32_t(std::stoul(argv[4])),
+                                  uint32_t(std::stoul(argv[5])));
     if (argc >= 4 && std::string(argv[1]) == "--encode") {
         const auto data = read_file(argv[2]);
         const int kind = argc >= 5 ? std::stoi(argv[4]) : 2;
@@ -1256,32 +1729,91 @@ int main(int argc, char **argv) try {
                 jobs.back().extents.push_back(ex);
             }
         }
-        // Sort longest jobs first so the heaviest chunk starts immediately on worker 0.
-        std::vector<size_t> order(jobs.size());
-        for (size_t i = 0; i < jobs.size(); ++i)
-            order[i] = i;
-        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            uint64_t sa = 0, sb = 0;
-            for (const auto &e : jobs[a].extents) sa += e.size;
-            for (const auto &e : jobs[b].extents) sb += e.size;
-            return sa > sb;
-        });
         const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-        const unsigned nthreads = std::min<unsigned>(hw, unsigned(jobs.size()));
-        std::atomic<size_t> next{0};
-        std::vector<std::thread> workers;
-        for (unsigned t = 0; t < nthreads; ++t) {
-            workers.emplace_back([&] {
-                for (;;) {
-                    const size_t k = next.fetch_add(1);
-                    if (k >= order.size())
-                        return;
-                    run_chunk_job(jobs[order[k]]);
-                }
-            });
+        // Phase 1: prepare (read + x64/.pdata transform) all chunks in parallel.
+        {
+            const unsigned nt = std::min<unsigned>(hw, unsigned(jobs.size()));
+            std::atomic<size_t> next{0};
+            std::vector<std::thread> workers;
+            for (unsigned t = 0; t < nt; ++t) {
+                workers.emplace_back([&] {
+                    for (;;) {
+                        const size_t k = next.fetch_add(1);
+                        if (k >= jobs.size())
+                            return;
+                        prep_chunk_job(jobs[k]);
+                    }
+                });
+            }
+            for (auto &th : workers)
+                th.join();
         }
-        for (auto &th : workers)
-            th.join();
+        // Phase 2: encode every non-empty sub-stream across all chunks in one flat size-sorted pool.
+        // Keeps all cores busy even when an image has only 4 large chunks (e.g. cordinal-test.exe).
+        std::vector<StreamTask> tasks;
+        tasks.reserve(jobs.size() * 5);
+        for (size_t ji = 0; ji < jobs.size(); ++ji) {
+            const auto &job = jobs[ji];
+            if (!job.ok)
+                continue;
+            if (job.has_code) {
+                const int kinds[5] = {0, 1, job.use_jmp_var ? 2 : 1, 1, 2};
+                const size_t bsizes[5] = {262144, 262144, 262144, 262144, 131072};
+                for (int s = 0; s < 5; ++s) {
+                    if (!job.streams[s].empty())
+                        tasks.push_back({ji, s, kinds[s], bsizes[s], job.streams[s].size()});
+                }
+            } else if (!job.streams[4].empty()) {
+                tasks.push_back({ji, 4, 2, 131072, job.streams[4].size()});
+            }
+        }
+        std::sort(tasks.begin(), tasks.end(),
+                  [](const StreamTask &a, const StreamTask &b) { return a.bytes > b.bytes; });
+        if (!tasks.empty()) {
+            const unsigned nt = std::min<unsigned>(hw, unsigned(tasks.size()));
+            std::atomic<size_t> next{0};
+            std::vector<std::thread> workers;
+            for (unsigned t = 0; t < nt; ++t) {
+                workers.emplace_back([&] {
+                    for (;;) {
+                        const size_t k = next.fetch_add(1);
+                        if (k >= tasks.size())
+                            return;
+                        const auto &tk = tasks[k];
+                        auto &job = jobs[tk.job_idx];
+                        try {
+                            job.encoded[tk.sidx] = encode_cdx_stream(
+                                job.streams[tk.sidx].data(), job.streams[tk.sidx].size(),
+                                tk.stream_kind, tk.block_size);
+                        } catch (const std::string &e) {
+                            job.err = e;
+                        } catch (const std::exception &e) {
+                            job.err = e.what();
+                        }
+                    }
+                });
+            }
+            for (auto &th : workers)
+                th.join();
+        }
+        // Phase 3: assemble, self-verify with freestanding decoder, and write chunks in parallel.
+        {
+            const unsigned nt = std::min<unsigned>(hw, unsigned(jobs.size()));
+            std::atomic<size_t> next{0};
+            std::vector<std::thread> workers;
+            for (unsigned t = 0; t < nt; ++t) {
+                workers.emplace_back([&] {
+                    for (;;) {
+                        const size_t k = next.fetch_add(1);
+                        if (k >= jobs.size())
+                            return;
+                        finalize_chunk_job(jobs[k]);
+                    }
+                });
+            }
+            for (auto &th : workers)
+                th.join();
+        }
         for (const auto &job : jobs) {
             if (!job.ok) {
                 std::fprintf(stderr, "chunk %d failed: %s\n", job.index, job.err.c_str());
@@ -1291,7 +1823,9 @@ int main(int argc, char **argv) try {
         }
         return 0;
     }
-    std::fprintf(stderr, "encode --encode <in> <out> [kind] | --pack-chunks <manifest>\n");
+    std::fprintf(stderr, "encode --encode <in> <out> [kind] | --pack-chunks <manifest> | "
+                         "--write-order <map> <profile> <out> | "
+                         "--profile-ranges <map> <profile> <rva> <virtual>\n");
     return 2;
 } catch (const std::string &e) {
     std::fprintf(stderr, "%s\n", e.c_str());

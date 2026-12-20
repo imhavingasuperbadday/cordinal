@@ -1,5 +1,12 @@
 // Main-window startup, idle work and ordered shutdown.
 #include "app.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
+#include "app_web.h"
+#include "app_editions.h"
+#include "app_helpers.h"
+#include "app_discover.h"
+#include "app_spotify.h"
 #include "audio_output.h"
 
 #include "customcover.h"

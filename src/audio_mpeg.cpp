@@ -232,8 +232,6 @@ bool ScaleFactors(MpegBits& b, const MpegHeader& h, Granule& gr, const Granule& 
             for (unsigned group = 0; group < 4; ++group) for (unsigned band = edges[group]; band < edges[group+1]; ++band)
                 gr.sfLong[band] = gr.reuse & (8u >> group) ? first.sfLong[band] : (int)get(band < 11 ? a : c);
         }
-        for (auto& v : gr.invalidLong) v = 7;
-        for (auto& band : gr.invalidShort) for (auto& v : band) v = 7;
     } else {
         unsigned c = gr.compress, group = 0, slen[4]{};
         bool intensity = channel == 1 && h.mode == 1 && (h.extension & 1);
@@ -421,29 +419,38 @@ void Stereo(const MpegHeader& h, Granule& left, Granule& right) {
         const unsigned* lb = h.rate == 8000 ? long8k : longBands[h.rateIndex];
         const unsigned* sb = h.rate == 8000 ? short8k : shortBands[h.rateIndex];
         auto apply = [&](unsigned start,unsigned end,unsigned step,int position,int invalid) {
-            if (position == invalid || position < 0 || (h.version == 3 && position > 6)) return;
+            if (h.version == 3 ? (unsigned)position > 6 : position == invalid) return;
             float l = 1,r = 1;
             if (h.version == 3) {
-                if (position == 6) r = 0;
-                else { float tangent = (float)std::tan(position*pi/12); l = tangent/(1+tangent); r = 1/(1+tangent); }
+                // tan(p*pi/12) / (1 + tan(p*pi/12)), including the endpoint.
+                constexpr float pan[] = {0,0.2113248654f,0.3660254038f,0.5f,0.6339745962f,0.7886751346f,1};
+                l = pan[position];
+                r = pan[6-position];
             } else if (position) {
                 float ratio = std::exp2(-((right.compress & 1) ? 0.5f : 0.25f)*((position+1)/2));
                 if (position & 1) l = ratio; else r = ratio;
             }
-            if (ms) { l *= 1.4142135623730951f; r *= 1.4142135623730951f; }
+            // Only M/S lines need the normalization below. Intensity lines
+            // already have their full amplitude after requantization.
             for (unsigned i = start; i < end; i += step) { float v = left.spectral[i]; left.spectral[i] = v*l; right.spectral[i] = v*r; intensity[i] = true; }
         };
+        unsigned longCount = 22;
         if (right.type == 2) {
+            // A mixed block can extend intensity coding into its long bands
+            // only when all three short windows have an empty right channel.
+            longCount = right.mixed ? (h.version == 3 ? 8u : 6u) : 0u;
             for (unsigned w = 0; w < 3; ++w) {
                 unsigned first = right.mixed ? 3u : 0u;
                 for (unsigned band = first; band < 13; ++band)
                     for (unsigned i = sb[band]; i < sb[band+1]; ++i) if (right.spectral[i*3+w] != 0) first = band+1;
+                if (first > 3) longCount = 0;
                 for (unsigned band = first; band < 13; ++band) apply(sb[band]*3+w,sb[band+1]*3+w,3,right.sfShort[band][w],right.invalidShort[band][w]);
             }
-        } else {
+        }
+        if (longCount) {
             unsigned first = 0;
-            for (unsigned band = 0; band < 22; ++band) for (unsigned i = lb[band]; i < lb[band+1]; ++i) if (right.spectral[i] != 0) first = band+1;
-            for (unsigned band = first; band < 22; ++band) apply(lb[band],lb[band+1],1,right.sfLong[band],right.invalidLong[band]);
+            for (unsigned band = 0; band < longCount; ++band) for (unsigned i = lb[band]; i < lb[band+1]; ++i) if (right.spectral[i] != 0) first = band+1;
+            for (unsigned band = first; band < longCount; ++band) apply(lb[band],lb[band+1],1,right.sfLong[band],right.invalidLong[band]);
         }
     }
     if (ms) for (unsigned i = 0; i < 576; ++i) if (!intensity[i]) {

@@ -2,6 +2,7 @@
 // functions and their bounds, the contrast check pack themes share with the built-in ones, and, in
 // the window, turning a pack on and off.
 #include "selftest_common.h"
+#include "app_packs.h"
 
 #include "packs.h"
 #include "autoplaylist.h"

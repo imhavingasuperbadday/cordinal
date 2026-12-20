@@ -205,6 +205,7 @@ OrganizeResult ExecuteOrganize(const std::vector<OrganizeMove>& plan, const std:
     std::map<std::wstring, std::vector<std::wstring>> destsBySource;  // source folder -> destination folders
     std::map<std::wstring, std::wstring> sourceCase;
     size_t stoppedAt = plan.size();
+    bool logBroken = false;
     for (size_t i = 0; i < plan.size(); ++i) {
         const OrganizeMove& m = plan[i];
         if (!m.skip.empty()) {
@@ -225,6 +226,7 @@ OrganizeResult ExecuteOrganize(const std::vector<OrganizeMove>& plan, const std:
             r.failed.emplace_back(m.from, L"Couldn't save the undo log; the file was not moved.");
             destsBySource[textcase::Path(DirectoryOf(m.from))].push_back(L"");
             stoppedAt = i + 1;
+            logBroken = true;
             break;  // stop before risking any further moves without an undo record
         }
         if (MoveFileExW(m.from.c_str(), m.to.c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH)) {
@@ -240,6 +242,7 @@ OrganizeResult ExecuteOrganize(const std::vector<OrganizeMove>& plan, const std:
                     r.failed.emplace_back(m.from, ErrorText(error));
                     destsBySource[textcase::Path(DirectoryOf(m.from))].push_back(L"");
                     stoppedAt = i + 1;  // stop before another move without a trustworthy undo log
+                    logBroken = true;
                     break;
                 }
             }
@@ -252,6 +255,7 @@ OrganizeResult ExecuteOrganize(const std::vector<OrganizeMove>& plan, const std:
         for (size_t i = stoppedAt; i < plan.size(); ++i)
             if (plan[i].skip.empty()) r.failed.emplace_back(plan[i].from, L"Not moved: the undo log couldn't be written.");
     // Cover images follow when every audio file of a folder went to the same new folder.
+    if (!logBroken)
     for (auto& [lower, dests] : destsBySource) {
         auto src = sourceCase.find(lower);
         if (src == sourceCase.end()) continue;

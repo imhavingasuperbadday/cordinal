@@ -10,6 +10,8 @@
 // playing; Shift+Enter puts it next. With nothing typed, Space pauses or resumes and Left and Right
 // skip, so the picker is a remote too.
 #include "app.h"
+#include "app_keys.h"
+#include "app_search_online.h"
 
 #include <cwctype>
 #include <memory>
@@ -43,6 +45,8 @@ constexpr UINT WM_APP_PICKER_ONLINE = WM_APP + 1;
 struct Palette {
     HWND hwnd = nullptr, edit = nullptr, list = nullptr;
     std::vector<Entry> entries;
+    HWND restore = nullptr;
+    std::wstring category;
     bool songs = false;  // the song picker
     bool raising = false;  // BringForward is handing it the front: activation flickers, it stays open
     size_t fixed = 0;    // the picker's entries that are not search results
@@ -350,14 +354,42 @@ void Filter(bool keepSelection = false) {
         }
         FindSongs(query);
     }
-    std::vector<std::wstring> texts;
-    for (size_t i = 0, n = p.songs ? p.fixed : p.entries.size(); i < n; ++i)
-        texts.push_back(p.entries[i].label + L" " + p.entries[i].path);
+    // Only real entries participate in search and saved command lookup.
+    if (!p.songs) p.entries.resize(p.fixed);
     SendMessageW(p.list, WM_SETREDRAW, FALSE, 0);
     SendMessageW(p.list, LB_RESETCONTENT, 0, 0);
-    // Commands that can't run right now (nothing selected, say) follow the ones that can.
-    std::vector<int> order = RankMatches(texts, query);
-    std::stable_partition(order.begin(), order.end(), [](int i) { return p.entries[i].enabled; });
+    std::vector<int> order;
+    if (!p.songs && query.empty()) {
+        auto link = [&](const std::wstring& name, int kind) {
+            order.push_back((int)p.entries.size());
+            auto& e = p.entries.emplace_back();
+            e.label = name;
+            e.tweak = kind;
+            e.shortcut = kind == -2 ? L"\x203A" : L"Esc";
+        };
+        if (p.category.empty()) {
+            for (int id : {IDM_LEAN_BACK, IDM_QUEUE_SHOW, IDM_REVIEW, IDM_EQUALIZER, IDM_LYRICS, IDM_PREFERENCES})
+                for (int i = 0; i < (int)p.fixed; ++i)
+                    if (p.entries[i].command == id) { order.push_back(i); break; }
+            for (auto label : ui::kMenuBar) {
+                std::wstring name, key;
+                SplitMenuText(label, name, key);
+                link(name, -2);
+            }
+        } else {
+            link(L"\x2039  " + p.category, -3);
+            for (int i = 0; i < (int)p.fixed; ++i)
+                if (p.entries[i].path.starts_with(p.category) &&
+                    (!g.essentialMenus || GetMenuState(MainMenuBar(), p.entries[i].command, MF_BYCOMMAND) != (UINT)-1))
+                    order.push_back(i);
+        }
+    } else {
+        std::vector<std::wstring> texts;
+        for (size_t i = 0; i < p.fixed; ++i)
+            texts.push_back(p.entries[i].label + L" " + p.entries[i].path);
+        order = RankMatches(texts, query);
+        std::stable_partition(order.begin(), order.end(), [](int i) { return p.entries[i].enabled; });
+    }
     // In the picker a search is for music: what the library found leads.
     if (p.songs && !query.empty()) {
         size_t pos = 0;
@@ -422,6 +454,11 @@ void Run(bool next = false) {
     int row = (int)SendMessageW(p.list, LB_GETCURSEL, 0, 0);
     if (row < 0) return;
     Entry e = p.entries[(size_t)SendMessageW(p.list, LB_GETITEMDATA, row, 0)];
+    if (!p.songs && e.tweak < -1) {
+        p.category = e.tweak == -2 ? e.label : L"";
+        Filter();
+        return;
+    }
     if (!e.enabled) {
         MessageBeep(MB_OK);
         return;
@@ -476,7 +513,12 @@ LRESULT CALLBACK EditSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
             case VK_PRIOR: Move(-page); return 0;
             case VK_NEXT: Move(page); return 0;
             case VK_RETURN: Run(GetKeyState(VK_SHIFT) < 0); return 0;
-            case VK_ESCAPE: Close(); return 0;
+            case VK_ESCAPE:
+                if (!p.category.empty() && !GetWindowTextLengthW(h)) {
+                    p.category.clear();
+                    Filter();
+                } else Close();
+                return 0;
         }
         // The picker with nothing typed is a remote: Space pauses, Left and Right skip.
         if (p.songs && GetWindowTextLengthW(h) == 0 && GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0) {
@@ -524,7 +566,7 @@ void DrawEntry(const DRAWITEMSTRUCT* di) {
     SetTextColor(dc, main);
     DrawTextW(dc, e.label.c_str(), -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     GetTextExtentPoint32W(dc, e.label.c_str(), (int)e.label.size(), &extent);
-    if (!e.path.empty() && r.left + extent.cx + S(12) < r.right) {
+    if ((p.songs || GetWindowTextLengthW(p.edit) || !p.category.empty()) && !e.path.empty() && r.left + extent.cx + S(12) < r.right) {
         r.left += extent.cx + S(12);
         SetTextColor(dc, sub);
         DrawTextW(dc, e.path.c_str(), -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -539,10 +581,11 @@ LRESULT CALLBACK PaletteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             p.edit = CreateWindowExW(0, WC_EDITW, L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, h, nullptr,
                                      g.inst, nullptr);
             SendMessageW(p.edit, WM_SETFONT, (WPARAM)g.font, TRUE);
+            SendMessageW(p.edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(S(6), S(6)));
             SendMessageW(p.edit, EM_SETCUEBANNER, TRUE,
                          (LPARAM)(p.songs ? L"Type a song, album or artist (Space pauses)" : L"Type a command or setting"));
             SetWindowSubclass(p.edit, EditSubclass, 0, 0);
-            SetWindowTheme(p.edit, g.dark ? L"DarkMode_CFD" : L"Explorer", nullptr);
+            SetWindowTheme(p.edit, L"", L"");
             p.list = CreateWindowExW(0, WC_LISTBOXW, L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY |
                                      LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT,
                                      0, 0, 0, 0, h, nullptr, g.inst, nullptr);
@@ -551,31 +594,49 @@ LRESULT CALLBACK PaletteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SIZE: {
-            int width = LOWORD(lp), height = HIWORD(lp), pad = S(8), editH = S(26);
-            MoveWindow(p.edit, pad, pad, width - pad * 2, editH, TRUE);
-            MoveWindow(p.list, 1, pad * 2 + editH, width - 2, height - pad * 2 - editH - 1, TRUE);
+            int width = LOWORD(lp), height = HIWORD(lp), headerH = S(42), editH = S(24);
+            int editY = (headerH - editH) / 2;
+            MoveWindow(p.edit, S(6), editY, std::max(1, width - S(12)), editH, TRUE);
+            MoveWindow(p.list, 1, headerH + 1, std::max(1, width - 2), std::max(1, height - headerH - 2), TRUE);
             return 0;
         }
         case WM_MEASUREITEM:
-            reinterpret_cast<MEASUREITEMSTRUCT*>(lp)->itemHeight = S(28);
+            reinterpret_cast<MEASUREITEMSTRUCT*>(lp)->itemHeight = S(p.songs ? 28 : ui::kMenuRowHeight);
             return TRUE;
         case WM_DRAWITEM:
             DrawEntry(reinterpret_cast<DRAWITEMSTRUCT*>(lp));
             return TRUE;
-        case WM_ERASEBKGND: {  // a hairline in the border color around the surface
+        case WM_ERASEBKGND: {  // seamless single input header + hairline border around the palette
             RECT r;
             GetClientRect(h, &r);
+            int headerH = S(42);
             FillSolid((HDC)wp, r, Ref(P().border));
-            InflateRect(&r, -1, -1);
-            FillRect((HDC)wp, &r, g.surfaceBrush);
+            RECT inner{1, 1, r.right - 1, r.bottom - 1};
+            FillRect((HDC)wp, &inner, g.surfaceBrush);
+            RECT hdr{1, 1, r.right - 1, std::min<int>(headerH, r.bottom - 1)};
+            FillSolid((HDC)wp, hdr, Ref(P().surface2));
+            FillSolid((HDC)wp, {1, headerH, r.right - 1, headerH + 1}, Ref(P().border));
             return 1;
         }
-        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLOREDIT: {
+            HDC dc = (HDC)wp;
+            SetTextColor(dc, TextColor());
+            SetBkColor(dc, Ref(P().surface2));
+            static HBRUSH editBrush = nullptr;
+            static COLORREF editColor = CLR_INVALID;
+            COLORREF want = Ref(P().surface2);
+            if (!editBrush || editColor != want) {
+                if (editBrush) DeleteObject(editBrush);
+                editBrush = CreateSolidBrush(want);
+                editColor = want;
+            }
+            return (LRESULT)editBrush;
+        }
         case WM_CTLCOLORLISTBOX:
             return FieldControlColor((HDC)wp);
         case WM_COMMAND:
             if ((HWND)lp == p.edit && HIWORD(wp) == EN_CHANGE) Filter();
-            else if ((HWND)lp == p.list && HIWORD(wp) == LBN_DBLCLK) Run();
+            else if (p.songs && (HWND)lp == p.list && HIWORD(wp) == LBN_DBLCLK) Run();
             else if ((HWND)lp == p.list && HIWORD(wp) == LBN_SELCHANGE) SetFocus(p.edit);
             return 0;
         case WM_ACTIVATE:
@@ -608,6 +669,9 @@ LRESULT CALLBACK PaletteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             MSG pending{};
             while (PeekMessageW(&pending, h, WM_APP_PICKER_ONLINE, WM_APP_PICKER_ONLINE, PM_REMOVE))
                 delete reinterpret_cast<PickerOnlineResult*>(pending.lParam);
+            p.category.clear();
+            if (IsWindowVisible(p.restore)) SetFocus(p.restore);
+            p.restore = nullptr;
             p.entries.clear();
             p.hwnd = p.edit = p.list = nullptr;
             p.songs = p.raising = false;
@@ -701,7 +765,17 @@ int MenuCommandByName(const std::wstring& name) {
 // Typing goes to the palette, never to the main window's accelerators (Ctrl+Left is "previous
 // track" there, but moves by a word here).
 bool PaletteDialogMessage(MSG* msg) {
-    if (!p.hwnd || (msg->hwnd != p.hwnd && !IsChild(p.hwnd, msg->hwnd))) return false;
+    if (!p.hwnd) return false;
+    if (msg->hwnd != p.hwnd && !IsChild(p.hwnd, msg->hwnd)) {
+        if (!p.songs && (msg->message == WM_LBUTTONDOWN || msg->message == WM_RBUTTONDOWN)) Close();
+        return false;
+    }
+    if (!p.songs && msg->hwnd == p.list && msg->message == WM_LBUTTONUP && GetCapture() == p.list) {
+        DWORD hit = (DWORD)SendMessageW(p.list, LB_ITEMFROMPOINT, 0, msg->lParam);
+        DispatchMessageW(msg);
+        if (!HIWORD(hit) && p.hwnd) Run();
+        return true;
+    }
     TranslateMessage(msg);
     DispatchMessageW(msg);
     return true;
@@ -710,22 +784,26 @@ bool PaletteDialogMessage(MSG* msg) {
 void ShowCommandPalette() {
     if (p.hwnd && p.songs) Close();
     if (p.hwnd) {
+        RaisePlayerLayer(p.hwnd);
         SetFocus(p.edit);
         return;
     }
-    RegisterAppClass(L"CordinalPalette", PaletteProc, CS_DROPSHADOW);
+    RegisterAppClass(L"CordinalPalette", PaletteProc);
+    if (!g.essentialMenus && MainMenuBar()) RefreshLayoutPopup(GetSubMenu(MainMenuBar(), ui::kLayoutMenu));
     Collect();
-    RECT owner;
-    GetWindowRect(g.hwnd, &owner);
-    int width = std::min(S(620), std::max((int)(owner.right - owner.left) - S(40), S(360)));
-    int height = S(8) * 2 + S(26) + S(28) * 12 + 1;
-    HWND h = CreateWindowExW(WS_EX_TOOLWINDOW, L"CordinalPalette", L"Command palette", WS_POPUP | WS_CLIPCHILDREN,
-                             owner.left + (owner.right - owner.left - width) / 2, owner.top + S(64), width, height, g.hwnd,
-                             nullptr, g.inst, nullptr);
+    p.fixed = p.entries.size();
+    p.restore = GetFocus();
+    RECT owner{};
+    GetClientRect(g.hwnd, &owner);
+    int width = std::min<int>(S(560), owner.right);
+    int height = std::min<int>(S(44 + ui::kMenuRowHeight * 14), owner.bottom);
+    HWND h = CreateWindowExW(0, L"CordinalPalette", L"Menu", WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                             (owner.right - width) / 2, std::min<int>(S(24), owner.bottom - height), width, height,
+                             g.hwnd, nullptr, g.inst, nullptr);
     if (!h) return;
     Filter();
+    RaisePlayerLayer(h);
     ShowWindow(h, SW_SHOW);
-    SetForegroundWindow(h);
     SetFocus(p.edit);
 }
 

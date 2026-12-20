@@ -1,5 +1,7 @@
 // The radio tab: a compact station grid, directory search and local favorites in the main window.
 #include "app.h"
+#include "app_shelf.h"
+#include "app_search_online.h"
 #include "radio_browser.h"
 #include "radio_stream.h"
 #include <shlwapi.h>
