@@ -9,7 +9,7 @@ No installer, no runtime, no codec packs, no telemetry. Just drop it anywhere an
 
 <div align="center">
 
-Current release: **0.1.24** · `cordinal.exe`, 2,423,808 bytes<br>
+Current release: **0.1.24** · `cordinal.exe`, 2,399,744 bytes<br>
 **[Download](https://github.com/imhavingasuperbadday/cordinal/releases/latest)** ·
 [Sponsor](https://github.com/sponsors/imhavingasuperbadday) ·
 [Quick start](#quick-start) · [Guide](#guide) · [Linux](#linux-preview) · [Building](#building) ·
